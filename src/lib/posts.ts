@@ -47,9 +47,8 @@ export async function postsByTopic(topicId: string): Promise<Post[]> {
   return posts
     .filter((p) => postTopicId(p) === topicId)
     .sort((a, b) => {
-      const d = b.data.date.getTime() - a.data.date.getTime();
-      if (d !== 0) return d;
-      // 同一天的文章按文件名序号升序，保证 01 → 02 → 03 的阅读顺序
+      // 专题内按系列编号（文件名前缀）升序：01 → 02 → 03
+      // 日期已在内容侧按同一顺序递增，两者一致，读者不会看到"第 1 篇比第 2 篇新"
       return a.id.localeCompare(b.id, 'en', { numeric: true });
     });
 }
