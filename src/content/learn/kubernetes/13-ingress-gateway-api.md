@@ -5,6 +5,62 @@ summary: Ingress 的局限、nginx-ingress 与 traefik 的取舍、Gateway API �
 minutes: 50
 ---
 
+## 一、先弄懂它是什么
+
+**"入口"要解决的问题只有一个：让集群外的请求，按域名和路径找到集群里的某个 Service。**
+
+三种做法，层次不同：
+
+| 做法 | 怎么暴露 | 能力 | 代价 |
+| --- | --- | --- | --- |
+| NodePort | 每个节点开一个高端口 | 只有端口转发 | 端口零散、无域名、无 TLS |
+| Service（LoadBalancer） | 云厂商给一个 LB IP | 一个服务一个 IP | 每个服务都要 IP/证书，贵 |
+| Ingress / Gateway | 一个 IP + 域名 + 路径规则 | 多域名、TLS、路径路由 | 需要入口控制器 |
+
+**判据**：对外只暴露 80/443、要按域名分流 → 用 Ingress；只用内网临时端口 → NodePort 就够。
+
+### 核心原理：Ingress 只是一份"声明"
+
+```
+你写 Ingress 资源（声明式）
+      ↓ 监听
+入口控制器（nginx-ingress / traefik / envoy）读取它
+      ↓ 生成
+控制器自己的配置（nginx.conf / 路由表）
+      ↓ 生效
+外部流量 → 控制器 Pod（hostPort 80/443 或云 LB）→ Service → Pod
+```
+
+**这就是"配好了却 404"的根源**：真正干活的是控制器，Ingress 写错、控制器没认领（class 不对）、后端 Service 没 Endpoints，三者任一断链都不通。
+
+### 关键概念
+
+| 概念 | 含义 | 容易搞错 |
+| --- | --- | --- |
+| IngressClass | 由哪个控制器处理 | 集群可能有多个，必须显式指定 |
+| host / path / pathType | 路由规则 | `Exact` 与 `Prefix` 匹配行为不同 |
+| backend | 目标 Service + 端口 | 端口要写 Service 的 port，不是容器端口 |
+| TLS Secret | 证书与私钥 | 必须与 Ingress 同命名空间 |
+| annotations | 控制器私有扩展（限流/重写/超时） | 换控制器就失效，不可移植 |
+
+### 为什么还要 Gateway API
+
+```
+① 角色分离：GatewayClass（厂商）→ Gateway（集群运维）→ HTTPRoute（应用开发者）
+② 表达力：权重灰度、header/method 匹配、跨命名空间引用，不再靠注解
+③ 可移植：核心语义标准化，注解只用于厂商扩展
+```
+
+**判据**：需要按 header 灰度、按权重切流、多团队分权 → Gateway API；只要域名+路径 → Ingress 够用。
+
+### 边界
+
+```
+Ingress/Gateway 只管 HTTP(S)
+TCP/UDP 需要额外资源（如 nginx-ingress 的 TCP 服务、Gateway 的 TCPRoute）
+它不做：服务发现（那是 Service/DNS 的事）、业务鉴权（除非用 ext-auth）
+```
+
 ### Ingress 解决什么
 
 ```

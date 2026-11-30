@@ -5,6 +5,71 @@ summary: requests/limits 与 QoS、亲和与反亲和、污点与容忍、PDB �
 minutes: 50
 ---
 
+## 一、先弄懂它是什么
+
+**调度 = 决定"这个 Pod 去哪台节点"。它做两步：先筛掉不行的（Filter），再给剩下的打分（Score），最后绑定（Bind）。**
+
+```
+Pending Pod → Filter（资源够不够 / 亲和是否满足 / 污点是否容忍）
+           → Score（节点均衡、拓扑分散、已有镜像加分）
+           → Bind（写入 Pod.spec.nodeName）
+```
+
+**关键事实**：调度只看 `requests`，不看实际用了多少。所以 `requests` 写小了会被超卖，写大了会 Pending 且资源浪费。
+
+### 资源与 QoS（决定"内存不够时先杀谁"）
+
+```
+requests == limits（全部资源）→ Guaranteed   ← 最不容易被驱逐
+requests <  limits           → Burstable     ← 最常见
+都没写                       → BestEffort    ← 最先被杀
+```
+
+```
+CPU 超 limits → 被限流（throttle），变慢但不死
+内存超 limits → 被 OOMKill，直接死
+```
+
+**判据**："偶发 137 重启" → 内存 limits 太小或泄漏；"CPU 无故变慢" → 被 cgroup 限流。
+
+### 三组"把 Pod 放对地方"的手段
+
+| 手段 | 作用对象 | 语义 |
+| --- | --- | --- |
+| nodeAffinity / nodeSelector | 节点 | 我要去什么机型/区域 |
+| podAffinity / podAntiAffinity | 其它 Pod | 我要和谁在一起 / 必须分开 |
+| taint / toleration | 节点拒绝 + Pod 声明接受 | 专用节点不被普通 Pod 占用 |
+| topologySpreadConstraints | 拓扑域 | 副本按 zone/host 均匀铺开 |
+| priorityClass | Pod | 资源紧张时谁先保、谁能抢占 |
+| PDB | 自愿中断 | drain/升级时保证最少可用副本 |
+
+**易混**：
+
+```
+反亲和 + topologyKey=hostname → 同一服务副本分散到不同节点（高可用）
+污点 NoSchedule → 只是"不被调度"，不影响已运行的 Pod
+PDB → 只约束"自愿中断"（drain/升级），节点宕机它管不了
+```
+
+### 为什么"看起来随机"
+
+```
+① 资源碎片：总空闲够，但单节点连续空间不够 → Pending
+② 亲和条件互相矛盾：nodeAffinity 要 ssd，nodeSelector 要 hdd
+③ 镜像没预热：调度成功但拉取失败 → ImagePullBackOff
+④ 配额打满：ResourceQuota/LimitRange 拦住新建
+⑤ 优先级抢占：高优先级 Pod 把低优先级挤走
+```
+
+**排查入口永远是**：`kubectl describe pod` 的 Events，它直接写了"为什么没被调度"。
+
+### 边界
+
+```
+调度只保证"放上去"，不保证"跑得好"：
+运行时保障靠 limits、靠 QoS、靠节点容量规划
+```
+
 ### 调度先看 requests
 
 ```yaml
