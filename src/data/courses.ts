@@ -173,6 +173,20 @@ export const COURSES: Course[] = [
       '面对节点/网络/存储故障有一套自己的排查顺序',
     ],
   },
+  {
+    id: 'middleware',
+    name: '中间件原理与部署：缓存、消息、搜索、网关',
+    en: 'MIDDLEWARE IN DEPTH',
+    tag: '中间件',
+    desc: '每个中间件都先讲清"它是什么、凭什么快、什么时候会坑你"，再动手装、压、调。覆盖 Redis 内存模型与集群、消息队列的三种投递语义、倒排索引与近实时搜索、注册中心与网关。',
+    icon: 'layers',
+    accent: '#e0af68',
+    can: [
+      '能说清一个中间件的数据模型与性能来源，而不是只会敲命令',
+      '按业务语义选消息队列，并把重复/顺序/积压想清楚',
+      '给缓存和集群配出"挂了不会连带业务一起挂"的形态',
+    ],
+  },
 ];
 
 export const COURSE_MAP = new Map(COURSES.map((c) => [c.id, c]));

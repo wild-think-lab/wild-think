@@ -2,7 +2,7 @@
 import BaseLayout from '../layouts/BaseLayout.astro';
 import Icon from '../components/Icon.astro';
 import { u } from '../lib/url';
-import { allPosts, postHref, postTopicId, shortDate } from '../lib/posts';
+import { allPosts, postHref, postTopicId } from '../lib/posts';
 import { topicById } from '../lib/site';
 
 type PathDef = {
@@ -72,7 +72,7 @@ const built = paths.map((p) => {
       const ai = p.topics.indexOf(postTopicId(a));
       const bi = p.topics.indexOf(postTopicId(b));
       if (ai !== bi) return ai - bi;
-      return a.data.date.getTime() - b.data.date.getTime() || a.id.localeCompare(b.id, 'en', { numeric: true });
+      return a.id.localeCompare(b.id, 'en', { numeric: true });
     })
     .slice(0, 24);
   return { ...p, list };
@@ -114,7 +114,7 @@ const built = paths.map((p) => {
                     <span class="ps-no">{String(i + 1).padStart(2, '0')}</span>
                     <span class="ps-body">
                       <span class="ps-title">{post.data.title}</span>
-                      <span class="ps-meta">{t?.name ?? postTopicId(post)} · {shortDate(post.data.date)}</span>
+                      <span class="ps-meta">第 {String(i + 1).padStart(2, '0')} 步 · {t?.name ?? postTopicId(post)}</span>
                     </span>
                     <Icon name="arrowRight" size={14} />
                   </a>
