@@ -1,7 +1,7 @@
 ---
 title: Airflow 与 DolphinScheduler：调度平台怎么选
 description: 两条主流调度路线的差异不在功能表，而在"谁维护 DAG、怎么补数、失败怎么重跑"。给一份可落地的比较维度。
-date: 2026-11-27
+date: 2026-09-25
 tags: [数据工程, 调度, 平台选型]
 ---
 

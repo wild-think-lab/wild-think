@@ -1,7 +1,7 @@
 ---
 title: Serverless 冷启动：把"第一次慢"拆开量
 description: 冷启动不是玄学，它由镜像、运行时、应用启动、连接四段构成。给一套测量方法和能落地的削减手段。
-date: 2026-11-28
+date: 2026-11-20
 tags: [Serverless, 性能, Knative]
 ---
 

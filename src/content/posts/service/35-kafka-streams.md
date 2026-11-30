@@ -1,7 +1,7 @@
 ---
 title: Kafka Streams：不用集群也能算流
 description: 它与 Flink 的定位差异、KTable 与全局状态、changelog 与容错、五个"用它算错了"的原因。
-date: 2026-11-23
+date: 2026-07-31
 tags: [消息队列, 流处理, Kafka]
 ---
 
