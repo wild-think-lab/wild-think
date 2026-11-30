@@ -1,0 +1,343 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import Icon from '../../components/Icon.astro';
+import { u } from '../../lib/url';
+import { getCollection } from 'astro:content';
+import type { GetStaticPaths } from 'astro';
+import { questionsOf, statsOf } from '../../lib/interview';
+
+export const getStaticPaths: GetStaticPaths = async () => {
+  const all = await getCollection('interview');
+  const sorted = all.slice().sort((a, b) => a.data.order - b.data.order);
+  return sorted.map((entry, i) => ({
+    params: { slug: entry.id.replace(/\.md$/, '').split('/').pop()!.replace(/^\d+-/, '') },
+    props: {
+      entry,
+      prev: i > 0 ? { slug: sorted[i - 1].id.replace(/\.md$/, '').split('/').pop()!.replace(/^\d+-/, ''), title: sorted[i - 1].data.title } : null,
+      next:
+        i < sorted.length - 1
+          ? { slug: sorted[i + 1].id.replace(/\.md$/, '').split('/').pop()!.replace(/^\d+-/, ''), title: sorted[i + 1].data.title }
+          : null,
+    },
+  }));
+};
+
+const { entry, prev, next } = Astro.props;
+const { Content, headings } = await entry.render();
+const qs = questionsOf(entry.body ?? '');
+const st = statsOf(entry.body ?? '');
+const items = headings.filter((h) => h.depth === 2);
+---
+
+<BaseLayout title={`${entry.data.title} · 面试题库`} description={entry.data.desc} active="interview">
+  <section class="section ivd">
+    <div class="container ivd-wrap">
+      <aside class="ivd-side">
+        <a class="ivd-back" href={u('/interview')}>
+          <Icon name="arrowRight" size={13} />
+          面试题库
+        </a>
+        <div class="ivd-side-title">{entry.data.title}</div>
+        <div class="ivd-side-meta">{st.total} 题 · {st.high} 高频</div>
+        <nav class="ivd-index">
+          {
+            items.map((h, i) => (
+              <a href={`#${h.slug}`} class={qs[i]?.high ? 'is-high' : ''}>
+                <span class="no">{String(i + 1).padStart(2, '0')}</span>
+                <span class="tx">{h.text}</span>
+                {qs[i]?.high && <span class="dot" aria-label="高频" />}
+              </a>
+            ))
+          }
+        </nav>
+      </aside>
+
+      <div class="ivd-main">
+        <div class="ivd-crumb">
+          <a href={u('/interview')}>面试题库</a>
+          <span>/</span>
+          <span>{entry.data.title}</span>
+        </div>
+
+        <header class="ivd-head">
+          <div class="ivd-kicker">
+            <span class="ivd-ico" style={`--iv-accent:${entry.data.accent}`}>
+              <Icon name={entry.data.icon} size={16} />
+            </span>
+            <span>{entry.data.en || 'INTERVIEW'}</span>
+          </div>
+          <h1>{entry.data.title}</h1>
+          <p>{entry.data.desc}</p>
+          <div class="ivd-meta">
+            <span>{st.total} 道题</span>
+            <span>{st.high} 道高频</span>
+            <span>答案按「结论 → 原理 → 速记」组织</span>
+          </div>
+        </header>
+
+        <div class="prose ivd-prose">
+          <Content />
+        </div>
+
+        <div class="ivd-pager">
+          {prev ? <a class="pg" href={u(`/interview/${prev.slug}`)}><span>上一模块</span><b>{prev.title}</b></a> : <span />}
+          {next ? <a class="pg pg-next" href={u(`/interview/${next.slug}`)}><span>下一模块</span><b>{next.title}</b></a> : <span />}
+        </div>
+      </div>
+    </div>
+  </section>
+</BaseLayout>
+
+<style>
+  .ivd {
+    padding-top: 40px;
+    padding-bottom: 90px;
+  }
+
+  .ivd-wrap {
+    display: grid;
+    grid-template-columns: 250px minmax(0, 1fr);
+    gap: 40px;
+    align-items: start;
+  }
+
+  .ivd-side {
+    position: sticky;
+    top: 84px;
+    max-height: calc(100vh - 104px);
+    overflow-y: auto;
+    padding: 16px 14px;
+    border: 1px solid var(--line);
+    border-radius: var(--v3-radius-sm);
+    background: var(--v3-card);
+    scrollbar-width: thin;
+  }
+
+  .ivd-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--dim);
+  }
+
+  .ivd-back :global(svg) {
+    transform: rotate(180deg);
+  }
+
+  .ivd-side-title {
+    margin: 12px 0 2px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--v3-fg);
+    line-height: 1.5;
+  }
+
+  .ivd-side-meta {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--dim);
+    margin-bottom: 12px;
+    padding-bottom: 10px;
+    border-bottom: 1px dashed var(--line);
+  }
+
+  .ivd-index {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ivd-index a {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    padding: 5px 6px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--muted);
+    transition: background 0.15s, color 0.15s;
+  }
+
+  .ivd-index a:hover {
+    background: var(--v3-card-hover);
+    color: var(--v3-fg);
+  }
+
+  .ivd-index a .no {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    color: var(--dim);
+    flex: none;
+  }
+
+  .ivd-index a .tx {
+    flex: 1;
+  }
+
+  .ivd-index a .dot {
+    flex: none;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+    margin-top: 6px;
+  }
+
+  .ivd-crumb {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--dim);
+  }
+
+  .ivd-head {
+    margin: 16px 0 8px;
+    padding-bottom: 20px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .ivd-kicker {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    letter-spacing: 0.12em;
+    color: var(--dim);
+    margin-bottom: 14px;
+  }
+
+  .ivd-ico {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--iv-accent) 30%, transparent);
+    color: var(--iv-accent);
+    background: color-mix(in srgb, var(--iv-accent) 9%, transparent);
+  }
+
+  .ivd-head h1 {
+    margin: 0 0 10px;
+    font-size: clamp(26px, 3vw, 34px);
+    letter-spacing: -0.02em;
+  }
+
+  .ivd-head p {
+    margin: 0 0 14px;
+    max-width: 68ch;
+    font-size: 13.5px;
+    line-height: 1.8;
+    color: var(--muted);
+  }
+
+  .ivd-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--dim);
+  }
+
+  .ivd-prose h2 {
+    margin-top: 42px;
+    padding-top: 6px;
+    font-size: 19px;
+    letter-spacing: -0.01em;
+    border-top: 1px dashed transparent;
+    scroll-margin-top: 96px;
+  }
+
+  .ivd-prose h2::before {
+    content: 'Q';
+    display: inline-grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    margin-right: 10px;
+    border-radius: 6px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent);
+    border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    vertical-align: 2px;
+  }
+
+  /* 题目标签：.q-tags / .q-tag 由 markdown 原文注入 */
+  .ivd-prose :global(.q-tags) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: -6px 0 16px;
+  }
+
+  .ivd-prose :global(.q-tag) {
+    font-size: 10px;
+    letter-spacing: 0.04em;
+    padding: 2px 8px;
+    border-radius: 20px;
+    color: var(--dim);
+    border: 1px solid var(--line);
+    background: transparent;
+  }
+
+  .ivd-prose :global(.q-tag.is-high) {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    font-weight: 600;
+  }
+
+  .ivd-pager {
+    display: flex;
+    justify-content: space-between;
+    gap: 16px;
+    margin-top: 56px;
+    padding-top: 22px;
+    border-top: 1px solid var(--line);
+  }
+
+  .ivd-pager .pg {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-width: 46%;
+  }
+
+  .ivd-pager .pg span {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    color: var(--dim);
+  }
+
+  .ivd-pager .pg b {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--v3-fg);
+  }
+
+  .ivd-pager .pg-next {
+    text-align: right;
+    align-items: flex-end;
+  }
+
+  @media (max-width: 980px) {
+    .ivd-wrap {
+      grid-template-columns: 1fr;
+      gap: 24px;
+    }
+
+    .ivd-side {
+      position: static;
+      max-height: none;
+    }
+  }
+</style>

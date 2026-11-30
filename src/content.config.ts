@@ -52,4 +52,20 @@ const sheets = defineCollection({
   }),
 });
 
-const collections = { posts, learn, sheets };
+/**
+ * 面试题库：src/content/interview/<序号>-<slug>.md
+ * 一个文件 = 一个题库模块，正文里的每个 ## 就是一个问题。
+ */
+const interview = defineCollection({
+  loader: glob({ pattern: '**/*.md', base: './src/content/interview' }),
+  schema: z.object({
+    title: z.string(),
+    en: z.string().default(''),
+    desc: z.string().default(''),
+    order: z.number().default(100),
+    icon: z.string().default('clipboard'),
+    accent: z.string().default('#ff9db1'),
+  }),
+});
+
+const collections = { posts, learn, sheets, interview };
