@@ -1,0 +1,383 @@
+/* ============================================================
+   v3 — 界面改造层（在 global.css / redesign.css 之后加载）
+   只新增与局部覆盖，hero 与终端卡片保持原样不动。
+   ============================================================ */
+
+:root {
+  --v3-radius: 18px;
+  --v3-radius-sm: 12px;
+  --v3-fg: #edeff3;
+  --v3-muted: #9aa1ab;
+  --v3-line: rgba(255, 255, 255, 0.10);
+  --v3-line-strong: rgba(255, 255, 255, 0.18);
+  --v3-card: #14171c;
+  --v3-card-hover: #1a1e25;
+  --v3-num: rgba(255, 255, 255, 0.16);
+  --v3-shadow: 0 1px 2px rgba(0, 0, 0, .35), 0 16px 34px -22px rgba(0, 0, 0, .8);
+  --v3-shadow-hover: 0 2px 6px rgba(0, 0, 0, .4), 0 28px 52px -26px rgba(0, 0, 0, .9);
+}
+
+.light {
+  --v3-fg: #14161a;
+  --v3-muted: #5c636b;
+  --v3-line: rgba(20, 22, 26, 0.10);
+  --v3-line-strong: rgba(20, 22, 26, 0.16);
+  --v3-card: #ffffff;
+  --v3-card-hover: #fffdfa;
+  --v3-num: rgba(20, 22, 26, 0.14);
+  --v3-shadow: 0 1px 2px rgba(20, 22, 26, .04), 0 14px 30px -20px rgba(20, 22, 26, .3);
+  --v3-shadow-hover: 0 2px 4px rgba(20, 22, 26, .05), 0 24px 46px -24px rgba(20, 22, 26, .34);
+}
+
+/* ---------- 顶部导航：更薄、更稳、滚动时贴住 ---------- */
+.site-header {
+  position: sticky;
+  top: 0;
+  z-index: 60;
+  backdrop-filter: saturate(1.4) blur(14px);
+  border-bottom: 1px solid var(--v3-line);
+}
+
+.nav a {
+  position: relative;
+  transition: color .16s ease;
+}
+
+.nav a::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -6px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent, #ff8a3d);
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform .2s ease;
+}
+
+.nav a:hover::after,
+.nav a.active::after {
+  transform: scaleX(1);
+}
+
+/* ---------- 章节标题：更大、更硬朗 ---------- */
+.sec-head {
+  align-items: baseline;
+  gap: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--v3-line-strong);
+  margin-bottom: 26px;
+}
+
+.sec-head h2 {
+  font-size: clamp(24px, 2.2vw, 32px);
+  letter-spacing: -.02em;
+}
+
+.sec-head .sec-no {
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 13px;
+  letter-spacing: .12em;
+  opacity: .55;
+}
+
+/* ---------- 模块卡片网格（首页 01 区） ---------- */
+.mod-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: 16px;
+}
+
+.mod-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 22px 22px 18px;
+  border: 1px solid var(--v3-line);
+  border-radius: var(--v3-radius);
+  background: var(--v3-card);
+  box-shadow: var(--v3-shadow);
+  overflow: hidden;
+  transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease, background .18s ease;
+}
+
+.mod-card::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 3px;
+  background: linear-gradient(90deg, var(--acc, #ff8a3d), transparent 78%);
+  opacity: .9;
+}
+
+.mod-card:hover {
+  transform: translateY(-4px);
+  box-shadow: var(--v3-shadow-hover);
+  border-color: var(--acc, #ff8a3d);
+  background: var(--v3-card-hover);
+}
+
+.mod-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mod-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--acc, #ff8a3d) 12%, transparent);
+  color: var(--acc, #ff8a3d);
+}
+
+.mod-tag {
+  font-size: 11px;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  color: var(--acc, #ff8a3d);
+  opacity: .9;
+}
+
+.mod-card h3 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.35;
+  letter-spacing: -.01em;
+  color: var(--v3-fg, #14161a);
+}
+
+.mod-card p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.62;
+  color: var(--v3-muted, #6b7076);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.mod-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px dashed var(--v3-line);
+  font-size: 12px;
+  color: var(--v3-muted, #6b7076);
+}
+
+.mod-foot b {
+  font-family: var(--mono, ui-monospace, Menlo, monospace);
+  font-size: 13px;
+  color: var(--v3-fg, #14161a);
+  font-weight: 600;
+}
+
+.mod-go {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--acc, #ff8a3d);
+  transition: gap .18s ease;
+}
+
+.mod-card:hover .mod-go {
+  gap: 12px;
+}
+
+/* ---------- 专题：分组卡片 ---------- */
+.tg-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 16px;
+}
+
+.tg-card {
+  border: 1px solid var(--v3-line);
+  border-radius: var(--v3-radius);
+  background: var(--v3-card);
+  padding: 18px 18px 12px;
+  box-shadow: var(--v3-shadow);
+}
+
+.tg-card h4 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 0 10px;
+  font-size: 13px;
+  letter-spacing: .06em;
+  color: var(--v3-muted, #6b7076);
+  text-transform: uppercase;
+}
+
+.tg-card h4 span {
+  font-family: var(--mono, Menlo, monospace);
+  opacity: .55;
+}
+
+.tg-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 8px;
+  margin: 0 -8px;
+  border-radius: var(--v3-radius-sm);
+  font-size: 14px;
+  color: var(--v3-fg, #14161a);
+  transition: background .16s ease, transform .16s ease;
+}
+
+.tg-link:hover {
+  background: color-mix(in srgb, var(--acc, #ff8a3d) 10%, transparent);
+  transform: translateX(3px);
+}
+
+.tg-link .n {
+  font-family: var(--mono, Menlo, monospace);
+  font-size: 12px;
+  color: var(--v3-muted, #6b7076);
+  margin-left: auto;
+}
+
+/* ---------- 快捷入口：四个大砖块 ---------- */
+.qa-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 14px;
+}
+
+.qa-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 26px 22px;
+  border-radius: var(--v3-radius);
+  border: 1px solid var(--v3-line);
+  background: var(--v3-card);
+  box-shadow: var(--v3-shadow);
+  transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
+}
+
+.qa-card:hover {
+  transform: translateY(-4px);
+  box-shadow: var(--v3-shadow-hover);
+  border-color: var(--acc, #ff8a3d);
+}
+
+.qa-kicker {
+  font-family: var(--mono, Menlo, monospace);
+  font-size: 11px;
+  letter-spacing: .16em;
+  color: var(--acc, #ff8a3d);
+}
+
+.qa-card b {
+  font-size: 20px;
+  letter-spacing: -.01em;
+  color: var(--v3-fg, #14161a);
+}
+
+.qa-card span {
+  font-size: 13px;
+  color: var(--v3-muted, #6b7076);
+}
+
+/* ---------- 课程总览 / 专题 / 文章列表的卡片质感 ---------- */
+.cm-ch,
+.note-item,
+.mm-link,
+.topic-card,
+.v2-card {
+  border-radius: var(--v3-radius-sm);
+}
+
+.cm-ch {
+  border: 1px solid var(--v3-line);
+  background: var(--v3-card);
+  transition: transform .16s ease, border-color .16s ease, box-shadow .16s ease;
+}
+
+.cm-ch:hover {
+  transform: translateX(3px);
+  border-color: var(--acc, #ff8a3d);
+  box-shadow: var(--v3-shadow);
+}
+
+.note-item {
+  transition: background .16s ease, transform .16s ease;
+}
+
+.note-item:hover {
+  transform: translateX(3px);
+}
+
+/* 大屏下的节奏感：区块间距更松 */
+.section {
+  padding-block: clamp(56px, 7vw, 96px);
+}
+
+/* 小屏：卡片单列，别挤 */
+@media (max-width: 640px) {
+  .mod-grid,
+  .tg-grid,
+  .qa-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .sec-head h2 {
+    font-size: 22px;
+  }
+}
+
+/* ---------- 学习中心 / 知识地图：卡片化 ---------- */
+.learn-grid {
+  gap: 18px;
+}
+
+.course-card {
+  border: 1px solid var(--v3-line);
+  border-top: 3px solid var(--card-accent, #ff8a3d);
+  border-radius: var(--v3-radius);
+  background: var(--v3-card);
+  box-shadow: var(--v3-shadow);
+  transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
+}
+
+.course-card:hover {
+  transform: translateY(-4px);
+  box-shadow: var(--v3-shadow-hover);
+}
+
+.page-head h1 {
+  font-size: clamp(30px, 3.4vw, 44px);
+  letter-spacing: -.03em;
+}
+
+.map-cat {
+  border: 1px solid var(--v3-line);
+  border-radius: var(--v3-radius);
+  background: var(--v3-card);
+  padding: 22px 22px 16px;
+  box-shadow: var(--v3-shadow);
+}
+
+.map-cat a {
+  border-radius: 10px;
+  transition: background .16s ease, transform .16s ease;
+}
+
+.map-cat a:hover {
+  transform: translateX(3px);
+}

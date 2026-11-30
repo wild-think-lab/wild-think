@@ -13,13 +13,19 @@ const learnEntries = await getCollection('learn');
 const courseCount = (id: string) =>
   learnEntries.filter((e) => e.id.startsWith(id + '/')).length;
 const totalChapters = learnEntries.length;
-
 const topicCount = (id: string) => posts.filter((p) => postTopicId(p) === id).length;
 
 const groups = CATEGORIES.map((c) => ({
   ...c,
   topics: TOPICS.filter((t) => t.category === c.id),
 }));
+
+const quick = [
+  { href: '/toolbox', kicker: 'TOOLBOX', name: '工具箱', note: '26 个分类的工具站点', accent: '#ff8a3d' },
+  { href: '/cheatsheets', kicker: 'CHEATSHEETS', name: '速查表', note: '一页一主题，排查随手翻', accent: '#7aa2f7' },
+  { href: '/roadmap', kicker: 'ROADMAP', name: '能力路线', note: '四条主线，L1 → L4', accent: '#9ece6a' },
+  { href: '/glossary', kicker: 'GLOSSARY', name: '术语表', note: `${TERM_TOTAL} 条高频术语`, accent: '#c0a3ff' },
+];
 ---
 
 <BaseLayout title="" description={SITE.desc} active="home">
@@ -80,29 +86,30 @@ const groups = CATEGORIES.map((c) => ({
     </div>
   </section>
 
-  <!-- 01 技术学习笔记：各个模块 -->
-  <section class="section home-start">
+  <!-- 01 学习模块 -->
+  <section class="section">
     <div class="container">
       <div class="sec-head">
         <span class="sec-no">01</span>
         <h2>技术学习笔记</h2>
-        <span class="sec-en">LEARNING NOTES · BY MODULE</span>
+        <span class="sec-en">{COURSES.length} MODULES · {totalChapters} CHAPTERS</span>
         <a class="more" href={u('/learn')}>模块总览 <Icon name="arrowRight" size={14} /></a>
       </div>
 
-      <div class="note-list">
+      <div class="mod-grid">
         {
           COURSES.map((c, i) => (
-            <a class="note-item" href={u(`/learn/${c.id}`)}>
-              <span class="ni-no">{String(i + 1).padStart(2, '0')}</span>
-              <span class="ni-main">
-                <strong>{c.name}</strong>
-                <em>{c.desc}</em>
-              </span>
-              <span class="ni-meta">
-                <em>{c.tag}</em>
-                <time>{courseCount(c.id)} 章</time>
-              </span>
+            <a class="mod-card" href={u(`/learn/${c.id}`)} style={`--acc:${c.accent}`}>
+              <div class="mod-top">
+                <span class="mod-ico"><Icon name={c.icon} size={17} /></span>
+                <span class="mod-tag">{c.tag}</span>
+              </div>
+              <h3>{c.name}</h3>
+              <p>{c.desc}</p>
+              <div class="mod-foot">
+                <span><b>{String(i + 1).padStart(2, '0')}</b> · {courseCount(c.id)} 章</span>
+                <span class="mod-go">进入 <Icon name="arrowRight" size={13} /></span>
+              </div>
             </a>
           ))
         }
@@ -110,8 +117,8 @@ const groups = CATEGORIES.map((c) => ({
     </div>
   </section>
 
-  <!-- 02 专题笔记 -->
-  <section class="section home-map">
+  <!-- 02 专题 -->
+  <section class="section">
     <div class="container">
       <div class="sec-head">
         <span class="sec-no">02</span>
@@ -120,19 +127,16 @@ const groups = CATEGORIES.map((c) => ({
         <a class="more" href={u('/topics')}>专题总览 <Icon name="arrowRight" size={14} /></a>
       </div>
 
-      <div class="map-mini">
+      <div class="tg-grid">
         {
           groups.map((g) => (
-            <div class="mm-group">
-              <div class="mm-title">
-                <b>{g.name}</b>
-                <span>{g.topics.length}</span>
-              </div>
+            <div class="tg-card">
+              <h4>{g.name} <span>{g.topics.length}</span></h4>
               {g.topics.map((t) => (
-                <a class="mm-link" href={u(`/topics/${t.id}`)} style={`--acc:${t.accent}`}>
-                  <span class="mm-icon"><Icon name={t.icon} size={13} /></span>
-                  <span class="mm-name">{t.name}</span>
-                  <span class="mm-count">{topicCount(t.id)}</span>
+                <a class="tg-link" href={u(`/topics/${t.id}`)} style={`--acc:${t.accent}`}>
+                  <span class="mm-icon" style={`color:${t.accent}`}><Icon name={t.icon} size={13} /></span>
+                  <span>{t.name}</span>
+                  <span class="n">{topicCount(t.id)}</span>
                 </a>
               ))}
             </div>
@@ -143,7 +147,7 @@ const groups = CATEGORIES.map((c) => ({
   </section>
 
   <!-- 03 直接去 -->
-  <section class="section home-duo">
+  <section class="section">
     <div class="container">
       <div class="sec-head">
         <span class="sec-no">03</span>
@@ -151,43 +155,16 @@ const groups = CATEGORIES.map((c) => ({
         <span class="sec-en">QUICK ACCESS</span>
       </div>
 
-      <div class="duo-grid">
-        <a class="duo-card" href={u('/toolbox')}>
-          <div class="dc-top">
-            <span class="dc-icon"><Icon name="tool" size={18} /></span>
-            <span class="dc-kicker">TOOLBOX</span>
-          </div>
-          <h3>工具箱</h3>
-          <p>26 个分类的工具站点，按用途搜索，按场景直达。</p>
-          <span class="dc-go">打开工具箱 <Icon name="arrowRight" size={14} /></span>
-        </a>
-        <a class="duo-card" href={u('/cheatsheets')}>
-          <div class="dc-top">
-            <span class="dc-icon"><Icon name="clipboard" size={18} /></span>
-            <span class="dc-kicker">CHEATSHEETS</span>
-          </div>
-          <h3>速查表</h3>
-          <p>命令、参数、判据，一页一主题，排查时随手翻。</p>
-          <span class="dc-go">打开速查表 <Icon name="arrowRight" size={14} /></span>
-        </a>
-        <a class="duo-card" href={u('/roadmap')}>
-          <div class="dc-top">
-            <span class="dc-icon"><Icon name="layers" size={18} /></span>
-            <span class="dc-kicker">ROADMAP</span>
-          </div>
-          <h3>能力路线</h3>
-          <p>运维、SRE、网络、安全四条主线，每级都有可验证的产出。</p>
-          <span class="dc-go">查看路线 <Icon name="arrowRight" size={14} /></span>
-        </a>
-        <a class="duo-card" href={u('/glossary')}>
-          <div class="dc-top">
-            <span class="dc-icon"><Icon name="search" size={18} /></span>
-            <span class="dc-kicker">GLOSSARY</span>
-          </div>
-          <h3>术语表</h3>
-          <p>{TERM_TOTAL} 条高频术语，一句话讲清它解决什么问题。</p>
-          <span class="dc-go">打开术语表 <Icon name="arrowRight" size={14} /></span>
-        </a>
+      <div class="qa-grid">
+        {
+          quick.map((q) => (
+            <a class="qa-card" href={u(q.href)} style={`--acc:${q.accent}`}>
+              <span class="qa-kicker">{q.kicker}</span>
+              <b>{q.name}</b>
+              <span>{q.note}</span>
+            </a>
+          ))
+        }
       </div>
     </div>
   </section>
