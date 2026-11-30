@@ -3,7 +3,7 @@ import BaseLayout from '../layouts/BaseLayout.astro';
 import Icon from '../components/Icon.astro';
 import { u } from '../lib/url';
 import { SITE, TOPICS, CATEGORIES } from '../lib/site';
-import { allPosts, postTopicId } from '../lib/posts';
+import { allPosts, postTopicId, fmtDate } from '../lib/posts';
 import { getCollection } from 'astro:content';
 import { COURSES } from '../data/courses';
 import { TERM_TOTAL } from '../data/glossary';
@@ -24,28 +24,58 @@ const groups = CATEGORIES.map((c) => ({
 
 <BaseLayout title="" description={SITE.desc} active="home">
   <section class="hero">
-    <div class="container">
-      <div class="kicker">野生思考 · wild think</div>
-      <h1>技术学习笔记</h1>
-      <p class="hero-desc">
-        按模块学，不按时间线翻。{COURSES.length} 门课程、{TOPICS.length} 个专题、{posts.length} 篇笔记，
-        每一篇都先讲清"它是什么、为什么这样设计"，再给可复现的步骤。
-      </p>
+    <div class="container hero-grid">
+      <div>
+        <div class="kicker">野生思考 · wild think</div>
+        <h1>把复杂的技术<br />写成<em>可以走的路</em></h1>
+        <p class="hero-tagline">{SITE.tagline}</p>
+        <p class="hero-desc">
+          这里不搬运视频教程，也不堆砌命令清单。每一篇都讲清一件事：为什么这样设计、
+          在什么场景生效、怎么验证它真的生效了。
+        </p>
 
-      <div class="hero-cta">
-        <a class="btn btn-primary" href={u('/learn')}>
-          看全部模块
-          <Icon name="arrowRight" size={16} />
-        </a>
-        <a class="btn" href={u('/topics')}>按专题看</a>
-        <a class="btn" href={u('/toolbox')}>工具箱</a>
+        <div class="hero-cta">
+          <a class="btn btn-primary" href={u('/learn')}>
+            从零开始学
+            <Icon name="arrowRight" size={16} />
+          </a>
+          <a class="btn" href={u('/topics')}>知识地图</a>
+          <a class="btn" href={u('/writing')}>全部文章</a>
+        </div>
+
+        <div class="hero-stats">
+          <div class="stat"><b>{String(posts.length).padStart(2, '0')}</b><span>篇笔记</span></div>
+          <div class="stat"><b>{String(TOPICS.length).padStart(2, '0')}</b><span>个专题</span></div>
+          <div class="stat"><b>{String(COURSES.length).padStart(2, '0')}</b><span>门课程</span></div>
+          <div class="stat"><b>100%</b><span>可复现</span></div>
+        </div>
+
+        <div class="hero-strip">
+          <span class="live-dot"></span>
+          持续更新中
+          <span style="opacity:.4">/</span>
+          最后更新 {posts.length ? fmtDate(posts[0].data.date) : '—'}
+        </div>
       </div>
 
-      <div class="hero-stats">
-        <div class="stat"><b>{COURSES.length}</b><span>门课程</span></div>
-        <div class="stat"><b>{totalChapters}</b><span>个章节</span></div>
-        <div class="stat"><b>{TOPICS.length}</b><span>个专题</span></div>
-        <div class="stat"><b>{posts.length}</b><span>篇笔记</span></div>
+      <div class="term">
+        <div class="term-bar">
+          <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+          <span class="term-title">wild-think — notes</span>
+        </div>
+        <div class="term-body">
+          <div><span class="p">➜</span> <span class="cmd">cat README.md</span></div>
+          <div class="cmt"># 一个写给底层技术实践者的知识库</div>
+          <div><span class="p">➜</span> <span class="cmd">ls topics/</span></div>
+          <div class="cmt">linux windows network shell monitor</div>
+          <div class="cmt">sre-cloud virtual devops k8s ai-infra db storage</div>
+          <div class="cmt">security service fullstack golang</div>
+          <div class="cmt">lab project tools interview cert</div>
+          <div><span class="p">➜</span> <span class="cmd">make reproduce</span></div>
+          <div class="ok">✔ 环境就绪 · 步骤可验证 · 结果可回滚</div>
+          <div><span class="p">➜</span> <span class="cmd">echo $PHILOSOPHY</span></div>
+          <div>“把复杂的技术，变成可以落地复现的思考与实践”<span class="caret"></span></div>
+        </div>
       </div>
     </div>
   </section>
