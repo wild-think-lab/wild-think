@@ -1,131 +1,152 @@
 ---
-title: 事务与锁：并发下怎么不写坏数据
+title: 第 5 章 · 事务与锁：并发下怎么不写坏数据
 module: 熟练篇
-summary: 转账为什么必须在一个事务里、锁等待超时怎么查、死锁为什么不是灾难。三个可复现的实验加四条例规避写法。
-minutes: 13
+summary: 用转账讲清事务特性与行锁、间隙锁，会查锁等待、复现死锁并规避，理解隔离级别的可见后果。
+minutes: 40
 ---
 
-### 一个必须用事务的场景
+## 一、先弄懂它是什么
+
+想象两个人同时在一张存折上改余额：你扣 100、他加 100，若各改各的，最后余额可能只记住其中一笔。事务就是给一组操作圈出一个边界：边界里的扣钱、加钱要么都生效，要么都撤销；锁则保证同一时刻改动同一行的人排队走，不互相踩。
+
+一句话定义：事务是一组不可分割的数据库操作，靠 redo/undo 日志和锁实现 ACID；InnoDB 在索引记录上加行锁，为防止间隙插入还会加间隙锁。它不替你保证业务规则正确，金额对不对一半还要靠代码里的校验。
+
+这张表是本节的字典，卡住时回来查一行就行。
+
+| 词 | 一句话解释 |
+| --- | --- |
+| 事务 | `BEGIN` 到 `COMMIT/ROLLBACK` 之间的一组操作，要么全成要么全回滚 |
+| ACID | 原子性、一致性、隔离性、持久性四个事务特性的合称 |
+| 原子性 | 事务内操作不可拆分，失败可以整体回滚，由 undo log 支撑 |
+| 一致性 | 事务前后数据库满足约束与业务规则，C 有一半要靠应用代码 |
+| 隔离性 | 并发事务之间互相可见的程度，由 MVCC 快照读与锁共同实现 |
+| 持久性 | 提交后即使断电也不丢，由 redo log 与刷盘策略保证 |
+| 行锁 | 改动某一行时锁住该行记录，别的会话改同一行需要排队 |
+| 间隙锁 | 在索引记录之间的间隙上锁，防止别的事务插入造成幻读 |
+| MVCC | 多版本并发控制，快照读靠版本链读历史版本，不阻塞写 |
+| 隔离级别 | 控制可见性的四档：读未提交、读提交、可重复读、串行化 |
+| 锁等待超时 | 等锁超过 `innodb_lock_wait_timeout` 秒后报错 1205 |
+| 死锁 | 两个会话各持一把锁又等对方释放，形成循环等待 |
+
+正文再补一句：**间隙锁**只在 InnoDB 的可重复读隔离级别下出现，锁的是范围而不是具体某一行，两个不冲突的插入也可能互相等待。
+
+## 二、动手：在账户表上复现转账、锁等待与死锁
+
+**Step 1｜建账户表并造两条余额数据**
+
+先把演示用的 `account` 表建起来，两个账户各有初始余额，后面的转账与锁实验都在这上面做。
 
 ```sql
--- 转账：从 A 扣 100，给 B 加 100
-UPDATE account SET balance = balance - 100 WHERE id = 1;
-UPDATE account SET balance = balance + 100 WHERE id = 2;
+USE shop;
+CREATE TABLE IF NOT EXISTS account (
+  id      BIGINT UNSIGNED PRIMARY KEY,
+  name    VARCHAR(50)  NOT NULL,
+  balance DECIMAL(12,2) NOT NULL DEFAULT 0
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+INSERT INTO account (id, name, balance) VALUES (1, 'A', 1000.00), (2, 'B', 1000.00);
+-- 预期：SELECT * 看到 2 行，余额各为 1000.00
 ```
 
-如果第一条成功、第二条失败（断电、报错），钱就消失了。
+若表已存在且余额对不上，先 `DROP TABLE account;` 重建；金额列必须是 `DECIMAL`，不要沿用浮点。
+
+**Step 2｜把转账放进一个事务里跑通**
+
+两个 UPDATE 必须包在同一个事务中：中间任何一步失败，都能 `ROLLBACK` 把前一条撤销，不会出现扣了钱没到账。
 
 ```sql
+-- 会话一
 START TRANSACTION;
 UPDATE account SET balance = balance - 100 WHERE id = 1;
 UPDATE account SET balance = balance + 100 WHERE id = 2;
-COMMIT;   -- 或 ROLLBACK
+-- 核对无误后提交；若中途报错或核对不符，执行 ROLLBACK 撤销
+COMMIT;
+-- 预期：提交后 A 为 900.00，B 为 1100.00，两次改动同时生效
 ```
 
-事务保证：**要么两条都成，要么都不成**。
+如果第一条成功、第二条因断电或报错中断，没有事务兜底，钱就凭空消失；有事务时未提交的改动会随回滚一起撤销。注意事务里不要夹外部接口调用或人工等待，否则锁会一直挂着。
 
-### 事务的四个特性在 MySQL 里是什么
+**Step 3｜复现一次锁等待，定位持有者**
 
-| 特性 | 实现 |
-| --- | --- |
-| 原子性 | undo log（可以回滚） |
-| 一致性 | 约束 + 你的业务逻辑 |
-| 隔离性 | MVCC + 锁 |
-| 持久性 | redo log（`innodb_flush_log_at_trx_commit=1`） |
-
-数据库只能保证 A、I、D，"C（一致性）"有一半要靠你的代码。
-
-### 隔离级别与它防的问题
-
-| 级别 | 脏读 | 不可重复读 | 幻读 |
-| --- | --- | --- | --- |
-| READ UNCOMMITTED | 有 | 有 | 有 |
-| READ COMMITTED | 无 | 有 | 有 |
-| REPEATABLE READ（默认） | 无 | 无 | 基本无 |
-| SERIALIZABLE | 无 | 无 | 无 |
-
-MySQL 的 RR 靠 MVCC 快照读 + 间隙锁实现。代价是**间隙锁会锁范围**，两个不冲突的插入可能互相等。
+会话一先开事务改 id=1 不提交，会话二再改同一行，就会排队等锁；用 PROCESSLIST 与锁等待视图找到是谁占着锁。
 
 ```sql
-SELECT @@transaction_isolation;
-SET SESSION transaction_isolation = 'READ-COMMITTED';   -- 有的业务更适合 RC
-```
+-- 会话一：持锁不提交
+START TRANSACTION;
+UPDATE account SET balance = balance - 100 WHERE id = 1;
 
-### 锁等待超时怎么查
-
-```
-ERROR 1205: Lock wait timeout exceeded
+-- 会话二：改同一行，进入等待
+UPDATE account SET balance = balance + 100 WHERE id = 1;
+-- 预期：等待超过 innodb_lock_wait_timeout 秒后报 ERROR 1205 (Lock wait timeout exceeded)
 ```
 
 ```sql
--- 谁在等
-SELECT * FROM performance_schema.data_lock_waits\G
--- 谁持有
-SELECT * FROM performance_schema.data_locks\G
--- 有没有长事务
+-- 会话三：查谁在等、谁持有
+SHOW PROCESSLIST;
+-- 预期：会话二那一行 State 写着 Waiting for row lock，Time 持续增长
+SELECT * FROM performance_schema.data_lock_waits\G;
+-- 预期：能看到等待请求与阻塞请求的对应关系，顺着 blocker 找到会话一
 SELECT trx_id, trx_state, trx_started, trx_query
 FROM information_schema.innodb_trx ORDER BY trx_started LIMIT 5;
+-- 预期：最先开始的事务就是长时间持锁的会话一
 ```
 
-九成原因是**有人开了事务但很久没提交**（应用里 `BEGIN` 后调了个慢接口）。
+九成锁等待是有人开了事务很久没提交；`innodb_lock_wait_timeout` 默认 50 秒，练习时可 `SET GLOBAL innodb_lock_wait_timeout = 5;` 缩短观察。找到持锁会话后，先确认它是否卡死，再决定 `KILL` 还是等它提交。
 
-### 行锁锁的是索引，不是行
+**Step 4｜复现死锁并按规避写法改**
 
-| 情况 | 锁的范围 |
-| --- | --- |
-| 唯一索引等值命中 | 一行 |
-| 普通索引等值 | 索引记录 + 间隙 |
-| 无索引条件 | 扫描到的所有行（接近锁表） |
-
-所以"WHERE 条件加索引"既是性能问题，也是并发问题。
-
-### 死锁实验（两个会话）
+两个会话交叉更新两行：各持一把索引记录锁，再去等对方手里的锁，循环等待触发死锁，InnoDB 会自动回滚代价较小的那个事务。
 
 ```sql
--- A
-BEGIN; UPDATE t SET v=1 WHERE id=1;
--- B
-BEGIN; UPDATE t SET v=2 WHERE id=2;
--- A
-UPDATE t SET v=1 WHERE id=2;   -- 等 B
--- B
-UPDATE t SET v=2 WHERE id=1;   -- 死锁触发
+-- 会话一
+START TRANSACTION;
+UPDATE account SET balance = balance - 10 WHERE id = 1;
+-- 会话二
+START TRANSACTION;
+UPDATE account SET balance = balance - 10 WHERE id = 2;
+-- 会话一：再去改 id=2，等会话二释放
+UPDATE account SET balance = balance - 10 WHERE id = 2;
+-- 会话二：再去改 id=1，循环等待成立，死锁触发
+UPDATE account SET balance = balance - 10 WHERE id = 1;
+-- 预期：其中一个会话收到 ERROR 1213 (Deadlock found)，另一个继续
 ```
 
 ```bash
+# 查看最近一次死锁记录
 mysql -e "SHOW ENGINE INNODB STATUS\G" | sed -n '/LATEST DETECTED DEADLOCK/,/---/p'
+# 预期：LATEST DETECTED DEADLOCK 段列出两个事务各持什么锁、等什么锁
 ```
 
-InnoDB 会自动回滚代价小的事务。**正确处理方式是应用层重试**，而不是怪数据库。
+规避死锁的四种写法：事务尽量短，不在事务里调外部接口；多表更新统一按主键升序加锁，顺序固定；大范围更新分批按 id 切，缩小持锁范围；应用层捕获 1205、1213 错误，退避后重试 2–3 次。
 
-### 五条降低锁冲突的写法
+## 三、判据表
 
-1. **事务尽量短**：事务里不要调外部接口、不要等人工。
-2. **加锁顺序固定**：多表更新统一按主键升序，能消掉大半死锁。
-3. **大范围更新分批**：1000 行一批，批间短暂 sleep。
-4. **用乐观锁处理冲突少的场景**：
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| `ERROR 1205: Lock wait timeout exceeded` | 别的事务持着该行锁迟迟不提交 | `SHOW PROCESSLIST` 看 Waiting for row lock，再查 `data_lock_waits` 找阻塞者 |
+| `ERROR 1213: Deadlock found when trying to get lock` | 两个事务交叉加锁形成循环等待 | `SHOW ENGINE INNODB STATUS` 的 LATEST DETECTED DEADLOCK 段 |
+| 两个普通插入互相卡住 | 可重复读下间隙锁锁住了插入范围 | 看锁类型是否为 gap 锁，评估是否降到 READ COMMITTED |
+| 事务提交后断电，数据丢了 | redo log 刷盘策略未开持久化 | 核对 `innodb_flush_log_at_trx_commit` 是否为 1 |
+| 同一事务内两次读同一行结果不同 | 隔离级别是 READ COMMITTED，每次读新快照 | `SELECT @@transaction_isolation;` 核对当前级别 |
+| 更新无索引的条件，锁了大片行 | 条件没走索引，扫描路径上的行都被加锁 | `EXPLAIN` 确认条件列有索引，再看锁范围 |
 
-```sql
-UPDATE t SET v = ?, ver = ver + 1 WHERE id = ? AND ver = ?;
--- 返回 0 行 = 被别人改过，重试或报冲突
+## 四、五个坑
+
+1. **多条写操作散在事务外**：扣钱、加钱分两次独立提交，中途失败就会钱账不平。凡是要求“要么都成要么都不成”的一组写操作，必须包进同一个事务，提交前先在事务内核对余额与行数。
+2. **事务里夹慢操作**：`BEGIN` 之后调外部接口、等人工确认、跑大查询，事务一直不提交，行锁和间隙锁全部挂着，后面的会话排队堵成一片。事务只放必要的数据库写操作，外部调用挪到事务外。
+3. **加锁顺序各行其是**：两个业务流程一个先改 id=1 再改 id=2，另一个反过来，最容易形成死锁。多表、多行更新统一按主键升序加锁，顺序对齐后大半循环等待都会消失。
+4. **以为锁住的是“行”**：InnoDB 行锁锁的是索引记录，条件没走索引时，扫描路径上经过的记录都会被加锁，接近锁表。WHERE 条件务必带索引，并发问题和性能问题在这里是同一件事。
+5. **死锁后不重试直接报错**：死锁不是灾难，InnoDB 会自动回滚代价小的事务，应用把 1213 当成可重试冲突，退避后重跑即可。不重试会把偶发并发变成用户可见的失败；重试次数控制在 2–3 次，避免死循环。
+
+## 五、检查清单
+
+```text
+[ ] 能把一次转账的两条 UPDATE 包进事务，说清 COMMIT 与 ROLLBACK 各做什么
+[ ] 能说出 ACID 四项各自靠什么实现，并知道一致性有一半要靠代码
+[ ] 分得清行锁与间隙锁，知道间隙锁在可重复读下会锁范围
+[ ] 锁等待时能用 SHOW PROCESSLIST 的 State 判断在等锁，并查 data_lock_waits 找阻塞者
+[ ] 知道 innodb_lock_wait_timeout 的作用，能在练习时调短观察 1205 报错
+[ ] 能复现一次死锁，读懂 LATEST DETECTED DEADLOCK 段里的持锁与等待关系
+[ ] 能列出四种规避写法：短事务、固定加锁顺序、分批更新、应用层重试
+[ ] 知道当前隔离级别，能说清 READ COMMITTED 与 REPEATABLE READ 的可见后果差别
 ```
-
-5. **应用层重试**：捕获 1205/1213，退避重试 2–3 次。
-
-### 悲观锁与乐观锁怎么选
-
-| 场景 | 选 |
-| --- | --- |
-| 扣库存、扣余额，冲突多 | 悲观锁 `SELECT ... FOR UPDATE` |
-| 更新用户资料，冲突极少 | 乐观锁版本号 |
-| 读多写少且能容忍重试 | 乐观锁 |
-
-余额类场景别用乐观锁循环重试，直接短事务 + 悲观锁更靠谱。
-
-### 本章验证
-
-1. 用两个会话复现一次"锁等待超时"，并用 `data_lock_waits` 找到持有者。
-2. 复现一次死锁，读懂 `LATEST DETECTED DEADLOCK` 段。
-3. 给一张表加 `ver` 字段，用乐观锁实现一次"安全更新"。
-
-事务与锁的知识点不多，但**每一条都直接对应线上事故**：超卖、丢更新、死锁雪崩。
