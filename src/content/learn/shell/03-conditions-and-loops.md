@@ -1,159 +1,130 @@
 ---
-title: 条件与循环：让脚本自己判断
+title: 第 3 章 · 条件与循环：让脚本自己判断
 module: 入门篇
-summary: 文件在不在、服务活没活、值对不对——全用 if 判断；批量处理多台机器、多个文件——全用 for/while。这章给你判断的固定写法。
-minutes: 12
+summary: 掌握条件判断与循环写法，分清两类测试括号，学会按行读文件与通配符。
+minutes: 35
 ---
 
-### if 的固定结构
+## 一、先弄懂它是什么
 
-```bash
-if [ "$env" = "prod" ]; then
-  echo "生产环境，操作前确认"
-elif [ "$env" = "test" ]; then
-  echo "测试环境"
-else
-  echo "未知环境"
-  exit 2
-fi
-```
+条件判断像路口看红绿灯：红灯停、绿灯走，`if` 就是看灯做选择的路口。循环像流水线传送带：一件接一件处理同一动作，`for` 处理一组已知条目，`while` 处理到条件不成立为止。脚本能替代手工，靠的就是该判断时自己判断、该批量时自己批量。
 
-三个容易踩的格式坑：
+条件测试只返回成功或失败（退出码 `0` 为真、非 `0` 为假），不负责修改数据；循环只负责重复，一次处理哪一条、怎么处理要在循环体里写清楚。
 
-1. `[` 后面和 `]` 前面**必须有空格**。`[$x=1]` 会报 `command not found`。
-2. 比较字符串用 `=`，数字用 `-eq`；混用会出错。
-3. 变量引用一定加引号：`[ "$x" = "a" ]`。不加时，`x` 为空会变成 `[ = a ]`，语法错误。
+这张表是本节的字典，卡住时回来查一行就行。
 
-### 常用判断一览
-
-| 判断 | 含义 |
+| 词 | 一句话解释 |
 | --- | --- |
-| `[ -f "$f" ]` | 是普通文件 |
-| `[ -d "$d" ]` | 是目录 |
-| `[ -e "$p" ]` | 存在（文件或目录） |
-| `[ -r "$f" ]` | 可读 |
-| `[ -w "$f" ]` | 可写 |
-| `[ -x "$f" ]` | 可执行 |
-| `[ -s "$f" ]` | 文件非空 |
-| `[ -z "$s" ]` | 字符串为空 |
-| `[ -n "$s" ]` | 字符串非空 |
-| `[ "$a" -eq "$b" ]` | 数字相等 |
-| `[ "$a" -gt "$b" ]` | 数字大于 |
-| `[ "$code" -ne 0 ]` | 退出码非 0（失败） |
+| 条件测试 | `if` 后面跟的判断式，成立返回 `0`，不成立返回非 `0` |
+| `[[ ]]` | bash 内建测试语法，支持 `&&`、模式匹配，取值不做分词 |
+| `[ ]` | 外部命令形式的测试，参数必须加引号，内部不能写 `&&` |
+| 退出码 | 命令结束的返回数字，`0` 成功，非 `0` 失败，`$?` 取上一条结果 |
+| 通配符 | `*`、`?` 文件名模式，由 Shell 在运行前展开成实际文件名 |
+| 分词 | 不带引号的取值按空格被切开，是空格路径出问题的根源 |
+| 模式匹配 | `[[ "$f" == *.log ]]` 这种按通配规则比较字符串的写法 |
+| `while` 循环 | 条件成立就反复执行，常用于按行读文件和重试 |
 
-### 组合条件
+## 二、动手：写判断和批量处理的固定写法
+
+**Step 1｜准备练习文件**
+
+先在练习目录造好被测对象，避免判断对着不存在的路径空跑。
 
 ```bash
-if [ -f "$conf" ] && [ -w "$conf" ]; then
-  echo "可写，继续"
+mkdir -p ~/lab && cd ~/lab
+touch app.conf "a b.log" other.log
+printf 'web01\ndb01\n' > hosts.txt
+ls -1
+# 预期：列出 app.conf、a b.log、other.log、hosts.txt
+```
+
+看不到这些文件先 `pwd` 确认位置，再重跑建文件命令。
+
+**Step 2｜写条件测试，分清判据**
+
+`-f` 判普通文件、`-z` 判字符串为空、`-eq` 判数字相等；字符串比较用 `=`。
+
+```bash
+conf=~/lab/app.conf
+port=8080
+[ -f "$conf" ] && echo "文件存在"
+[ -z "$port" ] && echo "端口为空" || echo "端口非空"
+[ "$port" -eq 8080 ] && echo "端口匹配"
+# 预期：打印 文件存在、端口非空、端口匹配
+```
+
+报 `integer expression expected` 是把数字判据用在了非数字上；报 `[: missing ]` 先查 `[` 后、`]` 前有没有空格。
+
+**Step 3｜对比 `[[ ]]` 与 `[ ]`**
+
+`[[ ]]` 是 bash 内建，条件间可直接写 `&&`、能做模式匹配、不分词；`[ ]` 是外部命令，参数要加引号，里面不能写 `&&`。
+
+```bash
+f="a b.log"
+if [[ -f "$f" && "$f" == *.log ]]; then
+  echo "内建判断：文件存在且是日志"
 fi
-
-if [ ! -d "$backup_dir" ]; then
-  mkdir -p "$backup_dir"
-fi
+# 预期：打印上面这行
 ```
 
-要在一个 `[ ]` 里写多个条件，用 `-a/-o` 容易出错，**推荐拆成多个 `[ ]` 用 `&&` 组合**。
+换成 `[ ]` 并在括号里写 `&&`，会报 `[: too many arguments]` 或语法错误，这就是两者最直观的差别。shebang 是 bash 时，判断优先用 `[[ ]]`。
 
-### 退出码：脚本之间沟通的方式
+**Step 4｜`for` 配合通配符遍历文件**
+
+`*.log` 由 Shell 在命令执行前展开成文件名列表，通配展开得到的文件名带空格仍保持整体。
 
 ```bash
-if grep -q "ERROR" /var/log/app.log; then
-  echo "发现错误"; exit 1
-fi
-echo "无错误"; exit 0
+cd ~/lab
+for f in *.log; do echo "处理: $f"; done
+# 预期：a b.log 作为一整项出现，other.log 另一项
+files=$(ls *.log)
+for f in $files; do echo "拆分: $f"; done
+# 预期：a b 被拆成两项，这就是分词在作怪
 ```
 
-约定：**0 是成功，非 0 是失败**。写脚本时要保证"失败时返回非 0"，否则上层（CI、定时任务、监控）无法判断。
+带空格文件名被拆开，说明中间经过了不带引号的命令替换或变量展开。
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-trap 'echo "第 $LINENO 行失败"; exit 1' ERR
-```
+**Step 5｜按行读文件，用 `while read -r`**
 
-`trap ... ERR` 能在失败时打印出错行号，排障时省一半时间。
-
-### for 循环
-
-```bash
-for h in web01 web02 db01; do
-  echo "== $h"
-  ssh -o ConnectTimeout=3 "$h" uptime || echo "  $h 不可达"
-done
-```
-
-遍历文件：
-
-```bash
-for f in /var/log/*.log; do
-  [ -e "$f" ] || continue        # 没有匹配文件时防止误处理
-  echo "$f: $(wc -l < "$f") 行"
-done
-```
-
-按行读文件（**别用 `for line in $(cat file)`**，会被空格拆开）：
+标准写法 `while IFS= read -r line` 保留行首尾空格和反斜杠；不要用 `for line in $(cat file)`。
 
 ```bash
 while IFS= read -r line; do
-  echo "处理: $line"
+  echo "主机: $line"
 done < hosts.txt
+# 预期：逐行打印 web01、db01
 ```
 
-`IFS= read -r` 是标准写法：保留反斜杠与行首尾空格。
+行首尾空格丢失、或一行被拆成多行，先查是不是用了 `for ... $(cat ...)`；文件读不全，查重定向 `< hosts.txt` 是否写在 `done` 后面。
 
-### while 与重试
+## 三、判据表
 
-```bash
-retry=0
-until curl -fsS -m 3 http://127.0.0.1:8080/healthz >/dev/null; do
-  retry=$((retry + 1))
-  [ "$retry" -ge 5 ] && { echo "服务启动失败"; exit 1; }
-  echo "等待中（$retry/5）"; sleep 2
-done
-echo "服务已就绪"
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| `[: missing ]` 或 `command not found: [` | `[` 后、`]` 前缺空格 | 改成 `[ "$x" = 1 ]`，括号两侧留空格 |
+| `[: too many arguments]` | 在 `[ ]` 里写 `&&`，或变量未加引号被分词 | 改用 `[[ ]]`，或拆成两个 `[ ]` 用 `&&` 连接 |
+| `integer expression expected` | 用 `-eq` 比较了非数字内容 | 核对变量值；数字才用 `-eq`，字符串用 `=` |
+| `[ = a ]: 语法错误` | 空变量没加引号，展开后括号里只剩比较符 | 条件里所有变量写成 `"$var"` |
+| 带空格文件名被拆成两条循环 | 经过不带引号的 `$(...)` 或变量展开 | 遍历直接用 `for f in *.log`，取值处加引号 |
+| 读文件时行被拆开、首尾空格丢失 | 用了 `for line in $(cat file)` | 改成 `while IFS= read -r line; done < file` |
+
+## 四、五个坑
+
+1. **`[` 前后不留空格**：`[` 本身是外部命令，`[$x=1]` 会被当成找不到的命令名。固定写法是 `[ "$x" = 1 ]`，括号两侧永远留空格。
+2. **字符串和数字判据混用**：字符串相等用 `=`，数字相等才用 `-eq`、`-gt`。把 `=` 用在数字上、`-eq` 用在带字母的值上，轻则比较结果不对，重则报 `integer expression expected`。
+3. **条件里变量不加引号**：变量为空时 `[ $x = a ]` 展开成 `[ = a ]`，语法直接报错；值带空格时又被分词成多个参数。条件判断里的变量一律加双引号。
+4. **用 `for line in $(cat file)` 读文件**：命令替换结果被分词，行里空格把一行拆成多条，首尾空格被吃掉。按行读只有标准写法 `while IFS= read -r line; done < file`。
+5. **在 `[ ]` 里堆 `-a`、`-o`**：`[ -f "$a" -a -w "$b" ]` 在取值为空或带空格时容易参数错位。正确做法是拆成多个测试在括号外用 `&&`、`||` 组合；bash 脚本里直接用 `[[ ]]` 更省心。
+
+## 五、检查清单
+
+```text
+[ ] 能写出 if/elif/else 结构，知道 0 为真、非 0 为假
+[ ] 会用 -f、-z、-eq 判据，分得清字符串比较与数字比较
+[ ] 能说清 [[ ]] 是 bash 内建、支持 && 和模式匹配，[ ] 是外部命令、要引号
+[ ] 能用 for 遍历一组条目，知道 *.log 由 Shell 展开成文件名
+[ ] 能用 while IFS= read -r 逐行读文件，不再用 for $(cat file)
+[ ] 知道不带引号会分词，带空格的文件名和参数必须加引号
+[ ] 能在条件不成立时用 exit 1 返回非 0，让上层判断失败
+[ ] 有练习目录 ~/lab，敢把条件改错看报错
 ```
-
-这个模式在"启动服务后等它起来"时非常有用，比固定 `sleep 30` 靠谱。
-
-### 数值循环
-
-```bash
-for i in $(seq 1 5); do echo "第 $i 次"; done
-# 或 bash 原生
-for ((i=1; i<=5; i++)); do echo "第 $i 次"; done
-```
-
-### 一个实际例子：批量检查磁盘
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-threshold=80
-fail=0
-
-while IFS= read -r h; do
-  usage=$(ssh -o ConnectTimeout=3 "$h" "df -h / | awk 'NR==2{gsub(\"%\",\"\",\$5);print \$5}'" 2>/dev/null || echo "ERR")
-  if [ "$usage" = "ERR" ]; then
-    echo "!! $h 连接失败"; fail=1; continue
-  fi
-  if [ "$usage" -ge "$threshold" ]; then
-    echo "!! $h 磁盘 ${usage}%"; fail=1
-  else
-    echo "ok $h ${usage}%"
-  fi
-done < hosts.txt
-
-exit "$fail"
-```
-
-注意最后的 `exit "$fail"`：有任何一台异常就返回非 0，监控才能报警。
-
-### 本章验证
-
-1. 写一个脚本，判断 `/etc/nginx/nginx.conf` 是否存在且可读，不可读就 `exit 1`。
-2. 用 `while read` 遍历三台主机，输出每台的 uptime。
-3. 写一个 `until` 重试循环，等 8080 端口起来再继续。
-
-判断与循环是脚本的"决策能力"。写熟这两块，你就可以开始把任何手工流程转成脚本了。

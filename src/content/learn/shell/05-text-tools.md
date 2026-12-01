@@ -1,137 +1,132 @@
 ---
-title: 文本三件套：grep、awk、sed 够用版
+title: 第 5 章 · 文本三件套：grep、awk、sed 够用版
 module: 熟练篇
-summary: 只学工作中真正用到的部分：怎么从日志里捞出关键行、怎么取某一列、怎么批量替换。附五个可直接套用的命令。
-minutes: 13
+summary: 学会按关键字找行、按列取值、批量替换，搞清遍历目录时套 ls 的三个危害。
+minutes: 35
 ---
 
-### 三个工具的分工
+## 一、先弄懂它是什么
 
-| 工具 | 干什么 | 一句话记法 |
+文本处理像流水线三个工位：先把相关的行挑出来（grep 找行），再把需要的那一列分拣出来（awk 取列），最后按规则改写内容（sed 替换）。日常看日志、改配置，九成动作就是"找到 → 取出 → 改写"。
+
+这三个工具都只做单行、单列、单次流式处理；复杂跨行统计和结构化解析后面章节再讲。本章只练工作中真正反复用到的参数。
+
+这张表是本节的字典，卡住时回来查一行就行。
+
+| 词 | 一句话解释 |
+| --- | --- |
+| 正则 | 描述文本模式的写法，如 `ERROR|FATAL` 表示匹配两者之一 |
+| 字段 / 列 | 一行按分隔符切开后的片段，awk 里用 `$1`、`$2` 取 |
+| 分隔符 | 切分列的依据，awk 默认空格制表符，可用 `-F:` 指定 |
+| 子进程 | 命令另开进程执行；`$(ls ...)` 会多开一次进程再接回结果 |
+| 原地修改 | `sed -i` 直接改原文件，不加 `-i` 只在屏幕打印 |
+| 通配符 | `*`、`?` 文件名模式，由 Shell 展开，不经过 `ls` |
+
+## 二、动手：捞关键行、取列、批量替换
+
+**Step 1｜造一份样例日志**
+
+先在练习目录造几行可复现日志，后面命令都对着它跑。
+
+```bash
+mkdir -p ~/lab && cd ~/lab
+cat > access.log <<'EOF'
+127.0.0.1 - [01/Dec/2026] GET /api/order 200 1024
+127.0.0.1 - [01/Dec/2026] GET /api/user 500 256
+127.0.0.1 - [01/Dec/2026] GET /healthz 200 64
+EOF
+ls -l access.log
+# 预期：文件存在，大小非 0
+```
+
+文件不存在说明建目录或 heredoc 没成功，先 `pwd` 确认在 `~/lab` 再重跑。
+
+**Step 2｜grep：限定范围地找行**
+
+`-n` 带行号，`-i` 忽略大小写，`-v` 反向排除，`-E` 启用扩展正则写 `|`。
+
+```bash
+grep -n "500" access.log
+# 预期：打印 500 那一行，行首带行号
+grep -i "error" access.log
+# 预期：忽略大小写匹配；本样例可能无输出，无输出不算报错
+grep -v "healthz" access.log
+# 预期：排除健康检查行，剩两条业务请求
+grep -E "200|500" access.log
+# 预期：打印状态码 200 或 500 的行
+```
+
+一条都匹配不上，先查大小写（加 `-i`）、正则是否要 `-E`、文件名路径对不对；匹配成乱码，查是不是搜到了二进制文件。
+
+**Step 3｜awk 取列，sed 替换**
+
+awk 默认按空格切分，`$1` 是第一列；sed 的 `s/旧/新/g` 每行全部替换，先不加 `-i` 看屏幕结果。
+
+```bash
+awk '{print $1, $7}' access.log
+# 预期：每行打印地址列和状态码列
+sed 's/200/999/g' access.log
+# 预期：屏幕上把 200 换成 999，原文件不变
+```
+
+列号对不上，先 `-F` 核对分隔符；替换后回去看文件没变，是漏了 `-i`，下一步才动原文件。
+
+**Step 4｜安全地原地替换**
+
+确认屏幕输出没问题再改文件，`-i.bak` 顺手留一份备份。
+
+```bash
+sed -i.bak 's/500/503/g' access.log
+diff access.log.bak access.log
+# 预期：只显示状态码 500 那一行的差异；无差异说明没命中目标
+```
+
+改完用 `diff` 或 `grep` 核对只动了目标行；备份 `.bak` 确认无误后再删。替换内容带 `/` 时，换分隔符写成 `s|/a/b|/c/d|g`。
+
+**Step 5｜看清 `for f in $(ls)` 的三宗罪**
+
+遍历文件优先用 Shell 通配符 `for f in *` 或 `find`；`for f in $(ls ...)` 有三个硬伤：空格路径被拆、多开一次子进程、隐藏文件漏掉。
+
+```bash
+touch "with space.log" .hidden.log
+echo "--- 错误写法 ---"
+for f in $(ls *.log); do echo "  $f"; done
+# 预期：with space.log 被拆成 with、space.log 两项；.hidden.log 没出现
+echo "--- 正确写法 ---"
+for f in *.log; do echo "  $f"; done
+# 预期：with space.log 作为一整项出现
+```
+
+多出来的 `ls` 子进程在文件多时是额外开销；要连隐藏文件一起遍历，用 `for f in * .*` 或交给 `find`。
+
+## 三、判据表
+
+| 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| grep | 按正则**找行** | 过滤 |
-| awk | 按分隔符**取列、算数** | 取值与统计 |
-| sed | 按规则**改文本** | 替换 |
+| grep 一条都不匹配 | 大小写不符、正则未加 `-E`、路径写错 | 先加 `-i`；改用 `grep -E`；核对文件名 |
+| awk 取到的列错位 | 分隔符不是默认空格，或列内有连续空格 | 用 `-F:` 指定分隔符；先 `head -1` 数清列序 |
+| sed 替换后原文件没变 | 漏写 `-i`，只在屏幕打印 | 确认命令里有 `-i`（建议 `-i.bak`） |
+| sed 报 `unknown option to 's'` | 替换内容里出现了分隔符 `/` | 换成 `s#旧#新#g` 这类别的分隔符 |
+| 循环漏掉隐藏文件 | 用了 `ls`，隐藏文件默认不列 | 改用 `for f in *`，或 `find . -maxdepth 1` |
+| 带空格文件名被拆成两项 | 取值经过 `$(ls ...)` 或不带引号的变量 | 遍历直接写 `for f in *.log`，取值处加引号 |
 
-三者串起来就是最经典的运维操作：**找到 → 取出 → 改写**。
+## 四、五个坑
 
-### grep：先学会"限定范围"
+1. **`for f in $(ls ...)` 遍历文件**：三宗罪叠加——命令替换结果被分词，空格路径拆成两项；`ls` 先跑一遍多开子进程；隐藏文件默认不列。按模式遍历写 `for f in *.log`，递归和属性过滤用 `find`。
+2. **sed 直接 `-i` 不留备份**：替换规则写错没有退路，原文件被批量改写后很难还原。先不加 `-i` 看屏幕输出，确认后用 `sed -i.bak` 留备份再核对。
+3. **多分支正则忘加 `-E`**：`grep "ERROR|FATAL"` 在基础正则里 `|` 是普通字符，匹配不到任何东西。要表达"或"就用 `grep -E "ERROR|FATAL"`。
+4. **awk 默认分隔符套用到多空格场景**：连续空格、制表符混排时，默认切分结果和肉眼看到的列对不上。先 `head -1 文件` 看实际分隔符，必要时 `-F'[: ]'` 显式指定。
+5. **替换内容含分隔符不换符号**：待替换路径里有 `/`，`s//a/b//c/d/g` 会被斜杠切碎，报分隔符错误。遇到这种情况直接把分隔符换成 `|` 或 `#`。
 
-```bash
-grep -i error /var/log/app.log            # 忽略大小写
-grep -n "timeout" app.log                 # 带行号
-grep -c "ERROR" app.log                   # 只数条数
-grep -v "healthz" access.log              # 排除健康检查
-grep -r "password" /etc/nginx/            # 递归目录
-grep -E "ERROR|FATAL" app.log             # 扩展正则（或 egrep）
-grep -A3 -B1 "Exception" app.log          # 前后各带几行
+## 五、检查清单
+
+```text
+[ ] 会用 grep -n、-i、-v、-E 四个参数找行和排除行
+[ ] 会用 awk '{print $1}' 取指定列，知道用 -F 改分隔符
+[ ] 会用 sed 's/旧/新/g' 替换，先看屏幕输出再 -i.bak 原地改
+[ ] 能用 diff 核对替换后只动了目标行
+[ ] 能说出 for f in $(ls) 的三个危害：拆空格、多子进程、漏隐藏文件
+[ ] 遍历文件优先用 for f in *.log 或 find，不再套 ls
+[ ] 知道替换内容带 / 时要换 sed 分隔符
+[ ] 有练习目录 ~/lab，敢在样例日志上反复改
 ```
-
-日志排查最常用的一条：
-
-```bash
-grep -E "ERROR|FATAL" app.log | tail -20
-```
-
-**限定时间范围**用 `awk` 更合适，但简单场景可以：
-
-```bash
-awk '$0 >= "2026-11-27 10:00" && $0 <= "2026-11-27 11:00"' app.log
-```
-
-### awk：按列取值与统计
-
-```bash
-awk '{print $1, $7}' access.log           # 第 1 列和第 7 列
-awk -F: '{print $1}' /etc/passwd          # 指定分隔符为冒号
-awk 'NR==2{print $5}'                     # 只处理第 2 行
-awk 'END{print NR}' app.log               # 总行数
-```
-
-累加与分组统计（最实用的用法）：
-
-```bash
-# 按状态码统计请求数，倒序
-awk '{print $9}' access.log | sort | uniq -c | sort -rn | head
-
-# 求和：总响应字节
-awk '{sum += $10} END{printf "%.1f MB\n", sum/1024/1024}' access.log
-
-# 按小时统计错误条数
-grep ERROR app.log | awk -F'[: ]' '{print $2}' | sort | uniq -c
-```
-
-条件判断：
-
-```bash
-awk '$9 >= 500 {print $7, $9}' access.log | head
-awk '/ERROR/ && $4 > 1000 {print}' app.log
-```
-
-### sed：替换与删除
-
-```bash
-sed -n '10,20p' file           # 打印 10–20 行
-sed 's/old/new/' file          # 每行第一处替换
-sed 's/old/new/g' file         # 每行全部替换
-sed '/^#/d' file               # 删除注释行
-sed '/^$/d' file               # 删除空行
-```
-
-**原地修改必须加 `-i`**，并建议先备份：
-
-```bash
-sed -i.bak 's/8080/9090/g' config.yml
-```
-
-Mac 上的 `sed -i` 需要参数，跨平台脚本用 `perl -pi -e` 更统一：
-
-```bash
-perl -pi -e 's/8080/9090/g' config.yml
-```
-
-### 五个可直接套用的命令
-
-**1. 找访问量最高的 IP**
-
-```bash
-awk '{print $1}' access.log | sort | uniq -c | sort -rn | head -10
-```
-
-**2. 找 5xx 最多的 URL**
-
-```bash
-awk '$9 ~ /^5/ {print $7}' access.log | sort | uniq -c | sort -rn | head
-```
-
-**3. 从日志里切出时间与级别**
-
-```bash
-sed -nE 's/^([0-9-]+ [0-9:]+) ([A-Z]+) (.*)$/\1 \2/p' app.log | head
-```
-
-**4. 批量改配置文件里的域名**
-
-```bash
-grep -rl "old.example.com" /etc/nginx/ | xargs sed -i 's/old.example.com/new.example.com/g'
-```
-
-**5. 统计某接口 P95 耗时（简易）**
-
-```bash
-awk '$7=="/api/order" {print $NF}' access.log | sort -n | awk '{a[NR]=$1} END{print a[int(NR*0.95)] " ms"}'
-```
-
-### 三个常见坑
-
-1. **`grep` 命中二进制文件**：加 `-I` 跳过二进制，否则输出一堆乱码。
-2. **正则贪婪**：`.*` 会吃掉整行，取中间内容用 `[^"]*` 之类的限定写法。
-3. **`sed` 的特殊字符**：替换内容里有 `/` 时换分隔符，`sed 's|/a/b|/c/d|g'`。
-
-### 本章验证
-
-1. 从一份 nginx access.log 里找出 5xx 最多的 3 个 URL。
-2. 用 `awk` 统计某个时间段的请求总数。
-3. 用 `sed -i.bak` 批量替换一个配置项，并用 `diff` 确认只改了目标行。
-
-这三个工具不需要学全。**把"取列、统计、替换"练熟，就足够处理 90% 的日志与配置工作。**

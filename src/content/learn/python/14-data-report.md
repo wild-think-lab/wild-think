@@ -1,160 +1,146 @@
 ---
-title: 数据处理与报表：pandas 的实用姿势
+title: 第 14 章 · 数据处理与报表：pandas 的实用姿势
 module: 进阶篇
-summary: 读大文件的分块、常用清洗动作、分组聚合、导出与调度，五个"pandas 一跑就 OOM"的原因。
-minutes: 50
+summary: 以 pandas 报表为场景，踩稳编码、路径、时区、可变默认参数与浅拷贝这些工程化常见坑。
+minutes: 40
 ---
 
-### 读取要带参数
+## 一、先弄懂它是什么
+
+想象一条加工流水线：原料 CSV 进来，经过清洗、分组、导出变成报表。流水线在不同机器上最容易出问题的，往往不是算法，而是编码、路径、时间这些"边角约定"——本机看着正常，换份数据或换台机器就返工。
+
+一句话定义：这一章以 pandas 报表为场景，逐个踩一遍工程化常见坑：编码、路径、时区、可变默认参数、浅拷贝。重点不是讲全 pandas 高级功能，而是避开会让人反复返工的约定性错误。
+
+这张表是本节的字典，卡住时回来查一行就行。
+
+| 词 | 一句话解释 |
+| --- | --- |
+| 编码 | 字符存成字节的规则，常用 UTF-8；读写编码不一致就会乱码 |
+| 路径 | 文件在磁盘上的位置，分相对路径与绝对路径，拼接要跨平台 |
+| 时区 | 时间所属的地区标准；不带时区信息的时间叫 naive，跨时区容易错乱 |
+| 可变默认参数 | 函数形参的默认值若是列表、字典这类可变对象，会在多次调用间共享 |
+| 浅拷贝 | 只复制外层容器，内层对象仍是同一批引用，改副本会牵动原件 |
+| 深拷贝 | 连内层对象一起复制，副本与原件彻底分开 |
+| NaT | 时间解析失败后的空值，相当于日期里的空值标记 |
+| 分块（chunksize） | 大文件按批读入内存，避免一次性读满内存被系统杀掉 |
+
+首次出现的说法先就地讲清：**浅拷贝**得到的新列表，内层元素还是原来那批对象；要彻底分开就得用深拷贝。
+
+## 二、动手：跑通一份报表样本，再踩两个经典坑
+
+**Step 1｜准备样本数据并确认 pandas 可用**
+
+先建目录、造一份小 CSV，再确认解释器里装了 pandas，避免后面把依赖问题当成代码问题。
+
+```bash
+mkdir -p ~/lab/report && cd ~/lab/report
+cat > sales.csv <<'EOF'
+id,ts,amount,channel
+1,2026-11-01,120,a
+2,2026-11-01,80,b
+3,2026-11-02,200,a
+EOF
+python3 -c "import pandas; print(pandas.__version__)"
+# 预期：打印 pandas 版本；未安装则先在虚拟环境里 pip install pandas
+```
+
+若 `ModuleNotFoundError`，先 `which python3` 确认解释器，再检查依赖是否装进当前环境。
+
+**Step 2｜读入时指定列与时间解析**
+
+读 CSV 时声明时间列，让 pandas 真正解析成日期类型，后面才能取月份、算间隔。
 
 ```python
 import pandas as pd
 
-df = pd.read_csv("big.csv",
-                 usecols=["id", "ts", "amount"],   # 只读需要的列
-                 dtype={"id": "int64", "amount": "float64"},
-                 parse_dates=["ts"])
+df = pd.read_csv("sales.csv", parse_dates=["ts"])
+print(df.dtypes)
+# 预期：ts 列是 datetime64 类型，而不是 object
 ```
 
-**判据**：默认读全表 + object 类型 → 内存翻几倍。
+若 `ts` 仍是 object，多半没传 `parse_dates`，或个别行格式太脏解析失败被静默跳过；先打印原始列核对格式。
 
-### 分块处理（超内存）
+**Step 3｜处理编码再导出报表**
+
+导出给 Excel 的报表用 `utf-8-sig`，带一个标记头，Excel 打开中文不乱码。
 
 ```python
-chunks = pd.read_csv("huge.csv", chunksize=200_000)
-total = 0
-for c in chunks:
-    total += c["amount"].sum()
+df.to_csv("report.csv", index=False, encoding="utf-8-sig")
+# 预期：report.csv 用 Excel 打开中文不乱码
 ```
 
-**"一次 read 几千万行"** → OOM。
+若打开仍是乱码，先看导出编码；读取外部 CSV 时也要显式 `encoding="utf-8"`，两边规则对齐。
 
-### 常用清洗
+**Step 4｜复现可变默认参数的坑并修好**
+
+先用错误写法看现象：默认列表在多次调用间共享，第二次调用带着上一次的数据。
 
 ```python
-df = df.dropna(subset=["id"])                 # 关键字段去空
-df["amount"] = df["amount"].fillna(0)
-df["ts"] = pd.to_datetime(df["ts"], errors="coerce")
-df = df[df["amount"] >= 0]                    # 过滤异常
-df["month"] = df["ts"].dt.to_period("M")
+def add_tag(item, tags=[]):
+    tags.append(item)
+    return tags
+
+print(add_tag("x"))
+print(add_tag("y"))
+# 预期：第二次打印出 ['x', 'y']——默认列表被共享了
 ```
 
-**要点**：
-
-```
-① errors="coerce" 让脏数据变 NaT（而不是抛错）
-② 先过滤再计算（减少无效行）
-```
-
-### 分组聚合
+改成默认值 None，函数内部新建空容器，每个调用拿到独立列表：
 
 ```python
-g = (df.groupby(["month", "channel"], as_index=False)
-       .agg(orders=("id", "count"),
-            amount=("amount", "sum"),
-            users=("user_id", "nunique")))
+def add_tag(item, tags=None):
+    if tags is None:
+        tags = []
+    tags.append(item)
+    return tags
 ```
 
-**注意**：
+若第二次仍带着上一次的数据，检查默认值是不是还写成了 `[]` 或 `{}`。
 
-```
-① nunique 比 count 慢（去重代价）
-② as_index=False 让结果好导出
-```
+**Step 5｜看清浅拷贝的边界**
 
-### 窗口与排名
+外层列表复制了，但内层列表还是同一批；修改副本的内层元素，原件跟着变。
 
 ```python
-df = df.sort_values(["user_id", "ts"])
-df["prev_ts"] = df.groupby("user_id")["ts"].shift(1)
-df["gap_days"] = (df["ts"] - df["prev_ts"]).dt.days
+import copy
+
+a = [[1], [2]]
+b = a.copy()
+b[0].append(99)
+print(a)
+# 预期：a 也变成 [[1, 99], [2]]——浅拷贝只复制外层
 ```
 
-### 导出
+需要彻底分开时用 `copy.deepcopy(a)`；如果结构只有一层不可变值，普通浅拷贝就够用。
 
-```python
-g.to_csv("report.csv", index=False, encoding="utf-8-sig")   # Excel 友好
-g.to_excel("report.xlsx", index=False)                       # 行数少时用
-```
+## 三、判据表
 
-**`utf-8-sig`** 避免 Excel 打开中文乱码。
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 打开 CSV 中文乱码 | 读取没按 UTF-8，或导出编码 Excel 不认 | read_csv 用 encoding="utf-8"，导出用 utf-8-sig |
+| 时间列读进是字符串、无法取月份 | 没传 parse_dates，或解析失败被跳过 | parse_dates=["ts"]，先打印 dtype 核对 |
+| 跨时区比对时间差几小时 | 存了不带时区的本地 naive 时间 | 存储转 UTC aware，展示再转本地 |
+| 函数第二次调用带着上一次的数据 | 可变默认参数在实例间共享 | 默认值写 None，函数内部新建空容器 |
+| 改了副本、原数据也变了 | 浅拷贝只复制外层，内层仍是引用 | 嵌套结构改用 copy.deepcopy |
+| 读大文件直接占满内存 | 一次性读全表，字符串列按 object 存 | usecols 只取需要列，chunksize 分块，字符串转 category |
 
-### 五个"pandas 一跑就 OOM"
+## 四、五个坑
 
-**① 读全表**
+1. **编码想当然**：本机编辑器存的是 UTF-8，CSV 来源却是别的编码，读取时不指定就乱码；导出给 Excel 的文件用纯 UTF-8，部分版本打开中文仍乱码。读取显式 `encoding="utf-8"`，导出报表用 `utf-8-sig`。
+2. **路径与当前目录绑定**：用相对路径读文件，脚本在别的目录启动就找不到；文件名靠手拼分隔符，换系统就错。输入路径交给参数，内部用 Path 拼接。
+3. **时区混用**：`datetime.now()` 不带时区（naive），存进数据库后跨时区比对差几个小时。存储一律转 UTC 并带上时区信息，展示时再转回本地。
+4. **可变默认参数**：默认值在函数定义时只创建一次，列表、字典这类可变对象被所有调用共享；第二次调用看到的是上一次留下的数据。默认值用 None，函数内部新建空容器。
+5. **浅拷贝当深拷贝**：`list.copy()` 或切片只复制外层，内层的列表、字典仍是同一批引用；改副本的内层元素，原对象跟着变。嵌套结构要用 `copy.deepcopy`，或明确知道自己只需要外层副本。
 
-```
-几百万行 × 几十列 object
-```
+## 五、检查清单
 
-**② 中间结果太多**
-
-```
-每步都生成新 df，旧的不释放
-```
-
-```python
-del tmp; gc.collect()
-```
-
-**③ object 类型**
-
-```
-字符串列占大量内存 → 用 category
-```
-
-```python
-df["channel"] = df["channel"].astype("category")
-```
-
-**④ apply 逐行**
-
-```
-比向量化慢 10-100 倍
-```
-
-```python
-# 慢
-df["x"] = df.apply(lambda r: r.a * 2, axis=1)
-# 快
-df["x"] = df["a"] * 2
-```
-
-**⑤ 一次性 concat 很多小表**
-
-```
-循环 concat → O(n²)
-```
-
-```python
-df = pd.concat(list_of_dfs, ignore_index=True)   # 一次
-```
-
-### 调度（让它每天跑）
-
-```
-① cron / systemd timer
-② Airflow / DolphinScheduler（有依赖与重试）
-```
-
-```ini
-# systemd timer 片段
-[Timer]
-OnCalendar=*-*-* 02:00:00
-Persistent=true
-```
-
-### 检查清单
-
-```
-□ 读取指定列与 dtype
-□ 大文件分块
-□ 关键字段校验（空/类型/范围）
-□ 中间结果及时释放
-□ 用 category 压缩字符串
-□ 用向量化替代 apply
-□ concat 一次完成
-□ 导出编码 Excel 友好
-□ 有调度与失败告警
-□ 有数据量/耗时基线
+```text
+[ ] 读 CSV 时能指定需要的列与时间列，并核对 dtype
+[ ] 知道导出给 Excel 的报表用 utf-8-sig 避免中文乱码
+[ ] 能说出 naive 时间与带时区时间的区别，存储用 UTC
+[ ] 能复现可变默认参数共享的现象，并改成默认 None 的写法
+[ ] 能区分浅拷贝与深拷贝，嵌套结构知道用 deepcopy
+[ ] 大文件知道用 chunksize 分块、用 category 压缩字符串列
+[ ] 报表导出前能先核对行数、空值与时间范围
+[ ] 有自己的练习目录（如 ~/lab/report），敢拿脏 CSV 反复清洗
 ```

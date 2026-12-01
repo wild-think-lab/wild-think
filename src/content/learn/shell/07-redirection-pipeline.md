@@ -1,140 +1,124 @@
 ---
-title: 重定向与管道：让命令能组合起来
+title: 第 7 章 · 重定向与管道：让命令能组合起来
 module: 熟练篇
-summary: 三个文件描述符、七种重定向写法、管道与退出码（含 pipefail），以及五个"输出丢了"的原因。
+summary: 认识文件描述符与重定向，分清管道与重定向，读懂退出码、pipefail 与 tee 用法。
 minutes: 35
 ---
 
-### 三个文件描述符
+## 一、先弄懂它是什么
 
-```
-0  stdin   标准输入
-1  stdout  标准输出（数据）
-2  stderr  标准错误（日志/错误）
-```
+想象外卖店有三条通道：点单从后门进，递餐走前门，喊故障走报修通道。命令默认也盯着三条通道：输入从标准输入进来，正常结果从标准输出出去，报错从标准错误出去。重定向就是把某条通道改接到文件或设备；管道是把前一条命令的标准输出直接接到后一条的标准输入。
 
-**关键区分**：
+一句话定义：重定向用符号把流改向文件或设备；管道用竖线把两条命令首尾相接。两者都只负责数据往哪走，不负责加工数据。
 
-```
-数据走 stdout，日志走 stderr
-→ 才能"管道拿数据，屏幕看日志"
-```
+这张表是本节的字典，卡住时回来查一行就行。
 
-### 七种常用写法
+| 词 | 一句话解释 |
+| --- | --- |
+| 文件描述符 | 内核给打开的流编的号：0 标准输入、1 标准输出、2 标准错误 |
+| 重定向 | 用 `>`、`>>`、`2>`、`<` 把流改接到文件或设备 |
+| 管道 | 用 `|` 把左侧 stdout 接到右侧 stdin，两侧并行执行 |
+| 退出码 | 命令成败的整数标记，0 成功、非 0 失败，存在 `$?` 里 |
+| pipefail | shell 选项，让管道退出码取最后一个失败段的非 0 值 |
+| 子 shell | 管道右段在独立进程里跑，里面改的变量回不到外层 |
+| tee | 一边写文件、一边原样继续往下传的命令 |
 
-```bash
-cmd > out.txt             # stdout 覆盖
-cmd >> out.txt            # stdout 追加
-cmd 2> err.txt            # stderr 到文件
-cmd > all.log 2>&1        # 两个都到 all.log
-cmd &> all.log            # bash 简写（等价）
-cmd 2>/dev/null           # 丢掉 stderr
-cmd > /dev/null 2>&1 &    # 完全静默后台
-```
+## 二、动手：把输出接住，把命令接起来
 
-**"2>&1 > file"** 顺序错了 → stderr 仍打屏幕（顺序有语义）。
+**Step 1｜确认前提，建练习目录**
 
-### 管道
+先在隔离目录里练，避免误写系统文件。
 
 ```bash
-ps aux | grep nginx | grep -v grep
-cat access.log | awk '{print $1}' | sort | uniq -c | sort -rn | head
+mkdir -p ~/lab/redirect && cd ~/lab/redirect
+# 预期：静默返回，pwd 指向 ~/lab/redirect
 ```
 
-**"cat 一个文件再管道"** 多数情况可省（`awk '{...}' file` 直接读）。
+报 No such file or directory 时，先查家目录是否可写、目录是否存在。
 
-### 退出码
+**Step 2｜练习覆盖、追加与错误分流**
+
+分清 `>`（覆盖）、`>>`（追加）、`2>`（只接错误流）。
 
 ```bash
-cmd; echo $?         # 上一条的返回码
+echo "first line" > a.txt
+echo "second line" >> a.txt
+cat a.txt
+# 预期：两行 first line / second line
+ls /nonexistent 2> err.txt
+cat err.txt
+# 预期：err.txt 是 No such file or directory 一类报错
 ```
 
-**管道默认只看最后一条**：
+err.txt 为空说明命令本身成功；正常输出也进了 err.txt，检查是不是把标准输出也写进了 `2>`。
+
+**Step 3｜合并流、简写与输入重定向**
+
+`2>&1` 把标准错误接到当前标准输出的去向；`&>` 是 bash 两者一起重定向的简写；`<` 把文件接到标准输入。
+
+```bash
+ls /nonexistent > all.log 2>&1
+# 预期：报错进 all.log，屏幕看不到
+ls /nonexistent &> all2.log
+grep "line" < a.txt
+# 预期：从 a.txt 读入，筛出两行
+```
+
+顺序必须先 `> file` 再 `2>&1`；反过来写错误仍打屏幕。看到错误留在屏幕，先查重定向顺序。
+
+**Step 4｜管道与退出码，打开 pipefail**
+
+管道两侧并行，但默认只看最后一段退出码，中间段失败会被吞掉；`$?` 存上一条命令的退出码。
 
 ```bash
 set -o pipefail
-false | true; echo $?    # 开 pipefail 后为 1
+ls /nonexistent | cat > /dev/null
+echo "退出码=$?"
+# 预期：退出码=2；没开 pipefail 时这里是 0
 ```
 
-**"中间那步失败了但脚本继续"** → 必须开 pipefail。
+退出码是 0 但明明有命令失败，先查是否执行过 `set -o pipefail`。
 
-### tee：既看又存
+**Step 5｜故意弄坏：顺序写反，再用 tee 留档**
 
 ```bash
-cmd 2>&1 | tee -a run.log
+ls /nonexistent 2>&1 > bad.log
+# 预期：报错仍打屏幕，bad.log 为空
+ls /nonexistent 2>&1 | tee -a run.log
+# 预期：错误和正常输出一起进 run.log，屏幕也看得到进度
 ```
 
-**"只 > 文件"** → 当时看不到进度；tee 兼顾。
+`2>&1` 接的是此刻 stdout 指向的地方，所以必须先把 stdout 指向文件。
 
-### 五个"输出丢了"
+## 三、判据表
 
-**① 缓冲**
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 重定向后报错仍打在屏幕上 | `2>&1` 写在了 `>` 前面，错误接到的是原屏幕 | 改成 `cmd > file 2>&1` 再试 |
+| 管道里某段失败，`echo $?` 却是 0 | 没开 `pipefail`，管道只取最后一段退出码 | 先跑 `set -o pipefail`，再重跑管道 |
+| `>>` 之后文件被清空 | 误用了 `>`（覆盖）而不是 `>>`（追加） | 检查命令里是 `>` 还是 `>>` |
+| 重定向到文件报 Permission denied | 目标目录当前用户无写权限 | `ls -ld 目标目录`，换到 `~/lab` 或 `/tmp` 下的路径 |
+| 管道 while 循环里累计的变量最后是 0 | 右段在子 shell 里跑，改的变量带不回外层 | 改用 `while read -r ... done < <(cmd)` 进程替换 |
+| 日志/报错在文件里找不到 | 程序把日志写到 stderr，只重定向了 stdout | 加上 `2>&1` 一起接进去 |
+| 重定向到文件后长时间看不到内容 | 输出被块缓冲，数据还留在内存没 flush | 用 `tee` 观察，或给程序加行缓冲参数 |
 
-```
-程序输出被重定向到文件时是"块缓冲" → 看起来卡住/为空
-（用 stdbuf -oL，或程序内 flush）
-```
+## 四、五个坑
 
-**② 日志本来到 stderr**
+1. **把管道当重定向用**：管道是两段命令首尾相接、两侧并行跑，数据通过 stdin/stdout 流转；重定向是把流写进文件。机制不同，把文件路径写进管道不会被当成文件名，混用时会出现"文件里什么都没有"。
+2. **以为管道能保留左侧退出码**：默认管道退出码只取最后一段，中间段失败脚本照常继续，表现为"链路里报错了但脚本判定成功"。必须 `set -o pipefail`，让失败段的非 0 退出码传出来。
+3. **重定向顺序写反**：`2>&1 > file` 里错误先接到了屏幕，之后 stdout 才去文件，结果错误留在屏幕、文件里空。顺序有语义，先定 stdout 去向，再写 `2>&1`。
+4. **在管道右段改外层变量**：管道每一段都是独立子进程（子 shell），右段里给变量累加，循环结束后外层读到的仍是旧值，常见于 `ls | while read` 计数归零。需要保留结果时改用进程替换。
+5. **只接 stdout 丢掉 stderr**：数据走 stdout、日志报错走 stderr，只 `> file` 时错误全程上了屏幕，事后文件里无线索。排障时应 `2>&1 | tee` 一起留档。
 
-```
-只重定向 stdout → 错误看不到
-```
+## 五、检查清单
 
-**③ 管道中间进程失败**
-
-```
-没开 pipefail → 退出码为 0
-```
-
-**④ 子 shell 变量丢失**
-
-```
-ls | while read x; do cnt=$((cnt+1)); done; echo $cnt  # 0
-（管道的 while 在子 shell 里）
-```
-
-**解决**：
-
-```bash
-while read -r x; do cnt=$((cnt+1)); done < <(ls)
-echo "$cnt"
-```
-
-**⑤ 权限**
-
-```
-重定向到无权限目录 → "Permission denied"（但命令本身没错）
-```
-
-### 一个"能排障"的脚本头部
-
-```bash
-#!/usr/bin/env bash
-
-set -Eeuo pipefail
-IFS=$'\n\t'
-
-log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >&2; }
-trap 'log "ERROR at line $LINENO rc=$?"' ERR
-```
-
-**`-x` 调试**：
-
-```bash
-bash -x script.sh
-# 或在脚本里 set -x（只对某段开）
-```
-
-### 检查清单
-
-```
-□ 数据走 stdout，日志走 stderr
-□ 重定向顺序正确（> file 2>&1）
-□ 脚本开头 set -Eeuo pipefail
-□ 用 tee 保留现场
-□ 管道读变量用 < <(…) 避免子 shell
-□ 知道缓冲导致的"看起来没输出"
-□ 有 trap 打印出错行
-□ 有 log 函数（带时间戳，走 stderr）
+```text
+[ ] 我能说出 0/1/2 分别对应 stdin、stdout、stderr
+[ ] 我能区分 > 覆盖与 >> 追加，并写出 2> 只接错误流
+[ ] 我能写出合并流的正确顺序 cmd > file 2>&1，知道 &> 是 bash 简写
+[ ] 我能用 $? 读出上一条命令的退出码，知道 0 为成功
+[ ] 我能解释管道与重定向的差别，并说出管道默认吞掉中间段退出码
+[ ] 我能在脚本头部 set -o pipefail，并说明它解决什么问题
+[ ] 我能用 2>&1 | tee -a run.log 做到既看屏幕又存文件
+[ ] 我在 ~/lab/redirect 里做过重定向练习，敢改敢删
 ```
