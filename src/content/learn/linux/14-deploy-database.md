@@ -1,224 +1,159 @@
 ---
-title: 部署数据库服务：装、初始化与加固
+title: 第 14 章 · 部署数据库服务：装、初始化与加固
 module: 熟练篇
-summary: MySQL/PostgreSQL 的安装与初始化、必须改的六个默认项、备份与监控的最小配置。
+summary: 装好并初始化数据库，建库授权、定字符集、走通备份恢复，完成加固并分清两类连接报错。
 minutes: 50
 ---
 
 ## 一、先弄懂它是什么
 
-**关系型数据库 = 结构化表 + 事务 + SQL 查询引擎。** 部署它之前要清楚三件事：它怎么保证不丢（事务日志）、怎么找得快（索引）、为什么会变慢（锁与 IO）。
+把数据库想成公司档案室：文件按表格归档上架，每次借阅都要登记账号与权限，定期复印存档；管理员不会把档案室钥匙交给所有人，更不会把钥匙挂在门外。
 
-### 事务的四个保证从哪来
+一句话定义：关系型数据库是按表结构存数据、用 SQL 查询、用事务保证一致性的后台服务。边界：本章覆盖单机装库、初始化、账号授权、加固与备份恢复，不涉及主从复制、高可用集群与慢查询调优。
 
+这张表是本节的字典，卡住时回来查一行就行。
+
+| 词 | 一句话解释 |
+| --- | --- |
+| 服务守护进程 | 由 systemctl 管理的后台进程，enable 设开机自启，now 立即启动 |
+| 初始化 | 首次启动前生成数据目录、系统表与临时 root 密码的过程 |
+| bind-address | 服务监听的网卡地址；127.0.0.1 只允许本机，放开到通配地址则监听所有网卡 |
+| Unix socket | 本机进程间通信用的文件路径，不走 TCP 端口，本机连接默认走它 |
+| GRANT 授权 | 给指定用户在指定库表上授予 SELECT/INSERT 等权限的 SQL 语句 |
+| utf8mb4 | MySQL 字符集，能完整存下包括 emoji 在内的所有 Unicode 字符 |
+| mysqldump | 把库结构与数据导出成 SQL 文本文件的逻辑备份工具 |
+| 匿名用户 | 安装后默认存在、无需密码即可连接的空账号，必须删除 |
+
+## 二、动手：把数据库从装到能连、能备份
+
+**Step 1｜安装服务并开机自启**
+
+为什么：先装服务包，`enable --now` 让它开机自启并立即起来；装完确认 3306 在监听，而不是只看到包安装成功。
+
+```bash
+# Debian/Ubuntu（MariaDB）
+sudo apt-get update
+sudo apt-get install -y mariadb-server
+
+# RHEL/CentOS（MySQL 社区版需先配官方源，示例用系统包）
+sudo dnf install -y mysql-server
+
+sudo systemctl enable --now mysqld
+# 若装的是 mariadb，服务名为 mariadb：sudo systemctl enable --now mariadb
+# 预期：active (running)；下面能看到 3306 端口在监听
+systemctl status mysqld
+ss -lntp | grep 3306
 ```
-原子性 A：undo log（回滚）
-一致性 C：约束 + 应用逻辑
-隔离性 I：MVCC（多版本）+ 锁
-持久性 D：redo log / WAL（先写日志再改数据页）
+
+偏差排查：服务起不来先看 `journalctl -u mysqld -n 50`；3306 被占用先 `ss -lntp | grep 3306` 找出占用进程；系统源版本偏旧时，生产环境按官方源装明确版本。
+
+**Step 2｜初始化并跑加固向导**
+
+为什么：全新实例带着临时 root 密码、匿名用户、test 库等默认项；安全初始化向导逐项收紧，这是上线前必须走的一步。
+
+```bash
+# 若用 mysqld --initialize 初始化，临时密码写在日志里
+sudo grep 'temporary password' /var/log/mysqld.log
+# 预期：输出一行形如 root@localhost: 临时密码；没有输出说明实例已被初始化过
 ```
 
-**关键理解**：写入不是"直接改磁盘上的表文件"，而是"先写日志（顺序写，快），再异步刷数据页（随机写，慢）"。这就是数据库能在普通磁盘上跑出高吞吐的原因。
+```bash
+sudo mysql_secure_installation
+# 预期：向导依次提示设置 root 密码、删除匿名用户、禁止 root 远程登录、删除 test 库、刷新权限，全部按提示确认
+```
 
-### 两种引擎的结构差异
+加固要点：root 只允许本机登录，删除匿名用户，业务一律用独立的最小权限账号；不要为了图省事保留默认空账号。
 
-| | MySQL InnoDB | PostgreSQL |
+**Step 3｜看懂监听方式：bind-address 与 socket 的区别**
+
+为什么：本机连接默认走 Unix socket 文件，不走 TCP；跨机连接才走 `bind-address` 监听的 TCP 端口。两者配错，会出现"本机能连、远程不能连"或反过来的现象。
+
+```conf
+# /etc/my.cnf.d/mysql-server.cnf 或 /etc/mysql/mariadb.conf.d/50-server.cnf
+[mysqld]
+bind-address = 127.0.0.1
+# 只允许本机时保持 127.0.0.1；需要被应用服务器连接时，再改为可达应用网段的地址
+socket = /var/lib/mysql/mysql.sock
+```
+
+```bash
+mysql -u root -p
+# 预期：本机通过 socket 进入；跨机测试形如 mysql -h 198.51.100.10 -u app -p
+```
+
+偏差排查：报错 `Can't connect` 属于网络或服务问题（端口没听、防火墙拦、socket 路径错）；报错 `Access denied` 属于认证问题（密码错、账号来源主机不符、权限未刷新）。这两类不能混在一起排查。
+
+**Step 4｜建库、建用户、授权，按最小权限给业务账号**
+
+为什么：业务账号只给业务库的必要权限，不用 root 跑应用；语句顺序固定为建库 → 建用户 → 授权 → 刷新权限。
+
+```sql
+CREATE DATABASE app CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+CREATE USER 'app'@'192.0.2.%' IDENTIFIED BY '<强密码>';
+GRANT SELECT, INSERT, UPDATE, DELETE ON app.* TO 'app'@'192.0.2.%';
+FLUSH PRIVILEGES;
+-- 预期：三条语句无报错；下面语句能看到授权清单
+SHOW GRANTS FOR 'app'@'192.0.2.%';
+```
+
+```bash
+mysql -u app -p -e 'USE app; SELECT 1;'
+# 预期：返回 1，说明账号能连且对 app 库有权限
+```
+
+偏差排查：建库字符集不是 utf8mb4，存中文或 emoji 会乱码；授权范围给成 `*.*` 或 ALL 属于过度授权，必须收回。
+
+**Step 5｜备份与恢复走完整一条链路**
+
+为什么：装完库就配备份，而且备份必须演练过恢复才算数；只做备份不验证恢复，等于没有备份。
+
+```bash
+# 备份：--single-transaction 避免长时间锁表，-B 连带建库语句
+sudo mysqldump --single-transaction -B app | gzip > /backup/app-$(date +%F).sql.gz
+# 预期：/backup 下生成带日期的压缩文件，大小非 0
+ls -lh /backup/
+```
+
+```bash
+# 恢复：先解压再导入到目标实例
+gunzip -c /backup/app-$(date +%F).sql.gz | mysql -u root -p
+# 预期：导入无报错；进库查表名与行数，与备份前核对
+```
+
+偏差排查：备份文件为空，多为备份账号缺读权限或库名写错；恢复后中文乱码，多为连接字符集没设成 utf8mb4；恢复后表不存在，先核对导入的目标实例与库名是否一致。
+
+## 三、判据表
+
+这张表左边是屏幕上真实会出现的现象，中间是最可能的原因，右边是先查的命令或检查点。
+
+| 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 存储单位 | 表空间 + B+ 树聚簇索引 | heap 表 + 独立索引 |
-| 事务日志 | redo log + binlog（两套） | WAL（一套） |
-| 隔离实现 | MVCC + 间隙锁 | MVCC（无间隙锁，有 SSI） |
-| 复制 | binlog（statement/row） | WAL 流复制（物理） |
-| 计数/大字段 | count(*) 需扫描 | 同样需扫描（无缓存计数） |
+| `Can't connect to MySQL server` | 服务没起、3306 未监听或被防火墙拦 | `systemctl status mysqld`、`ss -lntp \| grep 3306`、查防火墙规则 |
+| `Access denied for user` | 密码错、账号授权的来源主机不符或权限未刷新 | 核对 `CREATE USER` 的主机段，执行 `FLUSH PRIVILEGES`，用本机账号试连 |
+| 远程连不上，本机 socket 能进 | bind-address 仍是 127.0.0.1，或防火墙没放 3306 | 查配置 `bind-address` 与监听地址，核对防火墙 3306 规则 |
+| 存中文出现问号或乱码 | 建库/表字符集不是 utf8mb4 | `SHOW CREATE DATABASE app;` 核对字符集，新库按 utf8mb4 重建 |
+| 备份文件大小为 0 | 备份账号缺读权限或库名写错 | 用有读权限的账号重跑，核对 `app` 库名与备份路径 |
+| 恢复后表不存在 | 导入时连错实例或库名不一致 | 核对目标实例与库名，`gunzip -c` 先看 SQL 内的 `CREATE DATABASE` |
+| root 能远程登录成功 | 初始化时没禁 root 远程，账号授权过宽 | 重跑 `mysql_secure_installation` 收紧，业务一律用专用最小权限账号 |
+| 数据目录在系统盘且磁盘告急 | 数据盘未独立规划，binlog 与数据挤占系统盘 | 核对 `datadir` 挂载点与剩余空间，规划独立数据盘 |
 
-**判据**："删了数据文件还很大" → InnoDB 需要 `OPTIMIZE TABLE` 回收；PG 需要 `VACUUM`。
+## 四、五个坑
 
-### 索引为什么能快（B+ 树）
+1. **把 Access denied 和 Can't connect 当成同一类问题**：前者是认证层拒绝，密码、主机段、权限不对；后者是网络或服务层不通，进程没起、端口没听、防火墙拦。混在一起排查会一直在错的方向上打转。后果是真正的连接问题被当成密码问题反复改密码，服务始终连不上。先按报错文字归类，再分别查认证与网络。
+2. **应用配置直接用 root 账号连库**：root 拥有全库权限，应用一旦被注入或配置泄露，攻击者拿到的是整库控制权。后果是单表越权、删库改库都不受限制。必须为每个业务建独立账号，只授予对应库的 SELECT/INSERT/UPDATE/DELETE，不给 ALL、不给 `*.*`。
+3. **建库时用默认字符集，事后才发现中文乱码**：默认字符集可能是 latin1，建表后再改字符集，历史数据已经按旧编码存下，转换容易丢字节。后果是中文与 emoji 在页面上变成问号或乱码。建库第一条语句就要写 `CHARACTER SET utf8mb4`，从源头定死。
+4. **只做备份，从不演练恢复**：备份脚本跑通不等于能恢复；导出中断、文件损坏、账号权限不足、恢复版本不匹配，这些问题只有真恢复一次才暴露。后果是故障发生时才发现备份用不了，数据已经丢失。备份落地后定期在测试实例上跑一遍恢复，核对表与行数。
+5. **改了 bind-address 却不放行防火墙，或反过来把库裸挂公网**：把监听地址放开到所有网卡却只想着"能连上就行"，3306 直接暴露在公网，是数据库被扫库的最常见入口。后果是弱密码账号被爆破，数据被拖走或勒索。对外只允许应用网段来源，防火墙按网段放行，公网侧不暴露 3306。
 
-```
-① 树高通常 3-4 层 → 一次查询 3-4 次磁盘/页访问
-② 叶子节点有序且相连 → 范围查询是顺序扫
-③ 聚簇索引（InnoDB 主键）叶子存整行 → 主键查询最快
-④ 二级索引叶子存主键 → 回表（多一次查找）
-```
+## 五、检查清单
 
-**这解释了"为什么 SELECT * 慢、覆盖索引快"**。
-
-### 连接与内存的关系
-
-```
-每个连接占内存（排序缓冲/连接缓冲）
-连接数上限 ≠ 越多越好：超过 CPU 与内存能承载的并行度，
-只会增加上下文切换与锁竞争
-```
-
-**判据**：连接数打满 + CPU 不高 → 通常是慢查询占着连接。
-
-### 部署前必须定的六件事
-
-```
-① 数据目录放哪（必须独立盘）
-② 字符集（utf8mb4 / UTF8）
-③ 时区（全站统一）
-④ 备份方式与恢复演练
-⑤ 账号与最小权限
-⑥ 慢查询阈值与监控
-```
-
-### 边界
-
-```
-关系库不做：海量全文检索（用 ES）、超大规模向量检索（用向量库）、纯 KV 高频写（用 Redis）
-它擅长：有事务、有约束、需要 join 与聚合的结构化数据
-```
-
-### MySQL 安装（官方仓库）
-
-```bash
-dnf install -y https://dev.mysql.com/get/mysql80-community-release-el9-1.noarch.rpm
-dnf install -y mysql-community-server
-systemctl enable --now mysqld
-grep 'temporary password' /var/log/mysqld.log
-```
-
-```bash
-mysql_secure_installation
-```
-
-**"用系统自带 MySQL 5.7"** 在新系统上往往装不上或版本太老。
-
-### PostgreSQL 安装
-
-```bash
-dnf install -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-x86_64/pgdg-redhat-repo-latest.noarch.rpm
-dnf -qy module disable postgresql
-dnf install -y postgresql16-server
-/usr/pgsql-16/bin/postgresql-16-setup initdb
-systemctl enable --now postgresql-16
-```
-
-### 必须改的六个默认项
-
-```
-① 监听地址（默认只 127.0.0.1 或 localhost）
-② 端口（如需对外，注意防火墙）
-③ 数据目录（放到独立盘）
-④ 字符集（utf8mb4 / UTF8）
-⑤ 时区（统一 UTC 或本地，但全站一致）
-⑥ 认证方式（密码强度 + 限制来源）
-```
-
-```conf
-# MySQL
-bind-address = 0.0.0.0
-datadir = /data/mysql
-character-set-server = utf8mb4
-default-time-zone = '+08:00'
-```
-
-```conf
-# PostgreSQL
-listen_addresses = '*'
-data_directory = '/data/pg'
-timezone = 'Asia/Shanghai'
-```
-
-```
-# pg_hba.conf：只允许应用网段
-host app app 10.0.0.0/24 scram-sha-256
-```
-
-### 建库与账号（最小权限）
-
-```sql
-CREATE DATABASE app CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
-CREATE USER 'app'@'10.0.0.%' IDENTIFIED BY '<强密码>';
-GRANT SELECT,INSERT,UPDATE,DELETE ON app.* TO 'app'@'10.0.0.%';
--- 不要给 ALL，更不要给 *.*
-```
-
-**"给 root 远程登录"** 是最常见的坏习惯。
-
-### 数据目录单独挂盘
-
-```bash
-# 停库 → 迁移 → 改配置 → 启动
-systemctl stop mysqld
-rsync -a /var/lib/mysql/ /data/mysql/
-chown -R mysql:mysql /data/mysql
-# 改 datadir 后注意 SELinux 上下文
-semanage fcontext -a -t mysqld_db_t "/data/mysql(/.*)?"
-restorecon -Rv /data/mysql
-```
-
-**"数据在系统盘"** → 系统盘满 = 数据库挂。
-
-### 备份（装完就配）
-
-```bash
-# MySQL 逻辑
-mysqldump --single-transaction -B app | gzip > /backup/app-$(date +%F).sql.gz
-# PostgreSQL
-pg_dump -Fc app > /backup/app-$(date +%F).dump
-```
-
-**"以后再说备份"** 通常等于永远没有。
-
-### 监控三件事
-
-```
-① 连接数（是否打满）
-② 慢查询（阈值 + 排行）
-③ 磁盘空间（数据 + binlog/WAL）
-```
-
-```sql
-SHOW STATUS LIKE 'Threads_connected';
-SHOW VARIABLES LIKE 'slow_query_log';
-```
-
-### 五个"装完就有问题"
-
-**① 磁盘满导致只读**
-
-```
-binlog 没清理 / 数据放系统盘
-```
-
-**② 时区不一致**
-
-```
-应用写入时间差 8 小时
-```
-
-**③ 字符集**
-
-```
-表是 latin1 → 中文乱码（建库时就要对）
-```
-
-**④ 认证方式不兼容**
-
-```
-PG scram-sha-256 vs 老客户端 md5
-```
-
-**⑤ SELinux 拦数据目录**
-
-```
-改 datadir 后没 restorecon
-```
-
-### 检查清单
-
-```
-□ 官方源安装（版本明确）
-□ 数据目录独立挂盘
-□ 字符集与时区统一
-□ 只允许应用网段连接
-□ 业务账号最小权限
-□ 装完就配备份
-□ 有慢查询与连接数监控
-□ 有磁盘空间告警
-□ SELinux 上下文正确
-□ 有启动自启验证
+```text
+[ ] 能用 apt 或 dnf 装上 MySQL/MariaDB，enable --now 后 3306 在监听，服务状态 active
+[ ] 跑过 mysql_secure_installation：root 密码已设、匿名用户已删、root 禁远程、test 库已清
+[ ] 说清 bind-address 管 TCP 监听、socket 管本机连接，两类连接方式各自的入口
+[ ] 建库用 utf8mb4 字符集，业务账号按库表最小权限 GRANT，执行过 FLUSH PRIVILEGES
+[ ] 能区分 Access denied（认证问题）与 Can't connect（网络/服务问题）的排查方向
+[ ] mysqldump 备份链路可跑通，压缩文件非 0，并在测试实例演练过一次恢复
+[ ] 数据库不裸挂公网，3306 只对应用网段放行，业务不使用 root 直连
+[ ] 核对过数据目录位置与磁盘剩余空间，关键库表名、行数与备份前一致
 ```

@@ -1,148 +1,148 @@
 ---
-title: 远程接入：WireGuard 与 OpenVPN
+title: 第 11 章 · 远程接入：WireGuard 与 OpenVPN
 module: 进阶篇
-summary: WireGuard 的密钥与路由配置、OpenVPN 的证书体系、两条链路的取舍，五个"连上了但访问不了"的原因。
+summary: 跑通 WireGuard 配置，理解公私钥与准入规则，用 wg show 查看握手。
 minutes: 45
 ---
 
-### 两种方案的性格
+## 一、先弄懂它是什么
 
-| 维度 | WireGuard | OpenVPN |
-| --- | --- | --- |
-| 实现 | 内核态，极简 | 用户态，成熟 |
-| 配置 | 一个配置文件 | 证书 + 服务端配置 |
-| 性能 | 高（吞吐好） | 中 |
-| 生态 | 新，客户端少些 | 老，几乎全平台 |
-| 认证 | 公钥 | 证书 + 可选账号 |
+想象在公共马路上修了一条只认本单位通行证的专用隧道：通行证是密钥，隧道入口是服务器地址，隧道里能到哪些楼由准入规则决定。隧道修通了，不代表楼里的门都开着；入口能对上暗号，和进了楼能不能办事，是两件事。
 
-**判据**：点对点/内网互联选 WireGuard；需要和企业 CA/审计深度集成选 OpenVPN。
+一句话定义：**远程接入**通过加密隧道把外出的机器接回内网；**WireGuard** 是内核态、公钥认证的轻量方案，**OpenVPN** 是用户态、证书体系的成熟方案。本章讲最小可用链路与排障，不展开证书 PKI 的完整签发流程。
 
-### WireGuard 服务端
+两者取舍：点对点、内网互联优先 WireGuard，配置一个文件、吞吐好；需要和企业 CA、账号审计深度集成时选 OpenVPN，生态老、跨平台支持全。排障思路一致：先看隧道是否建立，再看内网可达。
+
+这张表是本节的字典，卡住时回来查一行就行。
+
+| 词 | 一句话解释 |
+| --- | --- |
+| 隧道接口 | VPN 在本机虚拟出的网卡，如 `wg0`、`tun0`，地址在隧道网段内 |
+| 公钥/私钥 | 成对密钥：私钥自留保密，公钥发给对端；对端用公钥验证身份 |
+| AllowedIPs | WireGuard 规则：既决定哪些对端地址准入，也决定哪些流量走隧道 |
+| Endpoint | 对端服务器的可达地址与端口，如 `vpn.example.com:51820` |
+| 握手 | 两端完成密钥协商、隧道可以传加密报文的过程 |
+| MTU | 隧道封装后额外占用头部，实际可用 MTU 比物理链路小 |
+| 转发开关 | 内核 `ip_forward`，服务端要把隧道流量转发到内网必须开启 |
+| 回程路由 | 内网设备知道隧道网段、把响应包送回 VPN 服务器的路由 |
+
+## 二、动手：跑通 WireGuard 最小链路并读握手
+
+**Step 1｜生成密钥对，先确认前提**
+
+公钥可以公开分发，私钥必须留在本机并限制权限。
 
 ```bash
-dnf install -y wireguard-tools
 wg genkey | tee server.key | wg pubkey > server.pub
+# 预期：生成私钥 server.key 与公钥 server.pub 两个文件
 ```
+
+找不到 `wg` 命令先安装 wireguard-tools；生成后核对私钥文件权限，宽于 `600` 要及时收回，私钥泄露等于身份凭证泄露。
+
+**Step 2｜写服务端最小配置**
+
+`[Interface]` 描述本机隧道身份，`[Peer]` 描述允许接入的对端。
 
 ```conf
 # /etc/wireguard/wg0.conf
 [Interface]
-Address = 10.10.0.1/24
+Address = 198.51.100.1/24
 ListenPort = 51820
-PrivateKey = <server.key 内容>
+PrivateKey = 粘贴 server.key 内容
 
 [Peer]
-PublicKey = <client.pub>
-AllowedIPs = 10.10.0.2/32
+PublicKey = 粘贴 client.pub
+AllowedIPs = 198.51.100.2/32
+# 预期：接口地址 198.51.100.1，监听 51820/udp，Peer 仅准入 198.51.100.2/32
 ```
+
+接口拿到隧道地址 `198.51.100.1`；私钥内容粘贴错误会直接握手失败，公钥与私钥必须是同一对生成出来的。
+
+**Step 3｜开转发、放行端口并启动接口**
+
+服务端既要收隧道包，还要把它转发到内网，转发开关不能漏。
 
 ```bash
-sysctl -w net.ipv4.ip_forward=1
-firewall-cmd --add-port=51820/udp --permanent
-systemctl enable --now wg-quick@wg0
-wg show
+sudo sysctl -w net.ipv4.ip_forward=1
+sudo firewall-cmd --add-port=51820/udp --permanent
+sudo firewall-cmd --reload
+sudo systemctl enable --now wg-quick@wg0
+# 预期：服务状态 active，51820/udp 已放行
 ```
 
-### WireGuard 客户端
+转发开关没开时，机器只能被访问到 VPN 服务器本身，到不了后面的内网；端口没放行则对端根本发不出握手包。
+
+**Step 4｜写客户端配置，读懂 AllowedIPs**
+
+`AllowedIPs` 一身二任：在服务端它是准入白名单，在客户端它同时是路由表——列在里面的网段才会被送进隧道。
 
 ```conf
 [Interface]
-Address = 10.10.0.2/24
-PrivateKey = <client.key>
+Address = 198.51.100.2/24
+PrivateKey = 粘贴 client.key
 
 [Peer]
-PublicKey = <server.pub>
+PublicKey = 粘贴 server.pub
 Endpoint = vpn.example.com:51820
-AllowedIPs = 10.10.0.0/24, 10.0.0.0/16
+AllowedIPs = 198.51.100.0/24, 192.0.2.0/24
 PersistentKeepalive = 25
+# 预期：客户端隧道地址 198.51.100.2，192.0.2.0/24 网段流量走隧道
 ```
 
-**`AllowedIPs` 是双向的**：既是"允许哪些流量进来"，也决定"哪些流量走隧道"。
+目标内网网段没写进客户端 `AllowedIPs`，流量不会进隧道；服务端 `[Peer]` 的准入列表也要和客户端身份对得上。`PersistentKeepalive` 用于在 NAT 会话老化前主动保活。
 
-### OpenVPN（证书体系）
+**Step 5｜wg show 看握手与流量，再验证内网**
+
+握手时间和收发字节数是判断隧道状态最直接的证据。
 
 ```bash
-# 用 easy-rsa 建 CA 与证书
-make-cadir /etc/openvpn/easy-rsa && cd /etc/openvpn/easy-rsa
-./easyrsa init-pki
-./easyrsa build-ca
-./easyrsa gen-req server nopass
-./easyrsa sign-req server server
-./easyrsa gen-dh
-openvpn --genkey secret ta.key
+wg show
+# 预期：latest handshake 有时间戳，transfer 显示收发字节数
+ping -c 2 192.0.2.10
+# 预期：内网机器可 ping 通，说明隧道转发与回程都正常
 ```
 
-```conf
-# server.conf 关键项
-port 1194
-proto udp
-dev tun
-ca ca.crt
-cert server.crt
-key server.key
-dh dh.pem
-tls-auth ta.key 0
-server 10.20.0.0 255.255.255.0
-push "route 10.0.0.0 255.255.0.0"
-keepalive 10 60
-```
+握手时间为空或很旧，说明隧道根本没建立；握手成功但内网不通，问题落在 AllowedIPs、转发开关或回程路由，而不是密钥本身。
 
-**要点**：`tls-auth`（或 tls-crypt）能挡掉扫描与无效握手。
+**Step 6｜MTU 与分片验证**
 
-### 五个"连上了但访问不了"
-
-**① 没开转发**
-
-```
-sysctl net.ipv4.ip_forward=0 → 只能连 VPN 服务器本身
-```
-
-**② 没有 NAT 或回程路由**
-
-```
-内网设备不知道 10.10.0.0/24 怎么回
-→ 在服务端做 MASQUERADE，或在核心路由加静态路由
-```
-
-**③ 防火墙没放行 tun 接口**
+隧道封装额外占用头部，沿用物理网卡 MTU 会导致大包分片丢失。
 
 ```bash
-firewall-cmd --add-interface=tun0 --zone=trusted
+ping -M do -s 1300 198.51.100.1
+# 预期：隧道内 1300 字节不分片可通；若大包不通、小包通，调小接口 MTU
 ```
 
-**④ AllowedIPs 没包含目标网段**
+页面打不开但小包 ping 正常，先按 `1280–1420` 区间逐步调小隧道 MTU 再验证；OpenVPN 同类问题同样先查 MTU，再看证书与认证。
 
-```
-只写了 10.10.0.2/32 → 只能访问服务端
-```
+## 三、判据表
 
-**⑤ MTU 问题**
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| wg show 的 latest handshake 为空 | 密钥不匹配、Endpoint 不可达或 UDP 端口被拦 | 核对公私钥配对，探测端口连通性，查防火墙 |
+| 握手成功，但 ping 不通内网机器 | 服务端转发未开，或内网缺回程路由 | 查 `ip_forward`，在服务端做 NAT 或核心路由加回程 |
+| 只能访问 VPN 服务器，到不了内网 | AllowedIPs 没包含目标网段，流量没进隧道 | 客户端 AllowedIPs 补上内网网段，核对服务端准入 |
+| 小包通，网页大包打不开 | 隧道 MTU 过大，封装后分片被丢弃 | `ping -M do -s 1300` 探测，调小接口 MTU |
+| 内网设备收到包但回不来 | 回程路由缺失，响应不知道送回隧道网段 | 在核心路由加静态路由，或服务端做 MASQUERADE |
+| 连接频繁掉线重连 | 链路 NAT 会话老化，缺保活 | 配 `PersistentKeepalive`，检查中间设备超时设置 |
 
-```
-大包不通（页面打不开但 ping 正常）→ 调 MTU 1280-1420
-```
+## 四、五个坑
 
-### 安全注意
+1. **把 AllowedIPs 只当准入白名单看**：它同时决定路由，客户端配置里没写目标内网网段，该网段流量就按普通网络走，不会进隧道。排障时先核对客户端 AllowedIPs 是否覆盖要访问的内网，再查服务端转发。
+2. **握手成功就以为内网可达**：握手只证明密钥配对、加密通道建立；转发开关、回程路由、准入列表三关没过，隧道里照样到不了内网。两类故障必须分开判断：`wg show` 看握手，`ping` 内网看可达。
+3. **私钥权限放得过宽**：私钥是身份凭证，能读到它的人就能冒充这台客户端。私钥文件权限应收为 `600`，分发时一人一钥、可单独吊销，不要多人共用同一把密钥。
+4. **忽略隧道 MTU**：封装头部占用字节后，隧道可用 MTU 小于物理链路；沿用 1500 会让超过阈值的大包分片丢失，表现为小包正常、页面打不开。弱网环境必须做 DF 位大包探测并调小 MTU。
+5. **用公网端口映射替代加密隧道做远程管理**：把 SSH、数据库端口直接映到公网，暴露面会持续被扫描探测。需要远程接入应走 VPN 隧道；确需对外的业务端口，前面要加认证并限制来源。
 
-```
-① 私钥权限 600
-② 一人一密钥（可吊销）
-③ 服务端日志留连接记录
-④ 不做全局代理（除非必要，防数据外流）
-⑤ 定期轮换密钥
-```
+## 五、检查清单
 
-### 检查清单
-
-```
-□ 密钥/证书权限 600
-□ 一人一密钥，可吊销
-□ ip_forward 已开
-□ 有 NAT 或回程路由
-□ 防火墙放行 tun/wg 接口
-□ AllowedIPs/push route 覆盖目标网段
-□ MTU 已调（弱网验证）
-□ 有连接日志
-□ 有客户端配置发放流程
-□ 有失效密钥回收
+```text
+[ ] 会用 wg genkey 与 wg pubkey 生成公私钥对，知道私钥权限应为 600
+[ ] 能读懂 wg0.conf 的 [Interface] 与 [Peer] 各写什么
+[ ] 说清 AllowedIPs 既是准入白名单、又是流量进隧道的路由条件
+[ ] 知道服务端必须开启 ip_forward，隧道流量才能转到内网
+[ ] 会用 wg show 查看 latest handshake 与 transfer 字节数
+[ ] 能区分握手失败（密钥/端口）与握手成功但内网不通（转发/回程）
+[ ] 会用 ping -M do -s 1300 探测隧道 MTU，按区间调小验证
+[ ] 有自己的练习目录，敢在实验环境加一条 Peer 并回看握手状态
 ```
