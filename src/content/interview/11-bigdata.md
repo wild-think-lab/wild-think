@@ -2,9 +2,9 @@
 title: 大数据
 en: BIG DATA
 desc: 批流、存储、计算引擎与数仓分层，大数据岗位的高频追问。
-order: 12
+order: 11
 icon: database
-accent: '#e0af68'
+accent: '#d7b45a'
 ---
 
 ## 批处理和流处理怎么选

@@ -2,7 +2,7 @@
 title: 编程与脚本
 en: PROGRAMMING & SCRIPTING
 desc: Shell、Python、Go 的工程习惯，以及幂等、日志、测试这些硬要求。
-order: 11
+order: 10
 icon: code
 accent: '#4dd0e1'
 ---

@@ -2,9 +2,9 @@
 title: 生产场景开放题
 en: PRODUCTION SCENARIOS
 desc: 面试官最爱追问三层的题：给你一个现场，看你第一步做什么、凭什么这么判断、怎么收口。
-order: 15
+order: 14
 icon: pulse
-accent: '#ff6b9d'
+accent: '#e879a6'
 ---
 
 ## 大促前要做容量评估，你怎么做

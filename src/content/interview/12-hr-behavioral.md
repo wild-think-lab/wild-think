@@ -2,7 +2,7 @@
 title: 人力面与行为面
 en: HR & BEHAVIORAL
 desc: 技术面决定你能不能进，人力面决定给你什么级别和多少钱。这一组问题全部按"先结论、再证据、最后收口"来答。
-order: 13
+order: 12
 icon: clipboard
 accent: '#ff8da1'
 ---
