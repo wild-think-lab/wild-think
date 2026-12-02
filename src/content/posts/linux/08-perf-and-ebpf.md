@@ -1,161 +1,100 @@
 ---
-title: perf 与 eBPF：定位"看不出原因"的性能问题
-description: 采样火焰图怎么读、perf 的四个常用子命令、eBPF 能回答哪些 strace 回答不了的问题，附一次真实的 CPU 飙高排查。
+title: perf 火焰图：CPU 热点怎么定位到函数
+description: 用 perf 采样出火焰图定位 CPU 热点，讲清 on/off-CPU 区别、符号缺失与容器内权限处理。
 date: 2022-08-10
-tags: [Linux, 性能, perf, eBPF, 火焰图]
+tags: [性能剖析, 采样分析, 火焰图, 排错]
 ---
 
-### 什么时候需要 perf / eBPF
+### 起因：top 看到 CPU 飙到九成，不知道哪段代码在烧
 
-前面那些工具（top、vmstat、iostat、pidstat）能告诉你**哪里慢**：CPU 高、IO 高、上下文切换多。但再往下，"到底是代码里哪一行在烧 CPU""sys 时间为什么这么高"，它们答不了。
+一台机器 CPU 长期九成以上，top、vmstat 只能看到整体负载高，进程列表里几个服务都在跑，说不出是哪段代码、哪个函数在占 CPU。这类现象属于 on-CPU 剖析问题：CPU 时间花在执行上，需要采样抓到进程在内核态和用户态的调用栈，再聚合成函数级热点。perf 是 Linux 自带的采样工具，配合 FlameGraph 出火焰图，能把“CPU 高”落到具体函数。这一篇只讲 CPU 采样这一条线；eBPF 做持续观测是另一篇的范围。
 
-这时需要：
+### 采样：perf record -F 99 -g 与 report 读法
 
-- **perf**：采样内核与用户态的调用栈，出火焰图。
-- **eBPF**：在内核里挂探针，观测"谁调用了什么、耗时多少、参数是什么"，开销极低。
-
-### perf 的四个子命令
+先对目标进程采样，栈带递归关系：
 
 ```bash
-# ① 实时看热点函数（默认按周期采样）
-perf top -p 12345
+# 对指定 PID 以 99Hz 采样，记录调用栈
+perf record -F 99 -g -p 12345
 
-# ② 采集 30 秒，生成报告
-perf record -F 99 -p 12345 -g -- sleep 30
+# 交互查看热点函数
 perf report
-
-# ③ 统计系统调用与事件计数
-perf stat -e cycles,instructions,cache-misses -p 12345 -- sleep 5
-
-# ④ 采集整个系统（不指定 PID），需要 root
-perf record -F 99 -a -g -- sleep 30
 ```
 
-`-F 99` 是采样频率（99Hz），选 99 而不是 100 是为了避免与某些定时器共振。
+- -F 99 是采样频率每秒 99 次；选非整百数值是为了避开和程序内部定时周期对齐造成的采样偏差。
+- -g 记录调用栈；-p 接 PID，也可以按命令名过滤。采样持续几秒到几十秒，时间太短样本不足，太长文件变大。
+- perf report 里按占比排序，用户态函数和内核态函数分组显示；占比高的栈帧就是热点起点。
+- 采样结果默认写进当前目录 perf.data；多次采样前先清掉旧文件，避免 report 混进上一次的栈，长时间采样可以用 -o 指定输出文件。
+- 单次采样覆盖的时段要有代表性：避开刚发布的冷启动阶段，也别只采空闲几分钟；热点藏在后台任务里时，要等到该任务真正触发再采。
 
-### 火焰图怎么读
+判断依据：先确认是 CPU 密集型问题（CPU 占用高、不是 IO 等待），再采样；off-CPU 等待型问题用 perf 抓 on-CPU 栈看不出名堂。怎么验证生效：report 里能看到函数名而不是一堆未知地址，采样时长内进程确实在跑。
+
+### 出图：FlameGraph 两步
+
+report 适合在终端定位，要给人看的热点分布就出火焰图。FlameGraph 是一套独立脚本，分两步：
 
 ```bash
-perf record -F 99 -a -g -- sleep 30
-perf script > out.perf
-# 用 FlameGraph 工具链
-stackcollapse-perf.pl out.perf > out.folded
-flamegraph.pl out.folded > cpu.svg
+# 第一步：折叠调用栈
+perf script | ./stackcollapse-perf.pl > out.folded
+
+# 第二步：生成 SVG 火焰图
+./flamegraph.pl out.folded > out.svg
 ```
 
-读法三条：
+- 折叠步把相同调用栈合并成一行：栈帧加出现次数。
+- 出图步把折叠数据画成 SVG，横轴是样本占比（不代表时间顺序），纵轴是调用深度；最宽的那一栏就是 CPU 占比最高的函数。
+- 读图顺序：先找最宽的用户态函数，再沿它往上看是被谁调用；栈顶宽而栈底窄，说明热点在该函数内部。
+- 同一父帧下子帧宽度相加不超过父帧；某一栏特别宽但下层很薄，说明时间花在这一帧自身，而不是它调用的下游函数。
+- 折叠文件里每行末尾的数字是样本数，宽度按样本数比例画；不同时段各采一次，对比宽栏是否稳定落在同一组函数上，能排除偶发抖动。
 
-1. **横轴宽度 = 占用时间比例**，不是调用顺序。
-2. **看最宽的"平顶"**：哪一层的块特别宽，就是它自己在烧 CPU（而不是它的子调用）。
-3. **从上往下看"叶子"**：最顶端的帧是真正在执行的函数。
+怎么验证生效：打开 SVG，宽栏能对应到 report 里占比靠前的函数；图形按调用栈分层，没有整页匿名符号。
 
-典型图景：
+### on-CPU 与 off-CPU，符号缺失怎么办
 
-- 叶子是 `memcpy` / `__memmove_avx` 且很宽 → 大量数据拷贝，检查是不是反复复制大对象。
-- 叶子是 `malloc` / `free` → 分配器压力大，看是不是短生命周期对象太多。
-- 叶子是 `__lock_acquire` / `futex` → 锁竞争，扩大临界区或换无锁结构。
-- 叶子是 `syscall` 且下面全是 `[unknown]` → 系统调用占比高，需要 eBPF 看是哪个 syscall。
+on-CPU 剖析抓的是进程正在 CPU 上执行的时间；off-CPU 是进程等 IO、等锁、等调度离开 CPU 的时间。CPU 高但响应慢，可能两者都有：先 on-CPU 看执行热点，再用别的手段看等待时间，不要指望一张火焰图回答所有问题。
 
-### 用户态没栈？先修符号
-
-Java、Go、Python 常常只看到 `[unknown]`。原因与修法：
-
-| 语言 | 需要什么 |
-| --- | --- |
-| C/C++ | 编译带 `-g`，或装 `-debuginfo` 包 |
-| Java | `-XX:+PreserveFramePointer`，配合 async-profiler 更佳 |
-| Go | 默认有符号，但需 `perf record -g` 且 binary 不要 strip |
-| Python | 需要 `python-perf`/`py-spy`，perf 对 CPython 支持有限 |
-
-Java 场景直接用 async-profiler 更省事，它按 Java 栈采样，不依赖 perf 的 frame pointer。
-
-### eBPF：回答 strace 回答不了的
-
-`strace` 的问题：**开销大**（每个 syscall 两次上下文切换），生产环境不敢长时间挂。
-
-eBPF 的 `bcc`/`bpftrace` 可以低开销地回答：
+采样出来全是 `[unknown]` 或十六进制地址，多半是符号信息缺失：
 
 ```bash
-# 谁在打开文件、打开失败的原因
-bpftrace -e 'tracepoint:syscalls:sys_enter_openat { printf("%s %s\n", comm, str(args->filename)); }'
-
-# 按进程统计 syscall 数与耗时（bcc 工具）
-execsnoop          # 谁在频繁 fork/exec（常见于脚本写错）
-opensnoop          # 文件打开追踪
-biolatency         # 块设备 IO 延迟分布
-tcpretrans         # TCP 重传
-runqlat            # 运行队列等待（CPU 排队时间）
-tcpconnect         # 所有出向连接
+# 查看二进制 build-id，确认 debuginfo 是否匹配
+perf buildid-list -p 12345
 ```
 
-四个最常用的诊断组合：
+- 发行版包对应的 debuginfo 包装上，内核符号表完整后栈帧才能还原成函数名。
+- 自研程序编译时保留符号（不要 strip 掉调试段，或单独留未 strip 的二进制）。
+- 静态编译、Go 这类带运行时的程序，符号解析方式不同，先在 report 里确认符号可读再出图。
+
+怎么验证生效：重新采样后 report 和火焰图里出现可读函数名，build-id 与已安装 debuginfo 对应。
+
+### 容器里 perf：权限与 --pid
+
+容器进程在宿主上也是普通进程，但 perf 需要内核性能事件权限，受限环境下采样会失败。
 
 ```bash
-# ① 延迟抖动，但 CPU 不高 → 看 runqlat 与 biolatency
-runqlat 10 1
-biolatency -m
-
-# ② 网速慢但带宽没满 → 看 tcpretrans 与 tcplife
-tcpretrans
-
-# ③ 进程莫名消失 → 看 OOM 与 signal
-bpftrace -e 'tracepoint:signal:signal_generate { printf("%d -> %d %s\n", args->pid, args->sig, args->comm); }'
-
-# ④ 谁在写日志/写文件太多 → 看 vfs_write 调用方
-bpftrace -e 'kprobe:vfs_write { @[comm] = count(); }'
+# 在宿主上按容器内进程 PID 采样（先从宿主 PID 空间定位）
+perf record -F 99 -g --pid <host-pid>
 ```
 
-### 一次真实排查：CPU 高但分成两半
+- --pid 接的是当前 PID 命名空间里的 PID；容器内看到的 PID 1 在宿主上是另一个号，先在宿主用 ps 或 cgroup 定位。
+- 若 perf_event 被 seccomp 或容器策略封禁，报权限相关错误，需要在容器运行策略里放开对应事件，而不是直接给容器特权。
+- 跨容器采样时注意样本归属，别把邻接容器的栈算到目标服务头上。
 
-现象：某个 Go 服务 CPU 打满一核，QPS 却掉了一半。
+怎么验证生效：在宿主采样目标容器进程，report 里栈帧属于该服务的二进制；换 --pid 前后样本归属能对上。
 
-```
-top → 单核 100%，us 60% sy 40%
-```
+### 判断表
 
-**第一步：分成两半**。`sy` 40% 说明内核态消耗异常，正常服务 sy 通常在 10–15%。
+| 情形 | 选哪种剖析 | 别这么做 |
+| --- | --- | --- |
+| CPU 占用高，进程在执行计算 | perf record on-CPU 采样加火焰图 | 拿 on-CPU 图去解释锁等待 |
+| 进程大多时间在等 IO/等锁 | 另走 off-CPU/等待分析 | 反复 perf record 找执行热点 |
+| 栈帧全是地址 | 补 debuginfo、保留二进制符号 | 认为采样结果不准就放弃 |
+| 容器内采不到 | 宿主按 host PID 定位，放开 perf_event | 直接给容器特权 |
+| 样本时间太短 | 延长采样到有代表性的时段 | 采两秒就下结论 |
 
-```bash
-perf top -p <pid>
-```
+### 本章要点
 
-看到：
-
-```
-  28% [kernel] __copy_user_64
-  18% [kernel] tcp_sendmsg
-  12% [kernel] __tcp_transmit_skb
-```
-
-`__copy_user` 高说明**大量数据从用户态拷到内核态**——典型原因是每次写响应都做了小包 send。
-
-**第二步：验证**。
-
-```bash
-bpftrace -e 'kprobe:tcp_sendmsg { @bytes = hist(args->size); }' -p <pid>
-```
-
-直方图显示绝大多数包 < 200 字节。而应用逻辑是"循环里逐条 send"。
-
-**第三步：修**。改成攒批发送（bufio Writer 或合并 JSON 数组），sys 时间从 40% 降到 8%，QPS 翻倍。
-
-结论：**没有 perf 分栈，根本猜不到"用户态 CPU 归因到内核拷贝"这条路**。这就是采样工具的价值。
-
-### 安全与权限
-
-- eBPF 需要 `CAP_BPF` / root。生产上用受限的 bcc 工具集，不要让业务能随意挂探针。
-- `perf` 有 `perf_event_paranoid` 限制：
-
-```bash
-cat /proc/sys/kernel/perf_event_paranoid
-# -1 全部允许；2 只允许用户态；3 禁止
-```
-
-容器里跑 perf 常常因这个返回 `Permission denied`，需要 `--cap-add=SYS_ADMIN` 或调低 paranoid。
-
-### 落地建议
-
-1. 在预发环境装好 `perf`、`async-profiler`、`bcc-tools`，**故障时再装来不及**。
-2. 把火焰图生成脚本固化，一条命令出图。
-3. 给关键服务常开低频采样的 CPU profile（1% 采样），出事有历史数据可对比。
-4. 定期看 `runqlat` 与 `biolatency` 的基线，偏离基线就是信号。
+- perf record -F 99 -g 按频率采调用栈，report 先在终端按占比确认热点函数
+- 火焰图两步：stackcollapse 折叠栈，flamegraph 出 SVG，最宽栏就是 CPU 热点
+- on-CPU 看执行时间，off-CPU 看等待时间，两类问题不能混在一张图里找答案
+- 符号缺失先查 debuginfo 与 build-id，自研程序别 strip 掉符号段
+- 容器采样在宿主 PID 空间定位，放开 perf_event 权限优先于给特权

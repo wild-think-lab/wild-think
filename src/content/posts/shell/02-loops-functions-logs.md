@@ -1,117 +1,102 @@
 ---
-title: 循环、函数与日志：脚本从"能跑"到"能维护"
-description: 批量处理主机、抽公共函数、统一日志格式，让一个脚本能被同事接手。
+title: 脚本调试：bash -x、PS4 与 shellcheck
+description: 局部开追踪、PS4 带位置，语法检查与 DEBUG 陷阱，shellcheck 三类告警修复，线上别常开。
 date: 2022-09-15
-tags: [Shell, 脚本, 循环, 函数, 日志]
+tags: [Shell, 脚本, 调试, 质量检查]
 ---
 
-### 批量处理：循环的三种写法
+### 起因：本机跑三遍都对，进了定时任务就出错
 
-**按行读文件**（主机清单）：
+脚本在交互式终端里反复跑都正常，挂到 cron 之后每天报错，日志里只有一行模糊的失败信息。交互式 shell 有别名、补全、环境变量和当前目录的种种便利，定时任务环境是干净的最小环境：`PATH` 通常只有几个标准目录，`HOME` 与交互登录不同，当前目录不一定是脚本所在目录，locale 也可能是默认值。很多本机碰巧能跑的写法到那里就暴露，比如依赖某个别名、假设工作目录不变、调用了不在标准 PATH 里的命令。调试脚本不能靠猜哪一行错，先做语法检查，再打开追踪看执行流，最后用静态检查把常见写法问题过一遍。这篇只讲定位问题这一条线，不重复 set -euo pipefail 的安全阀行为。
 
-```bash
-while IFS= read -r host; do
-  [ -z "$host" ] && continue          # 跳过空行
-  case "$host" in \#*) continue ;; esac   # 跳过注释
-  echo "checking $host"
-done < hosts.txt
-```
+### set -x 与 set +x：局部开启追踪
 
-`while read` 比 `for h in $(cat hosts.txt)` 安全得多：后者遇到空格就拆词，遇到特殊字符还会被解释。
-
-**按数组**：
+`set -x` 让 shell 在执行每条命令前把展开后的命令打印到 stderr，前缀默认是 `+`。整段调试可以从外面用 `bash -x script.sh` 起；只想看某一段，就在代码里局部开关：
 
 ```bash
-hosts=(web01 web02 db01)
-for h in "${hosts[@]}"; do
-  echo "$h"
-done
+set -x
+# 待排查的循环或函数调用
+process_item "$item"
+set +x
 ```
 
-**按通配**：
+`set +x` 关掉追踪，后面的正常输出不被污染。注意 `-x` 打印的是变量展开后的结果，看到的是命令实际长什么样，这正好用来发现变量为空、被拆分、展开成意料之外的值。怎么验证生效：在目标段前后加开关，终端只在该段出现 `+` 行，正常业务输出里没有追踪前缀。
+
+### PS4 带上位置信息
+
+默认 `+` 前缀看不出是哪个文件、哪一行。改 `PS4` 把来源与行号加进去：
 
 ```bash
-for f in /var/log/*.log; do
-  [ -e "$f" ] || continue     # 没有匹配时通配符会原样保留，必须判断
-  ...
-done
+export PS4='+ ${BASH_SOURCE}:${LINENO}: ${FUNCNAME[0]:-main}: '
+bash -x script.sh
 ```
 
-### 函数：把重复逻辑抽出来
+`BASH_SOURCE` 是当前文件，`LINENO` 是行号，`FUNCNAME[0]` 给出所在函数名（主流程为空时退化成 main）。追踪行一眼定位到具体位置，不用在长脚本里逐行数。函数被多处调用时，函数名尤其有用。`PS4` 支持这些变量展开，也可以加时间戳，但别把前缀写得太长，否则每条追踪都挤掉业务输出。怎么验证生效：追踪行格式为 `+ 文件:行号: 函数名: 命令`，行号与脚本里实际位置对得上。
+
+### 语法检查与 DEBUG 陷阱定位
+
+动手追踪之前，先用 `bash -n` 做纯语法检查，不执行脚本：
 
 ```bash
-log() {
-  local level="$1"; shift
-  printf '[%s] [%-5s] %s\n' "$(date '+%F %T')" "$level" "$*"
-}
-
-check_http() {
-  local url="$1" code
-  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$url")"
-  [ "$code" = "200" ] && return 0
-  log ERROR "HTTP $code: $url"
-  return 1
-}
+bash -n script.sh && echo "语法通过"
 ```
 
-三条规则：
-
-1. 函数内变量用 `local`，别污染全局。
-2. 用 `return` 返回状态，用全局变量或 stdout 返回数据。
-3. 日志统一一个函数，格式一致，后面好 `grep`。
-
-### 一个好用的日志格式
-
-```text
-[2026-11-24 10:21:33] [INFO ] start backup /var/www
-[2026-11-24 10:21:40] [ERROR] tar failed: permission denied
-```
-
-固定宽度 + 时间在前，好处是 `grep ERROR`、`awk '{print $2}'` 排序都直接可用。写进文件时再重定向：
+括号不配对、引号未闭合、case 漏 `esac` 这类问题会直接报出行号，比运行到一半崩掉省事。需要看每条命令执行前的状态，可以挂 `trap ... DEBUG`：
 
 ```bash
-exec >>"/var/log/mytool.log" 2>&1
-log INFO "start"
+trap 'echo "DEBUG: line $LINENO, item=${item:-}"' DEBUG
 ```
 
-`exec` 一次重定向，脚本后续所有输出（含报错）都进日志，不用每行都加 `>>`。
+DEBUG 陷阱在每条命令前触发，适合追踪循环里变量怎么变；定位完记得 `trap - DEBUG` 摘掉，别留在交付脚本里。怎么验证生效：`bash -n` 无输出即通过；临时加的 DEBUG 输出能按行号顺序看到变量取值变化，移除后不再打印。
 
-### 并发：不要无脑后台跑
+### shellcheck：三类高频告警怎么修
+
+shellcheck 是静态检查工具，不跑脚本就指出写法风险。三类最常命中：
 
 ```bash
-# 简单的并发上限控制
-max=5
-for h in "${hosts[@]}"; do
-  ( check "$h" ) &
-  while [ "$(jobs -rp | wc -l)" -ge "$max" ]; do wait -n; done
-done
-wait
+# SC2086：变量未加引号，含空格或空值时会被拆分
+echo "backup: $FILE"
+# 修：展开加双引号
+echo "backup: $FILE"
+
+# SC2046：命令替换结果被做词拆分，路径含空格即出错
+mkdir $(dirname "$LOG")
+# 修：用变量接住，或直接引用命令替换
+mkdir "$(dirname "$LOG")"
+
+# SC2164：cd 失败未检查，后续命令在错误目录执行
+cd /data/work && process
+# 修：显式判断返回值，失败即退出
+cd /data/work || exit 1
 ```
 
-`wait -n` 等"任意一个"结束再发下一个，避免一次起 500 个 ssh 把本机打爆。
+- **SC2086**：未引用变量。修法是所有展开加双引号，需要分词的场景才显式不加。
+- **SC2046**：`$(...)` 外包未加引号。命令替换的结果整体作为一个词，引用起来。
+- **SC2164**：`cd` 后没判断成败。目录不存在时脚本继续往下跑，最容易造成误删误写。
 
-真正需要可靠并发时，用 `xargs -P`：
+跑一遍：
 
 ```bash
-printf '%s\n' "${hosts[@]}" | xargs -P 8 -I{} sh -c 'check "{}"'
+shellcheck script.sh
 ```
 
-### 幂等：脚本能被重复执行
+告警按编号查含义，修完复跑直到只剩有明确理由保留的条目。三类之外常见的还有变量大小写不一致、`local` 覆盖返回值、未处理 `grep` 无匹配的退出码，按同样思路逐条过。工具只指出风险，不替你判断业务意图，保留某条告警时在旁边写清理由，免得后人又翻出来改一遍。怎么验证生效：`shellcheck` 退出码为 0，或剩余告警都在注释里写明了保留理由。
 
-运维脚本最常被重复跑。所以每一步都要"已经做过也不出错"：
+### 线上脚本为什么别常开 -x
 
-```bash
-mkdir -p /opt/app            # 而不是 mkdir
-grep -q "export PATH=/opt/app/bin:\$PATH" ~/.bashrc || echo '...' >> ~/.bashrc
-systemctl is-enabled nginx >/dev/null 2>&1 || systemctl enable nginx
-tar ... 2>/dev/null || true
-```
+追踪输出走 stderr，量大时会写进日志文件，把正常日志淹没；变量值可能包含口令、令牌等敏感信息，`-x` 会原样打印出来。生产脚本默认不开追踪，只在排障时临时开、排完即关；敏感变量在打印前先脱敏。脚本交付前用 `bash -n` 加 shellcheck 兜底，而不是靠长期挂着 `-x` 出问题再翻日志。
 
-幂等不是"高级要求"，是脚本能不能交给别人跑的分界线。
+| 问题类型 | 定位手段 | 注意事项 |
+| --- | --- | --- |
+| 括号引号不配对 | `bash -n` 语法检查 | 先于运行，不执行业务 |
+| 执行流走到哪一步 | 局部 `set -x` + 自定义 PS4 | 排完关掉，敏感值脱敏 |
+| 循环中变量怎么变 | `trap DEBUG` 按行打印 | 用完 `trap - DEBUG` 摘除 |
+| 引号、cd 等写法风险 | shellcheck 按编号修 | 有理由保留的条目写明注释 |
 
 ### 本章要点
 
-- 读文件用 `while IFS= read -r`，别 `for $(cat)`。
-- 函数内 `local`，日志统一一个函数。
-- 并发要设上限，用 `wait -n` 或 `xargs -P`。
-- 幂等：重复执行也不出错，是运维脚本的及格线。
+- 交互环境能跑、定时任务报错，多半是环境差异与写法问题，按语法检查、追踪、静态检查顺序定位
+- `set -x` 局部开关，`PS4` 加上文件、行号、函数名，追踪结果才定位得到
+- `bash -n` 不执行先查语法，`trap DEBUG` 看逐行状态，用完都要摘掉
+- SC2086 补引号、SC2046 引用命令替换、SC2164 判断 cd 成败，是 shellcheck 最常修的三条
+- 生产默认不开 `-x`：日志被淹没、敏感值会泄露，排障时临时开、排完即关

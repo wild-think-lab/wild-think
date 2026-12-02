@@ -1,262 +1,96 @@
 ---
-title: K8s 存储：PV、PVC 与 StatefulSet 到底怎么用
-description: 三种访问模式、绑定与回收策略、StatefulSet 的卷模板、以及五个"数据消失"的真实原因。
+title: 探针与优雅停机：readiness、liveness 与 preStop
+description: readiness 摘流量、liveness 重启、startup 扛慢启动，preStop 宽限与探针指错依赖的反例。
 date: 2025-04-09
-tags: [Kubernetes, 存储, 有状态]
+tags: [探针, 健康检查, 滚动发布, 优雅停机]
 ---
 
-### 三个对象的层次
+### 起因：一次滚动更新，用户侧连续几十秒 502
 
-```
-StorageClass：我能提供什么类型的存储（动态供给的模板）
-PV          ：一块具体的存储（由管理员创建或被动态创建）
-PVC         ："我要一块 XX 大小、XX 访问模式"的申请
-```
+下午发一个小版本，三个副本逐个替换。发布期间监控页面上 502 持续了大约四十秒，新 Pod 起来了但一直不接流量，旧 Pod 被一个个换下，中间出现了空档。回滚之后我去翻 Pod 描述，发现新容器里进程已经在监听端口，但 readiness 探针没配，K8s 不知道它能不能对外服务；旧 Pod 收到退出信号后立刻被摘，在途连接还没处理完就断了。这类问题表面看是"发布抖动"，拆开看是三件事没分清：健康状态怎么上报、慢启动怎么保护、退出前留多少时间。
 
-**"Pod 直接用 PVC，PVC 绑定 PV"**：
+### 三种探针各管一件事
 
-```
-Pod → PVC（申请）→ PV（实体）→ 后端（NFS/Ceph/云盘）
-```
+K8s 给一个容器配三类探针，语义完全不同，混用是最常见的事故来源。
 
-### 三种访问模式
+- readinessProbe（就绪探针）：失败只把 Pod 从 Service 后端摘掉，不重启容器。流量不再进来，容器本身继续跑，等探针恢复再重新挂回后端。
+- livenessProbe（存活探针）：失败会触发 kubelet 重启容器。这是破坏性动作，判定必须保守。
+- startupProbe（启动探针）：专门保护慢启动的应用，在它成功之前，liveness 和 readiness 都不参与判定。Java、Go 里做预热、加载缓存的服务，冷启动几十秒很正常，没有 startupProbe 时 liveness 很容易在启动阶段就误杀。
 
-```
-ReadWriteOnce（RWO）：单节点读写（最常见）
-ReadOnlyMany（ROX） ：多节点只读
-ReadWriteMany（RWX）：多节点读写（需要 NFS/CephFS 等）
-```
-
-**关键坑：RWO 不等于"单 Pod"**：
-
-```
-RWO 是"单节点"，同一节点上的多个 Pod 可以同时挂载
-→ 以为 RWO 能防并发写，是误解
-```
-
-**"多个 Pod 写同一个磁盘导致数据损坏，是预期行为"**：
-
-```
-K8s 不提供文件级锁
-需要 RWX 且有集群文件系统，或干脆"一个 Pod 一个卷"
-```
-
-### 动态供给
+判断依据很直接：探针失败后你希望系统做什么动作？摘流量用 readiness，重启用 liveness，扛过启动期用 startup。一个探针只回答一个问题，不要在 liveness 里顺带检查业务依赖。
 
 ```yaml
-apiVersion: storage.k8s.io/v1
-kind: StorageClass
-metadata:
-  name: fast
-provisioner: csi.example.com
-parameters:
-  type: ssd
-reclaimPolicy: Delete
-allowVolumeExpansion: true
-volumeBindingMode: WaitForFirstConsumer
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 8080
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 3
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: 8080
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 3
+startupProbe:
+  httpGet:
+    path: /livez
+    port: 8080
+  periodSeconds: 5
+  failureThreshold: 30
 ```
 
-**两个重要字段**：
+startupProbe 的 failureThreshold 乘以 periodSeconds 就是留给冷启动的总窗口，上面这组参数给了 150 秒。窗口内启动成功就交给后面两个探针接管。怎么验证生效：`kubectl describe pod <name>` 里能看到三个探针的最近探测结果，启动阶段 liveness 一栏不会出现 restart 计数异常增长。
 
-```
-reclaimPolicy      ：Delete（删除 PVC 就删卷）/ Retain（保留，手动清理）
-volumeBindingMode  ：Immediate（立即绑定）/ WaitForFirstConsumer（等 Pod 调度后再绑）
-```
+### 探针的时间账：几个参数怎么凑出容错窗口
 
-**`WaitForFirstConsumer` 很重要**：
+探针不是"配了路径就行"，几个时间参数决定了多快判死：
 
-```
-本地盘/拓扑受限的存储，立即绑定可能绑到"Pod 用不了的节点"
-→ 用 WaitForFirstConsumer 让调度和绑定一起做
-```
+- initialDelaySeconds：容器启动后等多久再开始探测。有 startupProbe 时这个参数基本可以不用，交给启动探针。
+- periodSeconds：两次探测的间隔，默认 10 秒。
+- timeoutSeconds：单次探测超时时间，默认 1 秒。慢查询、GC 停顿期间 1 秒太紧，一次慢响应就被判死。
+- failureThreshold：连续失败几次才判定失败，默认 3 次；readiness 连续成功 threshold 次后恢复就绪。
 
-### PVC 的最小写法
+一次 liveness 判死的最坏耗时约等于 `periodSeconds × failureThreshold + timeoutSeconds`。按默认值算，约 31 秒才重启一次；把 period 调成 2 秒、threshold 调成 1，就是 3 秒判死，抖动窗口里一次 GC 就能连环重启。怎么验证生效：压测或重启观察 `kubectl get pod -w`，看探针失败到重启之间的间隔是否符合你设的时间账，而不是几秒内反复 CrashLoopBackOff。
+
+### preStop 与终止宽限：退出前到底留了多少时间
+
+Pod 被删除或滚动更新换下时，kubelet 先发 SIGTERM，然后进入终止倒计时；倒计时结束还没退出，才发 SIGKILL 强杀。这个倒计时由 `terminationGracePeriodSeconds` 控制，默认 30 秒。
+
+`preStop` 生命周期钩子在 SIGTERM 之前执行，典型用途是先让 Pod 从负载均衡、注册中心摘下来，留几秒让在途连接走完，再收到退出信号直接退出。只配 preStop 里的 `sleep 10`，价值在于：Service 的端点更新和健康检查摘流都有传播延迟，先睡一会儿，确保新流量不再路由进来，再退出处理存量请求。
 
 ```yaml
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: data
-spec:
-  storageClassName: fast
-  accessModes: ["ReadWriteOnce"]
-  resources:
-    requests:
-      storage: 20Gi
+lifecycle:
+  preStop:
+    exec:
+      command: ["sh", "-c", "sleep 10"]
+terminationGracePeriodSeconds: 30
 ```
 
-**`storage` 是"最小保证"，不一定等于实际可用**（有些后端会向上取整）。
+宽限时间必须大于 preStop 等待时间加上应用优雅关闭的耗时。应用自己关闭要 15 秒、preStop 睡 10 秒，宽限给到 30 秒才留得出余量；宽限设成 5 秒，preStop 还没睡完就被 SIGKILL，在途请求全断。怎么验证生效：`kubectl delete pod` 后观察容器终止时长，`kubectl describe pod` 的 Events 里能看到 Killing 与 grace period 记录，确认退出流程跑满了约定时间而不是被秒杀。
 
-### StatefulSet 与 volumeClaimTemplates
+### 反例：liveness 指错依赖，一次抖动放大成连环重启
 
-```yaml
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: mysql
-spec:
-  serviceName: mysql
-  replicas: 3
-  selector:
-    matchLabels: { app: mysql }
-  template:
-    metadata:
-      labels: { app: mysql }
-    spec:
-      containers:
-      - name: mysql
-        image: mysql:8.0
-        volumeMounts:
-        - name: data
-          mountPath: /var/lib/mysql
-  volumeClaimTemplates:
-  - metadata:
-      name: data
-    spec:
-      accessModes: ["ReadWriteOnce"]
-      storageClassName: fast
-      resources:
-        requests: { storage: 50Gi }
-```
+最典型的错误配置：liveness 探针去连数据库或下游 RPC。依赖服务抖两秒，探针连续失败，容器被重启；重启期间连接池重建、缓存预热，又增加负载，依赖压力更大，下一轮探针再失败，几轮之后整组 Pod 连环重启，局部小故障被放大成全站不可用。
 
-**StatefulSet 的三个特性**：
+正确的分工是：liveness 只查本地进程是否卡死（本地自检、端口是否监听、关键线程是否存活），不经过网络；依赖健康度交给 readiness——依赖不通时摘流量，等依赖恢复再接流量，不触发重启。另外探针不要只验返回 200 就完事，`/livez` 和 `/readyz` 后端实现也要分开：livez 快而轻，readyz 才检查下游连通性。
 
-```
-① 稳定的名字（mysql-0/1/2）与 DNS
-② 稳定的存储（每个副本一个独立 PVC）
-③ 有序的创建/删除
-```
+### 判断表：探针配置怎么取舍
 
-**注意"删除 StatefulSet 不会删 PVC"**（这是保护，也是"存储泄漏"的来源）。
+| 场景 | 该配什么 | 别这么用 |
+| --- | --- | --- |
+| 依赖数据库、下游 RPC 的业务接口 | readiness 检查依赖，失败摘流量 | 把依赖检查放进 liveness 触发重启 |
+| 冷启动几十秒的 Java、预热服务 | startupProbe 设足失败窗口 | 用大 initialDelaySeconds 硬等，期间 liveness 误杀 |
+| 收到 SIGTERM 后需要排空在途连接 | preStop 摘流等待，宽限大于关闭耗时 | 直接退出，不做任何摘流等待 |
+| 本地进程卡死但端口还在监听 | liveness 做本地关键线程自检 | 只探端口连通就判定存活 |
+| 探针偶尔慢响应（GC、排队） | 放宽 timeoutSeconds 与 failureThreshold | period 2 秒、threshold 1 秒快速判死 |
 
-### 五个"数据消失"的真实原因
+### 本章要点
 
-**① reclaimPolicy: Delete + 删了 PVC**
-
-```
-① 误删 PVC → 后端卷被删 → 数据没了
-② 用 Retain 能避免（但要手动清理旧卷）
-```
-
-**"生产的关键数据应该用 Retain"**。
-
-**② emptyDir 当成持久存储**
-
-```yaml
-volumes:
-- name: data
-  emptyDir: {}      # Pod 删除 → 数据消失
-```
-
-**`emptyDir` 只在 Pod 生命周期内有效**。
-
-**③ hostPath 的隐患**
-
-```yaml
-- hostPath:
-    path: /data/mysql
-```
-
-**问题**：
-
-```
-① Pod 换节点 → 数据在旧节点（看不到）
-② 多租户共享宿主机目录 → 越权/损坏
-```
-
-**hostPath 只适合"必须在宿主机上"的场景**（如日志采集）。
-
-**④ 卷扩容没做**
-
-```yaml
-allowVolumeExpansion: true
-```
-
-**扩容 PVC 后要确认文件系统也扩了**：
-
-```bash
-# 有些 CSI 需要 Pod 重启才生效
-kubectl exec pod -- df -h /data
-```
-
-**⑤ 备份没做**
-
-```
-PV 只是"存储"，不是"备份"
-→ 卷损坏/误删/被加密，都需要独立备份
-```
-
-**"有 PVC 就等于有数据保障"是最大的误解**。
-
-### 常见排查
-
-```bash
-# PVC 状态
-kubectl get pvc
-# Pending → 无法绑定（没有匹配 PV 或无 StorageClass）
-
-# 为什么 Pending
-kubectl describe pvc data
-# 看 Events："no persistent volumes available" / "waiting for pod"
-
-# 卷详情
-kubectl get pv
-kubectl describe pv <name>
-
-# Pod 挂载失败
-kubectl describe pod mysql-0 | grep -A10 Events
-```
-
-**"PVC Pending 的三种原因"**：
-
-```
-① 没有 StorageClass（静态供给又没配 PV）
-② 没有匹配的 PV（大小/访问模式不符）
-③ 后端供给失败（CSI 插件异常/配额）
-```
-
-### CSI 是什么
-
-```
-Container Storage Interface：K8s 与存储系统的标准接口
-→ 各厂商提供 CSI 驱动，K8s 不需要认识具体存储
-```
-
-**排查 CSI 问题**：
-
-```bash
-kubectl get pods -n kube-system | grep csi
-kubectl logs -n kube-system <csi-controller-pod>
-```
-
-**"卷挂载卡住"多半在 CSI 的 attach/mount 阶段**。
-
-### 一个有状态服务的完整清单
-
-```
-① StatefulSet + Headless Service（稳定 DNS）
-② volumeClaimTemplates（每副本独立卷）
-③ 存储用 Retain（防误删）
-④ 有独立备份（不依赖 PV）
-⑤ 资源 limit 与 request（有状态服务更敏感）
-⑥ 有 readiness（数据目录初始化完成才 Ready）
-⑦ 单实例写入（或明确的分片方案）
-```
-
-**"MySQL 多副本同时写同一卷"是数据损坏的经典场景**。
-
-### 检查清单
-
-```
-□ 分清 StorageClass/PV/PVC
-□ RWO 不等于单 Pod（别指望它防并发写）
-□ WaitForFirstConsumer（拓扑受限场景必配）
-□ 关键数据用 reclaimPolicy: Retain
-□ 不用 emptyDir 存重要数据
-□ hostPath 只用于必要场景
-□ 扩容后确认文件系统已扩
-□ PV 之外有独立备份
-□ 会看 PVC 的 Events 排 Pending
-□ CSI 插件异常时看 controller 日志
-□ 有状态服务有 Headless Service
-```
+- readiness 失败只摘流量不重启，liveness 失败才重启，两者语义不能互换；摘流问题交给 readiness，重启动作必须保守。
+- startupProbe 用来扛慢启动，窗口由 failureThreshold 乘 periodSeconds 算出；慢启动应用没有启动探针，liveness 极易在启动阶段误杀。
+- 判死耗时按 periodSeconds、failureThreshold、timeoutSeconds 算账；参数越激进，一次 GC 或排队抖动就越容易演变成连环重启。
+- preStop 在 SIGTERM 之前摘流等待，terminationGracePeriodSeconds 必须覆盖 preStop 等待加应用关闭耗时；宽限不够等于没有优雅停机。
+- liveness 不查网络依赖，依赖抖动只摘流量不重启；把依赖放进 liveness，会把局部故障放大成整组 Pod 连环重启。

@@ -1,196 +1,93 @@
 ---
-title: HPA 与自动扩缩：为什么你的扩缩容在抖动
-description: HPA 的计算公式、三个必配的稳定机制、与集群自动扩缩的配合、以及"扩了但没用"的六种原因。
+title: 亲和性与拓扑分布：Pod 到底该摆在哪
+description: 亲和硬软约束怎么取舍，反亲和与拓扑分布约束怎么打散副本，跨可用区摆放，以及扩容后副本扎堆的排查。
 date: 2023-11-01
-tags: [Kubernetes, HPA, 弹性, 容量]
+tags: [调度, 亲和性, 拓扑分布, 高可用]
 ---
 
-### HPA 的公式
+### 起因：扩容到六个副本，监控一看全挤在一台节点上
 
-```
-期望副本数 = ceil(当前副本数 × (当前指标值 / 目标指标值))
-```
+大促前扩容，副本从 3 拉到 6，CPU 水位看着平稳。拉节点视图一看，新扩出来的 Pod 大半落在同一台机器上，那台机器 CPU 快打满，旁边两台还空着。扩容本身成功了，但副本没打散，节点一故障，半个服务同时受影响。这类"扩了但没摆对"的问题，单看 requests 和 limits 发现不了。调度与资源那一篇已经讲过 requests、limits、QoS 以及亲和、污点的基础写法，这一篇只补剩下的部分：偏好怎么表达、副本怎么按节点和可用区均匀铺开、规则写太硬会怎样把新 Pod 卡在 Pending。
 
-例：目标 CPU 60%，当前 3 副本平均 90% → `ceil(3 × 1.5) = 5`。
+### 先分清：亲和管去哪台，打散管别扎堆
 
-**注意两个细节**：
+调度决策里两组字段解决不同问题。亲和（affinity）决定 Pod 偏好或必须落在哪类节点：`nodeAffinity` 对节点标签提要求，`podAffinity` 偏好和某类 Pod 挨在一起；反亲和（podAntiAffinity）要求同类 Pod 不挨着。污点与容忍是节点侧的排斥条件，只有容忍的 Pod 能上去，这些基础写法在调度与资源篇里已经展开，这里不重复贴完整示例。
 
-1. 按**当前副本数**算，不是按"总使用量"。
-2. 有 ±10% 的容忍带（避免频繁抖动）：实际值在目标 ±10% 内不动。
+本篇要补的是打散的另一半：当反亲和规则不够表达"均匀分布"时，用拓扑分布约束把副本铺到不同节点、不同可用区。先判断问题属于哪一类：Pod 去错了节点类型，查亲和；副本扎堆、单点风险高，查拓扑分布。两类问题不要混在一条规则里解决。
 
-### 一个可用的配置
+### 硬约束与软约束：required 会 Pending，preferred 只尽力
 
-```yaml
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata: { name: api, namespace: prod }
-spec:
-  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: api }
-  minReplicas: 3
-  maxReplicas: 20
-  metrics:
-  - type: Resource
-    resource:
-      name: cpu
-      target: { type: Utilization, averageUtilization: 60 }
-  behavior:
-    scaleUp:
-      stabilizationWindowSeconds: 30      # 但要快速扩
-      policies:
-      - type: Percent
-        value: 100                        # 一次最多翻倍
-        periodSeconds: 30
-      selectPolicy: Max
-    scaleDown:
-      stabilizationWindowSeconds: 300     # 5 分钟稳定后才缩
-      policies:
-      - type: Pods
-        value: 1                          # 每 60 秒最多缩 1 个
-        periodSeconds: 60
-```
+nodeAffinity 和 podAntiAffinity 都分 required 与 preferred 两档。`requiredDuringSchedulingIgnoredDuringExecution` 是硬约束：满足不了就 Pending，调度器不会凑合找个地方放；`preferredDuringSchedulingIgnoredDuringExecution` 是软约束，给一个权重，调度器在多个可行方案里优先选满足偏好的，实在满足不了照常调度。
 
-**behavior 是稳定性的关键**，没有它 HPA 会剧烈抖动。
-
-### 三个必配的稳定机制
-
-**① `stabilizationWindowSeconds`（稳定窗口）**
-
-缩容前看"过去 N 秒的所有推荐值，取最大"。默认 300 秒（v2 里 scaleDown 默认 300）。
-
-作用：一次流量尖峰过去后不会立刻缩容，避免"缩完又来流量→再扩"。
-
-**② 扩缩策略（policies）**
-
-```
-scaleUp：允许翻倍（快，应对突发）
-scaleDown：每次只缩 1 个（慢，避免误缩）
-```
-
-**③ 就绪探针与启动时间**
-
-新 Pod 的 `readinessProbe` 没过之前不算"可用"，HPA 的副本数会等。如果应用启动要 60 秒，扩容的"有效时间"就是 60 秒后 —— **这就是"扩了但没用"的最常见原因**。
-
-### 扩容别只看 CPU
-
-CPU 是最容易采集但最不准确的指标：
-
-| 指标 | 适用 |
-| --- | --- |
-| CPU 利用率 | CPU 密集型（计算、编解码） |
-| 内存 | 缓存类（但内存通常不降，缩放无效） |
-| QPS / RPS（自定义指标） | **IO 密集型、Web 服务（最准）** |
-| 队列长度 | 异步消费者 |
-| 延迟 | 直接对应用户体验 |
-
-自定义指标（需要 Prometheus Adapter）：
+硬约束用多了是 Pending 的常见来源：节点标签不全、可用区容量不足、反亲和把副本数限制得超过节点数，都会导致新 Pod 起不来。能用软约束表达的偏好（优先靠近同机房、优先某类机型），先写 preferred；只有合规、数据隔离这类必须满足的条件才上 required。下面是软偏好的写法骨架：
 
 ```yaml
-  metrics:
-  - type: Pods
-    pods:
-      metric: { name: http_requests_per_second }
-      target: { type: AverageValue, averageValue: "100" }
+affinity:
+  nodeAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+    - weight: 50
+      preference:
+        matchExpressions:
+        - key: topology.kubernetes.io/zone
+          operator: In
+          values: ["az-a"]
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+    - labelSelector:
+        matchLabels:
+          app: api
+      topologyKey: kubernetes.io/hostname
 ```
 
-**Web 服务用 QPS 比 CPU 更可靠**：CPU 高可能是 GC，也可能是限流前的浪涌。
+怎么验证生效：`kubectl get pod -o wide` 看新副本落点，再 `kubectl describe pod` 看 Events；如果出现 `0/6 nodes are available` 一类的调度失败事件，逐条对照是哪条 required 约束满足不了。
 
-### 与集群自动扩缩配合
+### topologySpreadConstraints：maxSkew 与两种失败策略
 
-```
-HPA：加 Pod（应用层）
-Cluster Autoscaler / Karpenter：加节点（基础设施层）
-```
+拓扑分布约束按拓扑域控制副本的最大不均程度，核心字段有四个：
 
-两者的坑：
-
-**① HPA 扩了，但节点没资源 → Pod Pending**
-
-```
-HPA 把副本从 5 提到 15
-节点资源不够 → 10 个 Pod Pending
-Cluster Autoscaler 需要 3–5 分钟才能加节点
-→ 这 5 分钟服务容量没变
-```
-
-对策：**保留缓冲容量**（节点利用率控制在 70% 左右），或提前预热。
-
-**② Cluster Autoscaler 缩节点，把服务 Pod 挤走**
-
-对策：关键服务设置 PDB（PodDisruptionBudget）。
+- `topologyKey`：拓扑域的标签键，`kubernetes.io/hostname` 是按节点，`topology.kubernetes.io/zone` 是按可用区。
+- `maxSkew`：两个拓扑域之间副本数的最大差值，1 表示尽量每个域只差 1 个以内。
+- `whenUnsatisfiable`：满足不了约束时的动作，`DoNotSchedule` 是硬打散，放不下就不调度；`ScheduleAnyway` 是软打散，尽力摊平，摊不平也放上去。
+- `labelSelector`：约束作用于哪些 Pod，按标签选中同应用副本。
 
 ```yaml
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata: { name: api-pdb, namespace: prod }
-spec:
-  minAvailable: 2
-  selector:
-    matchLabels: { app: api }
+topologySpreadConstraints:
+- maxSkew: 1
+  topologyKey: topology.kubernetes.io/zone
+  whenUnsatisfiable: DoNotSchedule
+  labelSelector:
+    matchLabels:
+      app: api
+- maxSkew: 1
+  topologyKey: kubernetes.io/hostname
+  whenUnsatisfiable: ScheduleAnyway
+  labelSelector:
+    matchLabels:
+      app: api
 ```
 
-### "扩了但没用"的六种原因
+先按可用区硬打散保住跨区冗余，再按节点软打散尽量铺开；节点层用 DoNotSchedule 容易在节点少时 Pending，软策略更稳。怎么验证生效：`kubectl get pod -o wide` 看副本落在哪些节点与可用区，`kubectl describe pod` 的 Events 里能看到调度失败或被拒绝的拓扑原因。
 
-| 现象 | 原因 |
-| --- | --- |
-| 副本涨了但 QPS 不涨 | 瓶颈在数据库/下游，不在应用 |
-| 新 Pod 一直 Pending | 节点没有资源（缺 CA 或 CA 反应慢） |
-| 新 Pod Running 但没接流量 | readiness 未通过（启动慢/探针太严） |
-| 扩完很快又缩 | 指标抖动 + 缺稳定窗口 |
-| 扩到 maxReplicas 还在报错 | 上限设太小，或指标选错 |
-| 扩容后延迟更高 | 冷启动（缓存未预热、连接池未建立） |
+### 跨可用区摆放：为什么反亲和不够用
 
-**先判断瓶颈在哪一层**：
+podAntiAffinity 的 topologyKey 选 zone 也能做跨区，但它表达的是"不放在同一个区"，本质是排斥，不是均衡。两个可用区时，反亲和能做到一区别一台；三个区、副本数变化时，它保证不了各区数量接近。拓扑分布约束的 maxSkew 直接约束差值，副本扩缩时自动往最空的域补，扩容后各区数量才不会长期偏斜。
 
-```
-① 应用 CPU 高？→ 扩应用有用
-② 应用 CPU 不高但延迟高？→ 查下游（DB、缓存、外部 API）
-③ DB 是瓶颈？→ 扩应用只会让 DB 更慢
-```
+摆错的典型实例：6 个副本配了按节点的硬反亲和，集群只有 4 个可调度节点，第 5、6 个 Pod 直接 Pending；或者只做了节点打散、没做可用区约束，所有副本全在一个区，区故障时整体不可用。多区部署至少把 zone 层的 spread 配上，节点层按容量决定软硬。怎么验证生效：`kubectl describe nodes` 汇总各区节点，对照 Pod 分布表，确认每个可用区都有副本、区之间差值在 maxSkew 以内。
 
-### 冷启动问题
+### 判断表：打散策略怎么选
 
-新 Pod 起来后：
+| 场景 | 推荐做法 | 别这么用 |
+| --- | --- | --- |
+| 偏好某类机型或机房，不满足也能跑 | nodeAffinity 写 preferred 软约束 | 一律 required，满足不了就 Pending |
+| 同应用副本不能落在同一节点 | podAntiAffinity 按 hostname 打散 | 只靠 requests 均衡，副本照样扎堆 |
+| 跨可用区冗余是硬性要求 | zone 层 spread，DoNotSchedule，maxSkew 1 | 只用节点打散，副本全压在一个区 |
+| 节点数少于副本数的小集群 | 节点层 spread 用 ScheduleAnyway | 硬打散导致新副本持续 Pending |
+| 扩容后各区数量长期偏斜 | 检查 topologyKey 与 maxSkew 配置 | 只看 CPU 水位，不看副本分布 |
 
-```
-① JVM/Go 的运行时预热（前 30 秒很慢）
-② 连接池为空（每次请求都新建连接）
-③ 本地缓存为空（全部穿透到 DB）
-```
+### 本章要点
 
-对策：
-
-```
-① 加 startupProbe 给足启动时间
-② 预热脚本（启动后先打几个内部请求）
-③ 慢启动（slow start）：新 Pod 逐步接流量
-   - Istio/Envoy/Nginx 都支持
-④ 保持 minReplicas 不要太小（避免"全冷"）
-```
-
-### 监控 HPA 本身
-
-```bash
-kubectl get hpa -A
-# 关注 TARGETS 是否显示 <unknown>
-kubectl describe hpa api -n prod      # Events 里有扩容/缩容记录
-```
-
-`<unknown>` 说明指标采集失败：
-
-```bash
-kubectl top pod -n prod               # metrics-server 是否正常
-kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes
-```
-
-### 检查清单
-
-```
-□ HPA v2 且配了 behavior（扩快缩慢）
-□ 有 minReplicas（不要设 1）
-□ 指标选对（Web 用 QPS，CPU 密集用 CPU）
-□ 应用有 readinessProbe，且启动时间已知
-□ 集群有 CA/Karpenter，节点有缓冲容量
-□ 关键服务有 PDB
-□ 扩缩容历史可查（describe hpa 或事件）
-□ 知道瓶颈在哪一层（不是无脑扩容）
-```
+- 亲和解决"Pod 去哪类节点"，拓扑分布解决"副本别扎堆"；去错节点类型查亲和，单点风险高查打散，两类问题不要混在一条规则里。
+- required 是硬约束，满足不了直接 Pending；preferred 是软约束只尽力优先。偏好类需求先用软约束，隔离类必须条件才上硬约束。
+- maxSkew 约束拓扑域之间的副本差值，DoNotSchedule 放不下就不调度，ScheduleAnyway 摊不平也照常放；可用区层适合硬约束，节点层适合软约束。
+- 反亲和表达排斥不表达均衡，跨区数量接近要靠 topologySpreadConstraints；扩容后各区偏斜，先查 spread 配置而不是看 CPU。
+- 多区部署至少配 zone 层打散，节点层软硬按集群容量定；硬打散在节点数不足时会把新副本全部卡在 Pending。

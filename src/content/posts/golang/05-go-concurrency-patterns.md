@@ -1,215 +1,94 @@
 ---
-title: Go 并发：四种真正会在生产里用到的模式
-description: 限并发 worker pool、context 取消传播、errgroup 与信号量、超时与背压，以及 goroutine 泄漏怎么查。
+title: Go 指标暴露：expvar 与 prometheus/client_golang 怎么接
+description: expvar 适用场景、Prometheus 注册表与三类指标选择、promhttp 挂载，以及标签基数和端口隔离。
 date: 2023-07-05
-tags: [Go, 并发, context, 性能]
+tags: [Go, 监控, 指标, Prometheus]
 ---
 
-### 并发不是"多开 goroutine"
+### 起因：接口变慢了，却分不清是请求变多还是单请求变慢
 
-Go 让开 goroutine 变得太容易，于是最常见的生产事故是**无限制 fork**：
+一次例行排查，用户反馈页面加载变慢。看板上只有一条模糊的「接口状态」灯，没有 QPS、没有延迟分布、没有错误率。只能在日志里翻时间戳手工数请求量，判断到底是流量涨了还是下游拖慢了，一个问题查了大半天。监控那几篇讲的是告警怎么定阈值，这一篇只解决更靠前的一步：Go 服务自己要把什么指标暴露出来，标准库的 `expvar` 和 `prometheus/client_golang` 各自在什么场景下用。
 
-```go
-for _, item := range items {   // items 有 100 万条
-    go process(item)           // 瞬间创建 100 万 goroutine
-}
-```
+### expvar：够用就别引第三方依赖
 
-后果：内存暴涨、调度开销压过实际工作、下游被打挂。
-
-生产上真正有用的模式只有四种。
-
-### 模式一：限并发 worker pool
+`expvar` 是标准库自带的指标包，类型简单：`expvar.NewInt` 计数、`expvar.NewFloat` 浮点、`expvar.NewMap` 键值分组。它通过 `http.DefaultServeMux` 挂在 `/debug/vars` 上，返回 JSON。适合内部工具、CLI 后端、规模不大的服务：不需要推送模型，不依赖采集端约定，自己 `curl` 一下就能看当前值。
 
 ```go
-func Run(items []Item, workers int) error {
-    jobs := make(chan Item)
-    errs := make(chan error, workers)
+var (
+    requestCount = expvar.NewInt("http_requests_total")
+    activeUsers  = expvar.NewMap("active_users")
+)
 
-    var wg sync.WaitGroup
-    for i := 0; i < workers; i++ {
-        wg.Add(1)
-        go func() {
-            defer wg.Done()
-            for it := range jobs {
-                if err := process(it); err != nil {
-                    errs <- err
-                }
-            }
-        }()
-    }
-
-    go func() {
-        defer close(jobs)
-        for _, it := range items {
-            jobs <- it
-        }
-    }()
-
-    wg.Wait()
-    close(errs)
-    for err := range errs {
-        return err   // 或聚合所有错误
-    }
-    return nil
-}
-```
-
-要点：
-
-- `workers` 由下游容量决定（数据库连接池大小、第三方限流额度）。
-- `errs` 要有缓冲，否则 worker 会阻塞在发送上。
-- 任务的发送与消费必须解耦，否则发送方会堵住。
-
-### 模式二：context 取消必须贯穿到底
-
-```go
 func handler(w http.ResponseWriter, r *http.Request) {
-    ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-    defer cancel()
-
-    data, err := fetch(ctx, "http://upstream/data")
-    if err != nil {
-        http.Error(w, err.Error(), 504)
-        return
-    }
-    _ = data
+    requestCount.Add(1)
+    activeUsers.Add(r.URL.Path, 1)
+    w.WriteHeader(http.StatusOK)
 }
 
-func fetch(ctx context.Context, url string) ([]byte, error) {
-    req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
-    resp, err := http.DefaultClient.Do(req)
-    if err != nil {
-        return nil, err
-    }
-    defer resp.Body.Close()
-    return io.ReadAll(resp.Body)
-}
+// 标准库自动注册 /debug/vars
 ```
 
-三个必须遵守的规则：
+expvar 的短板是没有指标类型语义：它不知道一个数是只增的计数器还是会回落的仪表，也没有延迟分布的分桶能力；拿它做长期趋势和告警曲线，采集端还得自己攒。判断是否够用：只需要看清当前量级和粗略计数、服务不纳入集中监控体系，expvar 就够；要画延迟直方图、按标签分组聚合、接 Prometheus 拉取，就上 client_golang。
 
-1. **每个阻塞调用都接受 ctx**（HTTP、DB、Redis、chan 等待）。
-2. **`defer cancel()`**，否则 `WithTimeout` 会泄漏 timer。
-3. **不要用 `context.Background()` 替换上游 ctx**，那会让超时失效——这是最隐蔽的性能问题来源。
+### 注册表与指标类型：Counter、Gauge、Histogram 各管什么
 
-检查方法：
+引入 `github.com/prometheus/client_golang/prometheus` 后，先建一个独立注册表，避免把默认全局注册表里的运行时指标和业务指标混在一起。指标类型按数据形态选：
 
-```bash
-go vet ./...          # 部分 ctx 误用能被 go vet 发现
-staticcheck ./...     # SA1012/SA1013 直接报
-```
-
-### 模式三：errgroup + 信号量
-
-多个并行调用，一个失败就都取消：
+- `Counter`：只增不回落的累计量，请求总数、错误总数；重启后归零是正常的，采集端做差分。
+- `Gauge`：可上可下的瞬时值，当前在跑的 goroutine 数、队列长度、内存使用。
+- `Histogram`：按桶记录延迟分布，能算分位数；请求耗时、响应大小用它，不要把平均耗时当成唯一指标。
 
 ```go
-g, ctx := errgroup.WithContext(context.Background())
-sem := make(chan struct{}, 8)   // 最多 8 个并发
+reg := prometheus.NewRegistry()
 
-for _, url := range urls {
-    url := url
-    g.Go(func() error {
-        select {
-        case sem <- struct{}{}:
-            defer func() { <-sem }()
-        case <-ctx.Done():
-            return ctx.Err()
-        }
-        return fetchAndStore(ctx, url)
-    })
-}
-if err := g.Wait(); err != nil {
-    log.Printf("partial failure: %v", err)
-}
+reqTotal := prometheus.NewCounterVec(
+    prometheus.CounterOpts{Name: "http_requests_total", Help: "total HTTP requests"},
+    []string{"method", "path"},
+)
+reqLatency := prometheus.NewHistogramVec(
+    prometheus.HistogramOpts{
+        Name:    "http_request_duration_seconds",
+        Help:    "request latency distribution",
+        Buckets: prometheus.DefBuckets,
+    },
+    []string{"method", "path"},
+)
+reg.MustRegister(reqTotal, reqLatency)
 ```
 
-`errgroup.WithContext` 的价值：**第一个错误触发 ctx 取消，其他 goroutine 立刻退出**，不会继续白干。
+延迟一定要用 Histogram 记录分布，单独上报平均值会掩盖长尾：一半请求很快、极少数拖到几秒，平均值看着体面，用户感知却很差。怎么验证生效：拉一次 `/metrics`，确认对应指标名、标签和桶都在，数值随请求递增。
 
-`sem` 的价值：`g.Go` 本身不限并发，没有 sem 就等于无限并发。
+### promhttp 挂载与标签基数：把最容易拖垮采集端的坑讲清楚
 
-### 模式四：超时 + 背压
-
-不要让调用方无限等待：
+注册好之后，用 `promhttp.HandlerFor(reg, promhttp.HandlerOpts{})` 挂路由。指标采集是定时拉取，挂载位置和主服务端口要分开考虑。
 
 ```go
-select {
-case result := <-ch:
-    return result, nil
-case <-time.After(2 * time.Second):
-    return nil, ErrTimeout
-case <-ctx.Done():
-    return nil, ctx.Err()
-}
+mux := http.NewServeMux()
+mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+go func() { _ = http.ListenAndServe(":9091", mux) }()
 ```
 
-`time.After` 在循环里会泄漏 timer（每次新建），循环内改用：
+标签基数是最容易被忽略的风险点：标签组合数乘上采集周期，决定了时序库的存储压力。`user_id`、`request_id`、订单号这类高基数字段绝不能进标签，否则每次请求都生成一条新序列，Prometheus 内存和查询开销会被迅速压垮。标签维度只留低基数的类别：方法、路由路径、状态码、错误类型。路径参数要先归一化成模板（`/users/123` 归一成 `/users/:id`），不能把具体 ID 打进去。
 
-```go
-t := time.NewTimer(2 * time.Second)
-defer t.Stop()
-for {
-    select {
-    case r := <-ch:
-        return r, nil
-    case <-t.C:
-        return nil, ErrTimeout
-    }
-}
-```
+### 指标与主端口的隔离原则
 
-**背压的实现**：用带缓冲的 channel 作为队列，满了就拒绝而不是阻塞：
+业务端口对外提供接口，指标端口对内开放，两者分开有两个理由：其一，`/metrics` 暴露的是内部运行信息，不该被外部访问到；其二，采集拉取本身会占用连接和 CPU，和业务流量混在同一个 mux 里，高并发时互相影响。指标端口只监听内网地址或本机，不挂到公网入口。如果部署环境只允许一个端口，就在主 mux 里单独给 `/metrics` 加访问控制，而不是直接裸奔。
 
-```go
-select {
-case queue <- job:
-    return nil            // 入队成功
-default:
-    return ErrOverloaded  // 队列满，快速失败
-}
-```
+### 判断表：这个数该用哪种指标类型
 
-这比"阻塞等待"健康得多：阻塞会把调用方的 goroutine 也拖住，最终整条链路雪崩。
+| 要观测的量 | 指标类型 | 不该选的方式 |
+| --- | --- | --- |
+| 请求总数、错误总数，只增 | Counter | 用 Gauge 记录累计量，回落时解释不清 |
+| 队列长度、在线连接数、当前 goroutine 数 | Gauge | 用 Counter，数值下降会被当成异常 |
+| 请求耗时、响应大小的分布与分位 | Histogram | 只上报平均值，长尾被平均掉 |
+| 内部小工具、只看当前计数 | expvar | 为少量计数引入整套 Prom 依赖 |
+| 标签维度：方法、路径模板、状态码 | 低基数标签 | 把用户 ID、请求 ID 打进标签 |
+| 高并发服务的运行信息暴露 | 独立指标端口 + 内网监听 | 业务端口与 `/metrics` 混开且无访问控制 |
 
-### goroutine 泄漏怎么查
+### 本章要点
 
-泄漏的三个典型来源：
-
-1. 向已无人接收的 channel 发送（永久阻塞）。
-2. 从已无人发送的 channel 接收（永久阻塞）。
-3. `http.Response.Body` 未关闭。
-
-检测手段：
-
-```go
-// 测试里检查泄漏
-import "go.uber.org/goleak"
-
-func TestMain(m *testing.M) {
-    goleak.VerifyTestMain(m)
-}
-```
-
-运行期看数量：
-
-```bash
-curl -s localhost:6060/debug/pprof/goroutine?debug=1 | head -20
-```
-
-数量持续增长就是泄漏。用 `debug=2` 能看到每个 goroutine 的栈，直接定位阻塞点。
-
-### 一组经验数字
-
-| 场景 | 建议并发 |
-| --- | --- |
-| HTTP 服务每个请求 | 不做后台 goroutine（除非有生命周期管理） |
-| 调第三方 API | 按其限流配，通常 5–20 |
-| 数据库批量写 | 等于连接池大小（如 10） |
-| CPU 密集计算 | `runtime.NumCPU()` 或略多 |
-
-### 一条最容易忽略的纪律
-
-**每个 goroutine 都要能回答"它什么时候退出"**。
-
-回答不了，就是泄漏的候选。写法上强制自己：启动 goroutine 时紧跟一句注释或代码，说明退出条件（ctx 取消、channel 关闭、任务完成）。
+- expvar 适合只需当前计数的内部场景；要趋势、分布和集中采集就用 client_golang，先建独立注册表
+- Counter 记只增量，Gauge 记上下波动值，Histogram 记延迟分布；延迟必须看分位，平均值掩盖长尾
+- 标签只留低基数字段，路径参数先归一化，高基数 ID 进标签会撑爆时序库
+- `/metrics` 与业务端口隔离监听，指标信息不对外暴露，采集流量不挤占业务连接
+- 挂完先拉一次端点核对指标名、标签和桶，数值随请求变化才算接成功

@@ -1,183 +1,112 @@
 ---
-title: 实验：Keepalived + Nginx 双机热备（含脑裂处理）
-description: 用 VIP 实现秒级切换：keepalived 配置、健康检查脚本、脑裂的成因与防护，附可复现的验证步骤。
+title: 实验：BIND 主从 DNS，改一条记录怎么验证生效
+description: 两台 BIND 搭主从域，走通 allow-transfer 与 serial 同步，dig 验证主从，附预检与排查点。
 date: 2022-03-18
-tags: [实验, Keepalived, 高可用, Nginx, VIP]
+tags: [实验, DNS, BIND, 主从同步]
 ---
 
-### 实验目标
+### 起因：改完一条解析，前台半小时还跳老页面
 
-两台 Nginx 前面挂一个虚拟 IP（VIP），任意一台宕机，VIP 在 1–3 秒内漂到另一台，客户端无感。
+一次排障：主库上把某条 A 记录改成新地址，在主库机器上 `dig` 已经是新值，用户那边解析出来仍旧 IP。顺着查下去，从库一直没拿到新记录，根因是改完 zone 文件忘了递增 `serial`，从库不认为数据有更新。这个实验就把主从同步的触发条件和验证手段完整走一遍。
 
-### 环境
+### 准备：两台 BIND 主机与实验前提
 
-| 节点 | IP | 角色 | 备注 |
-| --- | --- | --- | --- |
-| lb01 | 10.10.10.11 | MASTER | 优先级 100 |
-| lb02 | 10.10.10.12 | BACKUP | 优先级 90 |
-| VIP | 10.10.10.10 | 浮动 | 客户端访问这个 |
-| web01/02 | 10.10.10.21/22 | 后端 | 提供 HTTP |
+实验用两台同网段机器，主库 `192.168.56.10`，从库 `192.168.56.11`，域名 `lab.example.test`。两台都装好 BIND，防火墙放通 53 端口的 TCP 与 UDP；zone 文件放在 `/var/named/` 下。实验域名不对外，记录值用内网地址即可。
 
-### 原理
+```text
+软件：BIND 9.x
+主机：master 192.168.56.10，slave 192.168.56.11
+目录：/etc/named.conf，/var/named/
+端口：53/udp、53/tcp 两边互放通
+```
 
-keepalived 通过 VRRP 组播（默认协议 112）在局域网内选主：优先级高者为 MASTER，持续发心跳；BACKUP 收不到心跳就接管 VIP。
+### 操作一：主库的 zone 与 allow-transfer
 
-关键点：**VIP 只在一台机器上**，所以后端服务必须两台都跑（或用共享存储）。
+主库 `named.conf` 里声明一个主区域，`type master`，并通过 `allow-transfer` 只允许从库地址拉取区域数据。不设限制等于把整个 zone 开放给任意查询者。
 
-### 步骤一：基础准备
+```ini
+zone "lab.example.test" {
+    type master;
+    file "lab.example.test.zone";
+    allow-transfer { 192.168.56.11; };
+    also-notify { 192.168.56.11; };
+};
+```
+
+zone 文件头部 `serial` 是主从同步的关键字段：格式常用 `YYYYMMDDNN`，每次改记录都要在当天序号上加一。从库靠 serial 比较判断要不要拉新数据，serial 不增，从库不动。
+
+```ini
+$TTL 300
+@   IN  SOA  ns1.lab.example.test. admin.lab.example.test. (
+        2026031801 ; serial
+        3600       ; refresh
+        900        ; retry
+        86400      ; expire
+        300 )      ; minimum
+@       IN  NS   ns1.lab.example.test.
+@       IN  NS   ns2.lab.example.test.
+ns1     IN  A    192.168.56.10
+ns2     IN  A    192.168.56.11
+app     IN  A    192.168.56.20
+```
+
+改配置后先用 `named-checkzone` 预检语法，再 reload：
 
 ```bash
-# 两台
-sudo dnf install -y nginx keepalived
-sudo systemctl enable --now nginx
-
-# 放行 VRRP（否则永远选不出主）
-sudo firewall-cmd --add-rich-rule='rule protocol value="vrrp" accept' --permanent
-sudo firewall-cmd --reload
+named-checkzone lab.example.test /var/named/lab.example.test.zone
+rndc reload lab.example.test
+rndc status
 ```
 
-**这一步最容易漏**。防火墙挡了 VRRP，两台都认为对方挂了，于是同时持有 VIP —— 就是脑裂。
+### 操作二：从库配置与初始同步
 
-### 步骤二：keepalived 配置
+从库 `named.conf` 里声明同名区域为 `type slave`，写主库地址。从库会自动把 zone 拉到本地缓存目录，不需要手动建 zone 文件。
 
-`/etc/keepalived/keepalived.conf`（lb01）：
-
-```conf
-global_defs {
-    router_id lb01
-    script_user root
-    enable_script_security
-}
-
-vrrp_script chk_nginx {
-    script "/etc/keepalived/chk_nginx.sh"
-    interval 2
-    weight -30
-    fall 2
-    rise 2
-}
-
-vrrp_instance VI_1 {
-    state MASTER
-    interface eth0
-    virtual_router_id 51
-    priority 100
-    advert_int 1
-    authentication {
-        auth_type PASS
-        auth_pass Wt2026lab
-    }
-    virtual_ipaddress {
-        10.10.10.10/24 dev eth0
-    }
-    track_script {
-        chk_nginx
-    }
-    notify_mcast_group 224.0.0.18
-}
+```ini
+zone "lab.example.test" {
+    type slave;
+    file "slaves/lab.example.test.zone";
+    masters { 192.168.56.10; };
+};
 ```
 
-lb02 只改三处：`router_id lb02`、`state BACKUP`、`priority 90`，其余必须**完全一致**（尤其 `virtual_router_id` 与 `auth_pass`）。
+加载后观察从库日志，应看到 zone 传输完成。怎么验证生效：在从库上 `dig` 该域名，能解析出主库里的记录；从库 `slaves/` 目录下出现区域副本文件。
 
-### 步骤三：健康检查脚本
+### 操作三：改一条记录并递增 serial
+
+把 `app` 的地址改成 `192.168.56.21`，同时把 serial 从 `2026031801` 改成 `2026031802`。保存后在主库做预检并 reload：
 
 ```bash
-sudo tee /etc/keepalived/chk_nginx.sh >/dev/null <<'EOF'
-#!/usr/bin/env bash
-# Nginx 无响应或返回非 200，则判定异常
-if curl -fsS -m 2 -o /dev/null http://127.0.0.1/healthz; then
-  exit 0
-fi
-exit 1
-EOF
-sudo chmod 755 /etc/keepalived/chk_nginx.sh
+named-checkzone lab.example.test /var/named/lab.example.test.zone
+rndc reload lab.example.test
 ```
 
-`weight -30` 的含义：脚本失败时优先级 -30，MASTER 从 100 降到 70，低于 BACKUP 的 90 → 主动让位。
-
-### 步骤四：启动与验证
+主库通过 notify 通知从库；从库收到后比对 serial，发现更新就发起区域传输。等待 `refresh` 周期内同步完成，再分别向两台机器验证：
 
 ```bash
-sudo systemctl enable --now keepalived
-sudo systemctl status keepalived
-
-# 看 VIP 在哪台
-ip addr show eth0 | grep 10.10.10.10
+dig @192.168.56.10 app.lab.example.test +short
+dig @192.168.56.11 app.lab.example.test +short
 ```
 
-访问验证：
+两条结果都应是新地址 `192.168.56.21`。只在主库 dig 得到新值不算完成，从库结果一致才算同步成功。
 
-```bash
-curl -s -o /dev/null -w '%{http_code}\n' http://10.10.10.10/
-```
+### 验证：从库延迟与"改了没生效"的排查点
 
-切换演练：
+从库不是实时推送，存在一个刷新周期内的延迟；`also-notify` 会缩短这个等待，但仍要给同步留时间。下面四个点按出现顺序排：
 
-```bash
-# 在 lb01 上停 keepalived
-sudo systemctl stop keepalived
-# 立刻在客户端连续探测
-while true; do curl -s -o /dev/null -w '%{http_code} ' http://10.10.10.10/; sleep 0.3; done
-```
-
-预期：≤3 秒内恢复 200，期间可能出现 1–2 次超时。若出现长时间不可用，检查 VIP 是否已漂移（`ip addr` 于 lb02 上确认）。
-
-### 步骤五：脑裂防护
-
-脑裂 = 两台都认为自己是 MASTER，同时绑定 VIP。后果：ARP 冲突、流量错乱、数据不一致（若后面挂数据库）。
-
-成因：
-
-1. VRRP 组播被防火墙或交换机阻断。
-2. 两台交换机隔离（不同 VLAN/不同物理网络）。
-3. 网络分区（机房链路断）。
-
-防护手段（按成本从低到高）：
-
-**a) 第三方仲裁（推荐入门）**
-
-在另一台机器上跑一个"见证"脚本，检测到两台同时持有 VIP 就告警并强制其中一台停 keepalived：
-
-```bash
-# 在监控机上，简单探测
-for ip in 10.10.10.11 10.10.10.12; do
-  ssh $ip "ip addr show eth0 | grep -q 10.10.10.10" && echo "$ip 持有 VIP"
-done
-```
-
-两个都输出 → 立即告警（邮件/钉钉/短信）。
-
-**b) 单播模式**
-
-跨网段或组播不通时，改用单播，减少被阻断的概率：
-
-```conf
-vrrp_instance VI_1 {
-    unicast_src_ip 10.10.10.11
-    unicast_peer { 10.10.10.12 }
-}
-```
-
-**c) 双心跳线**
-
-管理网 + 业务网各跑一组 VRRP，任一组存活即可。
-
-**d) fencing（企业级）**
-
-用 IPMI/电源管理，检测到脑裂直接断电一台。粗暴但有效。
-
-### 踩坑记录
-
-| 现象 | 原因 | 处理 |
+| 排查点 | 典型现象 | 怎么判断 |
 | --- | --- | --- |
-| VIP 不漂移 | 防火墙挡 VRRP | 放行 `protocol vrrp` |
-| 两台都持有 VIP | 组播不通 + 无仲裁 | 单播 + 第三方仲裁 |
-| 切过去又切回来 | 健康检查抖动（`fall/rise` 太小） | `fall 2 / rise 2` |
-| VIP 起了但不通 | 交换机 MAC 表未更新 | 加 `garp_master_delay` 或用 arping |
-| 重启后 VIP 在错的机器上 | `state` 写反且优先级未区分 | 优先看 `priority`，`state` 只是初始状态 |
+| serial 没递增 | 主库新值、从库旧值长期不一致 | 对比两边 zone 文件 serial 与 SOA 记录 |
+| allow-transfer 没放行 | 从库日志报传输拒绝 | 查主库 53 访问与 ACL，不是改刷新时间能解决 |
+| 主库没 reload | 文件改了，服务仍用旧配置 | `rndc status` 与日志，重新 `rndc reload` |
+| 预检没做 | reload 后区域加载失败 | `named-checkzone` 先跑，按报错行修语法 |
 
-### 结论
+怎么验证生效：连续两次 dig 主从结果一致，从库 SOA serial 与主库相同，实验才算通过。
 
-VIP 切换的本质是**"谁该持有这个地址"的共识**。keepalived 只解决共识的一半（网络可达性），另一半（防止双主）必须自己加仲裁。
+### 本章要点
 
-上线前一定做三件事：演练切换、演练脑裂、把告警接上。没告警的高可用等于没有高可用。
+- 主库用 `type master` + `allow-transfer` 限定拉取方，从库用 `type slave` + `masters` 指向主库
+- serial 递增才触发同步，改记录不改 serial 是"从库不更新"最常见的原因
+- `named-checkzone` 预检语法，`rndc reload` 加载，`rndc status` 看运行状态
+- 验证必须分别 dig 主库与从库，两边记录和 serial 一致才算生效
+- 同步存在刷新周期延迟，排查按 serial、ACL、reload、语法四个点逐层走

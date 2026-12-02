@@ -1,258 +1,97 @@
 ---
-title: 第一台服务器上线前，这 20 项必须过一遍
-description: 一份可直接照着执行的清单：系统层、网络层、账号与安全、服务层、监控与备份，每项都给出检查命令与通过标准。
+title: 日常巡检：一台服务器每天该看什么
+description: 磁盘、内存与 OOM、负载、连接数、证书与 inode、备份成败六项日检，组合命令、阈值定法与记录落点。
 date: 2023-05-15
-tags: [入门, 上线清单, 加固, 运维]
+tags: [运维, 巡检, Linux, 监控]
 ---
 
-### 为什么需要清单
+### 起因：问题都是在用户投诉之后才知道
 
-新人上线第一台服务器，最常见的三个问题：
+服务器挂了一个凌晨的磁盘写满，早上业务报错才被发现；之前每天登上去瞟一眼，觉得界面正常就算巡过了。巡检不是登上去看看服务在不在，而是按固定指标逐项核对、把结果记下来，趋势可比单次状态重要得多：磁盘每天涨两个点、连接数一周内翻倍，这种变化不看记录根本发现不了。上线前的检查清单是把机器交到手上之前过一遍，日常巡检是机器跑起来之后每天守一遍，两件事别混。这篇讲单机日常该看哪几项、用什么命令组合、阈值怎么定，以及记录写到哪里。
 
-```
-① 能跑起来，但重启后起不来（服务没设开机自启）
-② 能访问，但外网能扫到管理端口
-③ 能运行，但没人知道它挂了（没有监控）
-```
+### 六个每日指标
 
-清单的作用是**把"我以为"换成"我验证过"**。
+每天先过这六项，缺一项都可能留盲区：
 
-### 一、系统层（5 项）
+1. **磁盘用量**：各分区还剩多少空间，重点看日志盘与数据盘；根分区被日志写满是最常见的停机原因。
+2. **内存与 OOM**：空闲内存是否见底，有没有进程被 OOM 杀掉；`available` 长期很低且交换在涨，说明内存已经吃紧。
+3. **负载**：`load average` 与 CPU 核数的比例，是否持续偏高；负载高可能是 CPU 等待，也可能是磁盘 IO 等待，不能只看数字。
+4. **连接数**：当前 established 连接与监听端口是否异常；连接数陡增要分清是业务增长还是异常来源。
+5. **证书与 inode**：证书到期时间、磁盘 inode 是否耗尽（文件多但单文件小时容易踩，空间没满却写不进文件多半是 inode 问题）。
+6. **备份成败**：昨夜备份任务是否成功、产物是否完整；任务退出码为 0 不代表备份可用，要核对文件大小与份数。
 
-**1. 系统版本与内核**
+这六项覆盖了磁盘、内存、CPU、网络、凭证、数据安全六条线。新机器上线头一周每项都看，稳定后按业务重要性调整频率，但记录不能断。巡检对象是长期跑着的单机，不是刚装完的实验环境；一台对外提供服务的机器，缺任何一项都可能留下事后才补的盲区。
 
-```bash
-cat /etc/os-release; uname -r
-```
+### 组合命令一次看完
 
-通过标准：与规划一致（别装成了不同发行版）。
-
-**2. 时间同步**
+把常用检查拼成一组，每天跑一遍输出留档：
 
 ```bash
-timedatectl; chronyc sources -v
+df -h
+free -m
+uptime
+ss -s
+journalctl -p err --since today
 ```
 
-通过标准：`System clock synchronized: yes`，时区为 `Asia/Shanghai`。
+- `df -h`：分区容量与用量；容量看百分比，也留意剩余绝对空间。
+- `free -m`：内存与交换，`available` 才是当前可分配的量，不是 `free`。
+- `uptime`：负载与开机时长；负载要除以 CPU 核数看饱和度。
+- `ss -s`：连接统计汇总，不必逐条翻 `ss -ant`。
+- `journalctl -p err --since today`：当天错误级别以上的日志，先扫有没有反复出现的报错。
 
-时间不同步会导致：日志时间错乱、TLS 证书校验失败、分布式锁异常。
-
-**3. 磁盘分区与挂载**
+inode 单独补一条：
 
 ```bash
-df -hT; lsblk; cat /etc/fstab
+df -i
 ```
 
-通过标准：
-
-- 数据盘单独挂载（不要都放根分区）。
-- fstab 里非关键挂载有 `nofail`。
-- 根分区剩余 > 30%。
-
-**4. 内存与 swap**
+磁盘空间没满但写不进文件，往往是 inode 用尽——小文件堆太多。OOM 记录再翻一遍内核日志：
 
 ```bash
-free -h; swapon --show
+journalctl -k --since today | grep -i 'oom\|killed process'
+dmesg -T | grep -i 'oom' | tail
 ```
 
-通过标准：swap 按需（数据库建议关闭或设很小），`vm.swappiness` 已调整。
-
-**5. 内核参数**
+看到 `Killed process` 记录，说明有进程被内存不足杀掉，即使现在内存回落也要追一下是哪类业务吃内存。连接数可以单独看 established：
 
 ```bash
-sysctl -p; cat /etc/sysctl.d/99-tuning.conf
+ss -tn state established | tail -n +2 | wc -l
 ```
 
-常用项：
-
-```ini
-net.core.somaxconn = 32768
-net.ipv4.tcp_max_syn_backlog = 8192
-net.ipv4.ip_local_port_range = 10000 65000
-net.ipv4.tcp_tw_reuse = 1
-fs.file-max = 1000000
-vm.swappiness = 10
-```
-
-### 二、网络层（4 项）
-
-**6. IP 与路由**
+证书到期时间对 Web 主机再查：
 
 ```bash
-ip -4 addr; ip route
+echo | openssl s_client -servername example.com -connect example.com:443 2>/dev/null | openssl x509 -noout -enddate
 ```
 
-通过标准：IP、网关、DNS 正确，能 ping 通网关。
+怎么验证生效：六项命令每天都有输出，备份任务在调度记录里能看到成功状态；命令报错本身（比如日志目录不存在）也要记下来。
 
-**7. 主机名与解析**
+### 阈值怎么定
 
-```bash
-hostnamectl; cat /etc/hosts
-```
+阈值不是抄文档数字，而是拿自己机器的历史数据定。磁盘用量先看一周增长趋势，按增长速度留足告警余量；负载阈值对照 CPU 核数，长期高于核数才算饱和；内存看 `available` 与业务基线，不靠 `free` 那一列。一台负载长期 0.3 的机器和一台长期 4.0 的机器，同一条数字阈值没有可比性。
 
-通过标准：主机名规范（如 `prod-api-01`），`/etc/hosts` 有本机映射。
+先给简单的观察线：磁盘超过 80% 关注、超过 90% 处理；连接数较历史均值翻倍先排查有没有异常来源；证书距到期不足两周安排更换；`available` 低于几百 MB 且交换使用在涨就介入。阈值定下来写进巡检记录，之后按记录调整，不要凭当天感觉放宽。告警阈值和巡检观察线可以分开：观察线用于人工核对，告警线用于机器主动通知，后者要更少打扰、更靠近真正出故障的位置。
 
-**8. 防火墙**
+### 巡检记录写到哪
 
-```bash
-firewall-cmd --list-all       # CentOS
-ufw status verbose            # Ubuntu
-```
+只看一眼不记，等于没巡。记录可以是简单的文本台账、表格，也可以对接监控系统，但必须包含：日期、六项指标的关键数值、发现的异常、处理动作。下次巡检先翻上次记录对比趋势，磁盘和连接数这种渐变问题才藏不住。记的时候写数值而不是写正常两个字：三个月后翻台账，正常没有对比意义，82% 与 91% 的差别才看得出趋势。
 
-通过标准：**默认拒绝入向**，只放通业务端口（22/80/443/业务端口）。**不要放通 3306/6379/9200 到公网**。
+手工巡检是兜底，机器能采的指标（磁盘、内存、负载、连接）应逐步交给监控采集与告警，人只看告警与趋势；备份成败必须人工或自动核对产物，不能只看任务退出码。巡检频率按业务重要性排：对外服务机器每日一看，实验与备份类机器可以隔日或每周看，但只要还挂在自己名下，记录就不能断档。
 
-**9. 端口占用检查**
+| 指标 | 怎么看 | 别这么处理 |
+| --- | --- | --- |
+| 磁盘空间 | `df -h` 看百分比与剩余空间，趋势对比记录 | 只看根分区，漏掉日志盘数据盘 |
+| 内存 | `free -m` 看 available 与交换使用 | 拿 free 列当可用内存判断 |
+| 负载 | `uptime` 除以核数看饱和度 | 负载高就盲目加机器 |
+| 连接数 | `ss -s` 汇总对比历史均值 | 连接数高就直接重启服务 |
+| 证书与 inode | 查到期时间与 `df -i` | 空间没满就认定磁盘没问题 |
+| 备份 | 核对任务状态与产物完整性 | 只看退出码不验备份内容 |
 
-```bash
-ss -tlnp
-```
+### 本章要点
 
-通过标准：只监听必要端口，管理端口（如 9090、8080 后台）绑 127.0.0.1 或内网。
-
-### 三、账号与安全（5 项）
-
-**10. 禁止 root 直接登录**
-
-```bash
-grep -E '^PermitRootLogin' /etc/ssh/sshd_config
-```
-
-通过标准：`PermitRootLogin no`（或 `prohibit-password`）。
-
-**11. 密钥登录，关闭密码**
-
-```bash
-grep -E '^(PubkeyAuthentication|PasswordAuthentication)' /etc/ssh/sshd_config
-```
-
-通过标准：`PubkeyAuthentication yes`、`PasswordAuthentication no`。
-
-**12. sudo 权限收敛**
-
-```bash
-cat /etc/sudoers.d/*; getent group sudo wheel
-```
-
-通过标准：只有指定账号有 sudo，且命令有审计（`Defaults logfile`）。
-
-**13. 账号与密码**
-
-```bash
-awk -F: '$3>=1000 && $3<65534 {print $1}' /etc/passwd
-```
-
-通过标准：无多余账号，UID 0 账号只有一个 root。
-
-**14. 自动安全更新（可选）**
-
-```bash
-# Ubuntu
-dpkg -l unattended-upgrades
-```
-
-通过标准：至少"安全更新"自动装，或每月人工窗口。
-
-### 四、服务层（3 项）
-
-**15. 服务开机自启**
-
-```bash
-systemctl list-unit-files --state=enabled | head -20
-systemctl is-enabled nginx
-```
-
-通过标准：**所有必须的服务都是 enabled**。
-
-**16. 服务以非 root 运行**
-
-```bash
-ps -eo user,pid,cmd | grep -E 'nginx|java|python' | head
-```
-
-通过标准：业务进程用专用低权限账号（不是 root）。
-
-**17. 日志与轮转**
-
-```bash
-ls /etc/logrotate.d/
-du -sh /var/log
-```
-
-通过标准：有 logrotate 配置（按天/大小轮转，保留 7–30 天），日志盘不写满根分区。
-
-### 五、监控与备份（3 项）
-
-**18. 监控采集**
-
-```bash
-systemctl status node_exporter
-curl -s localhost:9100/metrics | head
-```
-
-通过标准：CPU/内存/磁盘/网络指标已被 Prometheus 采集到（在 Grafana 里能看到这台机器）。
-
-**19. 告警规则**
-
-通过标准：**至少三条**——机器宕机、磁盘 > 85%、服务端口不可用。
-
-**20. 备份**
-
-```bash
-ls /backup; crontab -l | grep backup
-```
-
-通过标准：关键数据有定期备份（每天），且**验证过一次恢复**（没验证过的备份不算备份）。
-
-### 一份汇总检查脚本
-
-```bash
-#!/usr/bin/env bash
-set -uo pipefail
-ok(){ printf '  [OK]   %s\n' "$1"; }
-warn(){ printf '  [WARN] %s\n' "$1"; }
-bad(){ printf '  [FAIL] %s\n' "$1"; }
-
-echo "=== 系统"
-grep -q 'synchronized: yes' <(timedatectl) && ok "时间同步" || bad "时间同步"
-rootuse=$(df / --output=pcent | tail -1 | tr -d ' %')
-[[ $rootuse -lt 70 ]] && ok "根分区 ${rootuse}%" || warn "根分区 ${rootuse}%"
-
-echo "=== 网络"
-ss -tlnp | grep -q ':22 ' && ok "SSH 监听" || bad "SSH 未监听"
-if ss -tlnp | grep -qE '0\.0\.0\.0:(3306|6379|9200)'; then
-  bad "数据库/中间件端口暴露在 0.0.0.0"
-else ok "无敏感端口暴露"; fi
-
-echo "=== 安全"
-grep -qE '^PermitRootLogin (no|prohibit-password)' /etc/ssh/sshd_config && ok "禁止 root 登录" || warn "允许 root 登录"
-grep -qE '^PasswordAuthentication no' /etc/ssh/sshd_config && ok "禁用密码登录" || warn "允许密码登录"
-
-echo "=== 服务"
-for s in nginx; do
-  systemctl is-enabled "$s" >/dev/null 2>&1 && ok "$s 已开机自启" || warn "$s 未设自启"
-done
-
-echo "=== 监控"
-systemctl is-active node_exporter >/dev/null 2>&1 && ok "node_exporter 运行中" || bad "无监控采集"
-
-echo "=== 备份"
-ls /backup >/dev/null 2>&1 && ok "备份目录存在" || warn "无备份目录"
-```
-
-### 清单的使用方式
-
-```
-① 上线当天逐项打勾（真的执行命令，不靠猜）
-② 把脚本存进仓库，每次新机器都用
-③ 每季度抽查一次（服务器会"漂移"）
-```
-
-### 检查清单（浓缩版）
-
-```
-系统：版本 / 时间同步 / 分区 / 内存 / 内核参数
-网络：IP 路由 / 主机名 / 防火墙默认拒绝 / 只监听必要端口
-安全：禁 root 登录 / 密钥登录 / sudo 收敛 / 无多余账号 / 自动安全更新
-服务：开机自启 / 非 root 运行 / 日志轮转
-监控：指标采集 / 三条告警 / 备份且验证过恢复
-```
+- 每日六项：磁盘、内存与 OOM、负载、连接数、证书与 inode、备份成败，六条线缺一留盲区
+- `df -h`、`free -m`、`uptime`、`ss -s`、`journalctl -p err` 组合跑完，inode 与证书单独补查
+- 阈值按本机历史趋势定，先给观察线，再按记录调整，不靠当天感觉放宽
+- 巡检必须留记录：日期、数值、异常、动作，趋势对比才发现渐变问题
+- 机器能采的交给监控告警，人复核告警与趋势；备份要验产物，不能只看退出码

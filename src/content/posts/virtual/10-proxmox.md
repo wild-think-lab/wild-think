@@ -1,273 +1,70 @@
 ---
-title: Proxmox VE：把一台机器变成一个小型私有云
-description: 装完必做的八项设置、集群与 Ceph 集成、备份与快照、以及五个"生产用不起来"的原因。
+title: 虚拟机磁盘格式：qcow2、raw 与快照链
+description: 稀疏分配、内部快照与快照链，用 qemu-img 看清磁盘膨胀、合并回收和存储选择。
 date: 2025-09-10
-tags: [虚拟化, Proxmox, 私有云]
+tags: [虚拟化, 磁盘, qcow2, Proxmox]
 ---
 
-### 它是什么
+### 起因：备份目录里的磁盘文件比虚拟机实际用量大一圈
 
-```
-Proxmox VE（PVE）：基于 Debian 的开源虚拟化平台
-支持：KVM 虚拟机 + LXC 容器 + 集群 + Ceph 存储
-```
+一台跑了半年的虚拟机，里面数据不到 20 GB，备份目录里的磁盘文件却涨到 60 GB。先去 Guest 里 `df -h` 看，用量没失控；再 `ls -lh` 看宿主机上的镜像文件，体积确实在长。这不是磁盘坏了，而是磁盘格式和快照链在起作用：qcow2 镜像在写过、删过之后不会自动还回空间，快照又一层一层叠在基础镜像之上。要判断磁盘到底装了多少东西、链上挂了几层，得先分清 qcow2 和 raw 各自的分配方式，再顺着 backing file 把链看清楚。
 
-**对比**：
+### 两种格式：稀疏分配与直接写块
 
-| 维度 | PVE | VMware vSphere | OpenStack |
-| --- | --- | --- | --- |
-| 成本 | 免费（订阅可选） | 昂贵 | 免费但复杂 |
-| 上手 | 简单（Web UI） | 简单 | 很难 |
-| 功能 | 中（够用） | 全 | 全但分散 |
-| 规模 | 小中（≤ 几十节点） | 中大 | 大 |
+raw 是最朴素的格式：一个文件（或一块 LVM 卷）对应 Guest 看到的整盘容量，写入直接落到对应扇区，没有额外格式层。它的好处是 IO 路径短，性能接近裸盘；代价是不能做内部快照，容量按整盘预留，虚机分配 100 GB 就占 100 GB。
 
-**结论**：**几十台以内的小型私有云，PVE 是性价比最高的选择**。
-
-### 装完必做的八项
-
-**① 换国内源（否则更新很慢）**
+qcow2 是带格式层的镜像：文件初始只有几十 KB，按需写一块才占一块（稀疏分配），支持内部快照、压缩，也能挂在另一个镜像之上形成 backing file 链。代价是读写多一层转换，极端 IO 密集场景下要实测性能。
 
 ```bash
-# 注释企业源
-sed -i 's/^/#/' /etc/apt/sources.list.d/pve-enterprise.list
-
-# 加免费源
-echo "deb http://download.proxmox.com/debian/pve bookworm pve-no-subscription" \
-  > /etc/apt/sources.list.d/pve-no-sub.list
-apt update
+qemu-img info /var/lib/vz/images/101/vm-101-disk-0.qcow2
 ```
 
-**② 去掉订阅提示**（仅视觉，不改功能）
+输出里 `file format` 标明格式，`virtual size` 是 Guest 看到的容量，`disk size` 是镜像实际占用。两个数字差很多是正常的稀疏表现；但如果 `disk size` 持续大于 Guest 内 `df` 统计的用量，就说明有快照链或已删除数据没回收。怎么验证生效：对同一台虚机，Guest 内 `df -h` 的已用空间与 `qemu-img info` 的 `disk size` 对照，差距来源能在后面的章节逐项排查。
+
+### 快照链怎么越滚越长
+
+PVE 里对 qcow2 磁盘做快照时，不会复制整盘：基础镜像保持不动，新写入落到快照对应的增量文件里。再做一次快照，又叠一层。底层是 backing file 关系：最新快照的 backing 指向前一层，前一层再指向基础镜像，读一块要顺着链一层层找。
+
+链短的时候性能问题不明显；快照攒到十层以上，启动慢、读写延迟、备份时间都会恶化，而且任何一层损坏，整条链都受影响。快照适合动手前留一个回滚点，不适合当长期备份——这一点和 vzdump/PBS 的整机备份是两回事。
 
 ```bash
-sed -i.bak "s/Ext.Msg.show({/void({/g" \
-  /usr/share/javascript/proxmox-widget-toolkit/proxmoxlib.js
-systemctl restart pveproxy
+qemu-img info --backing-chain /var/lib/vz/images/101/vm-101-disk-1.qcow2
 ```
 
-**③ 配置管理网卡绑定**
+`--backing-chain` 会逐层打印链上每个镜像的路径与格式。看到链条很长，先确认这些快照还有没有用：在 PVE 面板或 `qm listsnapshot <vmid>` 里核对用途，确认无用再删，而不是直接删文件。怎么验证生效：执行后列出的层数与面板里快照数量一致；删掉旧快照后再跑一次，链条应明显变短。
 
-```
-物理口做 bond（mode=active-backup 或 LACP）
-→ vmbr 桥接在 bond 上
-→ 管理 IP 与虚机网络分离（更安全）
-```
+### 合并与回收：convert 不是无脑覆盖
 
-**④ 关闭 swap 或调低 swappiness**
+链条太长或想回收已删除数据占用的空间时，用 `qemu-img convert` 把镜像重写成一个独立文件：
 
 ```bash
-sysctl -w vm.swappiness=10
+# 先备份原镜像，再转换；-O qcow2 保持稀疏，-p 显示进度
+qemu-img convert -p -O qcow2 /var/lib/vz/images/101/vm-101-disk-0.qcow2 /tmp/vm101-flat.qcow2
 ```
 
-**⑤ 时间同步**
+转换完成后要先在测试环境确认 Guest 能正常启动、文件系统无报错，再把原镜像替换掉。注意 convert 默认不压缩；想压缩可以加 `-c`，但压缩镜像读写有开销，别为了省空间牺牲性能。raw 转 qcow2、qcow2 转 raw 也都走这个命令，只改 `-O` 的格式参数。
 
-```bash
-apt install chrony
-systemctl enable --now chrony
-```
+回收空间还有一条常被忽略的路径：Guest 内部先 `fstrim`（或挂载时带 `discard`）把删除块通知给底层，宿主机侧的稀疏文件才知道哪些块可以不占。只在宿主机上 convert，Guest 里删过的文件空间未必还得回来。怎么验证生效：转换后 `qemu-img info` 的 `disk size` 下降，Guest 内文件系统检查通过，启动一次业务确认无异常。
 
-**⑥ 限制 root 直连（改用普通账号 + sudo）**
+### local-lvm 与目录型存储怎么选
 
-**⑦ 配邮件通知**
+PVE 默认装出来的 `local-lvm` 是 LVM 卷，磁盘以 raw 方式放在卷组上，IO 直接，快照走 LVM 层；`local` 目录型存储上放 qcow2，支持 backing file 链与内部快照，迁移、备份时文件拷贝更灵活，但多一层格式转换。
 
-```
-Datacenter → Options → Email notification
-（备份失败/节点异常会发邮件）
-```
+判断的依据是负载和用途：数据库、高 IO 盘优先 local-lvm 或独立磁盘直通；批量实验机、经常做快照与回滚的虚机放目录型存储。存储类型选错不会立刻报错，表现为某台机器磁盘偶尔卡一下，排查时很容易被当成 Guest 内部问题。
 
-**⑧ 配备份任务**
+| 场景 | 该怎么选 | 别这么用 |
+| --- | --- | --- |
+| 数据库或高 IO 业务盘 | local-lvm 等 LVM 卷，raw 直写 | 放目录型 qcow2 再叠多层快照 |
+| 实验机、需要频繁快照回滚 | 目录型存储，qcow2 内部快照 | 把快照当长期备份天天攒着不删 |
+| 磁盘文件莫名膨胀 | 先看 backing-chain 与 Guest 内 trim | 直接删镜像文件或无脑重建 |
+| 要迁移到其他主机 | 共享存储或 convert 成单文件 | 带着十几层快照链直接拷 |
 
-```
-Datacenter → Backup → Add
-（每天到 NAS/对象存储，保留 N 份）
-```
+怎么验证生效：在 PVE 数据中心视图的存储列表里看每块盘的归属与格式，`qm config <vmid>` 能看到 `scsi0` 挂在哪个存储上，与上面的选择一致。
 
-**"没配备份的 PVE"只是一台"随时会丢数据的宿主机"**。
+### 本章要点
 
-### 集群
-
-```bash
-# 在第一个节点
-pvecm create cluster1
-
-# 其他节点加入
-pvecm add 10.0.0.1
-```
-
-**集群的要求**：
-
-```
-① 节点间延迟 < 2ms（同机房）
-② 独立的心跳网络（不要与管理网共用）
-③ 奇数节点（3/5/7，避免脑裂）
-```
-
-**"跨机房组 PVE 集群"几乎必然出问题**：
-
-```
-延迟高 → corosync 频繁超时 → 节点被踢 → 集群不稳定
-```
-
-**跨机房应该做"两地独立集群 + 异步复制"**。
-
-### 存储的三种选择
-
-```
-① local（本地盘）：单机，不共享
-② NFS/iSCSI（外部存储）：共享，但性能取决于外部
-③ Ceph（超融合）：推荐，PVE 与 Ceph 集成很好
-```
-
-**Ceph 的最小规模**：
-
-```
-至少 3 节点（MON 需要多数）
-每节点至少 1 块独立 SSD/HDD 给 Ceph
-网络：万兆（Ceph 对网络很敏感）
-```
-
-**"单节点装 Ceph"** 可以用于实验，但**不具备冗余**。
-
-### 备份与快照（两者的区别要清楚）
-
-```
-快照（Snapshot）：记录某一时刻状态，用于"回滚"（不独立，依赖原盘）
-备份（Backup）  ：完整导出到另一个位置，用于"灾难恢复"
-```
-
-**"只有快照不算备份"**：
-
-```
-原盘损坏 → 快照一起丢
-```
-
-**备份策略**：
-
-```
-① 保留 3–7 份（不能都放同一存储）
-② 至少一份"离线/异地"
-③ 定期演练恢复（否则备份等于没有）
-```
-
-```bash
-# 命令行备份
-vzdump 100 --storage backup-nfs --mode stop --compress zstd
-
-# 恢复
-qmrestore /path/vzdump-qemu-100-xxx.vma.zst 100
-```
-
-**`--mode stop` vs `snapshot`**：
-
-```
-stop     ：停机备份（一致性最好）
-snapshot ：在线快照备份（不停机，但依赖存储快照能力）
-suspend  ：短暂挂起（折中）
-```
-
-### 虚拟机 vs 容器
-
-```
-KVM（VM）  ：完整虚拟化，可跑任何系统，隔离强
-LXC（容器）：共享内核，轻量，性能好，但隔离弱
-```
-
-**选择**：
-
-```
-需要 Windows / 不同内核 / 强隔离 → VM
-Linux 服务且追求密度 → LXC
-```
-
-**LXC 的权限**：
-
-```
-privileged（特权）容器 → 性能与灵活性好，但逃逸风险高
-unprivileged（非特权）→ 更安全（推荐）
-```
-
-**生产建议用 unprivileged**，并开启 `features: nesting=1`（如果需要 Docker inside）。
-
-### 五个"生产用不起来"的原因
-
-**① 没有独立心跳网络**
-
-```
-管理网一抖，集群就分裂
-→ 加一根独立网线做 corosync
-```
-
-**② 存储单点**
-
-```
-local 盘挂了 → VM 全丢
-→ 上 Ceph 或共享存储 + 备份
-```
-
-**③ 网络单点**
-
-```
-单网卡、单交换机
-→ 做 bond + 双交换机（堆叠或 MLAG）
-```
-
-**④ 没有容量规划**
-
-```
-VM 数量上去后 CPU/内存超卖 → 全部变慢
-→ 按"实际用量 + 30% 余量"规划
-```
-
-**⑤ 没有监控**
-
-```
-PVE 自带界面看不到趋势
-→ 接 Prometheus（pve_exporter）+ Grafana
-```
-
-### 监控接入
-
-```bash
-# pve_exporter
-pve-exporter --config /etc/pve-exporter.yml
-# Prometheus 抓 :9221
-```
-
-**关键指标**：
-
-```
-节点 CPU/内存
-VM 的 CPU/内存/磁盘 IO
-存储使用率（尤其是 Ceph 的接近满）
-备份任务成功/失败
-```
-
-### 一个"小而稳"的架构
-
-```
-3 台同配置机器（每台 8C/64G/2×1TB SSD + 2×4TB HDD）
-  网络：2×10G bond
-  存储：Ceph（3 副本）+ 独立心跳网
-  备份：一台 NAS + 一份异地
-  监控：Prometheus + Grafana + Alertmanager
-```
-
-**这个规模能跑 30–50 个中等 VM**，成本远低于同等 VMware 方案。
-
-### 检查清单
-
-```
-□ 换国内源、去订阅提示
-□ bond + vmbr（管理与业务分离）
-□ chrony 时间同步
-□ 邮件通知
-□ 每天自动备份到外部
-□ 至少一份异地/离线备份
-□ 集群：独立心跳网 + 奇数节点
-□ 同机房组集群（不跨机房）
-□ Ceph：3 节点起、万兆网
-□ 快照 ≠ 备份（认知正确）
-□ LXC 用 unprivileged
-□ 接 Prometheus 监控
-□ 恢复演练过
-```
+- qcow2 稀疏分配按需占块，raw 按整盘预留且不支持内部快照，选型先看 IO 与容量诉求
+- 内部快照靠 backing file 叠层成链，链越长读写与备份越慢，单层损坏波及整条链
+- `qemu-img info` 看 virtual size 与 disk size 的差距，`--backing-chain` 顺着链数层数
+- 回收空间要 Guest 内先 trim、宿主机侧再 convert，只做一头还不回空间
+- local-lvm 走 raw 直写适合高 IO，目录型 qcow2 适合快照实验，别拿快照替代整机备份

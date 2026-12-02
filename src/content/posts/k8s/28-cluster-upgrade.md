@@ -1,176 +1,85 @@
 ---
-title: K8s 集群升级：一次不宕机的实战顺序
-description: 版本约束、升级顺序、节点分批与回滚、五个"升完就出问题"的原因。
+title: 滚动更新参数：maxSurge、maxUnavailable 怎么配
+description: maxSurge、maxUnavailable 怎么取舍，minReadySeconds 配探针，卡住怎么判定与回滚。
 date: 2026-09-15
-tags: [Kubernetes, 运维, 升级]
+tags: [滚动发布, 部署策略, 副本管理, 回滚]
 ---
 
-### 三条硬约束
+### 起因：一次发布卡住，新副本起不来，旧副本被逐个换下
 
-```
-① 不能跨小版本（1.25 → 1.27 要经过 1.26）
-② 控制面先升，再升 kubelet
-③ 不能降级（官方不支持，只能重建）
-```
+傍晚发一个新版本，ReplicaSet 滚到一半卡住：新 Pod 一直 NotReady，旧副本被逐步替换，available 副本往下掉，监控开始报警。当时第一反应是回滚，但没人说得清滚动规则到底允许掉几个副本、卡住多久会被判失败。这类事故的根子不在应用，而在 Deployment 的滚动参数没配过——默认值在副本数少时很容易把发布变成缩容。集群版本升级的顺序与回退边界另写一篇，这一篇只讲工作负载本身的滚动更新参数怎么定。
 
-**"直接跳两个版本"** 是最常见的翻车点。
+### rollingUpdate 的两个核心参数
 
-### 升级前的检查
+Deployment 的 `strategy.type` 默认是 `RollingUpdate`，下面 `rollingUpdate` 控制替换节奏：
 
-```bash
-# 版本偏差（kubelet 不能高于 apiserver）
-kubectl version --short
-kubectl get nodes -o wide
+- `maxSurge`：滚动期间允许比期望副本数多出来的副本数，可以是绝对值或百分比。
+- `maxUnavailable`：滚动期间允许处于不可用状态的副本数，可以是绝对值或百分比。
 
-# 已弃用 API（升级前必须处理）
-kubectl get --raw /metrics | grep apiserver_request_total
-# 用 kubent / pluto 扫
-kubent
-
-# 组件兼容性
-kubectl get pods -n kube-system
-```
-
-**"API 弃用"** 是升级后 Pod 起不来的第一原因（如 Ingress/PSP/HPA v2beta）。
-
-### 升级顺序（kubeadm）
-
-```
-1) 备份 etcd（必须）
-2) 升级第一个控制面节点（kubeadm upgrade plan / apply）
-3) 升级其余控制面
-4) 升级 kubelet/kubectl（每台）
-5) 逐台升级工作节点（先 drain）
-6) 升级插件（CNI/CSI/CoreDNS/metrics-server）
-```
-
-**"先升工作节点"** 会导致 kubelet 版本高于 apiserver（不被支持）。
-
-### 单节点操作（工作节点）
-
-```bash
-kubectl drain node-1 --ignore-daemonsets --delete-emptydir-data
-# 在该节点
-apt-get install -y kubelet=1.28.x-* kubeadm=1.28.x-*
-kubeadm upgrade node
-systemctl restart kubelet
-kubectl uncordon node-1
-```
-
-**关键**：`drain` 之后要确认"Pod 在别处起来了"，再操作。
-
-```bash
-kubectl get pods -A -o wide | grep node-1
-```
-
-### etcd 备份（升级前）
-
-```bash
-ETCDCTL_API=3 etcdctl snapshot save /backup/etcd-$(date +%F).db \
-  --endpoints=https://127.0.0.1:2379 \
-  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
-  --cert=/etc/kubernetes/pki/etcd/server.crt \
-  --key=/etc/kubernetes/pki/etcd/server.key
-
-etcdctl snapshot status /backup/etcd-$(date +%F).db
-```
-
-**"备份了但没验证"** 等于没备份（status 必须成功）。
-
-### 五个"升完就出问题"
-
-**① 弃用 API 的清单没跟上**
-
-```
-Ingress v1beta1 → v1
-PSP 被移除（1.25）
-HPA autoscaling/v2beta2 → v2
-```
-
-**② CNI 版本不兼容**
-
-```
-老版本 Calico 不支持新内核/新 API
-→ 升级前先确认 CNI 支持矩阵
-```
-
-**③ kubelet 与容器运行时版本不匹配**
-
-```
-containerd 太老 → kubelet 起不来
-```
-
-**④ 证书过期**
-
-```
-升级时才发现证书过期 → 卡住
-→ 提前 kubeadm certs check-expiration
-```
-
-**⑤ 工作负载没有 PDB**
-
-```
-drain 时全部副本被驱逐 → 业务中断
-```
-
-**解决**：关键服务配 PDB
+两者一起决定"边加边换"还是"先加后换"。`maxUnavailable: 0` 表示任何时刻可用副本数不低于期望值，必须先把新副本跑起来、就绪之后再替换旧副本，代价是发布期间集群里多占一份资源；`maxSurge: 0` 表示不允许多出副本，只能先减后加，发布中间天然有容量空档。
 
 ```yaml
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata: {name: app-pdb}
 spec:
-  minAvailable: 2
-  selector: {matchLabels: {app: myapp}}
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  minReadySeconds: 10
+  progressDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+      - name: api
+        image: api:1.4.0
 ```
 
-### 回滚策略（现实版）
+怎么验证生效：发布过程中 `kubectl get deploy <name>` 看 READY 副本数，配合 `kubectl rollout status deploy/<name>` 观察新旧 ReplicaSet 的替换顺序，确认是先起新副本再摘旧副本，而不是先缩旧副本。
 
-```
-① 控制面：可以"回退到旧版本二进制"（不推荐，风险高）
-② 工作节点：重新装旧版 kubelet（可行）
-③ 应用：kubectl apply 回旧清单（可行）
-④ 最稳的做法：升级前"快照整个集群"（VM 快照/etcd 备份）
-```
+### 百分比与绝对值：副本数少时怎么取舍
 
-**"升级不可回滚"** → 所以必须"先演练"（在测试集群跑一遍）。
+百分比参数在副本数少的时候要小心取整。`maxSurge: 25%`、4 个副本时四舍五入出 1 个；但只有 2 个副本时，25% 不足 1 个，调度器按向上取整处理，行为并不直观。副本数少时建议直接写绝对值，把数字意图写死，避免环境一变副本数就变、发布节奏跟着变。
 
-### 一次"分批"策略
+`maxUnavailable` 的取值要结合容量判断。多副本、前端服务扛得住短时间掉一台，可以给 1；副本总数只有 2、或者服务对可用性极敏感，就配 0，用多占一份资源换"不掉可用副本"。反过来 `maxSurge` 写太大，发布瞬间多起一堆 Pod，节点资源不够会让新副本 Pending，发布一样卡住。怎么验证生效：对照 `kubectl describe deploy` 里的滚动事件，看 Surge 出来的副本数和不可用副本数是否落在配置范围内。
 
-```
-批次 1：测试集群（全流程）
-批次 2：1 个非关键工作节点
-批次 3：25% 工作节点（观察 24h）
-批次 4：剩余
-```
+### minReadySeconds：什么时候才算真正准备好
 
-**"一次性全升"** 在生产环境几乎必然出问题。
+探针通过只代表一次检查成功，`minReadySeconds` 要求新副本连续就绪满这个时长，才被视为可用并参与后续替换。没配这个参数，一个刚启动、内存还在涨、连接池没建完的 Pod 探针一绿就被挂上流量，前端表现为新副本接流量后短暂报错。
 
-### 升级后的验证
+`minReadySeconds` 必须和探针配合看：readiness 探针负责"能不能服务"，minReadySeconds 负责"稳定了多久"。两者都满足，Deployment 才认为副本 ready，继续滚下一个。关键服务给 10 到 30 秒的稳定观察期；纯静态、无状态的接口可以压到 0。怎么验证生效：`kubectl describe pod <new-pod>` 里 Conditions 的 Ready 切换时间，与探针首次成功时间相减，差值应接近你设的 minReadySeconds。
+
+### progressDeadlineSeconds：卡住多久判失败，卡住怎么回滚
+
+`progressDeadlineSeconds` 是发布卡住的判定时限：超过这段时间 ReplicaSet 还没达到期望就绪副本数，Deployment 状态置为 Progressing 失败，事件里写出 progress deadline exceeded。注意它只标记卡住，不会自动回滚，需要人工或流水线触发 `rollout undo`。
+
+发布卡住先按顺序看：新 Pod 卡在哪个阶段（Pending、ContainerCreating、CrashLoopBackOff、NotReady），探针失败原因是什么，资源配额或节点容量是否够。确认是本次变更引入的问题，直接回滚到上一个 ReplicaSet，再排查根因。
 
 ```bash
-kubectl get nodes          # 全 Ready
-kubectl get pods -A        # 无 CrashLoop
-kubectl get --raw /healthz # 健康
-# 业务侧
-kubectl run curl --image=curlimages/curl --rm -it -- sh
+kubectl rollout status deploy/api
+kubectl rollout history deploy/api
+kubectl rollout undo deploy/api
 ```
 
-**"只看节点 Ready"** 不够（网络/存储插件可能挂了）。
+怎么验证生效：故意制造一次镜像错误发布，观察超过 progressDeadlineSeconds 后 Deployment 事件与状态变化；回滚后 `kubectl rollout status` 显示成功，旧 ReplicaSet 副本恢复。
 
-### 检查清单
+### 判断表：滚动参数怎么配
 
-```
-□ 版本不跨小版本
-□ 用 kubent/pluto 扫弃用 API
-□ 升级前 etcd 快照 + 验证
-□ 证书未过期
-□ CNI/CSI 版本兼容
-□ PDB 已配置
-□ 控制面 → kubelet → 工作节点顺序
-□ 工作节点逐台 drain
-□ 分批升级 + 观察窗口
-□ 测试集群演练过
-□ 升级后验证 Pod/网络/存储
-□ 有"回退到旧版"的可执行方案
-```
+| 情况 | 推荐配置 | 别这么用 |
+| --- | --- | --- |
+| 副本少、可用性敏感的核心服务 | maxUnavailable: 0，先起新再换旧 | 允许中途掉可用副本 |
+| 副本数 2 到 3 的小服务 | 写绝对值，不写百分比取整 | 用小百分比，取整行为不直观 |
+| 启动后需要预热、连接池重建 | minReadySeconds 给 10 到 30 秒 | 探针一绿就接流量 |
+| 节点资源紧张、多副本空间有限 | maxSurge 收小，分批替换 | surge 写大，新副本 Pending 卡死 |
+| 发布长时间不就绪 | 设 progressDeadlineSeconds，超时即人工回滚 | 不设时限，卡在中间状态无人发现 |
+
+### 本章要点
+
+- maxSurge 控制多出来多少副本，maxUnavailable 控制能挂掉多少副本；两者决定发布是先加后换还是先减后加。
+- 副本数少时用绝对值写滚动参数，百分比取整在小副本集上行为不直观，环境变化后节奏会跟着变。
+- minReadySeconds 是就绪后的稳定观察期，必须和 readiness 探针配合；探针只回答一次成功，稳定时长由它补。
+- progressDeadlineSeconds 只负责标记发布卡住，不会自动回滚；超时后先定位卡在哪一步，再 rollout undo 回到上一版。
+- maxUnavailable: 0 的意义是任何时刻可用副本不低于期望值，用发布期多占一份资源换取不掉服务，副本越少越值得配。

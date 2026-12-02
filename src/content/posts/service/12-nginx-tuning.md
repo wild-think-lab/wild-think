@@ -1,208 +1,85 @@
 ---
-title: Nginx 性能与限流：把配置调到"刚好够用"
-description: worker 与连接数、keepalive 与上游连接池、缓冲与代理优化、三档限流（连接/请求/带宽）、以及配置里最容易被忽略的六个参数。
+title: Nginx 静态资源服务：缓存头、压缩与 Range
+description: 讲清缓存头与协商缓存的差别、gzip/brotli 常见漏配、sendfile 边界、Range 分段与 CDN 取舍。
 date: 2023-01-23
-tags: [Nginx, 性能, 限流, 反向代理]
+tags: [Nginx, 静态资源, 缓存, 压缩]
 ---
 
-### 先算清容量
+### 起因：发版后老用户打开页面还是旧的 JS
 
-```
-最大并发 = worker_processes × worker_connections
-```
+某次前端发版，新版脚本已经上传，测试环境怎么刷都是新的，线上却有一批用户长期停留在旧页面。抓包看响应头，旧文件返回的缓存头过期时间很长，浏览器根本没回源，自然拿不到新文件。问题不在文件本身，而在静态资源的缓存策略没有按"内容是否变"来设计。这篇谈 Nginx 直接对外提供静态文件时，缓存头、压缩和分段请求这几件事怎么配。
+
+### expires 与 Cache-Control 的差别
+
+`expires` 是响应头里写一个具体的过期时间点，浏览器在这个时间之前不再回源；`Cache-Control: max-age` 写的是相对秒数，优先级高于 `expires`，时间计算以响应到达时间为准。两者属于强缓存：命中强缓存时浏览器连请求都不发，直接用本地副本。
+
+文件内容会变的资源（比如入口 `index.html`）不能强缓存，否则更新推不下去；带内容哈希的文件名（`app.a1b2c3.js`）内容不变，才适合长缓存。协商缓存用 `ETag`（文件内容指纹）或 `Last-Modified`，浏览器下回源带上 `If-None-Match`，服务端比对一致就返回 304，不带正文。
 
 ```nginx
-worker_processes auto;              # 等于 CPU 核数
-events {
-    worker_connections 10240;       # 每 worker 的连接数
-    multi_accept on;
-    use epoll;
+location ~* \.(?:js|css|png|jpg|svg|woff2)$ {
+    expires 30d;
+    add_header Cache-Control "public, immutable";
+    etag on;
+}
+
+location = /index.html {
+    expires -1;
+    add_header Cache-Control "no-cache";
 }
 ```
 
-注意：**一个代理连接占用两个连接**（客户端 + 上游）。所以 8 核 × 10240 ≈ 81920 连接，实际能承载的并发请求约 4 万。
+`no-cache` 不是不缓存，而是每次用之前必须回源协商；`no-store` 才是完全不留存。怎么验证生效：对哈希资源第二次访问应直接命中磁盘缓存、无请求；对 HTML 访问应每次带 `If-None-Match` 并拿到 200 或 304。
 
-不要盲调大：连接数越大，内存与 fd 消耗越大。
+### gzip 与 brotli 的常见漏配
 
-```bash
-# 系统层也要放开
-ulimit -n 65535
-sysctl net.core.somaxconn=4096
-sysctl net.ipv4.tcp_max_syn_backlog=4096
-```
-
-### 上游连接复用（最容易被忽略的性能点）
+gzip 在传输前压缩文本资源，减少网络字节数。默认 `gzip_types` 只含 `text/html`，`text/css`、`application/javascript`、`application/json` 常常漏掉，需要显式补上。brotli 压缩率通常更好，但要求 Nginx 编译时带上对应模块，且客户端在 `Accept-Encoding` 里声明支持。压缩只对文本有意义，图片、视频、字体二进制再压一遍收益很小，反而吃 CPU。
 
 ```nginx
-upstream backend {
-    server 10.0.0.11:8080;
-    server 10.0.0.12:8080;
-    keepalive 64;                   # 与上游保持 64 个空闲长连接
-    keepalive_requests 1000;
-    keepalive_timeout 60s;
-}
+gzip on;
+gzip_comp_level 5;
+gzip_min_length 1k;
+gzip_types text/css application/javascript application/json image/svg+xml text/plain;
 
-location / {
-    proxy_http_version 1.1;          # 必须 1.1 才支持 keepalive
-    proxy_set_header Connection "";
-    proxy_pass http://backend;
-}
+brotli on;
+brotli_comp_level 5;
+brotli_types text/css application/javascript application/json image/svg+xml;
 ```
 
-三条同时具备才生效：
+怎么验证生效：抓包看响应头 `Content-Encoding`，文本资源应出现 `gzip` 或 `br`；未在类型表里的文件不被压缩。压缩级别是 CPU 与体积的折中，别拉满。
 
-1. `keepalive N`（上游连接池大小）。
-2. `proxy_http_version 1.1`。
-3. `proxy_set_header Connection ""`（清掉默认的 `close`）。
+### sendfile、tcp_nopush 与 open_file_cache 的边界
 
-不做这三件事，Nginx 每个请求都新建到上游的 TCP 连接，**QPS 直接砍一半**。
-
-### 缓冲与超时
+`sendfile on` 让内核直接在磁盘文件与套接字之间传数据，减少用户态拷贝，静态文件服务基本都该开。`tcp_nopush on` 在 `sendfile` 前提下把数据包攒到 MSS 再发，配合大文件传输避免小包。`open_file_cache` 缓存文件的打开句柄、大小和修改时间元信息，减少频繁打开文件的系统调用；它缓存的不是文件正文，别当成内容缓存用。
 
 ```nginx
-proxy_buffering on;
-proxy_buffer_size 16k;
-proxy_buffers 8 16k;
-proxy_busy_buffers_size 32k;
-
-proxy_connect_timeout 5s;
-proxy_send_timeout 60s;
-proxy_read_timeout 60s;
-```
-
-原则：
-
-- **后端响应小、客户端慢** → 开缓冲（后端不被慢客户端拖住）。
-- **流式/SSE/大文件下载** → 关缓冲（`proxy_buffering off`），否则客户端看不到实时数据。
-
-```nginx
-location /stream/ {
-    proxy_buffering off;
-    proxy_read_timeout 3600s;
-}
-```
-
-### 三档限流
-
-**① 连接数限制（防慢速攻击）**
-
-```nginx
-limit_conn_zone $binary_remote_addr zone=perip:10m;
-limit_conn perip 20;
-```
-
-**② 请求速率限制**
-
-```nginx
-limit_req_zone $binary_remote_addr zone=req:10m rate=10r/s;
-
-location /api/ {
-    limit_req zone=req burst=20 nodelay;
-}
-```
-
-`burst=20` 允许突发 20 个，`nodelay` 表示突发部分立即处理（否则会排队，增加延迟）。
-
-**③ 带宽限制**
-
-```nginx
-location /download/ {
-    limit_rate 1m;          # 每连接 1MB/s
-    limit_rate_after 10m;   # 前 10MB 不限速
-}
-```
-
-三档的组合意义：
-
-```
-limit_conn   → 防"一个 IP 开一万个连接"
-limit_req    → 防"一个 IP 每秒一万次请求"
-limit_rate   → 防"一个连接把带宽占满"
-```
-
-只做其中一项，都能被绕过。
-
-### 六个容易被忽略的参数
-
-```nginx
-# ① 客户端请求体大小（上传 413 的根因）
-client_max_body_size 20m;
-
-# ② 大 header（长 token 场景）
-large_client_header_buffers 4 16k;
-
-# ③ 长连接超时（Web 服务通常很短）
-keepalive_timeout 30s;
-keepalive_requests 1000;
-
-# ④ 文件传输优化
 sendfile on;
 tcp_nopush on;
-tcp_nodelay on;
-
-# ⑤ 压缩（有 CPU 成本，静态资源交给 CDN 更好）
-gzip on;
-gzip_min_length 1k;
-gzip_types text/css application/javascript application/json;
-
-# ⑥ 优雅关闭，避免升级时丢请求
-worker_shutdown_timeout 30s;
+open_file_cache max=10000 inactive=20s;
+open_file_cache_valid 30s;
+open_file_cache_min_uses 2;
 ```
 
-`sendfile + tcp_nopush` 是静态文件高吞吐的关键组合；`tcp_nodelay` 对小包低延迟有效——两者看似矛盾，Nginx 会自动在合适的场景切换。
+怎么验证生效：高并发下用 `open_file_cache` 相关状态项看命中与未命中比例；若文件更新后元信息异常，先调小 `open_file_cache_valid` 再排查。
 
-### 可观测：三个必开日志字段
+### Range 请求与视频拖动
 
-```nginx
-log_format main '$remote_addr - $remote_user [$time_local] '
-                '"$request" $status $body_bytes_sent '
-                '"$http_referer" "$http_user_agent" '
-                'rt=$request_time uct=$upstream_connect_time '
-                'uht=$upstream_header_time urt=$upstream_response_time';
-```
+播放器拖动进度条时，请求带 `Range: bytes=起始-结束`，服务端按段返回 206 Partial Content。静态文件模块默认支持 Range，前提是没在响应里把正文整体缓冲改写。视频、大 PDF 这类长资源必须支持分段，否则用户每次拖动都要从头下载一遍。
 
-三个耗时字段的用途：
+### 静态资源要不要走 CDN
 
-| 字段 | 含义 | 高值说明 |
+| 资源类型 | 推荐配置 | 别这么配 |
 | --- | --- | --- |
-| `$request_time` | 从收到请求到发完响应 | 客户端慢或整体慢 |
-| `$upstream_response_time` | 上游处理时间 | 后端慢 |
-| `$upstream_connect_time` | 与上游建连时间 | 连接池没生效 / 上游过载 |
+| 带哈希的 JS/CSS/图片 | 内网直连，多地区访问或源站带宽紧张时走 CDN，长缓存 | HTML 入口文件也长缓存 |
+| 视频、大下载包 | 公网分发走 CDN，服务端支持分段响应 | 源站直接扛拖拽分段流量 |
+| 入口 HTML | 直连并禁止强缓存，每次回源协商 | CDN 节点长时间缓存 HTML |
+| 接口数据 | 不走静态文件缓存 | 把 POST 接口当静态文件缓存 |
 
-**`$request_time` 高但 `$upstream_response_time` 低**，说明慢在客户端侧（网络或客户端读取慢），不是后端问题。这个判断能省掉大量无效排查。
+CDN 解决的是就近访问与源站减压，不改变缓存头的判断原则：不可变资源长缓存，可变资源每次协商。怎么验证生效：回源抓包确认 CDN 节点遵守了源站的 `Cache-Control`，HTML 没有被边缘节点钉死。
 
-### 一个容量评估表
+### 本章要点
 
-| 场景 | 建议配置 |
-| --- | --- |
-| 普通 Web 反代 | worker=CPU 核数，connections 10240，keepalive 64 |
-| API 网关 | 同上 + limit_req 按租户 |
-| 静态文件 | sendfile on，交给 CDN |
-| 大文件下载 | proxy_buffering off，limit_rate 限速 |
-| SSE/长轮询 | 关缓冲，超时拉长，连接数按在线用户估 |
-
-### 排查：连接数异常增长
-
-```bash
-ss -s
-ss -ant state established | wc -l
-ss -ant state time-wait | wc -l
-```
-
-三种典型：
-
-- **TIME_WAIT 很多** → 短连接多，检查 upstream keepalive 是否生效。
-- **ESTABLISHED 持续上涨** → 客户端不关连接，或后端慢导致堆积。
-- **SYN_RECV 多** → SYN flood 或 backlog 太小。
-
-配合 Nginx 的 `stub_status`：
-
-```nginx
-location /nginx_status {
-    stub_status;
-    allow 127.0.0.1;
-    deny all;
-}
-```
-
-输出 Active connections / accepts / handled / requests，能直接看出"是不是连接泄漏"。
+- `expires` 写时间点、`max-age` 写相对秒数，后者优先；强缓存不回源，协商缓存靠 ETag/Last-Modified 比对
+- HTML 每次回源协商，哈希文件名资源才配长缓存，`no-cache` 不等于 `no-store`
+- gzip_types 默认只压 HTML，CSS/JS/JSON 要显式补；brotli 依赖模块，只压文本
+- sendfile 减少拷贝，open_file_cache 只缓存句柄元信息，不要当成正文缓存
+- Range 支持分段拖动，长资源必须具备；CDN 只做就近分发，缓存策略仍按可变性划分

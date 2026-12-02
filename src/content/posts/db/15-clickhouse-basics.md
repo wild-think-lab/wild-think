@@ -1,212 +1,72 @@
 ---
-title: ClickHouse 入门：什么时候该用它，什么时候别用
-description: 与 MySQL 的本质差别、建表与分区设计、常见查询写法、写入与合并机制，以及"查得慢"的四个原因。
+title: OLAP 引擎对比：ClickHouse、Doris 与 StarRocks 怎么选
+description: 对比三款 OLAP 引擎的存储模型、写入路径、join 能力与运维复杂度，按负载类型给出选型依据。
 date: 2023-05-13
-tags: [ClickHouse, OLAP, 数据库, 大数据]
+tags: [OLAP引擎, 数据分析, 选型, 大数据]
 ---
 
-### 本质差别
+### 起因：一个日志分析需求，三个人提了三个选型
 
-| | MySQL（OLTP） | ClickHouse（OLAP） |
-| --- | --- | --- |
-| 存储 | 行存 | **列存** |
-| 擅长 | 点查、事务 | 聚合扫描（亿级） |
-| 写入 | 随机、频繁 | **批量**（不建议单条） |
-| 更新/删除 | 支持 | 弱（异步 mutation） |
-| 事务 | 支持 | 不支持 |
+接手一个线上行为日志分析需求：每天大约两亿条明细，要按天、按渠道、按页面做聚合，偶尔还要回查明细记录。组里三个人分别提议上 ClickHouse、Apache Doris 和 StarRocks，理由都是"列存、快"。争论了两轮才发现，大家说的"快"根本不是同一种查询：有人指的是聚合扫得快，有人指的是点查返回快，有人指的是同时挂十几个后台用户时不卡。这篇把三款引擎拆开比，先看底层模型和读写路径，再按负载类型给选择依据，最后说清什么情况下根本不用上分析引擎。
 
-**判断口诀**：
+### 存储模型：MergeTree、列存加索引、前缀索引差在哪
 
-```
-"我要查某个订单" → MySQL
-"我要算过去一年的日活趋势" → ClickHouse
-```
+ClickHouse 的基础引擎是 MergeTree。数据按插入批次写成一个个数据片段（part），后台在空闲时异步合并；表按分区键和排序键组织，排序键决定了一段数据内部的物理顺序，稀疏索引按粒度块跳，点查和范围扫描都靠这份有序结构。它没有传统意义上的主键索引，也不保证单行更新的实时性，写入以批量追加为主。
 
-### 建表：选对引擎和分区
+Doris 采用列存加前缀索引的结构：一张表拆成多个 tablet，每个 tablet 内部按前缀键有序，前缀索引放在内存里用于定位 tablet 和数据块。更新走主键模型或聚合模型，支持按主键的 upsert，写入经过 FE 路由到 BE，后台有 compaction 合并小版本。
+
+StarRocks 的模型与 Doris 同源，同样是列存加前缀索引、tablet 分片结构，区分点在向量化执行引擎和存算分离方案上的演进；主键模型的更新链路更偏向高并发实时写入。它和 Doris 在概念上最接近，选型时更多比的是执行性能、社区生态和运维栈熟悉度，而不是存储范式的本质差别。
+
+### 写入路径与 join 能力：批量导入友好，不代表明细关联也强
+
+三款引擎的写入都不是 OLTP 数据库那种单行事务写入。ClickHouse 一次写入一个批次，批量越大写入越划算，单行高频写入会产生大量小 part，合并压力上来之后查询抖动明显；join 支持大表按键分布的广播 join 和 shuffle join，但跨大表的明细关联不是它的强项，常见做法是把宽表提前打平。
+
+Doris 和 StarRocks 支持主键模型的实时 upsert，写入即可见性比 ClickHouse 短，适合数据需要边写边查、明细要按主键覆盖更新的场景；它们的 join 优化器相对成熟，多表关联的明细查询表现比 ClickHouse 稳。代价是写入链路多了 FE 调度、版本合并和副本同步，运维面比单机 ClickHouse 宽。
+
+三款引擎建表时的键设计就能看出模型取向：ClickHouse 用排序键组织有序存储，Doris/StarRocks 用前缀键定位 tablet 和数据块。
 
 ```sql
-CREATE TABLE events (
-    event_date  Date,
-    event_time  DateTime,
-    user_id     UInt64,
-    event_type  LowCardinality(String),
-    page        String,
-    duration_ms UInt32
-)
+-- ClickHouse：批量追加，排序键决定数据内部顺序
+CREATE TABLE logs_local
+(day Date, channel String, page String, uv UInt64)
 ENGINE = MergeTree
-PARTITION BY toYYYYMM(event_date)
-ORDER BY (event_date, event_type, user_id)
-TTL event_date + INTERVAL 180 DAY
-SETTINGS index_granularity = 8192;
+PARTITION BY day
+ORDER BY (channel, page);
+
+-- Doris / StarRocks：主键模型按主键 upsert，前缀键定位数据
+CREATE TABLE orders
+(order_id BIGINT, buyer String, amount DECIMAL(18,2), status String)
+PRIMARY KEY (order_id)
+DISTRIBUTED BY HASH (order_id);
 ```
 
-四个关键决策：
+判断写入路径对不对，可以导入一批真实量级的数据，观察导入成功率、compaction 排队时间和写入后立即可查的延迟；再跑几条典型 join SQL，看执行计划里有没有大表被广播到所有节点。
 
-**① 引擎**：`MergeTree` 是基础，其他都是它的变体。
+### 三种典型负载各选谁
 
-**② 分区键**：按月（`toYYYYMM`）或按天。**分区太多会拖慢**（建议总分区数 < 1000）。
+| 负载类型 | 这样选 | 别这么用 |
+| --- | --- | --- |
+| 大宽表聚合：按维度扫亿级明细出报表 | ClickHouse，列存扫描快、聚合算子向量化，宽表提前打平后无需复杂 join | 拿它做按主键的高频点查 |
+| 实时写入加明细关联：边写边查、多表 join | StarRocks 或 Doris，主键模型支持 upsert，join 优化器成熟，写入可见延迟短 | 用批量日志表的思路灌高频单行更新 |
+| 高并发明细：十几个后台用户同时翻列表、筛条件 | Doris 或 StarRocks，有前缀索引和并发查询调度，负载峰值可控 | 让 ClickHouse 直接扛高并发小查询 |
+| 数据量小、维度简单，只是偶尔出统计 | MySQL 加索引就够，成本低、链路短，不必为分析另起一套存储 | 为了"以后可能用得上"提前上 OLAP |
 
-**③ 排序键（ORDER BY）**：相当于主键索引，**查询条件里的高频字段放前面**。
+### 运维复杂度与落地代价
 
-**④ TTL**：自动删除过期数据，比手工删高效。
+单机 ClickHouse 起步很快，一台机器就能把聚合查询跑起来，副本和分片要引入 ZooKeeper 或 Keeper 协调；它的监控重点是 part 合并、磁盘水位和后台 merge 队列。Doris 和 StarRocks 至少是 FE 加 BE 的集群形态，FE 负责元数据和调度，BE 存数据并执行查询，扩容要分别加节点、做 tablet 均衡；监控面覆盖 FE 节点状态、BE 磁盘、compaction 版本和查询排队。
 
-### 数据类型的选择
+落地前先估算三件事：日均写入量和保留周期决定磁盘，查询并发和峰值 QPS 决定节点数，团队现有的 MySQL、Redis 运维经验决定哪款的学习成本更低。上线后用同一批查询压测两款以上，对比 P95 延迟、CPU 利用率和写入失败率，而不是只看官方基准数字。
 
-| 场景 | 类型 |
-| --- | --- |
-| 枚举/低基数 | `LowCardinality(String)` |
-| 时间 | `Date` / `DateTime`（不要用字符串） |
-| 金额 | `Decimal(18,2)`（不要 Float） |
-| 可空 | 尽量避免 `Nullable`（有性能代价） |
+### 什么时候 MySQL 加索引就够了
 
-`LowCardinality` 对"重复值多"的字段（如事件类型、地区）能显著压缩。
+很多"分析需求"其实没到需要 OLAP 的程度。表在百万行以内，查询有明确的过滤条件和索引可用，聚合结果每天跑一次定时任务落一张汇总表，这种场景 MySQL 加合适的索引、配好覆盖索引和汇总表就够了。硬上分析引擎，多一套集群要维护、多一份数据同步链路，问题却只是原来那条 SQL 没走索引。
 
-### 查询写法
+判断该不该留在 MySQL，先跑执行计划看过滤后扫描的行数；扫描行数在几千以内、响应时间可接受，就不要换存储。只有当单表行数到千万级以上、聚合要跨多个大表实时出结果、或者 MySQL 已经压不住扫描量时，再进 OLAP 选型这一步。
 
-**好的查询**：
+### 本章要点
 
-```sql
-SELECT
-    event_date,
-    count() AS pv,
-    uniqExact(user_id) AS uv
-FROM events
-WHERE event_date BETWEEN '2026-01-01' AND '2026-11-30'
-  AND event_type = 'page_view'
-GROUP BY event_date
-ORDER BY event_date;
-```
-
-**要点**：
-
-```
-① 时间范围放 WHERE 最前面（走分区裁剪）
-② 不要 SELECT *（列存只读需要的列）
-③ 高基数去重用 uniqExact（准确）或 uniq（近似，快）
-```
-
-**容易慢的写法**：
-
-```sql
--- 慢：全表扫 + 字符串匹配
-SELECT * FROM events WHERE page LIKE '%order%';
-
--- 快：用分区 + 排序键先过滤
-SELECT count() FROM events
-WHERE event_date >= today() - 7 AND event_type = 'order';
-```
-
-### 写入机制（必须理解）
-
-```
-① 每次 INSERT 生成一个新的"数据片段"（part）
-② 后台线程异步合并（merge）小片段
-③ 片段太多 → "too many parts" 报错
-```
-
-**所以：**
-
-```
-❌ 每秒 INSERT 一条（会积累海量小 part）
-✅ 批量 INSERT（每批 1 万–10 万行）
-```
-
-批量写入示例：
-
-```python
-rows = []
-for item in stream:
-    rows.append(item)
-    if len(rows) >= 50000:
-        client.insert('events', rows, column_names=[...])
-        rows = []
-```
-
-**"Too many parts" 的处理**：先停写入，等合并完成，再改批量大小。
-
-### 更新与删除
-
-```sql
--- 异步 mutation（会重写整个 part，代价高）
-ALTER TABLE events DELETE WHERE event_type = 'test';
-ALTER TABLE events UPDATE page = 'home' WHERE page = 'index';
-```
-
-**不要频繁用**：每次 mutation 都会重写大量数据。大批量删除用 TTL 或分区删除更快：
-
-```sql
-ALTER TABLE events DROP PARTITION '202601';
-```
-
-### "查得慢"的四个原因
-
-| 原因 | 排查 |
-| --- | --- |
-| 没走分区裁剪 | `EXPLAIN` 看 `Partitions` 是否有大量分区 |
-| 排序键没用上 | 查询条件与 ORDER BY 前缀不匹配 |
-| 列太多 | `SELECT *` 读了所有列 |
-| 片段太多（未合并） | `SELECT * FROM system.parts` 看 part 数量 |
-
-```sql
--- 看查询用了多少分区、读了多少行
-EXPLAIN SELECT ...;
-
--- 看各表的 part 数与大小
-SELECT table, count() AS parts, sum(bytes_on_disk)/1e9 AS gb
-FROM system.parts WHERE active GROUP BY table ORDER BY parts DESC;
-```
-
-### 一个实用的分层
-
-```
-原始明细（events，保留 180 天，TTL 自动删）
-    ↓ 物化视图聚合
-小时级汇总（events_hourly）
-    ↓
-天级汇总（events_daily，保留 3 年）
-```
-
-**查询走汇总表**，明细表只在"要下钻"时查。这是 ClickHouse 性能的关键用法。
-
-物化视图：
-
-```sql
-CREATE MATERIALIZED VIEW events_daily
-ENGINE = SummingMergeTree
-PARTITION BY toYYYYMM(d)
-ORDER BY (d, event_type)
-AS SELECT
-    toDate(event_time) AS d,
-    event_type,
-    count() AS pv,
-    uniqState(user_id) AS uv_state
-FROM events
-GROUP BY d, event_type;
-```
-
-### 集群与副本
-
-```
-① 副本（Replica）：同一分片的多份，靠 ZooKeeper/ClickHouse Keeper 协调
-② 分片（Shard）：数据水平切分，查询要经过 Distributed 表
-```
-
-```sql
-CREATE TABLE events_dist AS events
-ENGINE = Distributed('cluster', 'default', 'events', rand());
-```
-
-查询 `events_dist` 会自动分发到各分片并汇总。
-
-### 检查清单
-
-```
-□ 明确是 OLAP 场景（不是点查）
-□ 分区按月/天，总分区数 < 1000
-□ ORDER BY 前缀匹配高频查询条件
-□ 写入批量（不要单条）
-□ 有 TTL 自动清理
-□ 高频查询走物化视图汇总表
-□ 监控 part 数量与合并延迟
-□ 不用频繁 mutation 更新/删除
-```
+- 三款引擎都是列存 OLAP，差别在主键更新能力与 join 成熟度，ClickHouse 偏宽表聚合，Doris/StarRocks 偏实时写入与关联
+- 选型先定负载类型：聚合扫描、明细关联、高并发明细对应不同首选，把负载类型搞错，再强的引擎也会慢
+- 写入路径决定模型选择：批量追加用 ClickHouse，实时 upsert 用主键模型引擎，单行高频更新本来就不该进 OLAP
+- 运维成本要提前算：Doris/StarRocks 是集群形态，FE/BE 都要监控扩容；ClickHouse 单机易起，副本分片才有协调组件
+- 小数据量和有索引的查询留在 MySQL 就够，OLAP 解决的是扫描量和并发压不住的问题，不是所有统计需求

@@ -1,120 +1,101 @@
 ---
-title: 第一个能上线的 Shell 脚本：从 shebang 到 set -euo pipefail
-description: 大部分“运维脚本”死在错误处理和变量引用上。这篇给你一个安全骨架，以后所有脚本从它开始。
+title: 脚本参数解析：getopts、长选项与 usage
+description: 短选项用 getopts 解析，长选项手工解析，必填参数校验、空格引号与结束符用法。
 date: 2022-01-04
-tags: [Shell, 脚本, 自动化, 入门]
+tags: [Shell, 脚本, 参数解析, 自动化]
 ---
 
-### 脚本是什么
+### 起因：靠位置参数传参，传错顺序全盘皆错
 
-把一串命令写进文件，让系统按顺序执行。仅此而已——它的价值不在"高级"，在**可重复、可交付、可定时**。
+脚本最初写成 `./deploy.sh prod app.zip /data/backup`，三个位置参数按顺序猜。第一次把环境和包名写反，脚本照着错参数跑完，配置写到了错误目录里。位置参数不是不能用，但参数一多、有可选项时，顺序错了没有任何提醒；改成显式选项（`--env prod --file app.zip`）之后，谁在前谁在后都不影响，缺参数时还能直接报 usage。参数解析是脚本对外的接口，值得在骨架阶段就写规整。
 
-```bash
-#!/usr/bin/env bash
-# 第一行是 shebang：告诉系统用哪个解释器执行这个文件
-echo "hello"
-```
+### getopts：短选项与 OPTARG
 
-执行前必须有执行权限：`chmod +x hello.sh && ./hello.sh`。
-
-### 安全骨架：三行开头决定脚本质量
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-IFS=$'\n\t'
-```
-
-逐条解释：
-
-| 写法 | 作用 | 不写的后果 |
-| --- | --- | --- |
-| `set -e` | 任何命令失败立刻退出 | 前面已失败，后面继续跑，改坏数据 |
-| `set -u` | 使用未定义变量时报错 | 空变量被当成空字符串，`rm -rf /$DIR/` 变 `rm -rf //` |
-| `set -o pipefail` | 管道中任一环失败即失败 | 用 grep 过滤时，前一步失败被 grep 的成功掩盖 |
-| `IFS=$'\n\t'` | 改分词分隔符 | 文件名带空格时被拆成两个参数 |
-
-这不是"进阶技巧"，是**底线**。没有这三行的脚本，在生产上只是一个定时炸弹。
-
-### 变量与引用
-
-```bash
-NAME="web01"                 # 等号两侧不能有空格
-echo "host: ${NAME}"         # 花括号明确边界
-path="/var/log/${NAME}.log"
-echo "${#NAME}"              # 长度
-echo "${NAME:-default}"      # 为空则用默认值
-```
-
-引用规则：
-
-- **永远加双引号**：`"$VAR"`。不加引号时，空格和通配符会被 Shell 再解释一次。
-- 需要字面量时用单引号：`echo '$HOME'` 输出 `$HOME`。
-
-### 参数处理
+短选项用内置的 `getopts` 解析，不需要外部命令：
 
 ```bash
 usage() {
-  echo "用法: $0 -d 目标目录 [-n 数量]" >&2
-  exit 2
+    echo "usage: $0 [-h] [-e env] [-f file]" >&2
+    exit 2
 }
 
-target=""
-num=10
-
-while getopts "d:n:h" opt; do
-  case "$opt" in
-    d) target="$OPTARG" ;;
-    n) num="$OPTARG" ;;
-    h) usage ;;
-    *) usage ;;
-  esac
+ENV=""
+FILE=""
+while getopts "he:f:" opt; do
+    case "$opt" in
+        h) usage ;;
+        e) ENV="$OPTARG" ;;
+        f) FILE="$OPTARG" ;;
+        :) echo "option -$OPTARG 需要参数" >&2; usage ;;
+        *) usage ;;
+    esac
 done
-
-[ -z "$target" ] && usage
-echo "target=$target num=$num"
+shift $((OPTIND - 1))
 ```
 
-`exit 2` 表示用法错误，方便上层判断；报错信息走 `>&2`（stderr），别混进正常输出。
+选项串 `"he:f:"` 里，不带冒号的 `h` 是无值选项，带冒号的 `e:`、`f:` 后面必须跟值，值存在 `$OPTARG`。`shift $((OPTIND - 1))` 把已消费的选项从位置参数里剔除，剩下的位置参数留在 `$@`。校验失败时 `exit 2`：2 是命令行用法错误的约定退出码，和运行时失败的 1 区分开。怎么验证生效：故意漏写 `-e` 的值，脚本报 usage 并以 2 退出；`-h` 打印帮助后退出。
 
-### 退出码与判断
+### 手工解析长选项：while 加 shift
+
+`getopts` 不认 `--env` 这种长选项。参数不多时，自己写 `while` 循环逐个判断 `$1`，比引入 `getopt` 更透明、也不依赖外部二进制：
 
 ```bash
-if command -v nginx >/dev/null 2>&1; then
-  echo "nginx 已安装"
-else
-  echo "未安装" >&2
-fi
-
-curl -sf http://localhost/health || { echo "健康检查失败" >&2; exit 1; }
+ENV=""
+FILE=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --env) ENV="$2"; shift 2 ;;
+        --env=*) ENV="${1#*=}"; shift ;;
+        --file) FILE="$2"; shift 2 ;;
+        --help) usage ;;
+        --) shift; break ;;
+        *) echo "未知参数: $1" >&2; usage ;;
+    esac
+done
 ```
 
-`$?` 是上一条命令的退出码，0 为成功。**别用输出内容判断成败，用退出码**。
+`--env value` 与 `--env=value` 两种写法都接住：前者取 `$2` 后移两位，后者用 `${1#*=}` 去掉等号前的部分。`--` 是选项结束符：它后面的内容一律当位置参数处理，避免一个以 `-` 开头的文件名被误当成选项。怎么验证生效：`./script.sh --env=prod --file a.log` 与 `./script.sh --env prod --file a.log` 解析出相同结果；`./script.sh -- -file` 里 `-file` 进位置参数而不是报错。
 
-### 一个完整的备份脚本
+### 必填参数、默认值与校验
+
+解析完再统一校验，别在 case 分支里到处报错：
 
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-SRC="/var/www/html"
-DST="/backup/www"
-STAMP="$(date +%Y%m%d-%H%M)"
-
-mkdir -p "$DST"
-tar -czf "${DST}/html-${STAMP}.tar.gz" -C "$(dirname "$SRC")" "$(basename "$SRC")"
-
-# 只保留最近 7 份
-ls -1t "${DST}"/html-*.tar.gz | tail -n +8 | xargs -r rm -f
-
-echo "[$(date '+%F %T')] backup ok: ${DST}/html-${STAMP}.tar.gz"
+: "${ENV:?必须用 --env 指定环境}"
+FILE="${FILE:-/data/default/app.zip}"
+[[ -f "$FILE" ]] || { echo "文件不存在: $FILE" >&2; exit 2; }
 ```
 
-三个细节值得注意：`f` 后缀防止空变量、`xargs -r` 在没有输入时不执行、时间戳让每份备份可追溯。
+`${ENV:?msg}` 在变量为空或未设时直接退出并打印提示；`${FILE:-默认值}` 给可选项填默认值。文件路径再做一次存在性检查，把参数格式对和路径真的能用分开判断。环境名这类枚举值也要白名单校验，别接受任意字符串直接拼进路径。怎么验证生效：不传 `--env` 时脚本在 `:?` 处停下；不传 `--file` 时落到默认路径；给一个不存在的文件，明确报文件不存在。
+
+### 引号问题：带空格的参数最容易踩
+
+选项值可能含空格，比如 `--file "My Report.pdf"`。变量展开一律加双引号：
+
+```bash
+# 差：未加引号，含空格的路径被拆成两个词
+cp $FILE "$DEST"
+
+# 好
+cp "$FILE" "$DEST"
+```
+
+`$OPTARG` 存值时原样保留，赋值给变量后只要后续展开带引号，空格就不会丢。脚本内部接收的参数列表也要用 `"$@"` 原样传递，写成 `$@` 同样会被拆分。怎么验证生效：建一个目录名含空格的测试路径，脚本在该路径下读写成功，`ls -l` 看到文件落在含空格的目录里。
+
+### 判断表：参数解析的几种做法
+
+| 情形 | 该怎么做 | 别这么用 |
+| --- | --- | --- |
+| 只有两三个短选项 | `getopts` 解析，退出码区分用法错误 | 用 `$1` `$2` 按位置猜顺序 |
+| 需要 `--long=value` | while + shift 手工解析，两种写法都接 | 依赖外部 getopt 还不处理报错 |
+| 缺必填参数 | 解析后统一校验，usage 后 exit 2 | 缺值时默默跑默认行为 |
+| 参数可能以 `-` 开头 | 用 `--` 结束符分隔选项与位置参数 | 把文件名误判成选项 |
+| 值含空格 | 赋值与展开全程双引号 | 变量不加引号直接拼接命令 |
 
 ### 本章要点
 
-- `set -euo pipefail` 是最低标准，不是可选项。
-- 变量一律加双引号；`${VAR:-default}` 给默认值。
-- 用退出码判断成败，报错走 stderr。
-- 备份类脚本要能"只留最近 N 份"，否则磁盘迟早满。
+- 显式选项比位置参数稳：顺序无关、缺参可报，接口在脚本骨架阶段就定好
+- `getopts` 用选项串标冒号区分有无值，`$OPTARG` 取值，用完 `shift` 剔掉
+- 长选项自己写 while+shift，`--env v` 与 `--env=v` 都要接，`--` 后全是位置参数
+- 必填参数用 `${VAR:?}` 拦截，可选项给默认值，路径再做存在性与白名单校验
+- 含空格的值全程双引号，传递参数用 `"$@"`，未加引号是参数类事故的头号来源

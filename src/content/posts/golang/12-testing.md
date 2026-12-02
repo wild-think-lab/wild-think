@@ -1,191 +1,88 @@
 ---
-title: Go 测试：从"为了覆盖率"到"真的能防回归"
-description: 表驱动测试、mock 的边界、并发与超时测试、集成测试组织，以及五个"测试很多但线上照样挂"的原因。
+title: Go 接口与依赖注入：把实现和测试解耦
+description: 小接口原则、构造函数注入、httptest 替身，以及 fake 与 mock 的分界。
 date: 2026-06-19
-tags: [Go, 测试, 工程化]
+tags: [Go, 接口, 依赖注入, 测试]
 ---
 
-### 表驱动 + t.Run
+### 起因：单测必须连真实数据库，用例跑一半超时
+
+早期一个服务的业务逻辑直接在函数里 `sql.Open` 连库。写单元测试时，测一条用户校验规则也得起来真实数据库，测试环境稍慢就超时；想在规则里加分支覆盖，得先把测试数据准备好、跑完再清理，一轮迭代十几分钟。想替换成内存替身也换不动，因为具体连接是在函数内部硬编码创建的。测试分层那一篇讲的是单测、基准和集成测试怎么组织，这一篇往前一层讲：代码结构上怎么把实现和测试拆开，让业务逻辑在测试里能换成替身，同时不牺牲生产里的真实实现。
+
+### 小接口原则：接口由消费者定义，而不是提供者
+
+Go 的接口是隐式实现，结构体不需要声明自己实现了哪个接口。最容易出问题的写法是在提供方定义一个大而全的接口，方法列表把数据库、缓存、消息队列的操作全塞进去，消费者只用到其中两个也被迫依赖整组方法。更稳的原则是：**谁用这个依赖，谁就在自己这一层定义接口**，接口只放消费者真正调用的方法，越窄越好。
 
 ```go
-func TestParseDuration(t *testing.T) {
-    cases := []struct {
-        name string
-        in   string
-        want time.Duration
-        err  bool
-    }{
-        {"seconds", "30s", 30 * time.Second, false},
-        {"minutes", "2m", 2 * time.Minute, false},
-        {"invalid", "abc", 0, true},
-        {"empty", "", 0, true},
-    }
-    for _, c := range cases {
-        t.Run(c.name, func(t *testing.T) {
-            got, err := ParseDuration(c.in)
-            if (err != nil) != c.err {
-                t.Fatalf("err=%v wantErr=%v", err, c.err)
-            }
-            if got != c.want {
-                t.Fatalf("got=%v want=%v", got, c.want)
-            }
-        })
-    }
+// 消费者（业务层）定义自己需要的最小接口
+type UserStore interface {
+    Get(ctx context.Context, id string) (*User, error)
+}
+
+type Service struct {
+    store UserStore
 }
 ```
 
-**"表驱动"** 让"新增一个用例"只加一行（维护成本最低）。
+生产里的 `sql.Store` 只要有 `Get` 方法就天然满足这个接口，不需要额外声明。接口小到一两个方法时，替换和断言都简单；反过来，一个十个方法的接口会逼着替身把没用的方法也实现一遍。怎么验证生效：检查业务包的接口定义，方法数和业务代码实际调用的依赖方法一一对应，没有多余条目。
 
-### 断言的写法
+### 构造函数注入：依赖从外面进来，不在结构体里塞全局 client
+
+解耦的落地方式是依赖注入：需要什么，从构造函数传进来，而不是在结构体初始化时自己 new，更不要在包里挂一个全局 client 让各处直接调。全局依赖的问题在测试里最明显——你没法在测试中途换掉它，多个用例之间还会互相污染状态。
 
 ```go
-if got != want {
-    t.Fatalf("ParseDuration(%q) = %v, want %v", c.in, got, c.want)
+func NewService(store UserStore) *Service {
+    return &Service{store: store}
 }
+
+// 生产装配
+db := sql.Open(...)
+svc := NewService(NewSQLStore(db))
+
+// 测试装配：传入替身
+svc := NewService(fakeStore)
 ```
 
-**"报错带输入和期望"** 是能省最多时间的习惯。
+构造函数签名把依赖摆到明面上：一个服务需要多少协作方，看构造参数就清楚；测试不传真实实现，传替身即可。配置类、日志类这种横切依赖同样从构造函数进，不要在方法内部 `init` 时连全局单例。怎么验证生效：业务包内搜不到 `sql.Open`、`http.Get` 这类直接创建外部连接的调用，外部连接只出现在最外层装配代码里。
 
-**`t.Fatalf` vs `t.Errorf`**：
+### io.Reader/Writer 与 httptest：标准库自带的替身
 
-```
-Fatalf：当前用例立即终止（后续依赖上一步结果时用）
-Errorf：继续跑（能一次看到多个失败）
-```
-
-### mock 的边界
-
-```
-① 只 mock"外部依赖"（DB/HTTP/时间/随机）
-② 不要 mock"自己的业务函数"（那等于测了个假实现）
-③ 用接口注入，不用 monkey patch
-```
+有些依赖不需要自己造接口，标准库已经把可测抽象铺好了。凡是处理数据流的场景，函数参数收 `io.Reader`、`io.Writer`，测试里就能用 `strings.Reader`、`bytes.Buffer` 替换，不碰文件和网络。
 
 ```go
-type Clock interface{ Now() time.Time }
-
-type Service struct{ clock Clock }
-```
-
-**"为了 mock 把代码拆得更烂"** 是过度设计的信号。
-
-### 并发与超时测试
-
-```go
-func TestConcurrentAccess(t *testing.T) {
-    var wg sync.WaitGroup
-    for i := 0; i < 100; i++ {
-        wg.Add(1)
-        go func() { defer wg.Done(); _ = cache.Get("k") }()
+func CountLines(r io.Reader) (int, error) {
+    scanner := bufio.NewScanner(r)
+    n := 0
+    for scanner.Scan() {
+        n++
     }
-    wg.Wait()
+    return n, scanner.Err()
 }
 ```
 
-**"跑 -race"**：
+调外部 HTTP 服务时，测试不用起真实下游，用 `httptest.NewServer` 挂一个临时服务，返回预设响应即可；需要模拟延迟、500 状态、坏 body 也都在这个临时 server 里写。客户端把 base URL 作为配置注入，测试指向 `httptest` 地址，生产指向真实域名。怎么验证生效：测试里没有对外部域名的真实网络请求，所有下游响应都来自本地临时服务或内存替身。
 
-```bash
-go test -race ./...
-```
+### fake 与 mock 的分界：记录调用的替身什么时候才需要
 
-**"数据竞争只有在 -race 下才暴露"** —— CI 必须带 `-race`。
+替身一般分两类。fake 是有行为的简化实现：比如内存版的 `UserStore`，用 map 存数据，方法逻辑跑真实规则；适合让业务流程按正常路径走多轮。mock 是预先设定调用预期的替身：断言「这个方法被调用一次、参数是 X」，多用于校验交互顺序或边界分支。
 
-**超时**：
+分界看你要测什么：测业务规则和状态流转，用 fake，保持实现接近真实；测「是否按规定发起了那次调用」「错误是否正确上抛」，才用 mock。反过来在每个用例里都用 mock 硬编码调用次数，测试会和实现细节绑死，重构时用例大面积红，却不一定代表行为出了问题。mock 的断言应集中在交互确实重要的地方，不要给普通取值方法配 mock。
 
-```go
-ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-defer cancel()
-```
+### 判断表：这个依赖该怎么接、测试里怎么替
 
-**"测超时行为"** 比"测正常路径"更能发现 bug。
+| 依赖情形 | 生产接法 | 测试替身 |
+| --- | --- | --- |
+| 只被业务层调用两三个方法的存储/下游 | 消费者定义窄接口，构造函数注入 | fake 内存实现，跑真实业务规则 |
+| 数据流、文件、配置内容 | 参数收 `io.Reader`/`io.Writer` | `strings.Reader`、`bytes.Buffer` |
+| 外部 HTTP 接口 | base URL 注入客户端 | `httptest.NewServer` 预设响应与错误 |
+| 需要校验调用次数、参数、顺序 | 接口方法按交互需要暴露 | mock 设定预期并断言 |
+| 包内到处调用的数据库连接 | 最外层装配后注入，不在业务层 new | 全局 client 不进测试路径 |
+| 大而全的提供方接口 | 拆成消费者各自的窄接口 | 替身只实现被用到的方法 |
 
-### 集成测试怎么组织
+### 本章要点
 
-```
-① 用 build tag 隔离：`//go:build integration`
-② 用 testcontainers 起真实依赖
-③ CI 里"单测先跑，集成测试后跑"
-```
-
-```bash
-go test -tags=integration ./...
-```
-
-**"集成测试和单测混在一起"** → 单测跑得慢，没人愿意跑。
-
-### 五个"测试很多但线上照样挂"
-
-**① 只测 happy path**
-
-```
-没有"空值/错误/超时/并发"的用例
-```
-
-**② 断言太弱**
-
-```go
-if err != nil { t.Fatal(err) }   // 什么内容都没验
-```
-
-**③ mock 掩盖了真实行为**
-
-```
-mock 返回"理想数据"，真实依赖返回"带空格的字符串"
-```
-
-**④ 没有 -race**
-
-```
-并发 bug 在本地永远看不到
-```
-
-**⑤ 测试依赖顺序/全局状态**
-
-```
-A 测试改了全局变量，B 测试挂了（顺序敏感）
-→ 每个测试要独立
-```
-
-### 覆盖率怎么看
-
-```bash
-go test -coverprofile=cover.out ./...
-go tool cover -func=cover.out | tail -1
-go tool cover -html=cover.out
-```
-
-**"80% 覆盖率但关键分支没测"** 很常见：
-
-```
-看"未覆盖的行"比看"总覆盖率"更有价值
-```
-
-### 一个"能防回归"的测试清单
-
-```
-□ 表驱动（含错误/边界用例）
-□ 断言带输入与期望
-□ 外部依赖用接口 mock
-□ CI 带 -race
-□ 有超时与并发用例
-□ 集成测试用 tag 隔离
-□ 测试相互独立（无全局状态）
-□ 覆盖率看"未覆盖行"而非数字
-□ 关键 bug 修复要补一个"会失败的测试"
-```
-
-**"修 bug 先写一个能复现的测试"** 是最有效的防回归手段。
-
-### 检查清单
-
-```
-□ 表驱动 + t.Run 命名
-□ 断言信息完整
-□ 只 mock 外部依赖
-□ -race 在 CI
-□ 有超时/并发/错误用例
-□ 集成测试隔离（tag）
-□ 测试独立
-□ 关注未覆盖行
-□ 每个线上 bug 补测试
-```
+- 接口由消费者定义、方法尽量窄，提供方隐式满足；大接口会逼着替身实现一堆无关方法
+- 依赖走构造函数注入，外部连接只在最外层装配，业务包内不挂全局 client
+- 数据流收 `io.Reader`/`Writer`，下游调用用 `httptest` 临时服务替换，测试不碰真实网络
+- fake 承载状态流转的正常路径，mock 只用于断言重要交互，别把测试和实现细节绑死
+- 解耦的验证标准：单测不需要真实数据库和外部服务，替换依赖只需换构造参数

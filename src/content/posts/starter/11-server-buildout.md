@@ -1,212 +1,88 @@
 ---
-title: 新服务器上线：从零到"能放心交出去"
-description: 十步上线流程、每一步的验证命令，以及五个"装完就上线"埋下的雷。
+title: 防火墙与端口：ufw 与 firewalld 的够用配置
+description: 默认拒绝入站、最小开放服务，ufw 与 firewalld 放行重载，锁在门外自救，端口验证与安全组配合。
 date: 2024-09-08
-tags: [入门, 运维, 服务器]
+tags: [安全, 防火墙, Linux, 运维]
 ---
 
-### 十步流程
+### 起因：默认拒绝之后，自己也进不来了
 
-```
-① 装机与分区
-② 网络与主机名
-③ 时区与时间同步
-④ 安全基线（SSH/防火墙/SELinux）
-⑤ 软件源与基础包
-⑥ 内核参数与文件句柄
-⑦ 监控与日志接入
-⑧ 备份与定时任务
-⑨ 业务部署（容器或二进制）
-⑩ 验收与文档
-```
+新机器上来照着加固教程执行默认拒绝，规则一生效，当前 SSH 会话还连着，但新开连接全部超时——放行规则没写对，安全组也没配合，直接把自己关在门外。防火墙加固的核心口径是默认拒绝入站、只放明确需要的服务，而规则顺序、重载时机和验证步骤错一步，代价就是失去远程入口。这篇只讲防御与加固：怎么默认拒绝、怎么最小开放、怎么验证开放面，以及把自己锁住后的自救路径。
 
-**"跳过第 ③④⑦ 步"是最常见的偷懒**，也是最容易在半年后爆的。
+### ufw：默认拒绝与按服务放行
 
-### ① 分区
-
-```
-/boot   1G
-/       50–100G
-/var    单独（日志与容器容易涨）
-/data   剩余（业务数据）
-swap    服务器一般关（或用小 swap 兜底）
-```
-
-**"所有东西都放 /"** → 日志一涨就整机不可用。
-
-### ② 网络
+Debian/Ubuntu 系常用 ufw。先定默认策略，再逐条放行，顺序不能反：
 
 ```bash
-hostnamectl set-hostname app-01
-nmcli con mod eth0 ipv4.addresses 10.0.0.21/24
-nmcli con mod eth0 ipv4.gateway 10.0.0.1
-nmcli con mod eth0 ipv4.dns "10.0.0.2"
-nmcli con up eth0
-ip a; ip r; cat /etc/resolv.conf
-ping -c2 10.0.0.1; ping -c2 baidu.com
+# 默认拒绝入站、允许出站
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+
+# 先放行 SSH，避免新规则生效后失去入口
+sudo ufw allow ssh
+# 或按端口与协议放行
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+
+sudo ufw enable
+sudo ufw status verbose
 ```
 
-**"DNS 没通"** 会导致后面所有包管理操作失败。
+`allow ssh` 引用 `/etc/services` 里的 22 端口映射；明确场景写 `端口/协议` 更可控。`status verbose` 列出每条规则与编号，后续删除用 `sudo ufw delete <编号>`。启用前确认 SSH 规则已在清单里；`enable` 会加载默认拒绝，这时再补规则就依赖已有会话。默认拒绝只针对入站，出站默认放行，业务才能正常访问更新源、镜像仓库和外部 API；如果环境有合规要求，出站再按目的地址单独限制。怎么验证生效：`status verbose` 里能看到 ssh、http、https 规则，其余入站无放行条目。
 
-### ③ 时区与时间
+### firewalld：permanent 与 reload
+
+RHEL/CentOS 系用 firewalld。规则分运行时与永久两套，改永久规则后必须重载才生效：
 
 ```bash
-timedatectl set-timezone Asia/Shanghai
-timedatectl set-ntp true
-chronyc sources -v
-timedatectl
+# 永久放行服务（先放行 SSH）
+sudo firewall-cmd --permanent --add-service=ssh
+sudo firewall-cmd --permanent --add-service=http
+sudo firewall-cmd --permanent --add-service=https
+
+# 重载使永久规则生效，不断已有连接
+sudo firewall-cmd --reload
+
+sudo firewall-cmd --list-all
 ```
 
-**"时间偏差 > 5 分钟"** 会让证书校验、Kerberos、日志对齐全部出问题。
+`--permanent` 写入配置文件，不加则只在当前运行时生效，重启后丢失；两套不一致时最容易困惑。`--reload` 不断开已建立的连接，是改规则后稳妥的生效方式。`--list-all` 查看当前区域的全部放行服务与端口。firewalld 按区域（zone）组织规则，默认公共区域 `public`；把网卡划到哪个区域，就套用哪个区域的规则，换区域前先确认目标区域的默认策略。怎么验证生效：`--list-all` 显示 ssh、http、https，`--permanent` 配置里也有对应条目，运行时与永久一致。
 
-### ④ 安全基线
+### 把自己锁在门外的自救
+
+远程改防火墙最怕一步错断掉入口。防护做法是：改规则前保留当前已登录会话不退；先放行 SSH 再启用默认拒绝；另开一个终端验证新连接能进，再关旧会话。
+
+万一规则生效后新连接进不来，依赖云厂商控制台的 VNC/串口登录进去补救：检查 ufw 的 SSH 规则是否存在，或 firewalld 的 ssh 服务是否在 `--list-all` 里；规则漏了就补上再 `reload`，把服务误删时恢复对应放行。本地物理机则接显示器键盘操作。这个补救路径要在上线前就摸清，而不是出事时现找。怎么验证生效：控制台登录后规则清单与预期一致，另开终端用普通网络连接成功登录。
+
+### 验证开放面：ss 对照规则
+
+规则写了不等于端口真的只对外开着。用 `ss` 对照实际监听：
 
 ```bash
-# SSH
-sed -i 's/^#*PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
-sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
-sed -i 's/^#*MaxAuthTries.*/MaxAuthTries 3/' /etc/ssh/sshd_config
-systemctl restart sshd
-
-# 防火墙
-firewall-cmd --permanent --add-service=ssh
-firewall-cmd --reload
-
-# SELinux（不要关，配置对就好）
-getenforce
+ss -lntp
 ```
 
-**"先确认密钥能登录，再关密码登录"** —— 否则会把自己锁在外面。
+列出监听中的 TCP 端口、地址与进程。核对两件事：每条对外服务在监听清单里有对应条目；清单里存在的端口，防火墙规则都有明确放行依据，没有开了但规则没写、靠默认策略漏出去的情况。只监听 `127.0.0.1` 的端口不对外部暴露，不必在防火墙里单独拒绝。
 
-### ⑤ 软件源
+### 双层关系与出站规则
 
-```bash
-# CentOS 7 已 EOL，需要换 vault 源
-sed -i 's/mirrorlist/#mirrorlist/g' /etc/yum.repos.d/CentOS-*.repo
-sed -i 's|#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g' /etc/yum.repos.d/CentOS-*.repo
-yum clean all && yum makecache
-```
+云上主机有两层过滤：云安全组在实例之前，主机防火墙在操作系统内部。两层都按最小开放配置——安全组放通对外必要端口，主机防火墙再做一层默认拒绝；任何一层过宽，另一层都补不回来。改主机防火墙前先确认安全组没有拦掉新端口，排障时先分清卡在哪一层：连接超时多半是安全组或上游拦截，连接被拒绝多半是主机防火墙或服务未监听。
 
-**"yum 全部 404"** 基本都是 EOL 源问题。
+出站规则一般允许出站即可，业务主动访问外部（更新源、镜像仓库、API）需要出口；有合规要求的环境再按目的地址限制出站。默认放行出站不代表可以忽略，定期对照 `ss` 与业务需求确认对外连接来源，长期连向陌生地址的外连要单独核对。
 
-### ⑥ 内核参数
+| 场景 | 加固做法 | 别这么做 |
+| --- | --- | --- |
+| 新机器上线 | 默认拒绝入站，先放 SSH 再启用 | 先 enable 再补 SSH 规则 |
+| 开放 Web 服务 | 按服务/端口最小放行，重载后验证 | 开放一整段端口范围图省事 |
+| 改 firewalld 规则 | `--permanent` 改完 `--reload` | 只改运行时不写永久配置 |
+| 核对暴露面 | `ss -lntp` 对照规则逐条核 | 规则写了就以为端口安全 |
+| 云主机排障 | 先分清安全组与主机防火墙哪层拦截 | 只改主机侧忽略安全组 |
+| 失去远程入口 | 走控制台 VNC/串口补规则 | 退出已有会话去赌新规则 |
 
-```bash
-cat >> /etc/sysctl.d/99-tuning.conf <<'EOF'
-net.core.somaxconn = 65535
-net.ipv4.tcp_max_syn_backlog = 65535
-net.ipv4.ip_local_port_range = 1024 65535
-net.ipv4.tcp_tw_reuse = 1
-fs.file-max = 1000000
-vm.swappiness = 10
-EOF
-sysctl -p /etc/sysctl.d/99-tuning.conf
-```
+### 本章要点
 
-```bash
-cat >> /etc/security/limits.d/99-nofile.conf <<'EOF'
-* soft nofile 100000
-* hard nofile 100000
-EOF
-```
-
-**"高并发下连接被拒"** 多半是 somaxconn/backlog 太小。
-
-### ⑦ 监控与日志
-
-```bash
-# node_exporter
-# 日志转发（rsyslog 或 fluent-bit）
-```
-
-**"上线两周才发现没接监控"** 很常见，也很致命。
-
-### ⑧ 备份与定时
-
-```bash
-crontab -e
-# 0 2 * * * /usr/local/bin/backup.sh
-```
-
-**先写"能跑通一次"的备份脚本，再加 cron**。
-
-### ⑨ 业务部署
-
-```
-容器：docker/podman + compose 或 k8s
-二进制：systemd unit（含 Restart=always）
-```
-
-**systemd unit 是最稳的"守护进程"方案**：
-
-```ini
-[Service]
-Restart=always
-RestartSec=5
-```
-
-### ⑩ 验收
-
-```bash
-# 网络
-ping / curl / ss -lntp
-# 资源
-top / df -h / free -m
-# 服务
-systemctl status xxx
-# 日志
-journalctl -u xxx -n 50
-# 安全
-ss -lntp   # 确认只监听必要端口
-```
-
-**"验收清单逐项打勾"** 而不是"感觉没问题"。
-
-### 五个"装完就上线"埋下的雷
-
-**① 密码登录开着 + 弱密码**
-
-```
-公网 IP 一天被扫几百次
-```
-
-**② 没接监控**
-
-```
-出事时"没人知道挂了多久"
-```
-
-**③ 时区/时间不对**
-
-```
-日志时间错乱，跨系统排查像猜谜
-```
-
-**④ 系统盘与数据盘混用**
-
-```
-日志/容器把 / 写满 → 整机不可用
-```
-
-**⑤ 没有回滚路径**
-
-```
-升级失败后"只能硬扛"
-```
-
-### 检查清单
-
-```
-□ 分区合理（/var 与 /data 独立）
-□ 主机名/网络/DNS 通
-□ 时区正确 + NTP 同步
-□ SSH 禁 root 密码登录 + 密钥可用
-□ 防火墙只开必要端口
-□ 软件源可用（EOL 系统换 vault）
-□ 内核参数与 fd 上限已调
-□ 监控/日志已接入
-□ 备份脚本跑通 + cron
-□ 业务以 systemd/容器运行（有重启策略）
-□ 验收清单逐项通过
-□ 有文档（IP/端口/账号归属/回滚步骤）
-```
+- 加固口径是默认拒绝入站、最小开放必要服务，顺序上先放 SSH 再启用拒绝
+- ufw 用 `default deny incoming` 加 `allow`，firewalld 改 `--permanent` 后必须 `--reload`
+- 规则清单要与 `ss -lntp` 实际监听对照，未授权端口不应对外可连
+- 云安全组与主机防火墙是双层过滤，两层都要最小开放，排障先分卡在哪层
+- 改规则保留已登录会话、另开终端验证；锁住后靠控制台入口补救，路径提前摸清

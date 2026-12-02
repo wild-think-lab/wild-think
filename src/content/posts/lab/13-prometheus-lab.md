@@ -1,301 +1,108 @@
 ---
-title: 实验报告：用 Prometheus + Grafana 搭一套"能从 0 看懂"的监控
-description: 从零部署、抓取配置、告警规则、Grafana 面板，到一个"故意打挂服务"的验证实验。
+title: 实验：Alertmanager 告警链路，从规则触发到收到通知
+description: 走通规则校验、Alertmanager 路由与 webhook 通知，amtool 造告警，分段定位触发到落地的链路。
 date: 2024-11-18
-tags: [实验, Prometheus, Grafana, 监控]
+tags: [实验, Prometheus, 告警, Alertmanager]
 ---
 
-### 一、实验目的
+### 起因：CPU 飙满了，值班群里却一条通知都没有
 
-1. 部署 Prometheus + Grafana + Alertmanager。
-2. 抓取 node_exporter 与一个应用的自定义指标。
-3. 配一条"能真的响"的告警。
-4. 故意制造故障，验证告警链路。
+一次演练故意把节点 CPU 打高，Prometheus 界面上规则已经变红，通知渠道却安安静静。链路拆开看：规则触发、Alertmanager 接收、分组路由、webhook 发出，任何一环断掉都会表现为"没收到通知"。这个实验把整条链路搭一遍，并练会分段定位断在哪一环。
 
-### 二、环境
+### 准备：规则目录与 Alertmanager 组件
 
-| 角色 | 规格 | 组件 |
-| --- | --- | --- |
-| monitor | 2C 4G | Prometheus / Grafana / Alertmanager |
-| app | 1C 2G | node_exporter + 示例应用 |
+实验环境一台机器跑 Prometheus，同一台起 Alertmanager，另外准备一个本地 webhook 接收服务（可以是几行 Python 或 Node 的 HTTP 服务，打印收到的 JSON）。规则文件统一放在 `/etc/prometheus/rules/`，Prometheus 配置里通过 `rule_files` 引入。
 
-### 三、部署（docker compose）
+```text
+Prometheus 2.x 以上，Alertmanager 0.2x 以上
+规则目录：/etc/prometheus/rules/
+通知目标：127.0.0.1:9099 的本地 webhook
+端口：9090 Prometheus，9093 Alertmanager，9099 webhook
+```
+
+### 操作一：写告警规则并用 promtool 校验
+
+规则文件按组写，每条规则有 `alert` 名称、`expr` 表达式、`for` 持续时长和标签。`for` 表示指标满足条件持续多久才进入触发状态，避免瞬时抖动就报。
 
 ```yaml
-version: "3.8"
-services:
-  prometheus:
-    image: prom/prometheus:v2.53.0
-    volumes:
-    - ./prometheus.yml:/etc/prometheus/prometheus.yml
-    - ./rules:/etc/prometheus/rules
-    - prom-data:/prometheus
-    command:
-    - --config.file=/etc/prometheus/prometheus.yml
-    - --storage.tsdb.retention.time=15d
-    ports: ["9090:9090"]
-
-  alertmanager:
-    image: prom/alertmanager:v0.27.0
-    volumes: ["./alertmanager.yml:/etc/alertmanager/alertmanager.yml"]
-    ports: ["9093:9093"]
-
-  grafana:
-    image: grafana/grafana:11.0.0
-    environment:
-      GF_SECURITY_ADMIN_PASSWORD: admin
-    volumes: ["grafana-data:/var/lib/grafana"]
-    ports: ["3000:3000"]
-
-  node:
-    image: prom/node-exporter:v1.8.0
-    pid: host
-    volumes: ["/:/host:ro,rslave"]
-    command: ["--path.rootfs=/host"]
-    ports: ["9100:9100"]
-
-volumes:
-  prom-data:
-  grafana-data:
-```
-
-**为什么 `pid: host` + 挂载 `/`**：
-
-```
-node_exporter 要读宿主的 /proc 与文件系统
-不挂就只能看到容器自己
-```
-
-### 四、抓取配置
-
-```yaml
-# prometheus.yml
-global:
-  scrape_interval: 15s
-  evaluation_interval: 15s
-
-alerting:
-  alertmanagers:
-  - static_configs:
-    - targets: ['alertmanager:9093']
-
-rule_files:
-- /etc/prometheus/rules/*.yml
-
-scrape_configs:
-- job_name: node
-  static_configs:
-  - targets: ['node:9100']
-- job_name: prometheus
-  static_configs:
-  - targets: ['localhost:9090']
-```
-
-**验证抓取成功**：
-
-```
-访问 http://localhost:9090/targets → 全部 UP
-访问 http://localhost:9090/graph → 查询 up
-```
-
-### 五、一个应用的自定义指标
-
-**用 Go 写一个最小的**：
-
-```go
-package main
-
-import (
-	"net/http"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
-)
-
-var reqTotal = prometheus.NewCounterVec(
-	prometheus.CounterOpts{Name: "app_requests_total", Help: "total requests"},
-	[]string{"path", "code"},
-)
-
-var reqDur = prometheus.NewHistogramVec(
-	prometheus.HistogramOpts{
-		Name:    "app_request_duration_seconds",
-		Buckets: prometheus.DefBuckets,
-	},
-	[]string{"path"},
-)
-
-func main() {
-	prometheus.MustRegister(reqTotal, reqDur)
-	http.Handle("/metrics", promhttp.Handler())
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		reqTotal.WithLabelValues("/", "200").Inc()
-		reqDur.WithLabelValues("/").Observe(0.01)
-		w.Write([]byte("ok"))
-	})
-	http.ListenAndServe(":8080", nil)
-}
-```
-
-**指标命名的规范**：
-
-```
-① 用 _total 结尾表示 counter
-② 用 _seconds 表示时间（base unit）
-③ 用 _bytes 表示字节
-④ 标签用 snake_case，不要高基数（不要 user_id）
-```
-
-**"指标名不带单位"是常见的坏习惯**（`req_time` vs `req_duration_seconds`）。
-
-### 六、告警规则
-
-```yaml
-# rules/app.yml
 groups:
-- name: app
-  rules:
-  - alert: AppDown
-    expr: up{job="app"} == 0
-    for: 1m
-    labels: { severity: critical }
-    annotations:
-      summary: "{{ $labels.instance }} 不可达"
-      description: "已持续 1 分钟无法抓取"
-
-  - alert: HighErrorRate
-    expr: |
-      sum(rate(app_requests_total{code=~"5.."}[5m]))
-      / sum(rate(app_requests_total[5m])) > 0.05
-    for: 5m
-    labels: { severity: warning }
-    annotations:
-      summary: "5xx 比例 > 5%"
-
-  - alert: HighLatency
-    expr: |
-      histogram_quantile(0.99,
-        sum(rate(app_request_duration_seconds_bucket[5m])) by (le)
-      ) > 0.5
-    for: 5m
-    labels: { severity: warning }
+  - name: node-alerts
+    rules:
+      - alert: HighCpuUsage
+        expr: 100 - (avg by(instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 80
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CPU 使用率超过 80%"
+          instance: "{{ $labels.instance }}"
 ```
 
-**`for: 1m` 的意义**：
+保存后先做静态校验，再 reload Prometheus：
 
-```
-持续 1 分钟才告警 → 过滤瞬时抖动
-（没有 for 的告警会非常吵）
+```bash
+promtool check rules /etc/prometheus/rules/node.yml
+curl -s -X POST http://127.0.0.1:9090/-/reload
 ```
 
-### 七、Alertmanager 配置
+怎么验证生效：`promtool` 退出码为 0 且列出规则名；Prometheus 规则页面能看到 `HighCpuUsage`。
+
+### 操作二：Alertmanager 的 route 与 receiver
+
+Alertmanager 配置分两部分：`route` 决定告警怎么分组、按标签路由到哪个 receiver；`receiver` 定义通知渠道。这里用 webhook 作为接收方，URL 指向本地服务。
 
 ```yaml
 route:
-  receiver: default
-  group_by: ['alertname']
-  group_wait: 10s
+  receiver: webhook-default
+  group_by: ['alertname', 'severity']
+  group_wait: 30s
   group_interval: 5m
   repeat_interval: 4h
 
 receivers:
-- name: default
-  webhook_configs:
-  - url: 'http://localhost:8081/alert'
+  - name: webhook-default
+    webhook_configs:
+      - url: 'http://127.0.0.1:9099/hook'
 ```
 
-**实验里用 webhook 最简单**（不用配邮件）。
+`group_wait` 是第一批告警到达后等待多久再发，用来合并同组告警；`group_interval` 是同组新告警的发送间隔；`repeat_interval` 是已发告警重复提醒的周期。配置改完加载，确认 Alertmanager 读到新配置。
 
-### 八、验证实验
+### 操作三：手动造一条告警并验证通知落地
 
-**① 打挂应用，看 AppDown 是否触发**
+等真实指标触发要花时间，实验用 `amtool` 直接向 Alertmanager 塞一条告警，先验证后半段链路：
 
 ```bash
-docker stop app-container
-# 等 1 分钟 → Prometheus 的 /alerts 页面应显示 firing
-# → Alertmanager 的 /alerts 应收到
+amtool alert add HighCpuUsage \
+  instance=192.168.56.10:9100 severity=warning \
+  summary="CPU 使用率超过 80%"
 ```
 
-**② 制造 5xx**
+然后看 Alertmanager 里告警状态，再查本地 webhook 服务日志：
 
 ```bash
-# 改应用让它返回 500，或用一个脚本压
-for i in $(seq 1 200); do curl -s -o /dev/null http://app:8080/fail; done
+amtool alerts
+curl -s http://127.0.0.1:9093/api/v2/alerts | head -c 500
 ```
 
-**③ 看曲线**
+webhook 收到 POST 请求、body 里带告警标签和注解，说明 Alertmanager 到通知渠道这一段是通的。怎么验证生效：webhook 服务控制台打印出告警名与实例标签。
 
-Grafana 里查：
+### 验证：延迟叠加与分段定位
 
-```
-rate(app_requests_total[5m])
-histogram_quantile(0.99, rate(app_request_duration_seconds_bucket[5m]))
-```
+端到端延迟由几段相加：规则侧 `for` 时长（条件持续多久触发）、Alertmanager `group_wait`（成组等待）、再加通知渠道自身耗时。调长 `for` 可以压抖动，但告警会变慢；调短 `group_wait` 合并效果变差。
 
-### 九、Grafana 面板（三个必备图）
+| 链路环节 | 正常表现 | 断了怎么查 |
+| --- | --- | --- |
+| Prometheus 规则触发 | 规则页面出现处于 firing 的告警 | 先 `promtool` 校验表达式，再看指标是否真的满足 |
+| Alertmanager 接收 | `amtool alerts` 能看到告警 | 检查 Prometheus 的 Alertmanager 地址配置与 9093 连通性 |
+| 路由分组 | 告警按 `group_by` 落到对应 receiver | 核对标签是否匹配 route 的匹配规则 |
+| webhook 发出 | 接收服务收到 POST 与 JSON | 看 9099 服务日志、网络策略与 URL 拼写 |
 
-```
-① 可用性：up{job=~"..."}
-② 流量：sum(rate(app_requests_total[1m])) by (code)
-③ 延迟：P50/P90/P99
-```
+分段验证的顺序就是从上到下：先确认规则 firing，再确认 AM 收到，再确认路由命中，最后确认 webhook 落地。哪一环缺了数据，问题就锁在那一环到上一环之间。
 
-**"可用性 + 流量 + 延迟"三张图** 是小团队最实用的起点。
+### 本章要点
 
-### 十、踩坑记录
-
-**① 抓不到目标**
-
-```
-原因：容器里 localhost 指向自己 → 应该用 service 名（node:9100）
-```
-
-**② 时间不对**
-
-```
-原因：宿主机时间漂移 → 装 chrony
-```
-
-**③ 告警不响**
-
-```
-原因：for 太长 / expr 写错 / rule_files 路径不对
-排查：Prometheus UI 的 /rules 页面直接显示"是否触发"
-```
-
-**④ 面板全空**
-
-```
-原因：查询的时间范围与数据保留期不匹配（查 30 天但只留 15 天）
-```
-
-**⑤ 内存暴涨**
-
-```
-原因：高基数标签（如 url 含 id）+ 长保留期
-排查：/api/v1/status/tsdb 看 series 数
-```
-
-### 十一、实验结论
-
-```
-① 监控的最小闭环 = 抓取 + 存储 + 查询 + 告警
-② 指标命名与标签设计决定"可用性"（不是采集数量）
-③ 告警必须有 for + 明确判据，否则就是噪音
-④ 一定要"故意打挂"验证一次（否则不知道告警是否真的通）
-```
-
-**"没演练过的告警 = 没有告警"**。
-
-### 附录：目录结构
-
-```
-monitor-lab/
-├── docker-compose.yml
-├── prometheus.yml
-├── alertmanager.yml
-├── rules/
-│   └── app.yml
-└── app/
-    ├── main.go
-    └── Dockerfile
-```
+- 告警规则写在 `rules/*.yml`，上线前用 `promtool check rules` 做静态校验
+- `for` 过滤瞬时抖动，`group_wait` 合并同组告警，两段时长叠加成端到端延迟
+- `route` 按标签分组并指向 `receiver`，webhook 地址和分组策略在配置里成对出现
+- 用 `amtool alert add` 手动造告警，可在不等真实指标的情况下验证后半段链路
+- 排障按规则触发、AM 接收、路由命中、通知落地分段查，缺数据的位置就是断点

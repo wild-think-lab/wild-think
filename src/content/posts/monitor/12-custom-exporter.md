@@ -1,207 +1,88 @@
 ---
-title: 自己写一个 exporter：把业务指标接进 Prometheus
-description: 四种指标暴露方式、Go/Python 两种实现、指标命名的规范、以及"自定义指标接不上"的排查。
+title: Alertmanager 的抑制与静默：同一次故障只响一条
+description: 抑制规则的 equal 匹配、静默的到期与责任人、分组四参数，以及误压真故障的典型错法。
 date: 2024-05-26
-tags: [监控, Prometheus, exporter, 指标]
+tags: [监控, Alertmanager, 告警, 抑制]
 ---
 
-### 四种暴露方式
+### 起因：一次机房断电，值班手机上响了 47 条告警
 
-| 方式 | 做法 | 适用 |
-| --- | --- | --- |
-| 直接暴露 `/metrics` | 应用内集成 client 库 | 自有服务（最推荐） |
-| 独立 exporter | 单独进程去采集 | 第三方系统（如 MySQL/Redis） |
-| Pushgateway | 短任务主动推送 | 批处理任务（不适合长驻服务） |
-| 文本文件（textfile） | 写 `.prom` 文件给 node_exporter 读 | 脚本/定时任务（最轻量） |
+凌晨两点，一台核心交换机掉电，机房里十几台机器先后断连。值班手机在四分钟内震了四十七次：node_exporter 的 up 告警、主机磁盘告警、服务进程告警、依赖它的上游服务告警，一条接一条地进来。人还没分清哪台是根因，通知渠道已经被刷屏，真正要紧的机房供电异常反而被淹在里面。这一篇不重复告警阈值怎么定、告警怎么分级，只讲 Alertmanager 里两件事：抑制（inhibit）让同一次故障只响一条主干告警，静默（silence）把预期内的告警临时压住；以及分组参数怎么配，写错了会把真故障一起吞掉。
 
-**判断**：
+### 抑制规则：source 触发之后压住 target
 
-```
-长期运行 + 自己写的代码 → 集成 client 库
-长期运行 + 别人的系统 → 独立 exporter
-定时跑的脚本 → textfile 或 pushgateway
-```
-
-### 指标命名的规范
-
-```
-格式：<namespace>_<subsystem>_<name>_<unit>
-例：app_http_requests_total
-    app_http_request_duration_seconds
-    app_queue_pending_jobs
-```
-
-四条规则：
-
-```
-① 用 base unit（秒而不是毫秒，字节而不是 KB）
-② 计数器用 _total 后缀
-③ 标签不要放高基数值（user_id、request_id 会炸掉 Prometheus）
-④ 需要被求和的用 counter，需要被平均的用 gauge，分布用 histogram
-```
-
-**高基数标签是最常见的事故**：把 `order_id` 做标签，一天能产生几百万个时间序列。
-
-### Go 实现（最简）
-
-```go
-package main
-
-import (
-    "net/http"
-    "github.com/prometheus/client_golang/prometheus"
-    "github.com/prometheus/client_golang/prometheus/promhttp"
-)
-
-var (
-    reqTotal = prometheus.NewCounterVec(
-        prometheus.CounterOpts{
-            Namespace: "app", Subsystem: "http",
-            Name: "requests_total", Help: "HTTP 请求总数",
-        },
-        []string{"method", "status"},
-    )
-    reqDur = prometheus.NewHistogramVec(
-        prometheus.HistogramOpts{
-            Namespace: "app", Subsystem: "http",
-            Name: "request_duration_seconds",
-            Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5},
-        },
-        []string{"route"},
-    )
-)
-
-func init() {
-    prometheus.MustRegister(reqTotal, reqDur)
-}
-
-func handler(w http.ResponseWriter, r *http.Request) {
-    timer := prometheus.NewTimer(reqDur.WithLabelValues("/api/orders"))
-    defer timer.ObserveDuration()
-    // ... 业务
-    reqTotal.WithLabelValues(r.Method, "200").Inc()
-}
-
-func main() {
-    http.Handle("/metrics", promhttp.Handler())
-    http.HandleFunc("/api/orders", handler)
-    http.ListenAndServe(":8080", nil)
-}
-```
-
-**要点**：
-
-- `CounterVec` 用 `.Inc()` / `.Add()`
-- `HistogramVec` 用 `NewTimer` 或 `.Observe(seconds)`
-- **不要每次请求创建新的 metric**（会内存泄漏），要在 init 时注册
-
-### Python 实现
-
-```python
-from prometheus_client import Counter, Histogram, start_http_server
-import time
-
-REQ = Counter('app_http_requests_total', 'HTTP 请求总数', ['method', 'status', 'route'])
-DUR = Histogram('app_http_request_duration_seconds', '请求耗时',
-                ['route'], buckets=(.005,.01,.025,.05,.1,.25,.5,1,2.5))
-
-def handle(method, route, status):
-    start = time.time()
-    try:
-        pass                      # 业务
-    finally:
-        DUR.labels(route=route).observe(time.time() - start)
-        REQ.labels(method=method, status=str(status), route=route).inc()
-
-start_http_server(9101)           # 单独端口暴露 /metrics
-```
-
-**注意**：`start_http_server` 会再起一个线程/端口，与业务端口分开更安全（避免 `/metrics` 暴露到公网）。
-
-### 独立 exporter（采集别人的系统）
-
-一个最小 Python exporter：
-
-```python
-import subprocess, json
-from prometheus_client import Gauge, start_http_server, REGISTRY
-
-CONN = Gauge('mysql_threads_connected', '当前连接数')
-SLOW = Gauge('mysql_slow_queries_total', '慢查询累计')
-
-def collect():
-    out = subprocess.check_output([
-        'mysql', '-N', '-e',
-        "SHOW GLOBAL STATUS WHERE Variable_name IN ('Threads_connected','Slow_queries')"
-    ], text=True)
-    for line in out.strip().splitlines():
-        name, val = line.split('\t')
-        if name == 'Threads_connected': CONN.set(float(val))
-        else: SLOW.set(float(val))
-
-if __name__ == '__main__':
-    start_http_server(9104)
-    while True:
-        try: collect()
-        except Exception as e: print('collect failed:', e)
-        import time; time.sleep(15)
-```
-
-### Prometheus 侧配置
+抑制的思路是：当一条代表根因的告警（source）触发时，所有受它牵连、症状相似的告警（target）先不发通知，避免次生告警刷屏。规则写在 Alertmanager 配置里，核心是 source、target 和 equal 三个字段。
 
 ```yaml
-scrape_configs:
-- job_name: 'app'
-  static_configs:
-  - targets: ['10.0.0.10:8080']
-    labels:
-      env: prod
-      service: order-api
+inhibit_rules:
+  - source_matchers:
+      - alertname = "InstanceDown"
+    target_matchers:
+      - alertname =~ "NodeFilesystemAlmostOutOfSpace|ServiceProcessMissing"
+    equal:
+      - instance
+      - job
 ```
 
-### "自定义指标接不上"的排查
+- `source_matchers` 选哪条告警是根因告警；`target_matchers` 选哪些告警可以被压住。
+- `equal` 是对齐维度：只有 source 和 target 在这些标签上取值相同，抑制才生效。上例里同一台 `instance`、同一个 `job` 上的磁盘和进程告警，才会被这台机器的宕机告警压住；别的机器上同名告警不受影响。
+- 只写 source/target 不写 equal，等于跨实例一刀切：一台机器宕机，把整个 job 下所有机器的同类告警全压住，这是最常见的事故来源。
 
-| 现象 | 原因 |
-| --- | --- |
-| Target `down` | 端口不通 / 路径不是 `/metrics` |
-| 指标不出现 | 名字与 `namespace` 拼接不符（实际是 `app_http_requests_total`） |
-| 图表断断续续 | 抓取超时（`scrape_timeout` 太短，采集慢） |
-| Prometheus 内存暴涨 | 高基数标签，或标签组合爆炸 |
-| 数值总是 0 | Counter 没被调用，或 `Inc()` 写在了错误分支 |
+怎么验证生效：在测试环境同时触发 source 和 target 两条告警，`amtool alert query` 看 target 的状态是否被标记为 inhibited；再换一台不同 instance 触发同名 target，确认它没有被压住。
+
+### 静默：临时压住预期内的告警
+
+静默和抑制是两回事：抑制是配置驱动、自动生效；静默是人在某次变更、维护窗口里手动压住一段时间的告警。`amtool silence add` 一条命令就能建，必须同时写到期时间、匹配条件和责任人。
 
 ```bash
-# 手工验证
-curl -s http://10.0.0.10:8080/metrics | grep app_http
-# Prometheus 里查目标状态
-# 在 Prometheus UI 的 /targets 页面看 last scrape 与 error
+amtool silence add alertname="InstanceDown" instance="app-01" \
+  --duration 30m \
+  --comment "晚间更换机房网线，期间预期短暂断连" \
+  --author "oncall-zhang"
 ```
 
-### 用 textfile 采集脚本指标（最轻量）
+- `--duration` 给静默一个明确的到期点，到期自动解除；不写到期时间的静默最危险，变更做完忘了取消，这条告警可能哑半年。
+- `--comment` 写原因，`--author` 写责任人，接手的人看到静默记录才知道是谁、为什么压的，也知道出问题找谁。
+- 临时静默到期后要回头确认：如果一次维护需要反复延期，要么告警该下线，要么系统状态长期异常没人管。
 
-```bash
-#!/usr/bin/env bash
-# 由 cron 每分钟跑一次
-OUT=/var/lib/node_exporter/textfile/backup.prom
-TMP=$(mktemp)
-{
-  echo "backup_last_success_timestamp $(date +%s)"
-  echo "backup_size_bytes $(du -sb /backup | awk '{print $1}')"
-  echo "backup_duration_seconds 42"
-} > "$TMP"
-mv "$TMP" "$OUT"      # 原子替换（避免读到半边文件）
+怎么验证生效：`amtool silence list` 能看到刚建的静默及其到期时间；在静默期内触发匹配告警，通知渠道收不到；到期后再触发，告警恢复推送。
+
+### 分组四参数：同一次故障发几条、隔多久重提
+
+告警进 Alertmanager 后先分组（grouping），再按组发通知。四个参数各管一件事，配在一起决定同一次故障响几条、隔多久再提醒。
+
+```yaml
+route:
+  group_by: ['alertname', 'cluster']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 3h
 ```
 
-`mv` 而不是直接写：**避免 node_exporter 读到写了一半的文件**。
+- `group_by`：按哪些标签把告警归到一组。归一组的告警合并成一条通知发出，而不是各自单发。
+- `group_wait`：一组里第一条告警到达后，先等这么久，凑齐同组其它告警再发，避免一条告警分好几次通知。
+- `group_interval`：一组已有告警发出后，该组新增告警要隔多久才补一条通知，控制同组内的增量推送频率。
+- `repeat_interval`：一条告警一直没恢复，隔多久重提一次，提醒值班人这事还挂着；设太短等于刷屏，设太长故障会被遗忘。
 
-### 检查清单
+怎么验证生效：同一组触发两条告警，观察第一条通知是否在 group_wait 后发出、两条合并在一条通知里；长时间不恢复的告警按 repeat_interval 节奏重复推送。
 
-```
-□ 指标命名符合 `<ns>_<subsystem>_<name>_<unit>`
-□ 用 base unit（秒/字节）
-□ 标签不做高基数
-□ metric 在启动时注册一次，不在请求里创建
-□ `/metrics` 与业务端口分开（必要时只绑内网）
-□ 采集超时与抓取间隔匹配
-□ textfile 用原子替换
-□ 有 exporter 自身的存活监控
-```
+### 三种把真故障一起吞掉的典型错法
+
+抑制和静默配错，最严重的后果不是噪音没压住，而是真故障不响。下面按情形列清楚什么判断是对的、什么写法会出事：
+
+| 情形 | 正确判断 | 别这么用 |
+| --- | --- | --- |
+| 实例宕机连带压住磁盘、进程告警 | 按 instance、job 对齐，只压同一台机器的次生告警 | 不写 equal，把整个 job 下所有机器的告警一起压住 |
+| 变更窗口前临时压告警 | 写清到期时间、原因、责任人，窗口结束复核 | 静默不设到期，或只写先压一下不留记录 |
+| 根因告警本身误触发 | 先修根因告警的规则，再让抑制生效 | 把抑制规则放宽到所有同类告警，让抑制代替告警治理 |
+| 上游服务抖动引发下游批量告警 | 按上下游标签对齐，压下游牵连告警 | 用拉长 repeat_interval 代替抑制，下游告警照样逐条响 |
+
+怎么验证生效：对照上表逐类构造场景，确认误压场景下 target 仍然推送通知，而不是被规则悄悄吃掉。
+
+### 本章要点
+
+- 抑制靠 source/target/equal 三要素，equal 决定按什么维度对齐，不写 equal 就会跨实例误压
+- 静默必须带到期时间、原因、责任人，到期自动解除，长期静默要进定期复核
+- group_by 定分组维度，group_wait 凑首条通知，group_interval 控增量推送，repeat_interval 控未恢复告警的重提节奏
+- 抑制只压同源次生告警，根因告警本身要先治理，不能用放宽抑制代替修规则
+- 配完抑制和静默都要在测试环境双向验证：该压的压住了，不该压的仍然能响

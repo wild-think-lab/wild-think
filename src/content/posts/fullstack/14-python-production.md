@@ -1,287 +1,73 @@
 ---
-title: Python 服务的生产化：从 "python app.py" 到能扛流量的服务
-description: Gunicorn/Uvicorn 的选择、worker 数、优雅重启、依赖锁定、日志与健康检查，以及五个必改项。
+title: Python 异步：asyncio 在 Web 服务里怎么用
+description: 讲清 async/await 与事件循环、FastAPI 异步路径、阻塞调用后果、超时连接池与 gather 并发上限。
 date: 2024-06-23
-tags: [Python, 部署, 后端]
+tags: [异步编程, 并发控制, Web服务, Python]
 ---
 
-### 别用 `python app.py` 上生产
+### 起因：接口里串行调三个内部服务，响应时间是三者之和
 
-```
-开发服务器（Flask dev server / runserver）：
-① 单进程单线程
-② 无超时控制
-③ 无优雅关闭
-④ 有调试器暴露风险
-```
+一个聚合接口依次调用商品、库存、优惠三个内部服务，三个调用互不依赖，但代码写成串行 `await` 链，响应时间是三次网络往返相加，P95 压到八百毫秒。改成并发之后，响应时间压到最慢那一次调用的耗时。这个案例不涉及部署形态和 worker 数（那是上生产文章讲的内容），只讲 asyncio 在 Web 服务里怎么用、哪些坑会让异步名存实亡。
 
-**它只适合本地开发**。
+### async/await 与事件循环：协程在同一个线程里切换
 
-### 同步 vs 异步
+异步的核心是事件循环：单线程内维护一个任务队列，遇到等待（网络 IO、锁、定时）时把当前协程挂起，让出线程跑下一个就绪任务，等待完成后再回来继续。`async def` 定义协程函数，调用它返回协程对象，`await` 一个可等待对象时让出控制权；没有事件循环驱动，协程对象不会执行任何代码。
 
-```
-同步框架（Flask、Django WSGI）→ Gunicorn（sync worker）
-异步框架（FastAPI、Starlette）→ Uvicorn（ASGI worker）
-```
+理解异步的关键：协程并发不是多线程并行，同一个事件循环里同一时刻只有一个协程在跑，换来的是大量 IO 等待时间被复用，而不是 CPU 算力翻倍。CPU 密集计算塞进协程，不会变快，反而会因为任务切换增加开销。
 
-**Gunicorn 也能跑 ASGI**（`-k uvicorn.workers.UvicornWorker`），这是最常用的组合：
+还要分清协程和线程的边界：异步框架内部仍然有线程池承接同步路由和阻塞调用，事件循环线程本身不做重活。判断一段代码会不会占住循环，就看它有没有让出控制权：`await` 异步客户端的调用会挂起等待，纯 Python 计算和同步库调用不会。接口里混着用同步、异步两种客户端时，先列清每个下游调用走的是哪条路径，再决定要不要整体异步化。
 
-```bash
-gunicorn app.main:app \
-  -k uvicorn.workers.UvicornWorker \
-  -w 4 \
-  -b 0.0.0.0:8000 \
-  --timeout 60 \
-  --graceful-timeout 30 \
-  --access-logfile - \
-  --error-logfile -
-```
+### FastAPI 与 Starlette 的异步路径
 
-### worker 数怎么定
+FastAPI 基于 Starlette，路由处理函数可以写成 `async def` 或普通 `def`。写成 `async def` 的函数直接跑在事件循环上；写成普通 `def` 的函数，Starlette 会把它丢到线程池里执行，不占事件循环。框架对 `async` 路由和同步路由走两条不同路径，混用之前先确认自己的函数落在哪条线上。
 
-```
-同步 worker：workers = 2 × CPU 核数 + 1
-异步 worker：workers ≈ CPU 核数（每个 worker 内部并发处理）
-```
+异步路径适合等待数据库、HTTP 下游、消息队列这类 IO；同步路径适合已经在用同步客户端库、暂时改造成本高的接口。判断当前函数在事件循环还是线程池，看路由定义有没有 `async`，不要凭感觉。
 
-**为什么同步是 `2×CPU+1`**：
+### async 里混进阻塞调用会怎样
 
-```
-一个 worker 在等 IO 时，另一个可以用 CPU
-（来自 Gunicorn 官方文档的经验公式）
-```
+事件循环被阻塞是异步服务最常见的事故：协程里调用了同步阻塞的库、做了重计算、或者 `time.sleep`，线程被占住，事件循环无法切换到其他就绪任务，表面看就是所有并发请求一起卡顿，CPU 却不高。阻塞可能来自同步驱动、同步 HTTP 客户端、CPU 密集循环，也可能来自没加超时的下游调用。
 
-**但内存是硬约束**：
+定位方法：压测时观察接口延迟是否随并发上升而整体抬升，再在路由里逐步注释调用，找到占住循环的那段。修复方向是把阻塞操作挪到线程池执行，或者换成异步客户端；重计算任务不该放在 Web 协程里，应该走后台任务或离线处理。
 
-```
-每个 worker 一个 Python 进程（各自 import 一遍库）
-Django 项目单 worker 常 100–200MB
-→ 16G 机器最多 8 个 worker 左右
-```
+### 超时、连接池与并发上限
 
-**异步框架的优势**：
+异步 HTTP 调用必须配超时，否则下游慢响应会把协程一直挂住，任务越积越多。httpx 的异步客户端支持总超时、连接超时和读写超时分段配置；连接池要复用同一个 `AsyncClient` 实例，每次请求新建客户端会反复建连，连接数失控。
 
-```
-一个 worker 能同时处理成百上千个协程
-→ 同样的内存，更高并发
-```
-
-**代价**：同步代码里的阻塞调用会卡住整个事件循环（要特别小心）。
-
-### 五个必改项
-
-**① 优雅重启**
-
-```bash
-# Gunicorn：向 master 发 HUP，重启 worker（不断连接）
-kill -HUP $(cat /run/gunicorn.pid)
-
-# Uvicorn 独立运行
-kill -TERM $(cat /run/uvicorn.pid)   # 支持优雅关闭
-```
-
-**`graceful-timeout`**：给正在处理的请求多久时间去完成（默认 30s）。
-
-**② 超时**
-
-```bash
---timeout 60          # worker 处理超过 60s 会被 kill（防挂死）
---graceful-timeout 30
-```
-
-**`--timeout` 太长会导致"卡住的 worker 长期占资源"**；太短会误杀慢接口。
-
-**③ 依赖锁定**
-
-```bash
-# 用 pip-tools 或 uv
-pip-compile requirements.in -o requirements.txt
-# 或
-uv pip compile requirements.in -o requirements.txt
-```
-
-**为什么必须锁定**：
-
-```
-requirements.txt 里写 requests>=2.0 → 每次部署可能装到不同版本
-→ 昨天好好的，今天崩了
-```
-
-**锁到 `==` 且带 hash**：
-
-```bash
-pip install --require-hashes -r requirements.txt
-```
-
-**④ 日志**
+并发控制用信号量限制同时在跑的任务数，`asyncio.gather` 会把传入的任务全部排上，下游扛不住时要靠信号量限流：
 
 ```python
-import logging, sys
+import asyncio
+import httpx
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s %(levelname)s %(name)s %(message)s',
-    stream=sys.stdout,     # 容器里写 stdout，由运行时收集
-)
+async def fetch(client: httpx.AsyncClient, url: str, sem: asyncio.Semaphore):
+    async with sem:
+        resp = await client.get(url, timeout=httpx.Timeout(5.0, connect=2.0))
+        return resp.status_code
+
+async def main(urls: list[str]):
+    sem = asyncio.Semaphore(10)
+    async with httpx.AsyncClient() as client:
+        return await asyncio.gather(*(fetch(client, u, sem) for u in urls))
 ```
 
-**规则**：
+`gather` 任一个任务抛异常会默认冒泡中断整体结果；需要容忍部分失败时，加 `return_exceptions=True`，事后逐个检查返回值是异常还是结果。信号量数量按下游承受能力和连接池上限定，不是越大越好。
 
-```
-① 写 stdout/stderr（不要自己写文件，容器场景会丢）
-② 结构化（JSON 更好，便于检索）
-③ 带 request_id（串联一次请求的所有日志）
-```
+### 什么时候不该用异步
 
-**⑤ 健康检查**
+| 场景 | 建议 | 别这么用 |
+| --- | --- | --- |
+| 接口主要是等下游 IO | 用 async 路由加异步客户端，事件循环等待被复用 | 异步函数里调同步阻塞库 |
+| 接口以本地计算为主 | 用同步路由加线程池，CPU 密集不适合协程并发 | 把计算拆成多个协程假装并发 |
+| 现有同步库改造量大 | 先留同步路由逐步迁移，框架会把 def 路由丢线程池 | 全量重写为 async 再上线 |
+| 下游连接数有限 | 信号量加连接池限流，并发上限受下游和池大小约束 | gather 不限并发全部发出 |
+| 需要长连接 WebSocket | 选 ASGI 异步服务，长连接依赖事件循环模型 | 用同步 WSGI 服务扛长连接 |
 
-```python
-@app.get("/healthz")
-def healthz():
-    return {"status": "ok"}
+判断要不要上异步，先看接口的时间花在哪：大部分时间在等 IO，异步收益明显；大部分时间在算，线程池或进程模型更合适。
 
-@app.get("/readyz")
-def readyz():
-    # 检查依赖（DB / Redis）
-    try:
-        db.execute("SELECT 1")
-        return {"status": "ready"}
-    except Exception:
-        return JSONResponse({"status": "not ready"}, status_code=503)
-```
+### 本章要点
 
-**`liveness` 与 `readiness` 要分开**：
-
-```
-liveness ：进程活着吗（挂了就重启）
-readiness：能接流量吗（依赖故障时摘除，但不重启）
-```
-
-**混在一起会导致"数据库短暂抖动 → 全部 Pod 被杀重启"**。
-
-### 容器化要点
-
-```dockerfile
-FROM python:3.12-slim
-
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1
-
-WORKDIR /app
-
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-COPY . .
-
-RUN useradd -m app && chown -R app /app
-USER app
-
-EXPOSE 8000
-CMD ["gunicorn", "app.main:app", "-k", "uvicorn.workers.UvicornWorker", \
-     "-w", "4", "-b", "0.0.0.0:8000", "--timeout", "60", \
-     "--access-logfile", "-", "--error-logfile", "-"]
-```
-
-**关键三行**：
-
-```
-PYTHONUNBUFFERED=1   → 日志实时输出（否则容器里看不到日志）
-非 root 用户         → 安全
---no-cache-dir       → 镜像更小
-```
-
-### 一个常见性能坑：数据库连接池
-
-```python
-# 错的：每个请求新建连接
-def get_user(uid):
-    conn = pymysql.connect(...)
-    ...
-
-# 对的：连接池
-from sqlalchemy import create_engine
-engine = create_engine(
-    "mysql+pymysql://...",
-    pool_size=10,
-    max_overflow=20,
-    pool_pre_ping=True,      # 取连接前 ping 一下（防死连接）
-    pool_recycle=3600,       # 1 小时回收（防被服务端断开）
-)
-```
-
-**`pool_pre_ping` + `pool_recycle` 是必配**，否则会遇到"隔夜第一个请求超时"。
-
-### 内存与 GC
-
-```
-Python 的内存不会及时还给 OS（pymalloc 机制）
-→ RSS 只增不减是正常现象
-```
-
-**真正的内存泄漏识别**：
-
-```python
-# 用 tracemalloc 或 memray 定位
-import tracemalloc
-tracemalloc.start()
-# ... 跑一段时间
-snapshot = tracemalloc.take_snapshot()
-for stat in snapshot.statistics('lineno')[:10]:
-    print(stat)
-```
-
-**处理**：
-
-```
-① 确认是"缓存增长"还是"真泄漏"（前者可设上限）
-② Gunicorn 加 --max-requests 1000 --max-requests-jitter 100（定期重启 worker）
-③ 大对象用完置 None，或分页处理
-```
-
-**`--max-requests` 是"止损"而非修复**，但生产上很实用。
-
-### 一个可直接用的 systemd unit
-
-```ini
-[Unit]
-Description=app
-After=network.target
-
-[Service]
-Type=notify
-User=app
-WorkingDirectory=/opt/app
-Environment="PATH=/opt/app/.venv/bin"
-ExecStart=/opt/app/.venv/bin/gunicorn app.main:app \
-    -k uvicorn.workers.UvicornWorker -w 4 -b 127.0.0.1:8000 \
-    --timeout 60 --graceful-timeout 30
-ExecReload=/bin/kill -HUP $MAINPID
-Restart=always
-RestartSec=3
-LimitNOFILE=65535
-
-[Install]
-WantedBy=multi-user.target
-```
-
-**`Type=notify`** 需要 Gunicorn 支持 sd_notify（较新版本支持），否则用 `Type=simple`。
-
-### 检查清单
-
-```
-□ 不用开发服务器上生产
-□ 同步用 Gunicorn、异步用 Uvicorn
-□ worker 数按 CPU + 内存双重约束
-□ --timeout 与 --graceful-timeout 设好
-□ 优雅重启（HUP / TERM）
-□ 依赖锁到 == 且可带 hash
-□ 日志写 stdout + 带 request_id
-□ liveness/readiness 分开
-□ 连接池配 pre_ping + recycle
-□ 容器里 PYTHONUNBUFFERED=1 + 非 root
-□ 有内存泄漏定位手段（tracemalloc/memray）
-□ --max-requests 兜底
-□ systemd unit 完整（Restart + LimitNOFILE）
-```
+- 协程并发是单线程内的 IO 等待复用，不是多 CPU 并行，CPU 密集任务塞进协程不会更快
+- FastAPI 的 `async def` 路由跑在事件循环上，普通 `def` 路由进线程池，两条路径不要混着判断
+- 阻塞调用占住事件循环会让所有并发请求一起卡顿，定位靠压测延迟特征加逐步注释，修复靠异步化或挪线程池
+- 异步 HTTP 必须配超时、复用连接池，用信号量限制并发，`gather` 要处理部分失败
+- 异步按 IO 占比选择，IO 密集收益明确，计算密集和改造不划算的场景留在同步路径更稳
