@@ -1,7 +1,7 @@
 ---
 title: Argo Workflows 速查
 summary: 提交/查看/重试/日志的常用命令，以及 DAG 与 artifacts 的写法要点。
-group: devops
+group: 交付与自动化
 order: 1
 tags: [Argo, 工作流]
 ---

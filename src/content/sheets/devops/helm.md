@@ -1,7 +1,7 @@
 ---
 title: Helm 速查
 summary: chart 结构、install/upgrade/rollback、values 覆盖与调试，以及"渲染结果不对"的排查方式。
-group: devops
+group: 交付与自动化
 order: 2
 tags: [Helm, Kubernetes]
 ---

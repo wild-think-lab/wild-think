@@ -2,7 +2,7 @@
 title: ClickHouse 速查
 description: 建表、写入、查询、运维命令与常见优化的一句话版本。
 summary: 引擎选择、排序键、分区、物化视图与系统表，一张纸覆盖日常操作。
-group: data
+group: 数据与存储
 order: 3
 tags: [ClickHouse, OLAP, 数据库]
 ---

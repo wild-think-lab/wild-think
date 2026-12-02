@@ -1,7 +1,7 @@
 ---
 title: awk 速查
 summary: 字段处理、条件过滤、聚合统计、格式化输出与内置变量，一张纸解决日常文本处理。
-group: linux
+group: Linux 系统
 order: 4
 tags: [awk, 文本处理, Shell]
 ---

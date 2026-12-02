@@ -1,7 +1,7 @@
 ---
 title: systemd 速查
 summary: unit 结构、常用命令、timer 写法、日志与排错，以及"改了不生效"的常见原因。
-group: linux
+group: Linux 系统
 order: 1
 tags: [Linux, systemd]
 ---

@@ -1,7 +1,7 @@
 ---
 title: OpenTelemetry 速查
 summary: Collector 三段式配置、常用 processor 顺序、自身指标、tail sampling 与排障判据。
-group: monitor
+group: 监控与日志
 order: 1
 tags: [OpenTelemetry, 可观测, 采集]
 ---

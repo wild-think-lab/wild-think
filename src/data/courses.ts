@@ -105,7 +105,7 @@ export const COURSES: Course[] = [
   },
   {
     id: 'security-basics',
-    name: '安全运维入门：从盘资产到能应急',
+    name: '安全运维入门：从盘点资产到应急响应',
     en: 'SECURITY OPERATIONS',
     tag: '安全',
     desc: '不假设你有安全背景。从资产盘点与威胁建模讲起，讲清账号权限、暴露面收敛、日志检测，最后落到一次应急响应的前 60 分钟。',
@@ -287,7 +287,7 @@ export const COURSES: Course[] = [
   },
   {
     id: 'pentest',
-    name: '网安进阶：授权测试与防御落地',
+    name: '网安进阶：合规基线与防御落地',
     en: 'SECURITY TESTING',
     tag: '网安',
     desc: '严格按"授权范围内、防御为目标"来写。讲清授权与边界、资产测绘、四类高频漏洞的原理与修法，最后落到加固、检测与应急时间线。',

@@ -1,7 +1,7 @@
 ---
 title: kubectl 速查
 summary: 按场景组织：看状态、查日志、进容器、排 Pending/CrashLoop、改配置、做回滚、抓资源与事件，常用别名与输出格式化一并给。
-group: Kubernetes
+group: 容器与 K8s
 order: 4
 tags: [Kubernetes, kubectl, 排障]
 ---

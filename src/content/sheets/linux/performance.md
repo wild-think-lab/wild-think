@@ -1,7 +1,7 @@
 ---
 title: Linux 性能分析速查
 summary: 按 CPU、内存、磁盘、网络四类给出"先看什么、再看什么"的顺序，每条命令附判读阈值。
-group: Linux
+group: Linux 系统
 order: 4
 tags: [性能, linux, 排障]
 ---

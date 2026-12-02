@@ -1,7 +1,7 @@
 ---
 title: 排障命令速查：从"哪里慢"到"为什么慢"
 summary: 一页装下 CPU、内存、IO、网络、进程五类问题的第一命令，每条都说明"看哪个数字下结论"。
-group: Linux
+group: Linux 系统
 order: 3
 tags: [linux, 排障, 性能]
 ---

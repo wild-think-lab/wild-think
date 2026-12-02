@@ -1,7 +1,7 @@
 ---
 title: Velero 速查
 summary: 备份/恢复/定时/迁移的常用命令，以及"备份了但没备到卷"的检查方法。
-group: kubernetes
+group: 容器与 K8s
 order: 2
 tags: [Velero, 备份]
 ---

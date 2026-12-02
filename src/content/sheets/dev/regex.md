@@ -1,7 +1,7 @@
 ---
 title: 正则表达式速查（PCRE 与常用引擎）
 description: 元字符、量词、分组、断言、贪婪与回溯，加上十种语言里最容易踩的差异。
-group: dev
+group: 开发工具
 order: 4
 tags: [正则, 文本处理]
 ---

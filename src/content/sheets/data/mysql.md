@@ -1,7 +1,7 @@
 ---
 title: MySQL 排障与调优速查
 summary: 慢查询怎么定位、EXPLAIN 每一列看什么、锁等待怎么查、连接数与缓冲池、常用诊断语句与备份恢复一条龙。
-group: 数据
+group: 数据与存储
 order: 7
 tags: [MySQL, SQL, 性能, 排障]
 ---

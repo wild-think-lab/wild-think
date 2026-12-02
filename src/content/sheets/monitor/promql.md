@@ -1,7 +1,7 @@
 ---
 title: PromQL 速查
 summary: 指标类型、selector、rate/irate、常用表达式模板、告警规则与降噪，一页装下日常调面板和写规则的姿势。
-group: 监控
+group: 监控与日志
 order: 9
 tags: [Prometheus, PromQL, 监控]
 ---

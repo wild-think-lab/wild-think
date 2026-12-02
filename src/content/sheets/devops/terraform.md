@@ -1,7 +1,7 @@
 ---
 title: Terraform 常用命令速查
 summary: init/plan/apply 的标准流程、state 操作与坑、import 与 taint、以及"plan 显示要删库"时的止损顺序。
-group: 自动化
+group: 交付与自动化
 order: 4
 tags: [terraform, IaC, 云]
 ---

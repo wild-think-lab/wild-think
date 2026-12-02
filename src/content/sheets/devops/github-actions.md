@@ -1,7 +1,7 @@
 ---
 title: GitHub Actions 流水线速查
 summary: 触发条件、缓存、矩阵、权限与密钥、复用与调试，附五个常见报错的解法。
-group: 自动化
+group: 交付与自动化
 order: 3
 tags: [ci, github-actions, devops]
 ---

@@ -1,7 +1,7 @@
 ---
 title: sed 速查
 summary: 替换、删除、插入、按行范围操作与原地修改，一张纸覆盖 90% 日常用法。
-group: linux
+group: Linux 系统
 order: 3
 tags: [sed, 文本处理, Shell]
 ---

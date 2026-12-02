@@ -1,7 +1,7 @@
 ---
 title: PostgreSQL 速查
 summary: psql 常用命令、备份恢复（pg_dump/pg_basebackup/PITR）、性能诊断（pg_stat_* 视图）、以及真空与索引维护。
-group: Data
+group: 数据与存储
 order: 1
 tags: [postgresql, 数据库, 运维]
 ---

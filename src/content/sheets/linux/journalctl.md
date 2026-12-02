@@ -1,7 +1,7 @@
 ---
 title: journalctl 速查
 summary: 按服务/时间/优先级/启动次数查询日志、输出格式、清理与持久化配置。
-group: linux
+group: Linux 系统
 order: 1
 tags: [Linux, systemd, 日志]
 ---

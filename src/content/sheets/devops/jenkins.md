@@ -1,7 +1,7 @@
 ---
 title: Jenkins 速查
 summary: 流水线语法、常用 step、凭据与 agent 配置、排错要点，以及"Jenkins 慢"的四个原因。
-group: DevOps
+group: 交付与自动化
 order: 1
 tags: [jenkins, ci, 流水线]
 ---

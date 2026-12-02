@@ -1,7 +1,7 @@
 ---
 title: Redis 运维速查
 summary: 连接与信息、内存与淘汰、慢查询与阻塞、主从与哨兵、集群与常见告警，一页覆盖日常 80% 的操作。
-group: 数据
+group: 数据与存储
 order: 3
 tags: [redis, 缓存, 运维]
 ---

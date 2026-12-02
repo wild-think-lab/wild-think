@@ -1,7 +1,7 @@
 ---
 title: Git 速查
 summary: 日常提交、分支与合并策略、撤销的四种层次、找"谁改的这行"、冲突解决、rebase 与 cherry-pick 的正确姿势。
-group: 开发
+group: 开发工具
 order: 6
 tags: [Git, 版本控制, 协作]
 ---

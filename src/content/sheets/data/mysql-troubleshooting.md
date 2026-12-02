@@ -1,7 +1,7 @@
 ---
 title: MySQL 排障速查
 summary: 连接、慢查询、锁等待、主从、空间与崩溃恢复，六类现象对应六组命令，附各字段判读。
-group: 数据
+group: 数据与存储
 order: 2
 tags: [mysql, 排障, 数据库]
 ---

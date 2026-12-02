@@ -1,7 +1,7 @@
 ---
 title: gRPC 速查
 summary: 常用 grpcurl 调试、proto 生成命令、错误码对照、超时与 keepalive 参数。
-group: service
+group: 中间件与服务
 order: 1
 tags: [gRPC, 服务, 调试]
 ---

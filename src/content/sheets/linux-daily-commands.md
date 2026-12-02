@@ -1,7 +1,7 @@
 ---
 title: Linux 日常命令速查
 summary: 找文件、看磁盘、查进程、管道处理、批量改文本——运维现场最常敲的三十条，带参数解释和不常用但关键时刻救命的写法。
-group: Linux
+group: Linux 系统
 order: 1
 tags: [Linux, 命令, 运维]
 ---

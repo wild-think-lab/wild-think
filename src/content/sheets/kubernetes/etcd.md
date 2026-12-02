@@ -1,7 +1,7 @@
 ---
 title: etcd 速查
 summary: 常用 etcdctl 命令、健康检查、快照与恢复、碎片整理与告警阈值。
-group: kubernetes
+group: 容器与 K8s
 order: 1
 tags: [Kubernetes, etcd]
 ---

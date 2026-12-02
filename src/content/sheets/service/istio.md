@@ -1,7 +1,7 @@
 ---
 title: Istio 速查
 summary: istioctl 常用命令、流量路由、mTLS 排查、以及"问题出在哪一层"的判断顺序。
-group: service
+group: 中间件与服务
 order: 1
 tags: [Istio, 服务网格]
 ---

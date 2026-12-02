@@ -1,7 +1,7 @@
 ---
 title: HPA/VPA 速查
 summary: HPA 常用命令、指标类型、behavior 防抖参数、VPA 三种模式与"扩不动"的排查顺序。
-group: kubernetes
+group: 容器与 K8s
 order: 2
 tags: [Kubernetes, 弹性, 容量]
 ---

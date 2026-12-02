@@ -1,7 +1,7 @@
 ---
 title: Ansible 速查
 summary: 临时命令、playbook 骨架、常用模块、变量与 vault、tags 与 check 模式、批量执行的并发与限流，现场照抄用。
-group: 自动化
+group: 交付与自动化
 order: 10
 tags: [Ansible, 自动化, 运维]
 ---

@@ -1,7 +1,7 @@
 ---
 title: Alertmanager 速查
 summary: 路由树、分组抑制静默、告警模板与高可用，以及"告警太多"的治理配置。
-group: monitor
+group: 监控与日志
 order: 3
 tags: [Alertmanager, Prometheus, 告警]
 ---

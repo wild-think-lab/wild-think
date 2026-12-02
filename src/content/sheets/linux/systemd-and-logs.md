@@ -1,7 +1,7 @@
 ---
 title: systemd 与日志速查
 summary: unit 写在哪、怎么写一个能自启的服务、依赖与重启策略、journalctl 的高频过滤、coredump 与资源限制，一页放全。
-group: Linux
+group: Linux 系统
 order: 2
 tags: [systemd, journalctl, 服务, 运维]
 ---

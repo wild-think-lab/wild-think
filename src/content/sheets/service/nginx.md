@@ -1,7 +1,7 @@
 ---
 title: Nginx 配置速查
 summary: 端口/虚拟主机/反代/负载均衡/TLS/限流/日志的常用片段，附"改完怎么验证"。
-group: Service
+group: 中间件与服务
 order: 1
 tags: [nginx, 反代, 配置]
 ---

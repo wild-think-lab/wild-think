@@ -1,7 +1,7 @@
 ---
 title: K8s 排障速查
 summary: 按"Pod 起不来、网络不通、服务 502、节点异常、存储挂不上"五类现象直接跳到对应命令，附判断依据。
-group: Kubernetes
+group: 容器与 K8s
 order: 7
 tags: [k8s, 排障, kubectl]
 ---

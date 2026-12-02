@@ -1,7 +1,7 @@
 ---
 title: curl 与 jq 速查
 summary: 调接口、抓时间分段、走代理、上传下载、看响应头；配 jq 把 JSON 拆成人能读的样子，一行提取想要的字段。
-group: 开发
+group: 开发工具
 order: 11
 tags: [curl, jq, HTTP, 调试]
 ---

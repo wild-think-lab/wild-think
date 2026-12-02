@@ -1,7 +1,7 @@
 ---
 title: Docker 速查
 summary: 镜像、容器、网络、卷、清理与排障：最常用的命令配上"什么时候该用哪条"，以及容器里没 ps/curl 时怎么查。
-group: 容器
+group: 容器与 K8s
 order: 5
 tags: [Docker, 容器, 镜像, 排障]
 ---

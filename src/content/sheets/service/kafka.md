@@ -1,7 +1,7 @@
 ---
 title: Kafka 速查
 summary: 集群运维常用命令、消费者组与积压排查、topic 管理、参数清单与故障判断。
-group: Service
+group: 中间件与服务
 order: 2
 tags: [kafka, 消息队列, 运维]
 ---

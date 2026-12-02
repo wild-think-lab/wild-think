@@ -1,7 +1,7 @@
 ---
 title: RAID 与磁盘速查
 summary: 各级别 RAID 的空间与容错、重建风险、家用/企业盘的取舍，以及"磁盘故障"的判断流程。
-group: storage
+group: 数据与存储
 order: 3
 tags: [RAID, 磁盘, 存储]
 ---

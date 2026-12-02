@@ -1,7 +1,7 @@
 ---
 title: Ceph 速查
 summary: 集群部署后的日常检查、OSD/MON/PG 状态判读、常见故障（PG 不干净、OSD down）的处理顺序。
-group: Storage
+group: 数据与存储
 order: 1
 tags: [ceph, 存储, 运维]
 ---

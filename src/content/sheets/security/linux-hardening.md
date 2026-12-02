@@ -1,7 +1,7 @@
 ---
 title: Linux 加固速查
 summary: SSH、权限、审计、防火墙与内核的十二条加固动作，每条配验证命令。
-group: security
+group: 安全
 order: 1
 tags: [Linux, 安全, 加固]
 ---

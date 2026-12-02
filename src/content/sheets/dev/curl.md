@@ -1,7 +1,7 @@
 ---
 title: curl 与 HTTP 调试速查
 summary: 请求构造、响应只看想要的字段、耗时拆解、上传下载与断点续传、代理与证书，一页解决接口对接问题。
-group: 开发
+group: 开发工具
 order: 2
 tags: [curl, http, 调试, 接口]
 ---

@@ -1,7 +1,7 @@
 ---
 title: HTTP 速查
 summary: 方法、状态码、关键头字段、缓存语义、连接复用与常见排障判断。
-group: network
+group: 网络
 order: 5
 tags: [HTTP, 网络, 排障]
 ---

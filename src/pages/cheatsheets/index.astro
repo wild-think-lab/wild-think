@@ -13,7 +13,11 @@ for (const s of sorted) {
   if (!groups.has(g)) groups.set(g, []);
   groups.get(g).push(s);
 }
-const groupList = Array.from(groups.entries());
+const GROUP_ORDER = ['Linux 系统', '网络', '安全', '容器与 K8s', '数据与存储', '监控与日志', '开发工具', '交付与自动化', '中间件与服务'];
+const rank = (g: string) => { const i = GROUP_ORDER.indexOf(g); return i === -1 ? GROUP_ORDER.length : i; };
+const groupList = Array.from(groups.entries())
+  .sort((a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0]))
+  .map(([g, list]) => [g, list.sort((a, b) => a.data.title.localeCompare(b.data.title, 'zh-Hans-CN'))] as [string, typeof list]);
 ---
 <BaseLayout
   title="速查表"

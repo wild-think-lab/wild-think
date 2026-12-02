@@ -2,7 +2,7 @@
 title: Grafana Loki 速查
 description: 部署形态、LogQL 语法、标签设计、保留策略与常见排障。
 summary: 从 promtail 采集到 LogQL 查询，一条链路看完。
-group: monitor
+group: 监控与日志
 order: 4
 tags: [Loki, 日志, Grafana]
 ---
