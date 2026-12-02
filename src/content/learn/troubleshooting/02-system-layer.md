@@ -1,230 +1,106 @@
 ---
 title: 系统层排错：CPU、内存、磁盘、进程
 module: 入门篇
-summary: 用六条命令建立"系统体检"，然后按 CPU、内存、磁盘、进程四类给出判读阈值与处理动作。
+summary: 系统层四类资源各给一条入门命令与异常判读依据，看清 CPU、内存、磁盘、进程分别卡在哪一类问题上。
 minutes: 24
 ---
 
-### 六条命令的体检
+## 一、先弄懂它是什么
+
+给服务器做体检，就像看体检报告：心率、血项、胸片、步态各看一项。CPU、内存、磁盘、进程是四个科室，各自有一项基础指标，异常再去对应科室深查。
+
+- **CPU 负载**：等待 CPU 运行的任务数量，负载高不等于 CPU 忙，还要区分是在计算还是在等 IO。
+- **内存可用量**：除去程序占用，内核与缓存可回收后实际还能分配给新程序的大小。
+- **磁盘容量**：既看字节占用，也看 inode，也就是文件系统给每个文件分配的编号表是否耗尽。
+- **进程状态**：进程是程序运行的实例；进程存在不代表能正常处理请求，线程可能全部卡住。
+
+配合判断：负载高加计算占比低加 IO 等待高，查磁盘；负载高加计算占比高，查进程；负载高加换页频繁，查内存。
+
+## 二、动手：四类资源各跑一遍体检命令
+
+第一组：CPU，先分清是在算还是在等。
 
 ```bash
-uptime              # 负载与运行时长
-free -h             # 内存与 swap
-df -h               # 磁盘容量
-df -i               # inode
-ss -lntp            # 监听端口与进程
-dmesg -T | tail -30 # 内核消息（OOM、磁盘、网卡）
-```
-
-**这六条能覆盖 70% 的"服务器不正常"**。
-
-### CPU：负载高先分清"算"还是"等"
-
-```bash
-uptime
-# load average: 8.20, 6.10, 5.30
-
+top
 vmstat 1 5
-# procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu------
-#  r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st
-#  8  2      0 120000  8000 900000    0    0    120    80  800 1200 75  8 12  5  0
+pidstat -u 1 5
 ```
 
-**判读**：
+预期：`top` 按 CPU 占用排序看到前列进程；`vmstat` 的 r 列大于核数且 us 偏高，说明 CPU 真不够；b 列大于 0 且 wa 偏高，说明在等 IO，不是 CPU 不够。
 
-```
-r（运行队列） > CPU 核数 → CPU 真的不够（us 会很高）
-b（阻塞）    > 0 且 wa 高 → 在等 IO（不是 CPU 不够）
-si/so        持续 > 0    → 在用 swap（内存不足，性能崩塌）
-```
-
-**关键结论：负载高不等于 CPU 忙**。
-
-```
-load 高 + us 低 + wa 高 → 查磁盘
-load 高 + us 高          → 查进程
-load 高 + si/so 高       → 查内存
-```
-
-**找占用 CPU 的进程**：
+第二组：内存，先看还能用多少。
 
 ```bash
-top -H -o %CPU        # 按线程看
-pidstat -u 1 5        # 每进程 CPU
-ps -eo pid,ppid,pcpu,pmem,cmd --sort=-pcpu | head
+free -m
 ```
 
-**找哪段代码在烧 CPU**：
+预期：`available` 列才是当前还能分配的内存；available 很低且换出持续，说明内存不足；available 充足但应用报内存错误，问题在应用自身堆或容器配额。
 
-```bash
-# 用 perf
-perf top -p <pid>
-# 或
-perf record -F 99 -p <pid> -g -- sleep 30
-perf report
-```
-
-### 内存：先看 OOM，再看泄漏
-
-```bash
-free -h
-#               total        used        free      shared  buff/cache   available
-# Mem:           15Gi        9.2Gi       1.0Gi       200Mi        5.5Gi        5.4Gi
-```
-
-**`available` 才是"还能用多少"**（buff/cache 可回收）。
-
-**关键判断**：
-
-```
-available 很低 + swap used 高 → 真的内存不足
-available 充足 + 应用报 OOM → 应用自己的 limit（如 JVM heap、容器 limit）
-```
-
-**查 OOM**：
-
-```bash
-dmesg -T | grep -i "out of memory"
-journalctl -k | grep -i oom
-# 会看到 "Killed process 1234 (java)"
-```
-
-**容器里的 OOM** 不在 dmesg，而是：
-
-```bash
-kubectl describe pod <pod> | grep -A3 "Last State"
-# Reason: OOMKilled
-```
-
-**查内存泄漏（持续增长）**：
-
-```bash
-# 观察 30 分钟的变化
-for i in $(seq 1 6); do
-  ps -o rss= -p <pid>; sleep 300
-done
-```
-
-或：
-
-```bash
-pidstat -r 60 10      # 每 60 秒采一次 RSS
-```
-
-**`RSS` 持续上涨不回落的，就是泄漏**（正常应用会有 GC/释放）。
-
-### 磁盘：df 与 du 的差异是关键
+第三组：磁盘，容量、inode、占用大小一起看。
 
 ```bash
 df -h
 df -i
 du -sh /var/* 2>/dev/null | sort -h
-```
-
-**必查的三种"假满"**：
-
-```
-① inode 满（df -i 100%）→ 小文件太多
-② 已删除但被占用（df 与 du 差异大）→ lsof +L1
-③ 挂载点被覆盖（findmnt 看是否真挂上）
-```
-
-**查 IO 压力**：
-
-```bash
 iostat -xz 1 5
-# await 高 + %util 接近 100% → 磁盘饱和
 ```
 
-**找写盘最多的进程**：
+预期：`df -h` 看字节占用是否接近满；`df -i` 看 inode 是否打满；`du -sh` 定位哪个目录最大；`iostat` 中 await 偏高且 `%util` 接近满，说明磁盘 IO 饱和。
+
+第四组：进程，确认活着的进程是否真在干活。
 
 ```bash
-iotop -oPa
-# 或
-pidstat -d 1 5
+ss -lnt | grep :8080
+jstack <pid>
+strace -p <pid>
 ```
 
-**临时救急**：
+预期：`ss -lnt` 确认端口在监听；`jstack` 抓出线程栈，大量线程卡在同一等待点说明锁竞争或依赖不响应；`strace -p` 观察在等什么系统调用，长时间无动作则进程已卡死。
 
-```bash
-# 清日志（注意别删正在写的）
-journalctl --vacuum-size=200M
-find /var/log -name "*.log.*" -mtime +7 -delete
-```
+## 三、判据表
 
-### 进程：进程还在但服务不正常
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 负载很高但 us 低、wa 偏高 | 磁盘 IO 等待拖慢进程 | `iostat -xz` 的 await 与 `%util` |
+| free 剩余不多但 buff/cache 很大 | 缓存可回收，并非真缺内存 | `free -m` 的 available 列 |
+| df 已满但 du 汇总很小 | 已删除文件仍被占用或 inode 耗尽 | `df -i` 与已删除占用清单 |
+| 进程存在但请求无响应 | 线程卡死、死锁或全部等待下游 | `jstack` 线程状态分布 |
+| 内存占用持续上涨不回落 | 内存泄漏或缓存未释放 | 间隔观察进程 RSS 变化 |
+| 磁盘写入缓慢、请求排队 | 磁盘饱和或大量小文件刷盘 | `pidstat -d` 写盘最多的进程 |
 
-```bash
-systemctl status app
-ss -lntp | grep app
-cat /proc/<pid>/status | head -20
-```
+## 四、五个坑
 
-**四个"进程在但服务坏"的情况**：
+1. **拿负载数字直接判断 CPU 不够**
+   - 现象：负载十几就认定要扩容，实际 us 不高、wa 很高
+   - 原因：等待 IO 的任务同样计入负载
+   - 怎么躲：先看 us 与 wa 的比例，再决定扩 CPU 还是查磁盘
+2. **只看 free 剩余总量判断内存危险**
+   - 现象：free 剩几百兆就准备重启，其实缓存占大头可回收
+   - 原因：buff/cache 是内核保留的读写缓存，紧张时可回收
+   - 怎么躲：以 available 列为准，结合换页 si/so 列判断
+3. **磁盘满了只删大日志，不查 inode**
+   - 现象：字节还有余量却报写盘失败，大量小文件耗尽编号表
+   - 原因：inode 与字节数是两套计数，前者满了同样无法新建文件
+   - 怎么躲：同时跑 `df -h` 与 `df -i` 核对
+4. **进程在运行就认为服务正常**
+   - 现象：进程列表能看到主进程，端口却不响应请求
+   - 原因：线程可能全部阻塞在锁、下游连接或死循环上
+   - 怎么躲：抓线程栈看状态分布，再用 `strace -p` 看在等什么
+5. **重启恢复后不追内存与泄漏**
+   - 现象：重启后内存回落，过几天又涨上来，每次靠重启顶住
+   - 原因：泄漏点或未释放缓存还在，重启只是清空占用
+   - 怎么躲：间隔采样进程 RSS，确认是否持续上涨再定位代码路径
 
-```
-① 线程卡死（进程在，但不处理请求）→ jstack/pstack/gdb
-② 死锁 → 看线程栈
-③ 端口被占用（新进程起不来）→ ss -lntp
-④ 僵尸/僵死（父进程没收尸）→ ps 看 Z 状态
-```
+## 五、检查清单
 
-**查线程卡在哪**：
-
-```bash
-# Java
-jstack <pid> | less
-# Go
-kill -QUIT <pid>        # 会打印全部 goroutine 栈
-# 通用
-cat /proc/<pid>/task/*/stack    # 内核栈（需 root）
-```
-
-**查端口被谁占**：
-
-```bash
-ss -lntp | grep :8080
-lsof -i :8080
-```
-
-### 一个完整的判断路径
-
-```
-现象：服务不可用
-  ↓
-systemctl status app            → 进程在吗？
-  ↓ 在
-ss -lntp | grep <port>          → 端口在听吗？
-  ↓ 在
-curl localhost:<port>           → 本机能通吗？
-  ↓ 通
-curl <ip>:<port>                → 外部能通吗？
-  ↓ 不通 → 防火墙/安全组
-  ↓ 通
-看应用日志与依赖日志              → 应用/依赖
-```
-
-### 常见误判
-
-```
-❌ "load 15 说明 CPU 不够" → 也可能是 IO 等待
-❌ "free 只剩 1G 要挂了" → 看 available，buff/cache 可回收
-❌ "df 还有空间就能写" → 还要看 inode 与被删文件
-❌ "进程在就是好的" → 线程可能卡死
-❌ "重启能好就是修好了" → 没有根因，还会再犯
-```
-
-### 检查清单
-
-```
-□ 六条体检命令（uptime/free/df/df -i/ss/dmesg）
-□ load 高先分 us 还是 wa
-□ 内存看 available 与 OOM 记录
-□ 容器 OOM 看 describe pod 的 Last State
-□ 泄漏看 RSS 是否持续上涨
-□ 磁盘查 inode、被删占用、挂载点
-□ IO 看 iostat 的 await 与 %util
-□ 进程在但坏 → 看线程栈
-□ 端口占用用 ss -lntp 定位
-□ 修复能说出根因
+```text
+[ ] 已用 top、vmstat、pidstat 看过 CPU 占用与等待分布
+[ ] 负载高时已区分 us 偏高还是 wa 偏高
+[ ] 内存判断以 available 为准，并核对过换页列
+[ ] 磁盘已同时检查字节占用与 inode 占用
+[ ] 已用 du -sh 定位占用最大的目录
+[ ] IO 压力看过 iostat 的 await 与 %util
+[ ] 进程存在时已抓线程栈确认没有卡死
+[ ] 端口监听状态用 ss -lnt 核对过
+[ ] 内存持续上涨时已做间隔采样而非直接重启
 ```

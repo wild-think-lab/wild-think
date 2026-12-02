@@ -1,39 +1,54 @@
 ---
 title: 主机与基线安全：把默认打开的门关上
 module: 熟练篇
-summary: 基线清单、账号与 SSH、防火墙、文件权限、日志审计，五个"新机器上线就有的风险"。
+summary: 新机器默认敞开了不少门，基线加固就是把账号、SSH、防火墙、权限和服务逐项收回到最小必要。
 minutes: 45
 ---
 
-### 新机器的默认风险
+## 一、先弄懂它是什么
 
-```
-① root 密码直接可登
-② SSH 允许密码 + root
-③ 一堆没用的服务在跑
-④ 防火墙没开
-⑤ 系统补丁落后
-```
+类比新交付的房子：默认大门、阳台门、侧门都能开，入住前要自己确认每扇门能不能从外面推开。新装操作系统也默认开着若干账号、服务和远程方式，上线前要逐项关到最小必要。
 
-**"内网就没事"** 是最常见的假设，也是横向移动的起点。
+基线就是一套主机上线前必须满足的最低安全配置标准，像入住验收单：账号怎么设、远程怎么登、流量怎么放行、权限怎么收、哪些服务必须关，逐条核对通过才算合格。
 
-### 基线清单（照做）
+几个词先说明：
+
+- 最小权限：账号和服务只拿完成本职工作所需的最少权限。
+- sudo：普通账号临时以管理员身份执行命令的机制，避免日常用 root。
+- SSH：远程登录主机的加密协议，加固核心是限制谁能登、怎么登。
+- 防火墙：按规则决定流量放行或拒绝的组件，默认拒绝入站，再逐条放开必要服务。
+- 文件权限：文件上的读、写、执行归属设置，敏感文件过松会被其他账号读取改写。
+
+新机器常见的默认风险：root 允许直登、SSH 开放密码登录、自带无用服务在跑、防火墙未启用、补丁未装。内网不是安全边界，一台被拿下后常被用来扫描同网段，内网主机同样要过基线。
+
+## 二、动手：新机器上线先过一遍基线
+
+第一组，补齐补丁并裁剪无用服务。
 
 ```bash
-# 1. 更新
-dnf update -y security
-# 2. 关掉不用的服务
+# RHEL 系查看待更新，Debian 系用 apt list --upgradable
+dnf check-update
 systemctl list-unit-files --state=enabled
-systemctl disable --now postfix avahi-daemon cups
-# 3. 防火墙
-systemctl enable --now firewalld
-firewall-cmd --permanent --add-service=ssh --add-service=http
-firewall-cmd --reload
-# 4. SSH 加固
-sshd -T | grep -E 'permitrootlogin|passwordauthentication'
 ```
 
-### SSH 加固（最值钱的一步）
+预期：安全包列入补丁轮次；启用服务逐条确认用途，用不到的进入关闭候选。
+
+第二组，建普通账号并收窄 sudo。
+
+```bash
+useradd -m -s /bin/bash deploy
+usermod -aG wheel deploy      # Debian 系对应 sudo 组
+visudo -c
+sudo -l deploy
+```
+
+预期：deploy 日常登录；`visudo -c` 语法通过；`sudo -l` 列出的命令限于业务必需，无全域免密管理员。
+
+第三组，加固 SSH 配置。
+
+```bash
+sshd -T | grep -E 'permitrootlogin|passwordauthentication'
+```
 
 ```conf
 # /etc/ssh/sshd_config
@@ -46,99 +61,81 @@ AllowUsers deploy admin
 ```
 
 ```bash
-sshd -t && systemctl reload sshd
+sshd -t
 ```
 
-**注意**：先确认自己能登录（另一会话留着），再关密码登录。
+预期：`sshd -T` 回显 root 登录与密码登录均关闭；`sshd -t` 通过后再重载。改动前保留一个已登录会话，确认密钥可用后再关密码登录。
 
-### 账号与 sudo
+第四组，启用防火墙按服务放行。
 
 ```bash
-useradd -m -s /bin/bash deploy
-usermod -aG wheel deploy        # 或 sudo 组
-visudo -c
+systemctl enable --now firewalld
+firewall-cmd --permanent --add-service=ssh
+firewall-cmd --permanent --add-service=http
+firewall-cmd --reload
 ```
 
-```conf
-# /etc/sudoers.d/deploy
-deploy ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart app
-```
+预期：默认入站拒绝，只有列出的服务可达；放行清单与台账一致，无调试端口残留。
 
-**"给所有人 ALL 免密 sudo"** → 等于没有权限边界。
-
-### 文件权限与敏感文件
+第五组，检查敏感文件权限与全局可写文件。
 
 ```bash
 chmod 600 /etc/shadow /root/.ssh/authorized_keys
 chmod 700 /root/.ssh
-find / -xdev -perm -0002 -type f 2>/dev/null | head   # 全局可写文件
+find / -xdev -perm -0002 -type f 2>/dev/null | head
 ```
 
-### 审计（最小可用）
+预期：密钥与影子文件仅属主可读写；全局可写文件逐条确认用途，非必要收回写权限。
 
-```bash
-dnf install -y audit
-systemctl enable --now auditd
-```
+## 三、判据表
 
-```conf
-# /etc/audit/rules.d/base.rules
--w /etc/passwd -p wa -k identity
--w /etc/sudoers -p wa -k privilege
--w /root/.ssh -p wa -k ssh
--a always,exit -F arch=b64 -S execve -k exec
-```
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 认证日志存在大量登录失败记录 | 密码登录仍开放，凭据被反复尝试 | sshd_config 中 PasswordAuthentication 是否关闭 |
+| 普通账号拥有全域管理员权限 | sudo 命令范围给得过宽 | sudoers 规则与 sudo -l 回显清单 |
+| 启用服务里有陌生服务 | 自带服务未裁剪，或调试服务残留 | 启用单元清单与业务用途对照 |
+| 防火墙关闭却假设内网安全 | 未启用防火墙，流量全放行 | firewalld 状态与已放行服务清单 |
+| authorized_keys 权限过松 | 密钥文件被设为其他账号可读可写 | 权限位与属主，是否为 600 |
+| find 扫出多处全局可写文件 | 安装包或手工操作遗留宽松写权限 | 文件路径、属主与业务用途 |
 
-```bash
-augenrules --load
-ausearch -k identity | tail
-```
+## 四、五个坑
 
-**"没有审计"** → 出事之后无法回答"谁改的"。
+1. **先关密码登录再验证密钥可用**
+   - 现象：重载 SSH 后新会话登不上，只剩原有会话连着。
+   - 原因：密钥未提前部署，密码通道已经关闭。
+   - 怎么躲：先确认密钥登录成功并保留会话，再关密码登录与 root 直登。
 
-### 五个"上线就有的风险"
+2. **sudo 给成免密全域**
+   - 现象：普通账号一条命令就能改系统任意配置。
+   - 原因：授权图省事写成 ALL 免密，权限边界形同虚设。
+   - 怎么躲：在 sudoers.d 按命令逐项授权，定期用 sudo -l 复核范围。
 
-**① 密码登录开着 + 公网 IP**
+3. **防火墙只开服务没写默认拒绝**
+   - 现象：端口看似受控，未列入清单的流量也能进来。
+   - 原因：姿态是全放行再补黑名单，默认方向反了。
+   - 怎么躲：默认入站拒绝，只逐条放行业务必需服务，变更留痕。
 
-```
-爆破日志一天几百条，只是时间问题
-```
+4. **服务裁剪只删包不停进程**
+   - 现象：包已卸载，旧服务进程仍在监听。
+   - 原因：只做卸载，没检查关闭对应 systemd 单元。
+   - 怎么躲：以启用单元清单逐项核对，关闭后用 ss 确认端口不再监听。
 
-**② root 直登**
+5. **基线只在新机器做一次**
+   - 现象：上线后配置被临时调试改松，长期没人复核。
+   - 原因：基线检查只发生在交付当天，没有周期复核。
+   - 怎么躲：基线项纳入月度抽查，配置改动有记录、有回退方式。
 
-```
-一次失手就是整机
-```
+## 五、检查清单
 
-**③ 防火墙没开但"内网安全"**
-
-```
-一台被拿下 → 横向扫全网
-```
-
-**④ 补丁从不打**
-
-```
-已知漏洞（如 OpenSSH/glibc）长期暴露
-```
-
-**⑤ 密钥权限松**
-
-```
-authorized_keys 644 → ssh 拒绝或可被改写
-```
-
-### 检查清单
-
-```
-□ 安全补丁已打
-□ 无用服务已关
-□ 防火墙已开（只放行必要端口）
-□ root 禁止 SSH 登录
-□ 密码登录关闭（用密钥）
-□ 普通账号 + 受限 sudo
-□ 敏感文件权限正确
-□ 无全局可写文件
-□ auditd 有基础规则
-□ 有登录失败与提权审计
+```text
+[ ] 安全补丁已安装，系统版本与基线要求一致
+[ ] 无用自带服务已关闭并确认不再监听
+[ ] 防火墙已启用，默认拒绝入站，仅放行必要服务
+[ ] root 禁止 SSH 直接登录
+[ ] 密码登录已关闭，远程使用密钥认证
+[ ] 日常用普通账号，sudo 权限按命令收窄
+[ ] 敏感配置与密钥文件权限 600，目录 700
+[ ] 无遗留的全局可写文件
+[ ] 关键账号、权限与 SSH 文件变更有日志留痕
+[ ] 基线项纳入月度复核，配置变更有记录
 ```
