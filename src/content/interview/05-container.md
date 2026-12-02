@@ -26,6 +26,14 @@ namespace：PID / NET / MNT / UTS / IPC / USER，隔离视图
 cgroups  ：CPU、内存、IO 等资源配额与硬上限
 ```
 
+<div class="q-ask">
+<p class="q-ask-h">面试官接着会问</p>
+<ul>
+<li><b>追问一：共享内核带来的隔离边界问题有哪些？</b>容器之间共享宿主内核，内核漏洞会波及同机所有容器；namespace 只隔离视图，权限逃逸还要靠 seccomp、用户命名空间等额外加固，不能当成虚拟机级隔离。</li>
+<li><b>追问二：cgroups 只设内存限额够不够防邻居干扰？</b>CPU 超用只会节流、不会被杀，但磁盘 IO 与内核态资源没有默认强限额；判据是宿主机 CPU 与 IO 打满时邻居容器一起变慢，需要再配 IO 权重或带宽限制。</li>
+</ul>
+</div>
+
 **速记**：隔离靠 namespace + cgroups、共享内核；VM 虚拟化硬件、独立内核。
 
 ## 镜像分层怎么实现的，镜像怎么瘦身
@@ -48,6 +56,14 @@ COPY --from=build /server /server
 
 **排查命令**：`docker history <镜像>` 看每层大小；合并 RUN、清理包缓存，别把构建工具链带进运行镜像。
 
+<div class="q-ask">
+<p class="q-ask-h">面试官接着会问</p>
+<ul>
+<li><b>追问一：多阶段构建后运行镜像还可能残留什么？</b>调试符号、包管理器缓存、源码目录只有没被 COPY 进最终阶段才不会带进去；验证用 docker history 看每层大小，distroless 阶段内不应出现 shell 与包管理工具。</li>
+<li><b>追问二：层共享对部署和回滚有什么副作用？</b>基础层被多镜像复用，基础镜像有漏洞就要批量重建所有上层镜像；拉取时未命中的层才重新下载，判据是 pull 输出里已有层跳过、仅新增层传输。</li>
+</ul>
+</div>
+
 **速记**：分层只读可复用；瘦身靠多阶段构建 + 小基础镜像 + 清缓存。
 
 ## Service 的几种类型与 Ingress 的区别
@@ -67,6 +83,14 @@ COPY --from=build /server /server
 kubectl -n demo get svc
 kubectl -n demo describe ingress web
 ```
+
+<div class="q-ask">
+<p class="q-ask-h">面试官接着会问</p>
+<ul>
+<li><b>追问一：ClusterIP 虚拟 IP 靠什么转发，跨节点怎么通？</b>kube-proxy 以 iptables 或 IPVS 规则把虚拟 IP 负载到后端 Pod；判据是跨节点 Pod 流量能到达对端节点上的 Pod，Service 解析异常时也可直接用 ClusterIP 连通。</li>
+<li><b>追问二：Ingress 七层路由在什么场景不够用？</b>需要四层端口级转发、TCP 或 UDP 透传、对接云外部负载均衡时 Ingress 管不到，得用 NodePort 或 LoadBalancer；判据是协议不是 HTTP/HTTPS 时 Ingress 规则不生效。</li>
+</ul>
+</div>
 
 **速记**：Service 管集群内四层转发，Ingress 按域名/路径做七层入口。
 
@@ -88,6 +112,14 @@ kubectl rollout undo   deployment/web --to-revision=3
 | maxUnavailable | 滚动过程中最多允许多少副本不可用 |
 
 **机制**：新 ReplicaSet 逐步扩容、旧 ReplicaSet 逐步缩容；新 Pod 就绪探针通过后才接流量，探针不过会卡住滚动。
+
+<div class="q-ask">
+<p class="q-ask-h">面试官接着会问</p>
+<ul>
+<li><b>追问一：滚动卡住时先看哪个参数与探针？</b>新 Pod readiness 探针一直不过，maxUnavailable 允许的旧副本缩完后滚动就会停住；判据是 rollout status 卡在等待就绪，describe 里看新 Pod 事件与探针失败次数。</li>
+<li><b>追问二：回滚版本历史为什么会丢？</b>revision 由保留的 ReplicaSet 承载，revisionHistoryLimit 控制留存数量，默认 10；超过上限的旧 ReplicaSet 被清理后，就无法再 rollout undo 到那个 revision。</li>
+</ul>
+</div>
 
 **速记**：滚动靠 Surge/Unavailable 控节奏；回滚切回旧 ReplicaSet，版本历史可查。
 
@@ -111,6 +143,14 @@ startupProbe:
 
 **避坑**：启动慢的应用先配 startupProbe，避免被 liveness 误杀；readiness 只影响流量分发，临时过载用它摘流而不是重启。
 
+<div class="q-ask">
+<p class="q-ask-h">面试官接着会问</p>
+<ul>
+<li><b>追问一：liveness 误杀慢启动应用怎么避免？</b>先用 startupProbe 给足启动宽限，宽限等于 failureThreshold 乘 periodSeconds，startup 通过前不跑 liveness；判据是应用启动耗时超过 liveness 初始延迟却被反复重启。</li>
+<li><b>追问二：readiness 摘流后 Pod 还在，恢复条件是什么？</b>readiness 探针再次通过才重新加回 endpoints；判据是 Pod 状态 Running 但 endpoints 列表里没有它，过载恢复后探针连续成功才重新接流量。</li>
+</ul>
+</div>
+
 **速记**：startup 护慢启动，liveness 失败重启，readiness 失败摘流。
 
 ## Pod 一直起不来怎么排查
@@ -131,6 +171,14 @@ kubectl -n demo exec -it web-xxx -- sh
 | ImagePullBackOff | 镜像名/标签错、拉取凭证缺失 |
 | CrashLoopBackOff | 启动即崩溃，看日志与 previous 日志 |
 | Pending | 资源不足、亲和性/污点导致调度不了 |
+
+<div class="q-ask">
+<p class="q-ask-h">面试官接着会问</p>
+<ul>
+<li><b>追问一：Pending 与调度失败怎么区分？</b>describe 事件报 0/3 nodes available、Insufficient cpu 或 memory，说明资源、亲和性或污点挡住调度；判据是节点可分配资源与 Pod 的 requests 是否匹配。</li>
+<li><b>追问二：CrashLoopBackOff 反复重启，previous 日志能看到什么？</b>崩溃发生在当前实例启动前，用 logs --previous 看上一次退出前的报错；判据是退出状态码，137 为 OOMKilled，其余非零退出且日志有启动异常属应用自身问题。</li>
+</ul>
+</div>
 
 **速记**：get 看状态 → describe 看事件 → 日志含 previous → exec 测依赖 → 回头看节点。
 

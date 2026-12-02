@@ -295,6 +295,35 @@ const items = headings.filter((h) => h.depth === 2);
     font-weight: 600;
   }
 
+  /* 追问层：.q-ask 由 markdown 原文注入 */
+  .ivd-prose :global(.q-ask) {
+    margin: 18px 0 6px;
+    padding: 12px 14px;
+    border-left: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    background: color-mix(in srgb, var(--accent) 6%, transparent);
+    border-radius: 0 8px 8px 0;
+  }
+
+  .ivd-prose :global(.q-ask-h) {
+    margin: 0 0 8px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
+    color: var(--accent);
+  }
+
+  .ivd-prose :global(.q-ask li) {
+    margin: 0 0 6px;
+    font-size: 13px;
+    line-height: 1.75;
+    color: var(--muted);
+  }
+
+  .ivd-prose :global(.q-ask b) {
+    color: var(--v3-fg);
+    font-weight: 600;
+  }
+
   .ivd-pager {
     display: flex;
     justify-content: space-between;
