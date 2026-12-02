@@ -1,35 +1,412 @@
 ---
 import BaseLayout from '../../layouts/BaseLayout.astro';
+import Icon from '../../components/Icon.astro';
 import { u } from '../../lib/url';
 import { allPosts, postHref, postTopicId, fmtDate } from '../../lib/posts';
-import { topicById } from '../../lib/site';
+import { topicById, TOPICS } from '../../lib/site';
 
 const posts = await allPosts();
----
-<BaseLayout title="全部文章" description="野生思考的全部技术笔记，按发布时间倒序。" active="writing">
-  <div class="container narrow" style="max-width:900px">
-    <div class="page-head">
-      <div class="kicker">ALL NOTES</div>
-      <h1>全部文章</h1>
-      <p>共 {posts.length} 篇，按更新时间倒序。想按方向看，请到「专题」。</p>
-    </div>
 
-    <div class="post-list">
-      {
-        posts.map((p) => {
-          const t = topicById(postTopicId(p));
-          return (
-            <a class="post-row" href={u(postHref(p))}>
-              <time>{fmtDate(p.data.date)}</time>
-              <div class="pr-main">
-                <h3>{p.data.title}</h3>
-                <p>{p.data.description}</p>
-              </div>
-              <span class="pr-topic">{t?.en ?? 'NOTES'}</span>
-            </a>
-          );
-        })
-      }
+// 按专题分组计数，右侧用来做"从哪看起"的导航
+const counts = new Map<string, number>();
+for (const p of posts) {
+  const id = postTopicId(p);
+  counts.set(id, (counts.get(id) ?? 0) + 1);
+}
+const topicsWithPosts = TOPICS.filter((t) => counts.get(t.id));
+
+// 最新 6 篇单独提出来，作为"最近写了什么"
+const latest = posts.slice(0, 6);
+const rest = posts.slice(6);
+---
+
+<BaseLayout title="全部文章" description="野生思考的全部技术笔记，按发布时间倒序，可按专题横向跳转。" active="writing">
+  <section class="section writing-page">
+    <div class="container">
+      <div class="w-head">
+        <div class="kicker">WRITING · 专题笔记</div>
+        <h1>{posts.length} 篇笔记，按方向排好了</h1>
+        <p>不是零散文章。左边按时间往前翻，右边按专题横着跳；想看系统课程去「学习」，想背面试答案去「面试」。</p>
+      </div>
+
+      <div class="stat-strip">
+        <div class="ss-item">
+          <b>{posts.length}</b>
+          <span>篇文章</span>
+        </div>
+        <div class="ss-item">
+          <b>{topicsWithPosts.length}</b>
+          <span>覆盖专题</span>
+        </div>
+        <div class="ss-item">
+          <b>{latest.length}</b>
+          <span>最近更新</span>
+        </div>
+      </div>
+
+      <div class="w-layout">
+        <main class="w-main">
+          <div class="sub-head">
+            <span class="sh-no">01</span>
+            <h2>最近更新</h2>
+          </div>
+
+          <div class="latest-grid">
+            {
+              latest.map((p) => {
+                const t = topicById(postTopicId(p));
+                return (
+                  <a class="latest-card" href={u(postHref(p))}>
+                    <div class="lc-meta">
+                      <time>{fmtDate(p.data.date)}</time>
+                      <span class="lc-topic">{t?.en ?? 'NOTES'}</span>
+                    </div>
+                    <h3>{p.data.title}</h3>
+                    <p>{p.data.description}</p>
+                    <span class="lc-go">
+                      读这篇
+                      <Icon name="arrowRight" size={13} />
+                    </span>
+                  </a>
+                );
+              })
+            }
+          </div>
+
+          <div class="sub-head">
+            <span class="sh-no">02</span>
+            <h2>往前翻</h2>
+          </div>
+
+          <div class="post-list">
+            {
+              rest.map((p, i) => {
+                const t = topicById(postTopicId(p));
+                return (
+                  <a class="post-row" href={u(postHref(p))} style={`--row-acc:${t?.accent ?? '#ff8a3d'}`}>
+                    <span class="pr-no">{String(posts.length - i - 6).padStart(3, '0')}</span>
+                    <time>{fmtDate(p.data.date)}</time>
+                    <div class="pr-main">
+                      <h3>{p.data.title}</h3>
+                      <p>{p.data.description}</p>
+                    </div>
+                    <span class="pr-topic">{t?.en ?? 'NOTES'}</span>
+                  </a>
+                );
+              })
+            }
+          </div>
+        </main>
+
+        <aside class="w-side">
+          <div class="side-box">
+            <div class="sb-title">按专题看</div>
+            <div class="topic-list">
+              {
+                topicsWithPosts.map((t) => (
+                  <a class="topic-row" href={u(`/topics/${t.id}`)} style={`--t-acc:${t.accent}`}>
+                    <span class="tr-name">{t.name}</span>
+                    <span class="tr-count">{counts.get(t.id)}</span>
+                  </a>
+                ))
+              }
+            </div>
+          </div>
+
+          <div class="side-box">
+            <div class="sb-title">不知道从哪看</div>
+            <p class="sb-note">
+              想系统学，去「学习」按章节走；想查命令，去「速查」；想按能力阶段补齐，去「路径」。
+            </p>
+            <div class="sb-links">
+              <a href={u('/learn')}>学习中心 <Icon name="arrowRight" size={12} /></a>
+              <a href={u('/cheatsheets')}>速查表 <Icon name="arrowRight" size={12} /></a>
+              <a href={u('/paths')}>阅读路径 <Icon name="arrowRight" size={12} /></a>
+            </div>
+          </div>
+        </aside>
+      </div>
     </div>
-  </div>
+  </section>
 </BaseLayout>
+
+<style>
+  .writing-page {
+    padding-top: 54px;
+    padding-bottom: 90px;
+  }
+
+  .w-head {
+    display: block;
+    max-width: 720px;
+  }
+
+  .w-head h1 {
+    font-size: clamp(30px, 4.4vw, 44px);
+    line-height: 1.14;
+    letter-spacing: -0.02em;
+    margin: 12px 0 16px;
+    color: var(--text);
+  }
+
+  .w-head p {
+    margin: 0;
+    max-width: 620px;
+    font-size: 13px;
+    line-height: 1.85;
+    color: var(--muted);
+  }
+
+  .stat-strip {
+    display: flex;
+    gap: 40px;
+    margin: 30px 0 8px;
+    padding: 18px 0;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .ss-item b {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 22px;
+    color: var(--accent);
+  }
+
+  .ss-item span {
+    font-size: 11px;
+    color: var(--dim);
+  }
+
+  .w-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 260px;
+    gap: 34px;
+    margin-top: 30px;
+  }
+
+  .sub-head {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    margin: 6px 0 16px;
+  }
+
+  .sh-no {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--dim);
+    letter-spacing: 0.1em;
+  }
+
+  .sub-head h2 {
+    font-size: 17px;
+    margin: 0;
+    letter-spacing: -0.01em;
+  }
+
+  .latest-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .latest-card {
+    display: flex;
+    flex-direction: column;
+    padding: 16px 18px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+    transition: border-color 0.2s, transform 0.2s;
+  }
+
+  .latest-card:hover {
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    transform: translateY(-2px);
+  }
+
+  .lc-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--dim);
+    margin-bottom: 8px;
+  }
+
+  .lc-topic {
+    letter-spacing: 0.08em;
+    color: color-mix(in srgb, var(--accent) 80%, var(--muted));
+  }
+
+  .latest-card h3 {
+    margin: 0 0 6px;
+    font-size: 14.5px;
+    line-height: 1.45;
+  }
+
+  .latest-card p {
+    margin: 0 0 12px;
+    font-size: 12px;
+    line-height: 1.72;
+    color: var(--muted);
+  }
+
+  .lc-go {
+    margin-top: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--accent);
+  }
+
+  .post-list {
+    margin-top: 6px;
+    border-top: 1px solid var(--line);
+  }
+
+  .post-row {
+    display: grid;
+    grid-template-columns: 42px 96px minmax(0, 1fr) 120px;
+    align-items: center;
+    gap: 14px;
+    padding: 13px 10px 13px 12px;
+    border-bottom: 1px solid var(--line);
+    border-left: 2px solid transparent;
+    transition: background 0.18s, border-left-color 0.18s;
+  }
+
+  .post-row:hover {
+    background: color-mix(in srgb, var(--panel) 70%, transparent);
+    border-left-color: var(--row-acc);
+  }
+
+  .pr-no {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--dim);
+  }
+
+  .post-row time {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--dim);
+  }
+
+  .pr-main h3 {
+    margin: 0 0 3px;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+
+  .pr-main p {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.6;
+    color: var(--dim);
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 1;
+    -webkit-box-orient: vertical;
+  }
+
+  .pr-topic {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    letter-spacing: 0.08em;
+    text-align: right;
+    color: var(--dim);
+  }
+
+  .side-box {
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+    padding: 16px 16px 14px;
+    margin-bottom: 14px;
+  }
+
+  .sb-title {
+    font-size: 11.5px;
+    letter-spacing: 0.06em;
+    color: var(--dim);
+    margin-bottom: 12px;
+  }
+
+  .topic-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .topic-row:hover {
+    background: color-mix(in srgb, var(--t-acc) 10%, transparent);
+    color: var(--text);
+  }
+
+  .tr-name::before {
+    content: '';
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    margin-right: 8px;
+    background: var(--t-acc);
+    vertical-align: 2px;
+  }
+
+  .tr-count {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--dim);
+  }
+
+  .sb-note {
+    margin: 0 0 12px;
+    font-size: 11.5px;
+    line-height: 1.75;
+    color: var(--dim);
+  }
+
+  .sb-links {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .sb-links a {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--accent);
+  }
+
+  @media (max-width: 960px) {
+    .w-layout {
+      grid-template-columns: 1fr;
+    }
+
+    .latest-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .post-row {
+      grid-template-columns: 64px minmax(0, 1fr);
+      row-gap: 4px;
+    }
+
+    .pr-no,
+    .pr-topic {
+      display: none;
+    }
+  }
+</style>
