@@ -1,189 +1,169 @@
 ---
-title: 部署对象存储：MinIO 单机与分布式
+title: 第 21 章 · 部署对象存储：MinIO 单机与分布式
 module: 进阶篇
-summary: S3 兼容对象存储的部署、桶与策略、mc 客户端、容量与生命周期，五个"存进去取不出来"的原因。
-minutes: 50
+summary: 起单机 MinIO，走通 mc 建桶上传下载链路，分清扁平 key、纠删码与预签名边界。
+minutes: 55
 ---
 
 ## 一、先弄懂它是什么
 
-**对象存储不是"另一种网盘"，它是三种存储形态里的一种。**
+把对象存储想成大型快递集散中心：每个包裹贴一个唯一单号，工作人员按单号整包存取，仓库里不分第几层抽屉、第几格；文件系统则像家里的抽屉柜，路径一层层嵌套，找文件要顺着目录一级级走。
 
-| 形态 | 访问方式 | 数据单位 | 典型用途 |
-| --- | --- | --- | --- |
-| 块存储 | iSCSI / 云盘 /dev/sdb | 扇区（无文件语义） | 数据库、虚拟机磁盘 |
-| 文件存储 | NFS / SMB，POSIX 语义 | 文件 + 目录树 | 共享目录、代码、文档协作 |
-| 对象存储 | HTTP API（S3 协议） | 对象（键 + 数据 + 元数据） | 附件、备份、日志归档、模型文件 |
+一句话定义：MinIO 是一款兼容 S3 协议的对象存储服务端，应用通过 HTTP API 把数据当成对象整存整取。边界：它不提供磁盘挂载目录，不做数据库式的随机改写，也没有真实的目录树；需要追加写、文件锁、随机改局部内容的场景不该用它。
 
-**为什么是"扁平"的**：对象存储里没有目录，只有桶（Bucket）和键（Key）。你在控制台看到的"文件夹"，其实是键名的前缀（`photos/2026/11/a.jpg` 里的 `photos/2026/11/`）。这样做的好处是没有目录锁、没有 inode 竞争，元数据极小，才能横向扩到几十 PB。
+这张表是本节的字典，卡住时回来查一行就行。
 
-**它解决的问题**：一次写入、多次读取、按对象整取的海量数据。备份包、图片、视频、日志归档、模型权重都符合这个模式。
+| 词 | 一句话解释 |
+| --- | --- |
+| 桶（Bucket） | 对象的顶层命名空间，策略与配额都挂在桶上，桶名在同一套服务内唯一 |
+| 对象（Object） | 一次写入的最小单位，由键、数据本体与元数据组成，整存整取 |
+| 键（Key） | 对象在桶内的唯一标识；键里可以带斜杠，但斜杠只是前缀，不是真目录 |
+| 前缀（Prefix） | 键名开头的一段路径式字符串，用来模拟文件夹和做批量列举 |
+| 纠删码（Erasure Code） | 把对象切成数据块加校验块，坏几块仍能重建；空间利用率高于多副本 |
+| 多副本（Replication） | 一份数据原样存多份，恢复快但空间浪费大，常见三副本 |
+| Access Key / Secret Key | 调用 API 的一对凭据；应用必须用独立子账号密钥，不碰 root |
+| 预签名 URL | 服务端按密钥算出的临时访问链接，带过期时间，适合前端直传直下 |
+| 生命周期（ILM） | 按规则自动过期删除或转储旧对象；不配规则桶只会一直涨 |
+| S3 兼容 | 遵守 S3 协议的 API 与鉴权方式；同类 SDK 改一个 endpoint 即可对接 |
 
-**它不能解决的问题**：数据库文件、需要频繁随机改写的文件、需要文件锁/追加写/重命名的场景。对象存储的"更新"本质是"整对象重写"，`rename` 也是复制 + 删除。
+要特别分清对象存储和文件系统的差别：文件系统里目录是真实存在的节点，能进入、能在目录上锁；对象存储里只有桶和扁平的键，控制台看到的文件夹只是键名前缀，列举是前缀匹配，不是目录遍历。一次写入的对象不能只改其中几字节，更新就是整对象重写。
 
-### 原理：纠删码 vs 多副本
+## 二、动手：单机起 MinIO 并用 mc 走通全链路
 
-```
-多副本：一份数据存 3 份，空间利用率 33%，恢复最快
-纠删码：把对象切成 k 块 + m 块校验（如 4+2），
-        任意 2 块丢失仍可恢复，空间利用率 4/6 ≈ 67%
-```
+**Step 1｜确认前提：磁盘、端口、时钟先查清**
 
-MinIO 默认走纠删码（Erasure Code），这就是它"4 节点起"的原因：校验块要分散到不同节点/盘上，节点太少无法形成有效的纠删组。
-
-### 必须先分清的概念
-
-| 概念 | 含义 | 容易搞错的地方 |
-| --- | --- | --- |
-| Bucket | 桶，命名空间 + 策略边界 | 桶策略是"私有/公开"，不是账号权限 |
-| Object | 键 + 数据 + 元数据 | 键可以带斜杠，但没有真正的目录 |
-| Prefix | 键的前缀，用来"模拟目录"和批量列举 | 列举是前缀匹配，不是目录遍历 |
-| Access Key / Secret Key | 调用 API 的凭据 | 应用要用独立密钥，不要用 root |
-| Presigned URL | 带签名的临时下载/上传链接 | 有时效，别长期贴在前端 |
-| Versioning | 对象版本，防覆盖与误删 | 会占双倍空间，要配生命周期 |
-| ILM | 生命周期规则（过期删除/转储） | 不配就永远增长 |
-
-### 什么情况该自建，什么情况不该
-
-```
-该自建：内网备份归档、数据不能出内网、需要 S3 兼容但不想被云厂商绑死
-不该自建：数据量小（用云对象存储更省心）、要求强一致事务、需要 POSIX 挂载语义
-```
-
-**判据**：先问"数据是整取还是随机改"。整取 → 对象存储合适；随机改 → 文件系统或数据库。
-
-### 为什么自建对象存储
-
-```
-① 备份/日志归档需要便宜的大容量
-② 应用要 S3 接口（不想被云厂商绑死）
-③ 图片/附件/模型文件独立于数据库
-```
-
-**"文件存数据库"** → 库变大、备份变慢、并发差。
-
-### 单机部署（容器）
+为什么：对象存储把数据全落在数据目录，盘要独立、容量留足；9000 是 API 端口、9001 是控制台端口；S3 签名对时间敏感，时钟偏移会直接签名失败。
 
 ```bash
-docker run -d --name minio \
-  -p 9000:9000 -p 9001:9001 \
-  -e MINIO_ROOT_USER=admin \
-  -e MINIO_ROOT_PASSWORD='<强密码>' \
-  -v /data/minio:/data \
-  -v /etc/localtime:/etc/localtime:ro \
-  quay.io/minio/minio server /data --console-address ":9001"
+df -h /data
+# 预期：数据目录所在盘剩余空间充足，建议独立挂盘，不要挤在系统盘
+ss -lntu | grep -E ':9000|:9001'
+# 预期：无输出，两个端口没被别的服务占住
+chronyc tracking
+# 预期：System time offset 在毫秒级；偏移过大先对齐时钟再启动服务
 ```
 
-**要点**：
+偏差排查：端口被占先 `systemctl list-units` 找占用进程；时钟偏移大于几秒，先修 chronyd，否则后面签名会报 `SignatureDoesNotMatch`。
 
-```
-① 数据目录必须挂出来
-② 9000 是 API，9001 是控制台
-③ 单机就是单点，重要数据要异地
-```
+**Step 2｜起单机 MinIO，交给 systemd 托管**
 
-### 分布式（纠删码）
+为什么：前台跑断了进程就没了；用 systemd 托管才能开机自启、崩溃拉起、日志进 journal。MinIO 二进制与 mc 客户端在本机已下载，放到 `/usr/local/bin` 即可，不需要联网拉取。
 
 ```bash
-minio server http://node{1...4}/data{1...2}
+sudo install -d -m 755 /data/minio
+# 本机已下载 minio 与 mc 二进制，放入 PATH 并赋可执行权限
+sudo install -m 755 minio /usr/local/bin/minio
+sudo install -m 755 mc /usr/local/bin/mc
 ```
 
-```
-① 至少 4 节点（纠删码需要）
-② 各节点盘数一致，容量一致
-③ 用 DNS/主机名，不要用会变的 IP
-```
+```ini
+# /etc/systemd/system/minio.service
+[Unit]
+Description=MinIO Object Storage
+After=network.target
 
-**判据**：N 节点可容忍 N/2 节点故障（视配置）。
+[Service]
+Environment="MINIO_ROOT_USER=admin"
+Environment="MINIO_ROOT_PASSWORD=<强密码>"
+Environment="MINIO_VOLUMES=/data/minio"
+WorkingDirectory=/data/minio
+ExecStart=/usr/local/bin/minio server /data/minio --console-address ":9001"
+Restart=always
 
-### 桶与策略
+[Install]
+WantedBy=multi-user.target
+```
 
 ```bash
-mc alias set local http://127.0.0.1:9000 admin '<pwd>'
+sudo systemctl daemon-reload
+sudo systemctl enable --now minio
+# 预期：active (running)；ss -lntu 能看到 9000 与 9001 都在监听
+sudo systemctl status minio
+```
+
+偏差排查：起不来先看 `journalctl -u minio -e`；root 用户名少于 3 位、密码少于 8 位会被拒绝启动；数据目录权限不对会报权限相关错误。
+
+**Step 3｜mc 配别名，建桶并走通上传、列举、下载**
+
+为什么：`mc` 是命令行客户端，先 `alias set` 把服务端地址与密钥记成一个短名，之后所有命令都用这个别名操作；先建桶，再传对象、列对象、下载回来核对。
+
+```bash
+mc alias set local http://127.0.0.1:9000 admin '<强密码>'
+# 预期：打印 Added `local`，包含服务端地址与访问密钥信息
 mc mb local/backup
-mc anonymous set none local/backup      # 禁止匿名
+# 预期：Bucket created successfully；桶名小写、只能含连字符，不能用下划线或大写
+echo "hello object storage" > /tmp/a.txt
+mc cp /tmp/a.txt local/backup/a.txt
+# 预期：显示上传进度与对象大小，写入 backup 桶的 a.txt 键
+mc ls local/backup
+# 预期：列出 a.txt 及其大小、时间；前缀模拟的文件夹在这里只是键名前缀
+mc cp local/backup/a.txt /tmp/a-copy.txt
+# 预期：对象下载回 /tmp/a-copy.txt，diff 两个文件内容一致
 ```
+
+偏差排查：`mc ls` 看不到对象，先核对桶名与键前缀是否拼对；上传返回 403 是凭据或策略问题；连不上先回到 Step 1 查端口与防火墙。
+
+**Step 4｜定访问策略，签发预签名 URL**
+
+为什么：桶默认私有最安全；公开桶会被全网扫到下载。需要临时分享时不直接公开桶，而是签一个带过期时间的预签名链接，过期自动失效。应用接入一律用独立 Access Key，按桶和前缀限权，不拿 root 密钥进业务代码。
 
 ```bash
-# 生命周期：30 天后自动删除
-mc ilm rule add local/backup --expire-days 30
-mc ilm rule ls local/backup
+mc anonymous set none local/backup
+# 预期：桶保持私有，匿名访问被拒绝，这是生产默认姿势
+mc share download local/backup/a.txt --expire 1h
+# 预期：输出一条带签名参数的临时下载链接，1h 后失效，别长期贴到前端页面
+mc admin user add local app '<强密码>'
+# 预期：新建独立子账号 app；后续用它的 Access/Secret 对接应用
 ```
 
-**"桶设成 public"** → 全网可下载，是最常见的泄密原因。
+偏差排查：链接打不开，先看本机时钟是否偏移导致签名过期判断错误；过期参数用 `1h`、`30m` 这类写法；桶被设成 download/public 后任何人可列可下，是最常见的泄密入口，改回 `none`。
 
-### 应用接入（S3 兼容）
+**Step 5｜故意弄坏一次：把桶名写错，读懂报错**
 
-```python
-import boto3
-s3 = boto3.client("s3", endpoint_url="http://10.0.0.30:9000",
-                  aws_access_key_id="app", aws_secret_access_key="***")
-s3.upload_file("a.zip", "backup", "a.zip")
-```
-
-**注意**：
-
-```
-① 用独立 access key（不用 root 账号）
-② 权限按桶/前缀限定
-③ 预签名 URL 给前端直传（别让文件过应用）
-```
-
-### 五个"存进去取不出来"
-
-**① 路径/桶名写错**
-
-```
-list 看不到对象（前缀不匹配）
-```
-
-**② 权限只给了 ListBucket 没给 GetObject**
-
-```
-能看列表，下载 403
-```
-
-**③ 时钟偏差导致签名失效**
-
-```
-S3 签名对时间敏感（NTP 必须准）
-```
-
-**④ 大文件超时**
-
-```
-分片上传（multipart）或直传
-```
-
-**⑤ 磁盘满 → 写入失败但读还在**
-
-```
-监控容量水位（80% 告警）
-```
-
-### 容量与备份
-
-```
-① 逻辑备份：mc mirror 到另一个集群/云
-② 版本控制：开启 object versioning（防误删）
-③ 保留期与生命周期规则
-```
+为什么：新手最容易把键前缀当成真实目录，以为 `mc ls local/backup` 能列出子目录；亲手写错一次桶名，看清 `NoSuchBucket` 这类报错长什么样。
 
 ```bash
-mc mirror --overwrite local/backup remote-site/backup
+mc ls local/backupp
+# 预期：报 NoSuchBucket 或桶不存在类错误，说明别名或桶名拼错，而不是数据丢了
+mc ls local/backup/
+# 预期：回到正确桶名后对象重新可见；前缀不匹配时列举结果为空，不代表对象被删
 ```
 
-### 检查清单
+偏差排查：报错先分清是桶不存在还是前缀不匹配；前者查桶名拼写，后者查键名前缀；确认数据是否还在，用 `mc ls --recursive local/backup` 全量列一遍。
 
-```
-□ 数据目录独立挂盘
-□ 控制台端口不暴露公网
-□ 桶默认私有
-□ 应用用独立 key + 最小权限
-□ 前端用预签名直传
-□ NTP 准（签名依赖时间）
-□ 有容量水位告警
-□ 有版本控制/防误删
-□ 有异地 mirror
-□ 有生命周期清理规则
+对外暴露与备份升级：生产对外提供服务时，9000 API 前面应挂 TLS 终止走 HTTPS，9001 控制台不直接暴露公网；备份用 `mc mirror` 把桶同步到另一套留存，升级前先停服务、备份数据目录与配置，按版本路径逐级升级，不跨大版本跳。
+
+## 三、判据表
+
+这张表左边是屏幕上真实会出现的现象，中间是最可能的根因，右边是先敲的命令或先查的检查点。
+
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 上传或下载报 `SignatureDoesNotMatch` | 本机时钟偏移过大，签名时间与服务端对不上 | `chronyc tracking` 看 offset，对齐时钟后重试 |
+| mc 或控制台返回 AccessDenied / 403 | 凭据错、子账号无对应桶权限，或桶策略没收敛 | `mc alias list` 核对别名密钥，`mc anonymous get local/backup` 看策略 |
+| `mc ls` 列表为空，但对象明明传过 | 前缀拼错，列举只做前缀匹配，不是目录遍历 | `mc ls --recursive local/backup` 全量列，核对键名 |
+| 能看列表却下载返回 403 | 只授了 ListBucket，没授 GetObject | 回策略核对读权限，子账号按桶/前缀补 GetObject |
+| 写入几秒后失败，对象读还正常 | 数据盘写满，水位越过上限拒绝写入 | `df -h /data/minio`，`mc admin info local` 看磁盘水位，先清理旧对象 |
+| 大文件直传中途超时断开 | 未走分片上传，单次连接被网络抖动打断 | 用支持 multipart 的 SDK 分片上传，或检查链路超时与带宽 |
+| 分布式节点拉起报纠删组配置不一致 | 各节点盘数、容量不一致，或用了会变的地址 | 核对 `mc admin info` 各节点磁盘数与容量，改用主机名而不是动态 IP |
+
+## 四、五个坑
+
+1. **把对象存储当成网盘目录用**：以为可以像 NFS 一样挂载上去直接改局部文件、追加写、重命名。后果是应用按文件系统语义操作时处处碰壁——对象存储的更新本质是整对象重写，rename 也是复制加删除；需要随机改写的场景应选文件存储或数据库。
+2. **桶直接设成公开下载**：为了图省事让前端能访问图片，把桶匿名策略开成 public/download。后果是桶名一旦被扫到，里面的备份包、附件全部可被陌生人下载，是内网对象存储最常见的泄密原因；对外分享一律走预签名 URL，桶保持私有。
+3. **业务代码里硬编码 root 密钥**：直接把 MinIO root 的 Access/Secret Key 写进应用配置或镜像。后果是任一应用泄漏就等于存储被全盘接管，无法按桶限权、也无法单独吊销。必须建独立子账号，按桶和前缀授最小权限，root 只留作管理。
+4. **单机部署当高可用用**：只起一个单机实例就把重要备份放上去，认为存进去就安全。后果是这台机器磁盘损坏或系统盘重建，数据随单点一起丢；单机只适合练习与非关键数据，重要数据要么上纠删码分布式，要么 `mc mirror` 到另一套留存。
+5. **不配生命周期与版本控制，桶只涨不清**：备份、日志归档源源不断写进来，既不开过期规则，也不做版本管理。后果是磁盘先写满，对象存储进入拒绝写入状态，旧对象误删也无法找回；按保留期配 ILM 过期规则，重要桶开版本控制并定期 mirror 到异地。
+
+## 五、检查清单
+
+```text
+[ ] 数据目录独立挂盘，9000 API 与 9001 控制台端口占用已查清，时钟偏移在毫秒级
+[ ] MinIO 由 systemd 托管，enable --now 后 active，status 与 ss 监听均正常
+[ ] mc alias set 连通服务端，mc mb 建桶后完成 cp 上传、ls 列举、cp 下载并 diff 一致
+[ ] 桶默认私有（anonymous none），分享走带过期时间的预签名 URL，未把桶公开
+[ ] 应用使用独立子账号密钥，按桶/前缀限权，root 密钥不进业务代码
+[ ] 说清纠删码与多副本的空间利用率和容错取舍，分布式节点盘数容量一致
+[ ] 配了生命周期过期规则，重要桶开版本控制，并有异地 mirror 留存
+[ ] 磁盘水位有 80% 告警，知道 NoSuchBucket 与前缀不匹配两类报错的区别
 ```

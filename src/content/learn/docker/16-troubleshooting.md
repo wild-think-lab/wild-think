@@ -1,145 +1,171 @@
 ---
-title: 容器排障实战：进程、网络与文件系统
+title: 第 16 章 · 容器排障实战：进程、网络与文件系统
 module: 进阶篇
-summary: 容器里没有 ps/netstat 怎么办、命名空间视角、ephemeral 容器、五个"进了容器查不出"的原因。
+summary: 按进程信号、网络连通、文件系统三条线排障，覆盖端口、解析、DNS、MTU 与卷权限。
 minutes: 45
 ---
 
-### 先分清"三个视角"
+## 一、先弄懂它是什么
 
-```
-① 宿主视角：docker ps / crictl ps（看到所有容器）
-② 容器内视角：exec 进去（可能没有工具）
-③ 命名空间视角：nsenter（借用宿主工具看容器网络）
-```
+把容器故障想成一间上了锁的房间：先从门外看灯亮不亮、水管通不通（宿主视角），再想办法借工具进去看内部（容器内视角），工具不够就从门外通过管道伸进去查（命名空间视角）。排障最忌讳只站在一个角度下结论；进程、网络、文件系统三条线分开查，每条线都有对应的外部检查点。
 
-**"容器里没 ps"** → 用宿主工具 + nsenter，或用临时调试容器。
+一句话定义：本章按进程与信号、网络连通、文件系统三条线讲容器排障：读懂 pid 1 与退出码，定位端口映射、名称解析、DNS 与 MTU 问题，分清可写层与卷权限，并在精简镜像缺工具时走宿主侧或临时调试镜像侧查。边界：退出码 137/143 的资源成因见第 8、12 章，本章聚焦定位路径。
 
-### 常用命令
+这张表是本节的字典，卡住时回来查一行就行。
+
+| 词 | 一句话解释 |
+| --- | --- |
+| pid 1 | 容器内第一个进程，负责转发信号与回收子进程，配置不当会留僵尸进程 |
+| 信号转发 | 主进程把收到的终止信号传给子进程，保证子进程能优雅退出 |
+| 退出码 | 进程结束时返回的状态码，1 多为应用错误，137 为被强制杀死，143 为收到终止信号 |
+| 命名空间 | 容器隔离进程、网络、挂载等视野的内核机制，nsenter 可从宿主进入 |
+| nsenter | 从宿主进入指定进程的命名空间，借用宿主工具排查容器内部 |
+| EXPOSE | 镜像内声明监听端口，仅作文档说明，不等于对外发布端口 |
+| 自定义网络 | 用户创建的 bridge 网络，网络内容器可用容器名互相解析 |
+| --dns | 启动时指定容器使用的 DNS 服务器地址 |
+| MTU | 网络接口最大传输单元，单位字节；两端不一致时大包容易卡住 |
+| 可写层 | 容器启动后叠加在镜像只读层之上的一层，容器删除后其上数据丢失 |
+
+## 二、动手：分三条线定位故障
+
+**Step 1｜先分清三个排查视角**
+
+为什么先选视角：同一个故障，宿主视角看得到所有容器与资源压力，容器内视角看到应用内部，命名空间视角借用宿主工具看容器网络。视角选错，会在缺工具的精简镜像里反复试命令，浪费时间。
 
 ```bash
+# 宿主视角：列出全部容器与状态
 docker ps -a
-docker inspect <id> --format '{{.State.Status}} {{.State.ExitCode}}'
-docker logs --tail 100 -f <id>
-docker stats --no-stream
+# 预期：看到目标容器是 Up、Exited 还是 Restarting
+docker inspect app --format '{{.State.Status}} {{.State.ExitCode}} {{.State.Pid}}'
+# 预期：状态、退出码与宿主侧进程号；Pid 用于后续 nsenter 进入
 ```
-
-**判据**：
-
-```
-ExitCode 137 = OOMKill 或 SIGKILL
-ExitCode 1 = 应用自身错误
-Restarting 循环 = 看 logs 前 30 行
-```
-
-### 没有工具的镜像怎么查
 
 ```bash
-# 用同镜像起一个带 shell 的调试容器，共享目标命名空间
-docker run -it --rm --network container:<target> \
-  --pid container:<target> nicolaka/netshoot
-
-# 或 nsenter
-PID=$(docker inspect -f '{{.State.Pid}}' <target>)
-nsenter -t $PID -n ss -antp
-nsenter -t $PID -p ps aux
+# 容器内视角：能进得去再用
+docker exec -it app sh
+# 预期：进入容器终端；镜像无 sh 时转 Step 5 的宿主侧或临时调试镜像
 ```
 
-**效果**：不发包、不改镜像，直接看到容器内真实状态。
+只看容器不看宿主是常见误区：cgroup 限额、节点内存压力、宿主磁盘满都在宿主侧。先在宿主视角确认容器状态与资源，再决定是否进入内部。
 
-### K8s 里的等价操作
+**Step 2｜进程与信号：看懂 pid 1 与退出码**
+
+为什么查进程：容器异常退出先读退出码。1 多为应用自身报错；137 为被强制杀死，常见内存超限；143 为收到 SIGTERM 正常退出。pid 1 若不是信号转发器，子进程收不到终止信号，会变成僵尸进程，`docker stop` 只能等超时强杀。
 
 ```bash
-kubectl exec -it app-0 -- sh
-kubectl debug -it app-0 --image=nicolaka/netshoot --target=app
-kubectl logs app-0 --previous     # 上一个崩溃实例的日志
+docker inspect app --format '{{.State.ExitCode}} {{.State.OOMKilled}}'
+# 预期：退出码配合 OOMKilled 判断是否内存超限；137 且 OOMKilled 为 true 指向回收
 ```
 
-**`--previous`** 是排查 CrashLoopBackOff 的关键。
+```dockerfile
+# 入口用 exec 形式，或引入 tini 类转发器，保证信号能传到子进程
+ENTRYPOINT ["/app/app"]
+```
 
-### 网络问题定位
+应用退出码 1 先看应用日志与配置；137 先查内存限额与泄漏，不要直接当代码崩溃。`docker stop` 长时间等待后才强杀，多为 pid 1 未转发信号；检查入口是否为 exec 形式，或在镜像里加入轻量 init。
+
+**Step 3｜网络排障：端口映射、名称解析、DNS、MTU**
+
+为什么按顺序查：外部访问不到，先看端口有没有发布；容器间连不上，再看是否在同一自定义网络；域名解析失败查 DNS；小包通、大包卡住则怀疑 MTU 不一致。
 
 ```bash
-# 容器内 DNS
-nsenter -t $PID -n cat /etc/resolv.conf
-nsenter -t $PID -n getent hosts db
-# 端口监听
-nsenter -t $PID -n ss -lntp
-# 出站连通
-nsenter -t $PID -n curl -m 3 -v http://db:3306
+# 一、端口映射：EXPOSE 只是声明，外部访问必须有 -p 或 ports 发布
+docker inspect app --format '{{json .NetworkSettings.Ports}}'
+# 预期：看宿主端口与容器端口的映射；为空说明端口未对外发布
 ```
-
-**判据**：
-
-```
-DNS 解析失败 → resolv.conf / CoreDNS
-端口未监听 → 应用监听 127.0.0.1
-连接超时 → NetworkPolicy / 安全组
-```
-
-### 文件系统问题
 
 ```bash
-docker diff <id>              # 容器层改了什么
-docker cp <id>:/app/log ./    # 拷出来
-nsenter -t $PID -m df -h      # 容器视角的磁盘
+# 二、容器名解析：自定义网络内可用容器名，默认 bridge 网络只能用 IP
+docker network inspect app-net --format '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{"\n"}}{{end}}'
+# 预期：核对两个容器是否在同一自定义网络；不在同一网络则名称解析不通
 ```
 
-**"磁盘满但宿主还有空间"** → 容器层或卷配额满。
-
-### 五个"进了容器查不出"
-
-**① 镜像没工具（无 ps/ss/curl）**
-
-```
-用 netshoot 或 nsenter
-```
-
-**② 只看容器不看宿主**
-
-```
-cgroup 限额、节点压力在宿主侧
+```bash
+# 三、DNS：查看容器解析配置，必要时用 --dns 指定 DNS 服务器
+PID=$(docker inspect app --format '{{.State.Pid}}')
+nsenter -t "$PID" -n cat /etc/resolv.conf
+# 预期：读到 nameserver 配置；解析失败时核对宿主 DNS 或启动参数 --dns 192.0.2.10
+nsenter -t "$PID" -n getent hosts db
+# 预期：能解析出 db 的地址；解析不到先查网络与 DNS 配置
 ```
 
-**③ 日志被 stdout 覆盖**
-
-```
-应用写文件而非 stdout → docker logs 空
-```
-
-**④ 查的是旧容器**
-
-```
-同名容器重建，inspect 的是新的
+```bash
+# 四、MTU：两端 MTU 不一致时大包卡住、小包正常
+nsenter -t "$PID" -n ip link
+# 预期：对比容器虚拟网卡与宿主网卡 MTU；大包（大响应、大包 ping）卡住时先核对这里
 ```
 
-**⑤ 时间不对**
+服务只监听容器内 `127.0.0.1` 时，外部与其他容器都访问不到，要监听 `0.0.0.0`。名称解析不通先查网络归属，再查 DNS；MTU 不一致时按宿主侧 MTU 调整容器网络配置，不要盲目改应用超时。
 
-```
-容器时区错 → 日志时间与真实错位
-```
+**Step 4｜文件系统排障：可写层、卷权限与磁盘满**
 
-### 五个"以为容器挂了其实没挂"
+为什么查文件系统：应用写文件失败，可能是只读层与可写层混淆、卷内 uid/gid 不匹配，或宿主磁盘已满。镜像层只读，容器运行时写入落在可写层；持久数据应放卷，卷权限按容器内用户 uid 对齐。
 
-```
-① 健康检查失败但进程正常（依赖不通）
-② OOMKill 后自动重启，看起来"偶发重启"
-③ readiness 未通过 → 不接流量（不是崩）
-④ 探针端口写错
-⑤ 节点 NotReady 导致 Pod 被驱逐
+```bash
+docker diff app
+# 预期：列出容器可写层相对镜像改动的文件，确认写入落在可写层还是卷
+docker cp app:/app/data ./data-out
+# 预期：把容器内文件拷到宿主查看，不改动运行中的容器
 ```
 
-### 检查清单
-
+```bash
+# 卷权限：核对容器内用户 uid 与卷内文件属主是否一致
+nsenter -t "$PID" -m id
+# 预期：读到容器内运行用户 uid/gid；写卷报权限拒绝时对照卷内文件属主
 ```
-□ 会看 ExitCode（137/1/143）
-□ 会用 --previous 看崩溃前日志
-□ 会用 netshoot/nsenter 借工具
-□ 区分宿主/容器/命名空间三视角
-□ 会看 docker diff 与 cgroup 限额
-□ 确认日志走 stdout
-□ 确认时区
-□ 健康检查与 readiness 分开看
-□ 有 OOMKill 告警
-□ 有节点 NotReady 告警
+
+宿主磁盘满时容器写入会报设备空间不足，先在宿主侧 `df -h` 核对。数据写在可写层，重建容器后丢失；持久目录必须挂卷，卷内属主按容器内用户设置，避免非 root 用户无权写入。
+
+**Step 5｜精简镜像缺工具时的宿主侧与临时调试镜像**
+
+为什么要备用路径：distroless、alpine 类镜像默认没有 `ps`、`ss`、`curl`，反复 `exec` 试命令没有意义。两条替代路径：从宿主用 nsenter 进入容器命名空间，借宿主工具排查；或起一个带工具的临时调试容器，共享目标容器的网络与进程命名空间，用完即删。
+
+```bash
+# 路径一：宿主侧进入命名空间
+PID=$(docker inspect app --format '{{.State.Pid}}')
+nsenter -t "$PID" -n ss -lntp
+# 预期：在容器网络命名空间内查看监听端口；宿主需有 ss 工具与 root 权限
+nsenter -t "$PID" -p ps aux
+# 预期：在容器进程命名空间内查看进程列表
+```
+
+```bash
+# 路径二：临时调试容器共享目标网络命名空间，用完自动删除
+docker run -it --rm --network container:app --pid container:app \
+  registry.example.com/debug:1.0
+# 预期：在调试容器内看到目标容器的端口、连接与进程；不改动目标镜像
+```
+
+侧查看到的进程与网络属于容器视角，不要把宿主进程误当成容器进程。临时安装的排障工具只用于排查，最终镜像应保持精简，不把工具依赖固化进 Dockerfile。
+
+## 三、判据表
+
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 外部访问不到服务 | 端口未映射，EXPOSE 不对外发布 | inspect 查 `NetworkSettings.Ports`，补 `-p` 或 ports 配置 |
+| 容器间用名字连不上 | 不在同一自定义网络，默认 bridge 只能用 IP | `docker network inspect` 核对网络归属，再试容器名解析 |
+| 域名解析失败 | 容器 DNS 配置异常或宿主 DNS 不可用 | 读 `resolv.conf`，必要时 `--dns 192.0.2.10` 指定 |
+| 小包通、大包卡住 | 宿主与容器 MTU 不一致，大包被丢 | `ip link` 对比两端 MTU，按宿主侧调整容器网络 |
+| 写卷报权限拒绝 | 容器内 uid/gid 与卷内文件属主不匹配 | `nsenter -m id` 核对用户，对齐卷内属主或改挂载属主 |
+| 容器内 ps、ss、curl 都不存在 | 基础镜像精简，未带排障工具 | 走 nsenter 或临时调试镜像，不把工具固化进最终镜像 |
+
+## 四、五个坑
+
+1. **只看容器不看宿主**：cgroup 限额、节点内存压力、宿主磁盘满都发生在宿主侧，容器内部看不到全貌。后果是在容器里反复找原因；先在宿主视角读状态、退出码与资源占用，再进内部。
+2. **日志写进容器内文件**：应用只往容器文件写日志，stdout 没有输出，`docker logs` 为空。后果是故障时查不到历史；应用日志应输出到 stdout，文件路径只用于临时调试。
+3. **查的是重建后的新容器**：同名容器重建后状态、日志都属于新实例，拿旧现象对新容器会误判。后果是排查方向跑偏；先核对容器 ID 与创建时间，必要时看上一个实例的日志。
+4. **把 EXPOSE 当成端口发布**：EXPOSE 只是镜像内的声明文档，不会把端口发到宿主。后果是以为服务已对外，实际外部连不上；对外访问必须配置端口映射。
+5. **忽略时区与时间错位**：容器时区未设置时，日志时间与真实时间对不上，按时间线排查会找错段落。后果是故障顺序判断错误；核对容器时区设置，日志时间戳与宿主对照。
+
+## 五、检查清单
+
+```text
+[ ] 能区分宿主、容器内、命名空间三个视角，先在宿主视角确认状态再深入
+[ ] 读懂退出码 1、137、143，会配合 OOMKilled 判断是否内存超限
+[ ] 理解 pid 1 信号转发的作用，知道入口用 exec 形式或引入轻量 init
+[ ] 会按端口映射、网络归属、DNS、MTU 的顺序排查网络不通
+[ ] 知道 EXPOSE 不等于发布端口，容器名解析依赖同一自定义网络
+[ ] 能分清可写层与卷，会核对容器内 uid/gid 与卷内文件属主
+[ ] 镜像缺工具时会用 nsenter 或共享命名空间的临时调试镜像侧查
+[ ] 练习目录独立，敢起临时容器排查并在用完后删除，不改最终镜像
 ```

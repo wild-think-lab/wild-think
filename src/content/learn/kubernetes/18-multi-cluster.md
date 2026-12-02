@@ -1,137 +1,138 @@
 ---
-title: 多集群管理：切换、GitOps 与灾备
+title: 第 18 章 · 多集群管理：上下文、GitOps 与灾备
 module: 进阶篇
-summary: kubeconfig 上下文管理、多集群 GitOps 分发、跨集群灾备与容量，五个"集群多了就失控"的原因。
+summary: 管理多集群上下文并防误操作，以 Git 为唯一真相做分发，理清跨集群灾备与流量切换顺序。
 minutes: 45
 ---
 
-### 先管好 kubeconfig
+## 一、先弄懂它是什么
+
+多集群像你手里攥着好几把钥匙：生产一把、测试一把、备区一把。钥匙必须挂牌写清名字，开门前先核对手上这把是哪把；进错房间，删错数据的代价无法挽回。而布置房间不靠现场记忆，而是把标准布置图存进唯一的图纸柜，每次开工照着图纸核对，摆歪了就照图纸扳回来。
+
+一句话定义：多集群管理是在一套终端里安全地连接、区分和操作多个 Kubernetes 集群，靠 kubeconfig 上下文隔离目标集群，靠 GitOps 把集群状态对齐到 Git 里的声明式清单，并按固定顺序做跨集群灾备切换。边界：本章不展开集群高可用搭建与 etcd 快照恢复（见第 12 章），聚焦上下文隔离、声明式分发与切换流程；集群版本升级节奏不在本章讨论。
+
+这张表是本节的字典，卡住时回来查一行就行。
+
+| 词 | 一句话解释 |
+| --- | --- |
+| kubeconfig | 连接集群所需的地址、证书与凭据集合，通常存在 ~/.kube/config |
+| context（上下文） | kubeconfig 里把集群地址、账号、命名空间绑成一组的命名条目 |
+| API server | 集群入口，kubectl 的所有请求都先发到它对应的地址 |
+| GitOps | 以 Git 仓库为集群期望状态的唯一真相，由控制器持续对账并同步 |
+| 配置漂移 | 集群里被手工改过、和 Git 清单不一致的状态，同步时会被扳回 |
+| Argo CD | 一类运行在集群内的 GitOps 控制器，监听仓库变更并把资源同步到集群 |
+| RTO | 故障后恢复对外服务允许花费的目标时间，由能否快速重建集群决定 |
+| RPO | 故障后可容忍丢失的数据时间窗口，由数据复制方式决定 |
+| 灾备 | 把数据、配置、镜像与入口在备用集群保留一份，主区故障时能切过去 |
+
+## 二、动手：区分集群、走 GitOps 分发并走一遍切换顺序
+
+**Step 1｜先看清当前连接的是哪个集群**
+
+为什么：误操作的根源是不知道自己连着哪；动手做任何写操作前，先把上下文列表和当前上下文核对清楚。
 
 ```bash
 kubectl config get-contexts
-kubectl config use-context prod-cn
-kubectl config rename-context old-name prod-cn
+# 预期：列出所有 context，含 NAME、CLUSTER、USER 与当前带星号的一条
+kubectl config current-context
+# 预期：只打印当前生效的 context 名；为空说明 kubeconfig 未加载
 ```
+
+偏差排查：列表里找不到目标集群，先核对 KUBECONFIG 环境变量指向的文件；context 名含糊不清时用 `kubectl config rename-context <旧名> <新名>` 改成环境加用途的形式。
+
+**Step 2｜用 --context 显式指定目标，先做只读核对**
+
+为什么：切换默认上下文容易在后续命令里串台；关键命令带上 `--context`，把目标集群写进每条命令本身，防呆。
 
 ```bash
-# 用别名防误操作（强烈建议）
-alias kp='kubectl --context prod-cn'
-alias ks='kubectl --context staging'
+kubectl --context prod-cn get nodes
+# 预期：只列出 prod-cn 集群的节点；先跑只读命令确认地址与权限无误
+kubectl --context staging get pods -n order
+# 预期：列出测试集群 order 命名空间的 Pod，和上一条结果分开对照
+kubectl config use-context staging
+# 预期：把默认上下文切到 staging；切完再跑一次 current-context 确认
 ```
 
-**"生产/测试一串命令敲错"** → 用别名或 `kubectx`，并在提示符显示当前上下文。
+偏差排查：连不上目标集群，先核对 context 里的 API server 地址与证书是否过期；生产与测试资源同名时，先 `--context` 查只读状态，确认标签和命名空间再写操作。
 
-```bash
-# 提示符里显示上下文（bash 示例）
-export PS1='[\u@\h $(kubectl config current-context 2>/dev/null)] \$ '
-```
+**Step 3｜把 Git 仓库当成唯一真相，配置同步走控制器**
 
-### 多集群的三种形态
-
-```
-① 环境隔离（dev/staging/prod）
-② 区域隔离（cn/eu/us，贴近用户）
-③ 租户隔离（每客户一集群）
-```
-
-**判据**：不要为了"省资源"把生产与测试塞一个集群。
-
-### GitOps 多集群分发
+为什么：多集群各自手工 apply 必然产生漂移；把清单提交到 Git，由 GitOps 控制器按仓库内容对账，集群可随时从仓库重建。
 
 ```yaml
-# ArgoCD ApplicationSet：一套配置发多个集群
+# application.yaml：Argo CD Application，描述从仓库同步到目标集群
 apiVersion: argoproj.io/v1alpha1
-kind: ApplicationSet
+kind: Application
+metadata:
+  name: order-prod
+  namespace: argocd
 spec:
-  generators:
-    - list:
-        elements:
-          - cluster: cn
-            server: https://10.0.1.10:6443
-          - cluster: eu
-            server: https://10.0.2.10:6443
-  template:
-    metadata: { name: 'app-{{cluster}}' }
-    spec:
-      project: default
-      destination: { server: '{{server}}', namespace: app }
-      source:
-        repoURL: https://git.example.com/platform.git
-        path: apps/order
-        targetRevision: main
+  project: default
+  source:
+    repoURL: https://git.example.com/platform.git
+    path: apps/order
+    targetRevision: main
+  destination:
+    server: https://192.0.2.10:6443
+    namespace: order
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: true
 ```
 
-**收益**：一次提交，多集群同步；漂移可检测。
-
-### 灾备（跨集群）
-
-```
-① 数据：DB 跨区域复制 + 对象存储 mirror
-② 配置：GitOps 仓库即真相（集群可重建）
-③ 镜像：registry 复制到备区
-④ DNS：切换入口（低 TTL）
-⑤ 演练：每季度切一次
+```bash
+kubectl --context prod-cn apply -f application.yaml
+# 预期：控制器注册该应用，开始对账；之后改动只提交 Git，不直接改集群
 ```
 
-**判据**：RTO 由"能否重建集群"决定，RPO 由数据复制方式决定。
+偏差排查：同步报仓库地址或路径错误，先核对 repoURL、path 与 targetRevision；控制器没有权限时回查集群内的仓库凭据与 RBAC。不要写一个 shell 脚本循环向两个集群同时 apply，双写会互相覆盖，对账交给控制器完成。
 
-### 五个"集群多了就失控"
+**Step 4｜按固定顺序准备灾备并演练切换**
 
-**① 配置漂移**
+为什么：灾备不是多起一个集群，而是数据、配置、镜像、入口四层都在备区齐备；切换有严格先后，顺序颠倒会把流量带进没准备好的备区。
 
-```
-手工改过的东西 Git 里没有 → 重建即丢
-```
-
-**② 版本不一致**
-
-```
-cn 是 1.30，eu 是 1.28 → 同一 chart 行为不同
+```bash
+# 数据：确认主备复制延迟归零（以数据库自身复制状态为准）
+# 配置：备集群可由 GitOps 仓库重建，清单与密钥在仓库或秘密管理中齐备
+# 镜像：备区仓库已复制生产用到的镜像标签
+kubectl --context standby get pods -n order
+# 预期：备集群应用副本已就位、探针通过；这是切流量前的最后只读核对
 ```
 
-**③ 凭据散落**
+切换顺序：先确认备区数据追上且应用就绪，再把入口解析的 TTL 调低到便于快速生效，然后把 DNS 或负载均衡入口切到备集群，最后隔离主集群做修复；主集群恢复前不要重新双写。
 
-```
-每个集群一套 kubeconfig，谁有哪套不清楚
-```
+偏差排查：备区 Pod 起得来却报镜像拉取失败，说明镜像只在主区仓库；备区缺清单或密钥，说明配置没有走 Git 统一管理。
 
-**④ 无统一观测**
+## 三、判据表
 
-```
-出问题要登 5 个集群看 5 个面板
-```
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 命令删错了命名空间里的资源 | 默认上下文停留在生产，提示符没显示当前集群 | `kubectl config current-context`，关键命令补 `--context` |
+| 两个集群里同名资源状态对不上 | 各自手工改过，清单没有回写 Git | 对比集群实际对象与 Git 清单，找出漂移的字段 |
+| GitOps 应用一直 OutOfSync | 仓库路径/分支写错，或控制器凭据失效 | 查 Application 的 source 段与控制器事件、仓库访问权限 |
+| 备集群能调度但拉不到镜像 | 镜像只复制到主区仓库，备区仓库缺对应标签 | 核对备区仓库里该镜像 tag 是否存在 |
+| 切流量后备区大面积 502 | 备区应用探针未通过就提前切流 | 回备集群看 Pod READY 与探针事件，按就绪顺序切流量 |
+| 集群版本不一，同一清单行为不同 | 两集群版本差距过大，API 字段兼容性不一致 | `kubectl get nodes` 比对 kubelet 版本，排定统一升级计划 |
+| 找不到某套集群的凭据 | kubeconfig 与访问权限散落在个人手中 | 集中登记 context、账号与凭据来源，明确谁能访问哪个集群 |
 
-**⑤ 备份只在主区**
+## 四、五个坑
 
-```
-主区整体故障 → 备区没数据
-```
+1. **不显示当前上下文就连续敲命令**：`use-context` 切完之后，老习惯下一条命令可能还以为自己在测试集群；上下文只存在配置里，提示符不显示就没有提醒。生产、测试的关键命令一律带 `--context`，并把当前上下文显示在提示符里。
+2. **写脚本循环向两个集群同时 apply**：两个集群被同一脚本并发推送，字段互相覆盖，谁后写谁生效，出问题无法回溯。多集群分发走 GitOps 控制器按仓库对账，脚本只负责提交清单，不负责直连推送。
+3. **手工改集群却不回写 Git**：现场热修过的配置只存在集群里，Git 清单仍是旧的；下次同步或重建集群时，手工改动被扳回，问题复发。任何临时改动先记录，事后补回仓库再由控制器生效。
+4. **灾备只备了数据**：数据库复制过去了，但镜像没复制到备区仓库、清单和密钥不在仓库里，备集群能调度却拉不起可用副本。灾备按数据、配置、镜像、入口四层逐项核对，缺一层都不算备好。
+5. **切换时先切流量再准备备区**：流量先进未就绪的备集群，探针没通过的实例全部接不住，全站不可用。严格按数据追上、应用就绪、调低 TTL、再切入口的顺序推进，主集群隔离修复后再决定是否回切。
 
-### 统一观测与成本
+## 五、检查清单
 
-```
-① 指标集中（每集群 remote_write 到一个 Prometheus）
-② 日志集中（Loki/ES 汇聚）
-③ 成本按集群/命名空间分摊
-```
-
-```yaml
-# Prometheus remote_write
-remote_write:
-  - url: https://metrics.example.com/api/v1/write
-```
-
-### 检查清单
-
-```
-□ 上下文命名清晰 + 别名/提示符
-□ 生产与测试物理或逻辑隔离
-□ GitOps 多集群分发（ApplicationSet）
-□ 集群版本统一（升级计划）
-□ 有配置漂移检测
-□ 凭据集中管理（谁有哪套）
-□ 指标/日志集中
-□ 数据跨区域复制
-□ 镜像已复制到备区
-□ 有切换演练记录
+```text
+[ ] 能列出全部 context 并说清每个 context 对应哪个集群和用途
+[ ] 知道用 --context 显式指定目标集群，不依赖记忆中的默认上下文
+[ ] 能识别配置漂移，明白手工改动必须回写 Git 才算落库
+[ ] 理解 GitOps 以 Git 为唯一真相，控制器负责对账与自愈
+[ ] 会读 Argo CD Application 的 source、destination 与同步策略段
+[ ] 能按数据、配置、镜像、入口四层列出灾备齐备项
+[ ] 记得切换顺序：先就绪备区，再低 TTL，最后切流量
+[ ] 有自己的上下文命名规范，并在提示符里显示当前集群
 ```

@@ -1,213 +1,148 @@
 ---
-title: 镜像瘦身与多架构构建
+title: 第 11 章 · 镜像瘦身与镜像治理：分层、标签与仓库
 module: 熟练篇
-summary: 多阶段构建、基础镜像选择、层缓存技巧、buildx 多架构，五个"镜像 2GB 但只跑 20MB 代码"的原因。
+summary: 用层顺序、忽略文件与基础镜像选型压缩体积，掌握不可变标签、仓库推送与镜像清理策略。
 minutes: 45
 ---
 
 ## 一、先弄懂它是什么
 
-**镜像不是"一个压缩包"，它是"一叠只读层"，再由联合文件系统（overlay2）把它们叠成一个能看到目录树。**
+把镜像想成出门打包行李：编译器、源码、下载缓存都像临时换洗衣物，到目的地用不上却占满箱子；瘦身就是只带必需品。行李打包好还要贴标签、登记入库，标签写"最新"就说不清里面是哪一件，治理就是给每件行李一个不会被覆盖的编号，并定期清理积压旧货。
 
-```
-基础层（ubuntu） + 依赖层（apt install） + 代码层（COPY） = 镜像
-每层 = 一次构建指令的产物（内容寻址，用 sha256 标识）
-```
+一句话定义：本章在第 6 章多阶段构建的基础上，讲怎么测量体积、用层顺序和忽略文件提高缓存命中、按取舍选基础镜像，以及镜像推送到私有仓库后的标签规范、清理策略与版本可追溯。边界：多阶段构建的完整写法见第 6 章，运行时安全加固见第 14 章，本章聚焦体积与仓库治理。
 
-**这才解释了所有"镜像为什么大""为什么改一行代码要重装依赖"的现象。**
+这张表是本节的字典，卡住时回来查一行就行。
 
-### 四个必须理解的机制
+| 词 | 一句话解释 |
+| --- | --- |
+| 分层 | 每条 RUN、COPY 指令产生一层只读层，叠加成镜像目录树 |
+| 层缓存 | 指令与输入内容都没变时复用已有层，跳过重复执行 |
+| 内容寻址 | 层按内容哈希标识，相同内容跨镜像共享，仓库占用小于镜像之和 |
+| .dockerignore | 构建上下文的忽略清单，排除不进镜像也不传给守护进程的文件 |
+| 不可变 tag | 发版后不再覆盖的版本标签，如 app:1.4.2，保证同一标签始终指向同一镜像 |
+| digest | 镜像内容哈希，形如 app@sha256:…，是确认版本最硬的依据 |
+| 镜像治理 | 对标签规范、推送流程、版本保留与旧镜像清理的一整套约定 |
+| 镜像清理 | 按策略删除悬空镜像、过期标签与不再使用的版本，回收仓库空间 |
 
-| 机制 | 含义 | 影响 |
-| --- | --- | --- |
-| 分层 | 每条 RUN/COPY 产生一层 | 层数多则元数据多，但不是主要问题 |
-| 层缓存 | 指令 + 输入内容相同则复用 | 缓存命中与否决定构建时间 |
-| 内容寻址 | 层用 sha256 标识 | 同内容层跨镜像共享，仓库占空间小于镜像之和 |
-| 可写层 | 容器启动时在最上面加一层 | 容器内写文件不进镜像，删容器即丢 |
+## 二、动手：量体积、排层顺序、规范标签与推送
 
-### 为什么"先 COPY 依赖清单"就能快
+**Step 1｜先测量体积，定位最大的层**
 
-```
-COPY go.mod go.sum → 这一层的输入只有两个文件
-                     → 只要清单没变，缓存命中
-COPY . .            → 输入是整个目录（含源码）
-                     → 源码一变，这层及其之后全部失效
-```
-
-**顺序决定缓存命中率**，与"构建技巧"无关。
-
-### 多阶段构建到底做了什么
-
-```
-阶段一（builder）：装编译器、装依赖、编译 → 产出二进制
-阶段二（runtime）：只拷二进制，不装编译器 → 最终镜像
-```
-
-**效果**：最终镜像只含"运行时 + 产物"，编译器与缓存留在构建机。900MB → 20MB 的常见来源。
-
-### 镜像类型与 libc
-
-```
-glibc（debian/ubuntu）：兼容性最好，体积大
-musl（alpine）：体积小，但静态链接的 glibc 二进制、部分 Python 包会出问题
-distroless：只有运行时，没有 shell（最安全，最难调试）
-```
-
-**判据**："alpine 里跑二进制报 not found" → 缺 musl 兼容层，换 slim 或静态编译。
-
-### tag 与 digest（回滚的前提）
-
-```
-tag：可变指针，可被覆盖（app:1.0 今天和明天可能不是同一镜像）
-digest：内容哈希，不可变（app@sha256:...）
-```
-
-**生产应该"tag 找人 + digest 定版"**，否则回滚时无法确认拉的是不是当时那版。
-
-### 边界
-
-```
-镜像优化能省：传输时间、存储成本、启动拉取时间
-不能省：进程启动时间、依赖初始化（那是运行时的事）
-```
-
-### 先看镜像里有什么
+为什么先量再砍：瘦身不能凭感觉。`docker images` 看整体大小，`docker history` 逐层列出指令与体积，最大的那层通常就是要处理的对象；先定位再动手，避免把排障工具也删掉。
 
 ```bash
-docker image ls
-docker history --no-trunc app:latest | head -20
-docker run --rm -it app:latest du -sh /usr /opt
+docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}'
+# 预期：列出本地镜像与大小，先建立体积基线
+docker history --human --no-trunc app:1.4.2 | head -20
+# 预期：逐层显示指令与体积；体积最大的行优先分析来自哪条 RUN 或 COPY
 ```
 
-**判据**：镜像大小 ≈ 基础镜像 + 依赖 + 代码 + 构建工具残留。
+体积构成大致是基础镜像加依赖加代码加构建残留。history 里某层特别大，先看那条指令是装了工具链、拷了缓存目录，还是基础镜像本身就大；测量基线留一份，防止后续改动把体积涨回去。
 
-### 多阶段构建（最有效）
+**Step 2｜排层顺序并配 .dockerignore**
+
+为什么顺序决定缓存：先拷依赖清单再装依赖，最后拷源码；清单没变时依赖层一直命中，改源码只失效源码层。如果一开始就 `COPY . .`，任何一行代码改动都会打穿后面所有层，依赖重装一遍。同时用 `.dockerignore` 把不需要进镜像的文件排除出构建上下文。
 
 ```dockerfile
-# 构建阶段
-FROM golang:1.22 AS build
-WORKDIR /src
+# 先拷依赖清单，再装依赖，最后拷源码
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -o /out/app ./cmd/app
-
-# 运行阶段（不带工具链）
-FROM gcr.io/distroless/static:nonroot
-COPY --from=build /out/app /app
-USER nonroot:nonroot
-ENTRYPOINT ["/app"]
+RUN go build -o /out/app ./cmd/app
 ```
 
-**效果**：从 900MB（带编译器）到 10-20MB。
-
-### 基础镜像怎么选
-
-```
-① distroless：最小、无 shell（安全，但难调试）
-② alpine：小，但 musl libc 可能有兼容问题
-③ slim（Debian）：折中，兼容性好
-④ 官方 runtime（node:20-slim / python:3.12-slim）
-```
-
-**"alpine 跑 glibc 二进制"** → 报 "not found" 或 DNS 异常。
-
-### 层缓存技巧
-
-```dockerfile
-COPY package*.json ./
-RUN npm ci --omit=dev
-COPY . .
-```
-
-```
-先拷依赖清单 → 装依赖 → 再拷源码
-（源码改动不会让依赖层失效）
-```
-
-**"COPY . . 在最前面"** → 每改一行代码都重装依赖。
-
-### 五个"镜像巨大"
-
-**① 构建工具留在运行镜像**
-
-```
-gcc/maven/npm 全在最终镜像里
-```
-
-**② 缓存目录被拷进去**
-
-```
-node_modules、.git、~/.cache
-```
-
-```dockerfile
-# 用 .dockerignore
+```dockerignore
+# .dockerignore 文件，放在构建上下文根目录
 .git
 node_modules
+dist
 *.log
 ```
 
-**③ 单条 RUN 里 apt 没清理**
-
-```dockerfile
-RUN apt-get update && apt-get install -y curl \
- && rm -rf /var/lib/apt/lists/*
+```bash
+docker build -t app:1.4.2 .
+# 预期：第二次构建时依赖层命中缓存，只重建源码之后的层
 ```
 
-**④ 用了 full 版基础镜像**
+`.dockerignore` 没配时，`node_modules`、`.git`、构建产物会被整体传给守护进程，上下文可能达到几个 GB。清单文件若被 `COPY . .` 一起带进源码层，依赖层同样会失效；核对拷贝顺序与忽略清单后再看缓存命中情况。
 
-```
-python:3.12 (1GB) vs python:3.12-slim
-```
+**Step 3｜按取舍选基础镜像，工具链不进运行镜像**
 
-**⑤ 多层重复安装**
+为什么要选型：体积和排障便利性是一对矛盾。alpine 最小但用 musl libc，个别二进制跑不起来；slim 保留 glibc 且体积适中；distroless 无 shell、攻击面小但难进容器；完整发行版工具全但体积最大。编译环境留在 builder 阶段，运行阶段只拷产物，完整多阶段写法见第 6 章。
 
-```
-每个阶段都 apt install 一遍
-```
-
-### 多架构（buildx）
+| 基础镜像 | 大致体积 | 适用场景 | 代价 |
+| --- | --- | --- | --- |
+| alpine:3.20 | 约 5MB 起 | 静态二进制、体积敏感的服务 | musl libc，个别库不兼容，工具少 |
+| slim 类运行时 | 百 MB 级 | 需要 glibc 的 Python、Node 等服务 | 仍带部分发行版工具 |
+| distroless 类 | 数 MB 到二十 MB | 生产首选，只放运行所需文件 | 无 shell，不能直接进容器调试 |
+| 完整发行版 | 八十 MB 以上 | 需要完整工具链的调试镜像 | 体积大、攻击面大 |
 
 ```bash
-docker buildx create --use --name multi
-docker buildx build --platform linux/amd64,linux/arm64 \
-  -t registry.example.com/app:1.0 --push .
+docker history --human app:1.4.2
+# 预期：对比换基础镜像前后各层体积，确认瘦身收益来自哪一层
 ```
 
-**注意**：
+选 alpine 后程序报与 libc 相关的错误，或二进制直接报 `not found`，先怀疑 musl 兼容问题，换回 slim 或改用静态编译验证。
 
-```
-① 基础镜像要支持目标架构
-② 模拟构建慢（可用交叉编译）
-③ 清单（manifest）合并后，docker pull 自动选架构
-```
+**Step 4｜打不可变标签并推送到私有仓库**
+
+为什么标签要规范：镜像在本地构建完成后要推到私有仓库供测试、生产环境拉取。标签必须是发版后不再覆盖的版本号，仓库地址用 `registry.example.com` 或 `harbor.example.com`；推送后记下 digest，作为回滚时确认版本的硬依据。
 
 ```bash
-docker manifest inspect registry.example.com/app:1.0
+# 给镜像打上仓库前缀与不可变版本号
+docker tag app:1.4.2 registry.example.com/app:1.4.2
+docker push registry.example.com/app:1.4.2
+# 预期：镜像推送到私有仓库；标签 1.4.2 发版后不再被覆盖
+docker inspect registry.example.com/app:1.4.2 --format '{{index .RepoDigests 0}}'
+# 预期：输出 app@sha256:… 形式的 digest，回滚时用它确认拉到的是当时那版
 ```
 
-### 安全相关
+同一镜像也可以推到 `harbor.example.com/app:1.4.2` 作为另一套私有仓库。标签里写构建号或 Git 提交短哈希，能让每个镜像对应到具体一次构建；只写可变标签、不记 digest，回滚时无法确认拉到的是不是当时版本。
 
-```dockerfile
-USER 10001:10001
-# 只读根文件系统（运行时）
-docker run --read-only --tmpfs /tmp app
+**Step 5｜定清理策略，认清 latest 的反面案例**
+
+为什么要清理策略：镜像持续推送，仓库会堆积大量旧版本和悬空镜像。治理上按语义版本保留最近若干个稳定版本，定期清理过期标签与不再使用的镜像；构建缓存与旧镜像分开管理。`latest` 只能作为反面案例：它是一个可被反复覆盖的可变指针，今天和明天指向的可能不是同一镜像，生产环境不能靠它确定版本。
+
+```bash
+# 反面写法：latest 可被覆盖，无法确认拉到哪一版
+docker pull registry.example.com/app:latest
+# 预期：不推荐；滚动更新可能拉到未验证的不兼容版本
+
+# 清理前先看仓库与本地占用，再按策略删除（镜像清理的边界见第 15 章）
+docker images --filter "dangling=true"
+# 预期：列出悬空镜像，确认无引用后再清理
 ```
 
-**"用 root 跑容器"** → 容器逃逸风险放大。
+清理策略要写进团队约定：哪些版本保留多久、谁负责删除、删除前是否确认没有环境在引用。生产部署固定到不可变 tag 或 digest；`latest` 最多用于本地演示，不进测试与生产清单。
 
-### 检查清单
+## 三、判据表
 
-```
-□ 多阶段构建（运行镜像不含工具链）
-□ 基础镜像选 distroless/slim
-□ 有 .dockerignore
-□ 依赖层与源码层分开（缓存友好）
-□ apt 安装后清理缓存
-□ 非 root 用户运行
-□ 镜像扫描（无高危）
-□ 打具体 tag（不用 latest）
-□ 多架构按需 buildx
-□ 镜像大小有基线（防回涨）
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 镜像体积上 GB | 工具链、缓存目录留在运行镜像，或基础镜像过大 | `docker history --human` 找最大层，按多阶段构建剥离工具链 |
+| 改一行代码依赖全部重装 | 拷贝顺序打穿依赖层，源码先于清单被拷贝 | 检查 COPY 顺序：清单与依赖在前，源码在后 |
+| 构建上下文传到几个 GB | 未配 .dockerignore，node_modules、.git 被打包 | 核对 .dockerignore，排除依赖目录、版本库与日志 |
+| 回滚后拉到不确定版本 | 用了可变 tag 或 latest，未记录 digest | 部署清单固定不可变 tag，回滚时核对 RepoDigests |
+| 私有仓库旧镜像越堆越多 | 没有版本保留与清理策略 | 按版本保留期列清单，先确认无环境引用再删 |
+| alpine 里二进制报 not found | musl libc 与 glibc 二进制不兼容 | 换 slim 基础镜像，或改为静态编译后再验证 |
+
+## 四、五个坑
+
+1. **把 latest 当生产标签**：latest 是可被反复覆盖的指针，今天和明天可能指向不同镜像。后果是滚动更新拉到未验证版本，出问题无法确认跑的是哪一版；生产固定不可变版本号并记录 digest，latest 只留作本地演示。
+2. **把缓存目录和版本库打进上下文**：`node_modules`、`.git`、下载缓存随 `COPY . .` 进镜像或上下文。后果是构建传输慢、镜像体积涨，还可能把本地敏感文件带进去；用 .dockerignore 排除，依赖在镜像内重新安装。
+3. **清理缓存写在另一条 RUN 里**：分多条 RUN 时，删掉的文件仍留在上一层，体积不会下降。后果是镜像看着做了清理却没变小；装包与清理缓存必须合并在同一条 RUN 内完成。
+4. **标签可覆盖却不记 digest**：只推版本标签，不保存内容哈希。后果是标签被覆盖后无法核对版本，回滚只能猜；推送后把 RepoDigests 记进部署清单，按 digest 定版。
+5. **旧镜像只推不清，仓库空间失控**：没有保留策略，历史版本全部堆积在私有仓库。后果是仓库占用持续上涨，拉取与备份成本增加；按版本保留期定期清理悬空镜像与过期标签，删除前确认无环境引用。
+
+## 五、检查清单
+
+```text
+[ ] 会用 docker images 与 docker history --human 建立体积基线并定位最大层
+[ ] 能按清单先拷、依赖再装、源码后拷的顺序排层，提高依赖层缓存命中
+[ ] 配过 .dockerignore，排除 node_modules、.git、构建产物与日志
+[ ] 能在 alpine、slim、distroless、完整发行版之间按体积与排障需求取舍
+[ ] 会给镜像打仓库前缀与不可变 tag，推送到 registry.example.com 或 harbor.example.com
+[ ] 会读取并记录 digest，回滚时用它确认镜像版本
+[ ] 理解 latest 是可变指针，生产部署不依赖它
+[ ] 能说出团队的镜像版本保留与清理策略，删除前先确认无环境引用
 ```

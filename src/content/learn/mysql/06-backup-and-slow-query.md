@@ -1,140 +1,133 @@
 ---
-title: 备份与慢查询：让数据库能被救、能被优化
+title: 第 6 章 · 备份与慢查询：让数据库能被救、能被优化
 module: 熟练篇
-summary: mysqldump 与 xtrabackup 怎么选、binlog 时间点恢复的完整流程、慢查询怎么变成可行动的三步。
-minutes: 13
+summary: 分清逻辑备份与物理备份的选型边界，打开慢日志聚合慢 SQL，按优先级逐条治理。
+minutes: 50
 ---
 
-### 备份的三件套
+## 一、先弄懂它是什么
 
-| 手段 | 特点 | 用途 |
-| --- | --- | --- |
-| 逻辑备份（mysqldump） | 可读、体积大、慢 | 小库、迁移、单表恢复 |
-| 物理备份（xtrabackup） | 快、体积小 | 生产全量 |
-| binlog | 记录每次变更 | 时间点恢复（PITR） |
+想象仓库留底：逻辑备份像是把每件货物抄成一份文字清单，谁都能读、能挑出单件带走，但抄一遍和照单复归都慢；物理备份像是整间仓库连货架原样封存，搬走和复原都快，但换个尺寸的货架就对不上。数据库备份就是给当前数据复制一份留底，好在误删、损坏或换机时能救回来；慢查询治理则是把跑得太慢的语句找出来，逐条压到可接受范围。
 
-**只有全量备份没有 binlog，做不到"回到昨天 14:29"。**
+一句话定义：备份是把实例里的数据在某个一致时刻复制一份保存，逻辑备份导出可读文本，物理备份直接拷贝数据文件；慢查询日志把执行时间超过阈值的语句记下来供分析。本章只讲“备份怎么选、慢 SQL 怎么发现并排优先级”，完整恢复演练在第 8 章，EXPLAIN 各字段的含义在第 4 章已讲过，这里不重复展开。
 
-### mysqldump：小库与单表
+这张表是本节的字典，卡住时回来查一行就行。
+
+| 词 | 一句话解释 |
+| --- | --- |
+| 逻辑备份 | 用 mysqldump 把数据导成 DDL 与 INSERT 文本，可读、可跨版本，导出导入都慢 |
+| 物理备份 | 直接拷贝数据文件（xtrabackup），快、恢复快，但要求实例版本与环境一致 |
+| binlog | 记录每次数据变更的日志，时间点恢复靠它把全备之后的改动重放一遍 |
+| 一致性 | 备份那一刻所有表处于同一个事务视图内，不会截到写到一半的订单 |
+| 单事务快照 | `--single-transaction` 在 InnoDB 上靠事务视图取一致快照，正常不锁表 |
+| 慢查询日志 | 把执行时间超过阈值的语句写入日志文件，供事后聚合分析 |
+| 阈值（long_query_time） | 判定为慢查询的秒数线，语句超过这条线才被记录 |
+| 聚合 | 把相同模板的慢语句归并成一类，按总耗时或次数排序，而不是逐条看原文 |
+| PITR | 时间点恢复：先回全备，再重放 binlog 到出事前一秒；完整流程见第 8 章 |
+
+正文再补一句：**物理备份**拷贝期间的新改动由 redo 日志补齐，`--prepare` 阶段回放这些日志才能得到一致快照；它对环境版本敏感，不能像文本文件那样随便换个版本实例导入。
+
+## 二、动手：做一次选型对照备份，并把慢 SQL 找出来
+
+**Step 1｜确认前提：实例能连、备份目录存在**
+
+先确认版本和数据目录，后面的命令都在这套环境上对照；目录不存在先创建，避免导出时才发现落不了盘。
 
 ```bash
-mysqldump -uroot -p --single-transaction --routines --triggers \
-  --master-data=2 shop > /backup/shop-$(date +%F).sql
+mysql -h 127.0.0.1 -uroot -p -e "SELECT VERSION();"
+# 预期：返回一行版本号，如 8.0.x；连不上先按第 10 章排查连接
 
-# 单表恢复
-mysql -uroot -p shop < shop-orders-2026-11-27.sql
+mkdir -p /backup
+ls -ld /backup
+# 预期：目录存在且可写，权限属当前操作用户
 ```
 
-`--single-transaction` 对 InnoDB 不锁表，是生产必备。`--master-data=2` 会把 binlog 位点写进文件头，PITR 时要用。
+提示 `Can't connect` 先查端口、bind-address 与账号；目录不可写就先修权限，不要带着空目录往下跑。
 
-### xtrabackup：生产全量
+**Step 2｜用 mysqldump 做一次逻辑备份**
+
+沿用上一章的 `shop` 库，导出文本文件，并读懂文件头记录的 binlog 位点。
+
+```bash
+mysqldump -h 127.0.0.1 -uroot -p \
+  --single-transaction --routines --triggers \
+  --master-data=2 shop > /backup/shop-$(date +%F).sql
+# 预期：生成一个非空 .sql 文件，文件头注释里写着 binlog 文件名与位点
+
+ls -lh /backup/shop-$(date +%F).sql
+# 预期：文件大小不为 0；若为 0 说明导出中途失败，先回看命令行 stderr
+```
+
+为什么这样写：`--single-transaction` 让 InnoDB 取一致快照、不锁表；`--routines --triggers` 把存储过程和触发器一起带走，避免恢复后功能缺失；`--master-data=2` 把位点注释进文件头，第 8 章重放 binlog 时要从这个位点接着来。导出期间业务写入明显卡顿，先查表里是否有 MyISAM 引擎表，单事务快照对 MyISAM 不生效。
+
+**Step 3｜用 xtrabackup 做物理备份（选型对照演练）**
+
+物理备份直接拷数据文件，大库比逻辑备份快得多，恢复也快；代价是备份与恢复必须是同一大版本。
 
 ```bash
 xtrabackup --backup --target-dir=/backup/full --user=root --password=***
-xtrabackup --prepare --target-dir=/backup/full     # 回放 redo，使数据一致
+# 预期：输出末尾出现 completed OK，/backup/full 下有数据文件副本
 
-systemctl stop mysqld
-rm -rf /var/lib/mysql/*
-xtrabackup --copy-back --target-dir=/backup/full
-chown -R mysql:mysql /var/lib/mysql
-systemctl start mysqld
+xtrabackup --prepare --target-dir=/backup/full
+# 预期：回放 redo 后再次 completed OK；没做这一步的备份不能直接拿去恢复
 ```
 
-`--prepare` 不能省：没回放的备份数据是不一致的（相当于断电状态）。
+`--prepare` 不能省：它把备份期间未落盘的改动补齐，得到一个一致快照；跳过这步直接恢复，数据相当于断电那一刻的状态，可能不一致。报权限或 socket 路径错误时，先核对备份账号权限与 `--socket` 参数。
 
-### 时间点恢复（PITR）完整流程
+选型怎么落：库在几个 G 以内、需要单表挑出来恢复、要跨版本迁移，用逻辑备份；大库、恢复时间要求紧、全量窗口短，用物理备份加 binlog。两种手段不是永久二选一，按库大小和恢复时间目标定。
 
-场景：14:30 有人误删了一张表。
+**Step 4｜打开慢查询日志并设阈值**
 
-```bash
-# 1. 恢复到最近的全备点（上面步骤）
-# 2. 从全备时间点回放到 14:29:59
-mysqlbinlog --start-datetime="2026-11-26 02:00:00" \
-            --stop-datetime="2026-11-27 14:29:59" \
-            /var/lib/mysql/binlog.000012 | mysql -uroot -p
+先开日志、设秒数线，再确认变量真的生效，避免“开了但日志不写”。
+
+```sql
+SET GLOBAL slow_query_log = ON;
+SET GLOBAL long_query_time = 1;
+SHOW VARIABLES LIKE 'slow_query_log%';
+-- 预期：slow_query_log 为 ON，slow_query_log_file 指向一个具体日志路径
 ```
 
-前提条件（都要提前配）：
+阈值 1 表示执行超过 1 秒的语句才记录；先不开 `log_queries_not_using_indexes`，否则日志被大量没走索引的小语句灌满。变量设了仍无日志，核对路径所在磁盘是否可写、日志文件是否已被轮转挪走。
 
-```ini
-log_bin = /var/lib/mysql/binlog
-binlog_format = ROW
-binlog_row_image = FULL
-binlog_expire_logs_seconds = 604800    # 7 天
-```
+**Step 5｜聚合慢日志，决定先治哪一条**
 
-### 备份的三条硬规则
-
-1. **必须演练恢复**：每月随机挑一个库恢复到临时实例，记录耗时。
-2. **备份不与生产同存储**：一次磁盘故障不该带走两份数据。
-3. **失败必须告警**：脚本返回非 0 就该有人看。
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-mysqldump -uroot -p"$PASS" --single-transaction --all-databases \
-  | gzip > /backup/all-$(date +%F).sql.gz
-[ -s /backup/all-$(date +%F).sql.gz ] || { echo "备份为空"; exit 1; }
-```
-
-`-s` 判空这一步很关键：磁盘满时 mysqldump 会"成功"写出一个 0 字节文件。
-
-### 慢查询：从日志到行动
-
-**第一步：开启**
-
-```ini
-slow_query_log = 1
-long_query_time = 1
-log_queries_not_using_indexes = 0    # 先关，否则日志爆炸
-```
-
-**第二步：排序**
+按总耗时聚合出 Top 10，对照次数、平均耗时与业务重要性排治理顺序。
 
 ```bash
 mysqldumpslow -s t -t 10 /var/log/mysql/slow.log
-# 或更详细（需安装 percona-toolkit）
-pt-query-digest /var/log/mysql/slow.log | head -60
+# 预期：按总耗时排序列出 10 类慢语句模板，每类带出现次数与平均耗时
 ```
 
-**第三步：处理**
+更详细的分类可用 `pt-query-digest`（来自 percona-toolkit，需另行安装），它按耗时占比排列语句类别。判断顺序：先治单次耗时长、处在核心业务链路上的语句，而不是次数最多的那条；拿到具体 SQL 后回到第 4 章用 EXPLAIN 看 type 与 rows。聚合结果为空，先核对日志路径与阈值内是否真有语句超时。
 
-| 症状 | 动作 |
-| --- | --- |
-| `type=ALL`，rows 巨大 | 加索引或改条件 |
-| `Using filesort` | 让 ORDER BY 走索引 |
-| `Using temporary` | 拆查询或预聚合 |
-| 单条查询返回大结果集 | 改分页、加缓存 |
-| 都是小查询但总量大 | 连接池、缓存、或接口 N+1 |
+## 三、判据表
 
-### 监控该看的指标
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 备份文件是 0 字节 | 磁盘满或导出中途失败，脚本却返回成功 | `ls -lh` 看大小，重跑并回看命令行 stderr |
+| mysqldump 导出时业务写入卡住 | 未用 `--single-transaction`，或表里有 MyISAM 表 | `SHOW TABLE STATUS FROM shop;` 核对引擎与导出参数 |
+| xtrabackup 报权限不足 | 备份账号缺 RELOAD、LOCK TABLES 等权限 | 查看该账号授权与命令输出的具体报错行 |
+| 慢日志里看不到明明很慢的 SQL | 阈值设得过高，或日志根本没打开 | `SHOW VARIABLES LIKE 'long_query_time';` 与 `slow_query_log` 核对 |
+| mysqldumpslow 输出为空 | 日志路径写错，或阈值之内没有超时语句 | 核对 `slow_query_log_file` 路径，再跑一条可复现的慢语句 |
+| 慢 SQL 加了索引仍无改善 | 瓶颈在锁等待或磁盘 IO，不在找行速度 | `SHOW PROCESSLIST;` 看 State，再查 buffer pool 命中率 |
 
-```sql
-SHOW GLOBAL STATUS LIKE 'Questions';
-SHOW GLOBAL STATUS LIKE 'Threads_connected';
-SHOW GLOBAL STATUS LIKE 'Slow_queries';
-SHOW GLOBAL STATUS LIKE 'Innodb_row_lock_waits';
-SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_reads';
+## 四、五个坑
+
+1. **只做全量备份不留 binlog**：全备只能回到备份那一刻，备份之后的改动全都丢；没有 binlog 就做不到时间点恢复。规划备份时先确认 `log_bin` 已开启，binlog 保留天数覆盖备份周期的两倍以上。
+2. **物理备份拷走却没做 prepare**：备份目录里的文件处于不一致状态，直接拷回数据目录启动可能报页损坏。物理备份落地后必须先 `--prepare`，并在恢复演练中验证这份快照能起库，才算备份可用。
+3. **慢日志一上来就记录未走索引的语句**：`log_queries_not_using_indexes` 把大量本来很快的小查询也写进日志，真正慢的语句被淹没。先只按耗时阈值记录，定位到某类业务再单独开这个选项观察。
+4. **按出现次数决定先治哪条 SQL**：次数最多的往往是被调用上万次的小查询，每次只慢几十毫秒；真正拖垮链路的可能是一天几次、每次几秒的报表语句。排序时把单次耗时、业务链路位置一起纳入，优先处理核心链路的长语句。
+5. **备份和生产放同一块盘、同一台机**：一次磁盘故障或主机掉电会同时带走数据和备份，留底等于没留。备份至少落到另一块磁盘，重要库再保留一份异地或离线副本，并定期校验这份副本可读可恢复。
+
+## 五、检查清单
+
+```text
+[ ] 能说清逻辑备份与物理备份各自的快慢、可读性与版本限制
+[ ] 会用 mysqldump 带 --single-transaction 导出 shop 库，并看懂文件头位点
+[ ] 知道 xtrabackup --backup 与 --prepare 两步各自做什么、哪步不能省
+[ ] 能按库大小与恢复时间目标判断该选逻辑备份还是物理备份
+[ ] 会打开 slow_query_log、设置 long_query_time，并核对日志路径
+[ ] 能用 mysqldumpslow 按总耗时聚合 Top 慢语句，说出先治哪条及理由
+[ ] 知道 binlog 是时间点恢复的前提，保留天数要覆盖备份周期
+[ ] 有自己的练习备份目录，敢反复导出、删表、按第 8 章流程演练恢复
 ```
-
-- `Threads_connected / max_connections > 70%`：连接数告警。
-- `Slow_queries` 持续上涨：SQL 质量在退化。
-- `Innodb_buffer_pool_reads` 高：缓存不够，正在读磁盘。
-
-### 一条能落地的运维节奏
-
-| 频率 | 做什么 |
-| --- | --- |
-| 每天 | 检查备份产物大小、复制状态 |
-| 每周 | 看慢查询 Top 10，处理 1–2 条 |
-| 每月 | 恢复演练一次；检查索引冗余 |
-| 每季 | 参数复盘（buffer pool、连接数、超时） |
-| 长期 | 所有 DDL 走审核，禁止手工改生产表 |
-
-### 本章验证
-
-1. 做一次全量备份，然后删一张表，用 binlog 恢复到删除前一秒。
-2. 打开慢查询日志，制造一条 2 秒的查询，用 `pt-query-digest` 找到它。
-3. 用 `SHOW GLOBAL STATUS` 算出当前连接使用率。
-
-数据库运维的终极标准只有一句：**任何一次误操作，都能在 30 分钟内回到出事前一秒。**
