@@ -55,7 +55,7 @@ const toc = headings.filter((h) => h.depth === 2 || h.depth === 3);
         <footer class="article-foot">
           <div class="prevnext">
             {prev ? (
-              <a class="pn" href={u(`/cheatsheets/${prev.id}`)}>
+              <a class="pn" href={u(`/cheatsheets/${prev.id.replace(/\.md$/, ``)}`)}>
                 <small>← 上一张</small>
                 <span>{prev.data.title}</span>
               </a>
@@ -63,7 +63,7 @@ const toc = headings.filter((h) => h.depth === 2 || h.depth === 3);
               <div />
             )}
             {next ? (
-              <a class="pn next" href={u(`/cheatsheets/${next.id}`)}>
+              <a class="pn next" href={u(`/cheatsheets/${next.id.replace(/\.md$/, ``)}`)}>
                 <small>下一张 →</small>
                 <span>{next.data.title}</span>
               </a>
@@ -121,3 +121,4 @@ const toc = headings.filter((h) => h.depth === 2 || h.depth === 3);
     }
   </script>
 </BaseLayout>
+
