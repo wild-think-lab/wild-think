@@ -145,3 +145,32 @@ export const RELATED: Record<string, Related> = {
     ],
   },
 };
+
+/** 课程 → 延伸阅读：对应专题页 + 该课最该配的速查表。 */
+export const COURSE_RELATED: Record<string, { topic?: string; sheets?: RelatedSheet[] }> = {
+  linux: { topic: 'linux', sheets: [{ label: 'Linux 日常命令', slug: 'linux-daily-commands' }, { label: '排障命令', slug: 'linux/troubleshooting' }] },
+  python: { topic: 'starter', sheets: [{ label: '正则', slug: 'dev/regex' }] },
+  network: { topic: 'network', sheets: [{ label: 'tcpdump', slug: 'network/tcpdump' }, { label: 'iptables', slug: 'network/firewall' }] },
+  shell: { topic: 'shell', sheets: [{ label: 'awk', slug: 'linux/awk' }, { label: 'sed', slug: 'linux/sed' }] },
+  docker: { topic: 'virtual', sheets: [{ label: 'Docker', slug: 'container/docker' }] },
+  mysql: { topic: 'db', sheets: [{ label: 'MySQL', slug: 'data/mysql' }, { label: 'MySQL 排障', slug: 'data/mysql-troubleshooting' }] },
+  kubernetes: { topic: 'k8s', sheets: [{ label: 'kubectl', slug: 'kubernetes/kubectl' }, { label: 'HPA', slug: 'kubernetes/hpa' }] },
+  observability: { topic: 'monitor', sheets: [{ label: 'PromQL', slug: 'monitor/promql' }, { label: 'Alertmanager', slug: 'monitor/alertmanager' }] },
+  'security-basics': { topic: 'security', sheets: [{ label: 'SSH', slug: 'security/ssh' }, { label: '主机加固', slug: 'security/linux-hardening' }] },
+  troubleshooting: { topic: 'linux', sheets: [{ label: '排障命令', slug: 'linux/troubleshooting' }, { label: '网络排障', slug: 'network-diagnose' }] },
+  'cloud-native': { topic: 'sre-cloud', sheets: [{ label: 'GitHub Actions', slug: 'devops/github-actions' }, { label: 'Argo Workflows', slug: 'devops/argo' }] },
+  'network-advanced': { topic: 'network', sheets: [{ label: 'iptables', slug: 'network/firewall' }, { label: 'Wireshark', slug: 'network/wireshark' }] },
+  'k8s-ops': { topic: 'k8s', sheets: [{ label: 'K8s 排障', slug: 'kubernetes/troubleshooting' }, { label: 'Velero', slug: 'kubernetes/velero' }] },
+  middleware: { topic: 'service', sheets: [{ label: 'Nginx', slug: 'service/nginx' }, { label: 'Kafka', slug: 'service/kafka' }] },
+  c: { topic: 'lab', sheets: [{ label: 'Git', slug: 'dev/git' }] },
+  cpp: { topic: 'lab', sheets: [{ label: 'Git 进阶', slug: 'dev/git-advanced' }] },
+  golang: { topic: 'golang', sheets: [{ label: 'gRPC', slug: 'service/grpc' }] },
+  javascript: { topic: 'fullstack', sheets: [{ label: 'HTTP', slug: 'network/http' }] },
+  vue3: { topic: 'fullstack', sheets: [{ label: 'HTTP', slug: 'network/http' }] },
+  frontend: { topic: 'fullstack', sheets: [{ label: 'Git', slug: 'dev/git' }] },
+  bigdata: { topic: 'ai-infra', sheets: [{ label: 'ClickHouse', slug: 'data/clickhouse' }] },
+  pentest: { topic: 'security', sheets: [{ label: '主机加固', slug: 'security/linux-hardening' }, { label: 'SSH', slug: 'security/ssh' }] },
+  pm: { topic: 'project', sheets: [{ label: 'Git 进阶', slug: 'dev/git-advanced' }] },
+  architect: { topic: 'project', sheets: [{ label: 'Terraform', slug: 'devops/terraform' }] },
+  'tech-lead': { topic: 'project', sheets: [{ label: 'GitHub Actions', slug: 'devops/github-actions' }] },
+};

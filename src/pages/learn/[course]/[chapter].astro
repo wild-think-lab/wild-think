@@ -5,6 +5,8 @@ import CourseTree from '../../../components/CourseTree.astro';
 import { u } from '../../../lib/url';
 import { getCollection, render } from 'astro:content';
 import { COURSES } from '../../../data/courses';
+import { COURSE_RELATED } from '../../../lib/related';
+import { topicById } from '../../../lib/site';
 
 export async function getStaticPaths() {
   const courseIds = COURSES.map((c) => c.id);
@@ -72,6 +74,9 @@ const { course, entry, modules, total, activeKey, prev, next } = Astro.props as 
 const { Content, headings } = await render(entry);
 const toc = headings.filter((h: any) => h.depth === 2 || h.depth === 3);
 const no = activeKey;
+const extra = COURSE_RELATED[course.id];
+const extraTopic = extra?.topic ? topicById(extra.topic) : undefined;
+const extraSheets = extra?.sheets ?? [];
 ---
 
 <BaseLayout title={`${entry.data.title} · ${course.name}`} description={entry.data.summary} active="learn">
@@ -106,6 +111,32 @@ const no = activeKey;
       <div class="prose">
         <Content />
       </div>
+
+      {(extraTopic || extraSheets.length > 0) && (
+        <div class="ch-extra">
+          <div class="ce-head">
+            <h3>读完这章，接着去哪</h3>
+            <span>延伸阅读</span>
+          </div>
+          <div class="ce-row">
+            {extraTopic && (
+              <a class="ce-chip ce-topic" href={u(`/topics/${extraTopic.id}`)}>
+                <Icon name="grid" size={13} />
+                <span>
+                  <b>{extraTopic.name}</b>
+                  <em>专题 · 相关笔记都在这里</em>
+                </span>
+              </a>
+            )}
+            {extraSheets.map((s) => (
+              <a class="ce-chip" href={u(`/cheatsheets/${s.slug}`)}>
+                <Icon name="archive" size={13} />
+                {s.label}
+              </a>
+            ))}
+          </div>
+        </div>
+      )}
 
       <nav class="ch-pager" aria-label="章节翻页">
         {
@@ -327,5 +358,83 @@ const no = activeKey;
     .ch-pager {
       grid-template-columns: minmax(0, 1fr);
     }
+  }
+
+  .ch-extra {
+    margin: 40px 0 0;
+    padding: 18px 20px 16px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+  }
+
+  .ce-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 14px;
+    margin-bottom: 12px;
+  }
+
+  .ce-head h3 {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 650;
+    color: var(--text);
+  }
+
+  .ce-head span {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    color: var(--dim);
+  }
+
+  .ce-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .ce-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    background: var(--bg);
+    transition: border-color 0.16s, color 0.16s, background 0.16s;
+  }
+
+  .ce-chip:hover {
+    border-color: var(--accent);
+    color: var(--text);
+    background: var(--accent-soft);
+  }
+
+  .ce-chip :global(svg) {
+    color: var(--accent);
+  }
+
+  .ce-topic span {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .ce-topic b {
+    font-weight: 600;
+    font-size: 12.5px;
+    color: var(--text);
+  }
+
+  .ce-topic em {
+    font-style: normal;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    color: var(--dim);
   }
 </style>
