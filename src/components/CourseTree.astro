@@ -34,31 +34,37 @@ const { course, modules, total, activeKey = '' } = Astro.props as {
     </div>
   </div>
 
-  <div class="ct-tree">
-    {
-      modules.map((m, mi) => (
-        <div class="ct-group">
-          <div class="ct-group-title">
-            <span>{String(mi + 1).padStart(2, '0')}</span>
-            {m.name}
+  <details class="ct-tree" open>
+    <summary class="ct-sum">
+      <span>章节目录</span>
+      <em>{total} 章 · 点击展开</em>
+    </summary>
+    <div class="ct-tree-body">
+      {
+        modules.map((m, mi) => (
+          <div class="ct-group">
+            <div class="ct-group-title">
+              <span>{String(mi + 1).padStart(2, '0')}</span>
+              {m.name}
+            </div>
+            {m.items.map((it) => (
+              <a
+                class:list={['ct-item', { active: it.key === activeKey }]}
+                href={it.href}
+                data-ch={it.key}
+              >
+                <i class="ct-dot" aria-hidden="true"></i>
+                <span class="ct-item-name">
+                  <em>{it.no}</em>
+                  {it.title}
+                </span>
+              </a>
+            ))}
           </div>
-          {m.items.map((it) => (
-            <a
-              class:list={['ct-item', { active: it.key === activeKey }]}
-              href={it.href}
-              data-ch={it.key}
-            >
-              <i class="ct-dot" aria-hidden="true"></i>
-              <span class="ct-item-name">
-                <em>{it.no}</em>
-                {it.title}
-              </span>
-            </a>
-          ))}
-        </div>
-      ))
-    }
-  </div>
+        ))
+      }
+    </div>
+  </details>
 </aside>
 
 <script is:inline define:vars={{ courseId: course.id, total }}>
@@ -88,6 +94,11 @@ const { course, modules, total, activeKey = '' } = Astro.props as {
 
     document.addEventListener('wt-learn-update', sync);
     sync();
+
+    if (window.matchMedia('(max-width: 980px)').matches) {
+      const tree = document.querySelector('.ct-tree');
+      if (tree) tree.removeAttribute('open');
+    }
   })();
 </script>
 
@@ -101,6 +112,14 @@ const { course, modules, total, activeKey = '' } = Astro.props as {
     border-right: 1px solid var(--line);
     padding-right: 14px;
     align-self: start;
+  }
+
+  .ct-tree {
+    display: block;
+  }
+
+  .ct-sum {
+    display: none;
   }
 
   .ct-head {
@@ -245,7 +264,34 @@ const { course, modules, total, activeKey = '' } = Astro.props as {
       border-bottom: 1px solid var(--line);
       padding: 0 0 16px;
     }
-    .ct-tree {
+
+    .ct-sum {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin: 4px 0 10px;
+      padding: 9px 12px;
+      border: 1px dashed var(--line-strong);
+      border-radius: 8px;
+      cursor: pointer;
+      list-style: none;
+      font-size: 11.5px;
+      color: var(--text);
+    }
+
+    .ct-sum::-webkit-details-marker {
+      display: none;
+    }
+
+    .ct-sum em {
+      font-family: var(--font-mono);
+      font-style: normal;
+      font-size: 10px;
+      color: var(--dim);
+    }
+
+    .ct-tree-body {
       display: grid;
       grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
       gap: 6px 16px;
