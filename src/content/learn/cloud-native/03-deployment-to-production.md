@@ -1,38 +1,86 @@
 ---
-title: 从 Deployment 到"能上生产"：资源、探针、PDB 与滚动
+title: 第 3 章 · 从 Deployment 到能上生产：资源、探针、PDB 与滚动
 module: 入门篇
-summary: request/limit 的取舍、三类探针、PDB 与优雅终止、滚动发布的参数，以及"发布时零 5xx"的四件事。
-minutes: 22
+summary: 把服务补到生产可用：取舍资源预留，分清三类探针，配好中断保护、优雅终止链路与滚动参数。
+minutes: 40
 ---
 
-### 一个能上生产的 Deployment
+## 一、先弄懂它是什么
+
+把上线服务想成开一家需要排班的门店：每个工位要定好最低人手（requests）和最多能忙到什么程度（limits）；要有领班定时查岗，分清楚"人能不能接客"和"人还活着没"；装修或轮休时要保证店里始终有足够店员（PDB）；打烊时先挂牌停止迎客，把手头客人招待完，再清场（优雅终止）。Deployment 只是把副本拉起来，这些上生产要补的配置，决定了发布时掉不掉容量、故障时会不会雪崩。
+
+一句话定义：本章从业务落地视角，把一份 Deployment 补成能承担线上流量的样子：资源预留决定调度与运行上限，三类探针分别管重启、摘流量与慢启动保护，PDB 守住自愿中断期间的可用副本，优雅终止链路保证下线不切断在途请求，滚动参数控制发布期间的容量变化。边界：调度打分算法与 QoS 三档判定在原理章节展开，本章只讲配什么、怎么取舍；数据库结构变更的回滚不归编排层管。
+
+这张表是本节的字典，卡住时回来查一行就行。
+
+| 词 | 一句话解释 |
+| --- | --- |
+| requests | 容器向调度器预留的资源量，决定能不能被调度到节点，也是利用率计算的分母 |
+| limits | 容器运行时的硬上限，CPU 超了被限流，内存超了被 OOMKill |
+| QoS | 按 requests 与 limits 的匹配程度划分的服务质量档位，影响节点压力下的处置顺序 |
+| livenessProbe | 存活探针，失败后重启容器，只判断进程自身是否正常 |
+| readinessProbe | 就绪探针，失败后把副本从 Service 摘除，不重启容器 |
+| startupProbe | 启动探针，成功前不执行存活与就绪探针，保护启动慢的应用 |
+| PDB | PodDisruptionBudget，约束节点维护、drain 等自愿中断期间可用副本不低于下限 |
+| preStop | 容器收到终止信号前执行的钩子，常用于等待端点规则更新 |
+| SIGTERM | 停止信号，应用收到后应停止接新请求并处理完在途任务 |
+| maxSurge / maxUnavailable | 滚动发布时最多额外起的副本数、最多允许不可用的副本数 |
+
+## 二、动手：把 Deployment 补成能上生产的样子
+
+**Step 1｜确认集群连通与目标命名空间**
+
+为什么：先确认 kubectl 能连到集群、目标命名空间存在，避免后面 apply 时因前提缺失报错。
+
+```bash
+kubectl cluster-info
+# 预期：打印控制面地址；取不到说明 kubeconfig 未配好或集群不可达
+kubectl get ns prod
+# 预期：列出 prod 命名空间；不存在时先确认命名空间再继续
+```
+
+偏差排查：报 The connection to the server was refused 时先查 kubeconfig 与网络连通，不要急着改业务 YAML。
+
+**Step 2｜写资源预留：requests 与 limits 的取舍**
+
+为什么：requests 是调度与利用率的依据，limits 是运行上限；两者怎么配，决定关键服务稳不稳、节点会不会被超卖。
 
 ```yaml
+# deploy-order-api.yaml
 apiVersion: apps/v1
 kind: Deployment
-metadata:
-  name: api
+metadata: { name: order-api, namespace: prod }
 spec:
   replicas: 3
-  strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0        # 关键：保证发布期间不掉容量
-  selector:
-    matchLabels: { app: api }
+  selector: { matchLabels: { app: order-api } }
   template:
-    metadata:
-      labels: { app: api }
+    metadata: { labels: { app: order-api } }
     spec:
-      terminationGracePeriodSeconds: 30
       containers:
-      - name: api
-        image: registry/api:sha-abc123
+      - name: order-api
+        image: registry.example.com/order-api:sha-abc123
         ports: [{ containerPort: 8080 }]
         resources:
           requests: { cpu: 200m, memory: 256Mi }
-          limits:   { cpu: "1",  memory: 512Mi }
+          limits: { cpu: "1", memory: 512Mi }
+```
+
+```bash
+kubectl apply -f deploy-order-api.yaml
+kubectl describe deploy order-api -n prod
+# 预期：Replicas 显示 3 个副本，资源段能读到 requests 与 limits 的取值
+```
+
+取舍判据：关键服务可让 requests 接近 limits，行为可预测；允许突发的服务可让 limits 高于 requests，但要接受被 CPU 限流的抖动；内存不设 limits 风险最大，泄漏可以吃光节点内存。requests 应接近历史实测的中位到高位用量，拍脑袋写大造成装箱浪费，写小造成节点超卖。
+
+偏差排查：容器反复重启、退出码 137，先看内存是否超过 limits 被 OOMKill；CPU 周期性变慢，多为 limits 偏低被限流，结合 `kubectl top pod` 看用量曲线再调。
+
+**Step 3｜配三类探针，按分工各探各的**
+
+为什么：三类探针处置动作不同，混用会把摘流量误做成重启，或让没准备好的实例提前接流量。
+
+```yaml
+# 在 order-api 容器下补充探针
         readinessProbe:
           httpGet: { path: /readyz, port: 8080 }
           initialDelaySeconds: 5
@@ -43,180 +91,106 @@ spec:
           initialDelaySeconds: 20
           periodSeconds: 10
           failureThreshold: 3
-        lifecycle:
-          preStop:
-            exec:
-              command: ["sh", "-c", "sleep 5"]
+        startupProbe:
+          httpGet: { path: /readyz, port: 8080 }
+          periodSeconds: 5
+          failureThreshold: 12
 ```
 
-### request 与 limit 的取舍
-
-```
-requests ：调度依据 + 保证量（决定"能不能被调度到节点"）
-limits   ：上限（超过会被节流或 OOMKill）
-```
-
-**三种配法**：
-
-| 配法 | CPU | 内存 | 效果 |
-| --- | --- | --- | --- |
-| request=limit | 200m | 256Mi | 稳定、可预测（推荐关键服务） |
-| request < limit | 200m/1 | 256Mi/512Mi | 允许突发（但可能被节流） |
-| 不设 limit | 200m | 256Mi | 可能吃满节点（危险） |
-
-**内存 limit 设太小 → OOMKilled**：
-
-```
-现象：容器反复重启，Exit Code 137
-→ 137 = 128 + 9（SIGKILL）
+```bash
+kubectl apply -f deploy-order-api.yaml
+kubectl get pods -n prod
+# 预期：副本进入 Running；readiness 未通过时 READY 列不到 1/1，liveness 失败会触发重启计数增长
 ```
 
-**"request 设得远低于实际"是超卖**：
+分工边界：liveness 只判断进程自身是否正常，不要在里面查数据库，下游抖动会把全部实例误判死掉集体重启；readiness 通过要代表"能正确处理请求"，没连上依赖前不要放行；startupProbe 给慢启动应用留时间，成功前 liveness 与 readiness 不介入，避免启动阶段被误杀。
 
-```
-10 个 Pod 各 request 100m，实际各用 800m → 节点 8 核被 8 个 Pod 打满
-```
+偏差排查：实例一启动就被重启，先看是不是缺 startupProbe 或 liveness 的 initialDelaySeconds 太短；READY 一直 0/1，查 readiness 端点是否把依赖未就绪也算成可服务。
 
-**建议 request 接近 P50–P75 的实际用量**。
+**Step 4｜配 PDB 与优雅终止链路**
 
-### 三类探针的分工
-
-```
-startupProbe  ：启动慢的服务用（成功前不执行 liveness/readiness）
-readinessProbe：能不能接流量（失败则从 Service 摘除，不重启）
-livenessProbe ：还活着吗（失败则重启容器）
-```
-
-**最容易搞错的两件事**：
-
-**① liveness 里查依赖**
-
-```
-查数据库 → 数据库抖动 → 全部容器被判死 → 集体重启 → 雪崩
-→ liveness 只判断"进程自己是否正常"
-```
-
-**② readiness 太宽松**
-
-```
-Pod 还没连上数据库就 Ready → 接流量 → 用户看到 5xx
-```
-
-**"readiness 通过"应该代表"能正确处理请求"**。
-
-### PDB（Pod Disruption Budget）
+为什么：节点维护时要保住最小可用副本；下线时若先杀进程再摘端点，在途请求会被 reset。
 
 ```yaml
+# pdb-order-api.yaml
 apiVersion: policy/v1
 kind: PodDisruptionBudget
-metadata:
-  name: api-pdb
-spec:
-  minAvailable: 2          # 或 maxUnavailable: 1
-  selector:
-    matchLabels: { app: api }
+metadata: { name: order-api, namespace: prod }
+spec: { minAvailable: 2, selector: { matchLabels: { app: order-api } } }
 ```
 
-**作用**：
-
+```yaml
+# 终止链路补充到容器所在 pod 模板
+      terminationGracePeriodSeconds: 30
+      containers:
+      - name: order-api
+        lifecycle:
+          preStop:
+            exec: { command: ["sh", "-c", "sleep 5"] }
 ```
-节点维护（drain）时，K8s 保证"至少还有 2 个可用"
-→ 不会因为一次 drain 把服务打挂
-```
-
-**"滚动升级/节点维护时被打挂"往往就是没配 PDB**。
-
-### 优雅终止的三段
-
-```
-① Pod 被标记 Terminating → 从 Service endpoints 摘除
-② 发 SIGTERM 给容器 → 应用开始处理"停止接收新请求 + 处理完存量"
-③ 超过 terminationGracePeriodSeconds → SIGKILL
-```
-
-**常见错误**：
-
-```
-① 应用没处理 SIGTERM → 直接被 SIGKILL（连接被 reset）
-② grace period 太短（长请求来不及完成）
-③ 没有 preStop sleep → endpoint 摘除与 SIGTERM 之间有竞态（仍有请求打进来）
-```
-
-**`preStop: sleep 5`** 就是为这个竞态准备的（等 kube-proxy 更新完规则）。
-
-### 滚动发布参数
-
-```
-maxSurge: 1          # 最多额外起 1 个（暂存容量）
-maxUnavailable: 0    # 不允许"少一个"（保证容量不掉）
-```
-
-**代价**：
-
-```
-maxUnavailable=0 + maxSurge=1 → 需要多一份资源
-如果资源紧张，可以 maxUnavailable=1（但容量会短暂下降）
-```
-
-**"发版时 QPS 掉了"** 往往是没有 maxSurge 或 maxUnavailable 太大。
-
-### 让发布"零 5xx"的四件事
-
-```
-① readiness 准确（不接未准备好的实例）
-② maxUnavailable=0（容量不掉）
-③ preStop sleep + 处理 SIGTERM（不 reset 连接）
-④ 客户端有重试（网络层瞬时失败的兜底）
-```
-
-**这四件事做完，滚动发布在正常流量下基本不会有 5xx**。
-
-### 一个"验证发布"的方法
 
 ```bash
-# 持续打流量，同时发布
-while true; do curl -s -o /dev/null -w "%{http_code}\n" http://api/healthz; sleep 0.1; done
-
-# 另一窗口
-kubectl set image deploy/api api=registry/api:sha-new
-kubectl rollout status deploy/api
+kubectl apply -f pdb-order-api.yaml
+kubectl get pdb order-api -n prod
+# 预期：可用副本下限为 2；节点 drain 时控制器不会把可用副本压到下限以下
 ```
 
-**观察输出里有没有 502/503**。
+优雅终止链路：副本被标记 Terminating 后先从 Service 端点摘除，随后容器收到 SIGTERM，应用停止接新请求并处理完存量任务；超过 gracePeriod 仍未退出才收到 SIGKILL。preStop 里短暂等待，是为了给端点规则与流量更新留出时间，避免摘除与信号之间的竞态。PDB 只约束节点维护、drain、升级这类自愿中断；容器崩溃、被驱逐不在它的保护范围内。
 
-**"发布时持续打流量并记录状态码"是最直接的验收**。
+偏差排查：下线时连接被 reset，先确认应用是否正确处理 SIGTERM、gracePeriod 是否长于最长在途请求；drain 长时间卡在驱逐副本，先核对 PDB 下限是否大于当前可用副本。
 
-### 回滚
+**Step 5｜配滚动参数，边打流量边发布并准备回滚**
+
+为什么：发布期间容量不掉是零 5xx 的前提；先把滚动参数定好，再用持续探活验证发布过程，最后保留回滚路径。
+
+```yaml
+      strategy:
+        type: RollingUpdate
+        rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+```
 
 ```bash
-kubectl rollout history deploy/api
-kubectl rollout undo deploy/api
-kubectl rollout undo deploy/api --to-revision=2
+# 一个窗口持续探活，记录状态码
+while true; do curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8080/healthz; sleep 0.1; done
+# 另一窗口发布并等待完成
+kubectl set image deploy/order-api order-api=registry.example.com/order-api:sha-new -n prod
+kubectl rollout status deploy/order-api -n prod
+# 预期：rollout status 输出成功完成；探活输出里不出现 502、503 这类错误码
 ```
 
-**注意**：
+maxSurge=1 表示最多额外起一个过渡副本，maxUnavailable=0 表示发布期间不允许少一个可用副本；代价是发布时需要多一份过渡资源，资源紧张时才把 maxUnavailable 调到 1，接受容量短暂下降。回滚用 `kubectl rollout history` 查版本、`kubectl rollout undo` 退回；旧镜像 tag 与 digest 要保留，不要发布完就清掉，否则回滚时拉不到旧版本。
 
-```
-① `--revision-to` 依赖 `--record`（已弃用），改用 Git 记录
-② 回滚镜像要保留（不要立刻清理旧 tag）
-③ 数据库结构变更的回滚是另一回事（不归 K8s 管）
-```
+偏差排查：发布时 QPS 掉或出现错误码，先看是不是缺 maxSurge、maxUnavailable 过大，或 readiness 放行了未就绪实例；回滚失败先查旧镜像是否已被清理。
 
-**"镜像被清理导致回滚失败"是真实事故**。
+## 三、判据表
 
-### 检查清单
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 容器反复重启，退出码 137 | 内存超过 limits 被 OOMKill | `kubectl top pod` 看内存曲线，核对 limits.memory 与应用泄漏 |
+| CPU 没跑满但响应周期性抖动 | 被 CPU limits 限流 | 查看容器 throttle 指标，对比 limits.cpu 与实际突发需求 |
+| 数据库抖动后全部实例集体重启 | liveness 里查了下游依赖 | 检查 liveness 端点，只保留进程自身健康判断 |
+| 实例 Ready 后用户仍看到 5xx | readiness 未等依赖就绪就放行 | 核对 readiness 端点的依赖检查与失败阈值 |
+| 启动慢的应用一启动就被重启 | 缺 startupProbe 或存活探针等待太短 | 补 startupProbe，调大 initialDelaySeconds 与失败次数 |
+| 节点维护把服务整体打挂 | 没配 PDB，可用副本被一次排空 | `kubectl get pdb` 核对下限，对照当前副本数 |
+| 下线瞬间连接被 reset | 应用未处理 SIGTERM，或宽限时间太短 | 查应用停止逻辑与 terminationGracePeriodSeconds 是否覆盖最长请求 |
 
-```
-□ maxUnavailable: 0 + maxSurge: 1
-□ request 接近实际用量
-□ 内存 limit 不设太小（防 137）
-□ liveness 不查依赖
-□ readiness 准确反映"能服务"
-□ 配 PDB（minAvailable/maxUnavailable）
-□ terminationGracePeriodSeconds ≥ 最长请求
-□ preStop sleep 5s
-□ 应用处理 SIGTERM 并优雅关闭
-□ 客户端有重试
-□ 回滚镜像保留了
-□ 发布时持续打流量验证
+## 四、五个坑
+
+1. **只写 limits 不写 requests**：requests 是调度预留，也是 HPA 计算利用率的分母；缺了它调度没有明确依据，弹性口径也算不准。错了会怎样：节点按 limits 拍脑袋装箱，真实用量上来后限流或被驱逐；两者成对写，requests 按实测用量留余量。
+2. **把 liveness 探针当成综合健康检查**：存活探针失败的动作是重启容器，一旦在里面检查数据库、缓存等下游，下游抖动就会触发集体重启。错了会怎样：一次数据库短暂抖动演变成全量重启雪崩；存活只探自身，依赖状态交给 readiness 判断。
+3. **以为 PDB 能挡住所有中断**：PDB 只约束自愿中断，drain、节点升级这类由控制器发起的驱逐受它限制；容器崩溃、节点压力驱逐不在约束范围。错了会怎样：把 PDB 当高可用保险，真实故障时副本照样丢失；高可用仍要靠多副本、反亲和与应用幂等。
+4. **优雅终止只靠默认宽限时间**：应用没处理 SIGTERM、宽限短于最长请求、没有 preStop 等待端点更新，下线时在途请求会被直接切断。错了会怎样：发布期间连接 reset、用户看到偶发报错；要让应用接信号停接新请求、处理完存量，宽限时间覆盖最长请求，preStop 留出规则更新窗口。
+5. **发布完立刻清理旧镜像**：回滚依赖旧版本仍可拉取，镜像仓库把旧 tag 或 digest 清掉后，undo 只能拉到不存在的版本。错了会怎样：出问题时回滚失败，被迫带着故障继续排查；旧版本保留到稳定观察期之后再按策略清理。
+
+## 五、检查清单
+
+```text
+[ ] 为每个容器写了 requests 与 limits，requests 接近历史实测用量而非拍脑袋翻倍
+[ ] 能说清 liveness 重启容器、readiness 摘流量、startup 保护慢启动三者的分工
+[ ] liveness 不检查下游依赖，readiness 放行前确认依赖就绪
+[ ] 配了 PDB 且下限小于副本数，知道它只管自愿中断
+[ ] 应用正确处理 SIGTERM，gracePeriod 覆盖最长在途请求，preStop 留出更新窗口
+[ ] 滚动发布写明 maxSurge 与 maxUnavailable，关键服务优先保证容量不掉
+[ ] 发布时持续探活记录状态码，旧镜像版本保留到观察期结束
+[ ] 练习目录保留 Deployment、PDB 与探针 YAML，敢调大 limits 复现 OOM 再修回
 ```
