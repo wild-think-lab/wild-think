@@ -1,6 +1,6 @@
 ---
-title: Wireshark / tcpdump 速查
-summary: 抓包过滤器两层、常用显示过滤、TCP 问题定位与三个"抓到但看不懂"的典型现象。
+title: Wireshark 显示过滤速查
+summary: 显示过滤表达式、按会话/流追踪、TCP 重传与 RST 的判读、IO 图与统计菜单，以及"抓到但看不懂"时先看哪三处。
 group: 网络
 order: 4
 tags: [tcpdump, Wireshark, 抓包]
