@@ -13,7 +13,7 @@ const { tag } = Astro.props;
 const posts = (await allPosts()).filter((p) => p.data.tags.includes(tag));
 const tags = await allTags();
 ---
-<BaseLayout title={`#${tag}`} description={`标签 #${tag} 下的全部文章。`} active="tags">
+<BaseLayout title={`#${tag}`} description={`标签 #${tag} 下的全部文章。`} active="tags" noindex={posts.length < 5}>
   <div class="container narrow" style="max-width:900px">
     <div class="breadcrumb" style="padding-top:26px">
       <a href={u('/')}>首页</a><i>/</i><a href={u('/tags')}>标签</a><i>/</i><span>#{tag}</span>

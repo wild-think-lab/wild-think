@@ -24,7 +24,7 @@ export const GET: APIRoute = async ({ site }) => {
       lastmod: (p.data.updated ?? p.data.date).toISOString().slice(0, 10),
       priority: '0.8',
     });
-  for (const t of tags)
+  for (const t of tags.filter((x) => x.count >= 5))
     urls.push({ loc: `tags/${t.tag.split('/').map(encodeURIComponent).join('/')}/`, priority: '0.4' });
 
   const xml = `<?xml version="1.0" encoding="UTF-8"?>

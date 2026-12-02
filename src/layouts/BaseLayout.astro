@@ -12,6 +12,7 @@ interface Props {
   /** 用于导航高亮：home / topics / writing / tags / archive / about */
   active?: string;
   ogType?: string;
+  noindex?: boolean;
 }
 
 const {
@@ -19,6 +20,7 @@ const {
   description = SITE.desc,
   active = '',
   ogType = 'website',
+  noindex = false,
 } = Astro.props;
 
 const fullTitle = title ? `${title} · ${SITE.title}` : `${SITE.title} · ${SITE.tagline}`;
@@ -53,6 +55,7 @@ const isActive = (href: string) => {
     <meta name="author" content={SITE.author} />
     <meta name="theme-color" content="#08080a" />
     <link rel="canonical" href={canonical} />
+    {noindex && <meta name="robots" content="noindex, follow" />}
     <link rel="icon" type="image/svg+xml" href={f('favicon.svg')} />
     <link rel="alternate" type="application/rss+xml" title={SITE.title} href={f('rss.xml')} />
 
