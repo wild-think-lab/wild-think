@@ -381,3 +381,41 @@
 .map-cat a:hover {
   transform: translateX(3px);
 }
+
+/* ---------- 移动端防溢出（兜底） ---------- */
+@media (max-width: 720px) {
+  .container {
+    padding: 0 16px;
+  }
+
+  .page-head p,
+  .ivd-head p,
+  .page-head h1,
+  .ivd-head h1 {
+    max-width: 100%;
+  }
+
+  .iv-grid,
+  .sheet-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .iv-stats,
+  .sheet-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 16px;
+  }
+
+  .iv-card,
+  .sheet-card,
+  .page-head,
+  .ivd-main,
+  .prose {
+    min-width: 0;
+  }
+
+  .prose table {
+    display: block;
+    overflow-x: auto;
+  }
+}
