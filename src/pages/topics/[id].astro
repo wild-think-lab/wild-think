@@ -4,6 +4,8 @@ import Icon from '../../components/Icon.astro';
 import { u } from '../../lib/url';
 import { TOPICS, CATEGORIES, topicById } from '../../lib/site';
 import { postsByTopic, postHref, fmtDate } from '../../lib/posts';
+import { COURSES } from '../../data/courses';
+import { RELATED } from '../../lib/related';
 
 export async function getStaticPaths() {
   return TOPICS.map((t) => ({ params: { id: t.id }, props: { topic: t } }));
@@ -15,6 +17,11 @@ const cat = CATEGORIES.find((c) => c.id === topic.category);
 const siblings = TOPICS.filter((t) => t.category === topic.category && t.id !== topic.id);
 const idx = TOPICS.findIndex((t) => t.id === topic.id);
 const next = idx + 1 < TOPICS.length ? TOPICS[idx + 1] : undefined;
+const rel = RELATED[topic.id];
+const relCourses = (rel?.courses ?? [])
+  .map((id) => COURSES.find((c) => c.id === id))
+  .filter((c): c is (typeof COURSES)[number] => Boolean(c));
+const relSheets = rel?.sheets ?? [];
 ---
 
 <BaseLayout
@@ -75,6 +82,32 @@ const next = idx + 1 < TOPICS.length ? TOPICS[idx + 1] : undefined;
           </a>
         )
       }
+
+      {(relCourses.length > 0 || relSheets.length > 0) && (
+        <div class="rel-box">
+          <div class="rel-head">
+            <h3>配套学习</h3>
+            <span class="mono">看完笔记，按顺序补一遍</span>
+          </div>
+          <div class="rel-row">
+            {relCourses.map((c) => (
+              <a class="rel-chip rel-course" href={u(`/learn/${c.id}`)}>
+                <Icon name="layers" size={13} />
+                <span>
+                  <b>{c.name}</b>
+                  <em>{c.tag} · 按章节推进</em>
+                </span>
+              </a>
+            ))}
+            {relSheets.map((s) => (
+              <a class="rel-chip" href={u(`/cheatsheets/${s.slug}`)}>
+                <Icon name="grid" size={13} />
+                {s.label}
+              </a>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div class="list-head">
         <h2>本专题笔记</h2>
@@ -150,3 +183,84 @@ const next = idx + 1 < TOPICS.length ? TOPICS[idx + 1] : undefined;
     </aside>
   </div>
 </BaseLayout>
+
+<style>
+  .rel-box {
+    margin: 0 0 34px;
+    padding: 18px 20px 16px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+  }
+
+  .rel-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 14px;
+    margin-bottom: 12px;
+  }
+
+  .rel-head h3 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 650;
+    color: var(--text);
+  }
+
+  .rel-head .mono {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.06em;
+    color: var(--dim);
+  }
+
+  .rel-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .rel-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    background: var(--bg);
+    transition: border-color 0.16s, color 0.16s, background 0.16s;
+  }
+
+  .rel-chip:hover {
+    border-color: var(--accent);
+    color: var(--text);
+    background: var(--accent-soft);
+  }
+
+  .rel-chip :global(svg) {
+    flex: none;
+    color: var(--accent);
+  }
+
+  .rel-course span {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .rel-course b {
+    font-weight: 600;
+    font-size: 12.5px;
+    color: var(--text);
+  }
+
+  .rel-course em {
+    font-style: normal;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    color: var(--dim);
+  }
+</style>
