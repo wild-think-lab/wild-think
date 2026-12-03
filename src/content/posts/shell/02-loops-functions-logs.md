@@ -2,7 +2,7 @@
 title: 脚本调试：bash -x、PS4 与 shellcheck
 description: 局部开追踪、PS4 带位置，语法检查与 DEBUG 陷阱，shellcheck 三类告警修复，线上别常开。
 date: 2022-09-15
-tags: [Shell, 脚本, 调试, 质量检查]
+tags: [Shell,排障,工程化]
 ---
 
 ### 起因：本机跑三遍都对，进了定时任务就出错

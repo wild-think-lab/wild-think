@@ -2,7 +2,7 @@
 title: Redis 慢查询与阻塞：SLOWLOG 里那几条命令
 description: SLOWLOG 记录超阈值命令的微秒耗时且不含排队，梳理延迟探测、阻塞命令判定与 Lua 阻塞边界。
 date: 2026-05-05
-tags: [Redis, 排障, 性能, 缓存]
+tags: [Redis,排障,性能,缓存]
 ---
 
 ### 起因：Redis 偶尔响应变慢，分不清是网络抖动还是命令卡住

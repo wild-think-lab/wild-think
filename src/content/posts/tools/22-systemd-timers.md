@@ -2,7 +2,7 @@
 title: systemd timer 还是 cron：定时任务该怎么选
 description: 两者的差异、timer 的写法与校验、五个"任务没跑"的排查点。
 date: 2026-03-15
-tags: [Linux, 运维, 定时任务]
+tags: [Linux,运维,自动化]
 ---
 
 ### 先看差异

@@ -2,7 +2,7 @@
 title: perf 火焰图：CPU 热点怎么定位到函数
 description: 用 perf 采样出火焰图定位 CPU 热点，讲清 on/off-CPU 区别、符号缺失与容器内权限处理。
 date: 2022-08-10
-tags: [性能剖析, 采样分析, 火焰图, 排错]
+tags: [性能,监控,排障]
 ---
 
 ### 起因：top 看到 CPU 飙到九成，不知道哪段代码在烧

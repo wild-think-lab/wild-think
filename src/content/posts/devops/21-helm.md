@@ -2,7 +2,7 @@
 title: Helm 深入：chart 写得好不好，看这五件事
 description: values 的分层、模板里的 helper、依赖与 hooks，以及五个"chart 谁都不敢改"的原因。
 date: 2025-06-05
-tags: [DevOps, Kubernetes, Helm]
+tags: [DevOps,Kubernetes,工具]
 ---
 
 ### chart 的三个层次

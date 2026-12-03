@@ -2,7 +2,7 @@
 title: logrotate 实战：按大小切、压缩与 copytruncate 的坑
 description: 讲清 logrotate 的切割、压缩与 copytruncate 取舍，附干跑验证和日志不轮转的排查思路。
 date: 2022-02-18
-tags: [日志切割, 轮转配置, 运维, 排错]
+tags: [日志,运维,排障]
 ---
 
 ### 起因：/var/log 一天涨到 40G，按周切根本没机会跑

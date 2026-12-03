@@ -2,7 +2,7 @@
 title: 磁盘故障预警：SMART 告诉你硬盘还剩几天
 description: SMART 里哪几个属性真正有用、RAID 卡与 SSD 的特殊情况、怎么批量巡检、以及"Pending Sector"出现后该做什么。
 date: 2024-06-23
-tags: [存储, 磁盘, SMART, 运维]
+tags: [存储,磁盘,运维]
 ---
 
 ### 只看一个指标：Pending Sector

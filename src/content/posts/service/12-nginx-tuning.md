@@ -2,7 +2,7 @@
 title: Nginx 静态资源服务：缓存头、压缩与 Range
 description: 讲清缓存头与协商缓存的差别、gzip/brotli 常见漏配、sendfile 边界、Range 分段与 CDN 取舍。
 date: 2023-01-23
-tags: [Nginx, 静态资源, 缓存, 压缩]
+tags: [Nginx,前端,缓存,存储]
 ---
 
 ### 起因：发版后老用户打开页面还是旧的 JS

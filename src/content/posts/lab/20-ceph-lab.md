@@ -2,7 +2,7 @@
 title: 实验：三节点 Ceph 集群与 OSD 故障演练
 description: 用 cephadm 搭三节点最小集群，创建三副本池并核对容量账，再停掉一个 OSD 观察 degraded 与回填恢复。
 date: 2025-10-27
-tags: [实验, Ceph, 存储, 故障演练]
+tags: [实验,Ceph,存储,混沌工程]
 ---
 
 ### 目标：三节点跑起 HEALTH_OK 集群，停掉 OSD 后观察降级与恢复

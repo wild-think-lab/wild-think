@@ -2,7 +2,7 @@
 title: 组策略软件分发与登录脚本
 description: 讲清 GPO MSI 分发的权限前提、发布与分配差别、gpupdate 验证及登录脚本 netlogon 与慢速链接。
 date: 2025-11-28
-tags: [Windows, 组策略, 软件分发, 运维]
+tags: [Windows,域控,运维]
 ---
 
 ### 起因：MSI 推下去了，终端上就是没装上

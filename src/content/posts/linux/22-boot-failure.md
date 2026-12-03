@@ -2,7 +2,7 @@
 title: 开机为什么慢：systemd-analyze 三层定位
 description: 用 systemd-analyze 三层定位开机慢点，区分启动失败与业务没起来，排查网络盘超时。
 date: 2025-12-08
-tags: [启动速度, systemd, 排错, 运维]
+tags: [性能,Linux,排障,运维]
 ---
 
 ### 起因：能进系统，但加电到 SSH 登录要等一分多钟

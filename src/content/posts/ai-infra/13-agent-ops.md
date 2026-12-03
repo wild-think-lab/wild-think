@@ -2,7 +2,7 @@
 title: AI Agent 工程化：从"能聊"到"能交付"的五道关
 description: 工具调用、上下文管理、失败重试、权限边界与成本控制，以及五个"Demo 很好用上线就崩"的原因。
 date: 2024-10-27
-tags: [AI, Agent, 工程化]
+tags: [AI,工程化,权限]
 ---
 
 ### Demo 与生产的差距

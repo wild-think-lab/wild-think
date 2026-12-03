@@ -2,7 +2,7 @@
 title: 远程访问与 RDP 加固：Windows 不会被爆破的那一半
 description: RDP 暴露在公网的真实风险、四种安全接入方式、组策略加固项、以及"登录后被挤下线"这类现象的解释。
 date: 2024-12-04
-tags: [Windows, RDP, 远程访问, 安全]
+tags: [Windows,SSH,安全]
 ---
 
 ### 公网 RDP 的风险有多真实

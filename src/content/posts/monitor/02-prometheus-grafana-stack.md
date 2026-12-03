@@ -2,7 +2,7 @@
 title: Prometheus + Grafana 最小可用栈（含抓取与告警配置）
 description: 从零搭一套能用的监控：node_exporter 采集、PromQL 查询、Grafana 面板、Alertmanager 发通知。
 date: 2022-02-21
-tags: [监控, Prometheus, Grafana, PromQL, 实验]
+tags: [监控,Prometheus,实验]
 ---
 
 ### 四件套各干什么

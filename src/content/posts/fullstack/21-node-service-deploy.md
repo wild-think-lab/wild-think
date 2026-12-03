@@ -2,7 +2,7 @@
 title: Node 服务上生产：从 node app.js 到能托管
 description: NODE_ENV 影响、内存上限对齐容器限制、SIGTERM 优雅退出、进程管理取舍与依赖锁定口径。
 date: 2023-08-10
-tags: [后端, 部署, 工程化, 运维]
+tags: [后端,部署,工程化,运维]
 ---
 
 ### 起因：node app.js 跑在机器上，重启之后没人拉起

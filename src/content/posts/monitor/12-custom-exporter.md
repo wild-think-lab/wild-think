@@ -2,7 +2,7 @@
 title: Alertmanager 的抑制与静默：同一次故障只响一条
 description: 抑制规则的 equal 匹配、静默的到期与责任人、分组四参数，以及误压真故障的典型错法。
 date: 2024-05-26
-tags: [监控, Alertmanager, 告警, 抑制]
+tags: [监控,告警,值班]
 ---
 
 ### 起因：一次机房断电，值班手机上响了 47 条告警

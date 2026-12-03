@@ -2,7 +2,7 @@
 title: pg_stat_statements：PostgreSQL 的慢查询账本
 description: 按 queryid 聚合累计耗时与调用次数，区分低频慢查询与高频小查询，配合会话视图定位吃资源的语句。
 date: 2023-01-15
-tags: [PostgreSQL, 数据库, 性能, 排障]
+tags: [PostgreSQL,数据库,性能,排障]
 ---
 
 ### 起因：CPU 持续偏高，慢日志里却翻不出几条像样的慢 SQL

@@ -2,7 +2,7 @@
 title: IaC 也要 code review：基础设施代码的评审清单
 description: 为什么 IaC 的评审与业务代码不同、六类必须看的问题、plan 输出怎么读，以及"改了 Terraform 结果删了生产库"的复盘。
 date: 2023-10-15
-tags: [IaC, Terraform, 代码评审, DevOps]
+tags: [IaC,工程化,DevOps]
 ---
 
 ### 为什么 IaC 评审更严格

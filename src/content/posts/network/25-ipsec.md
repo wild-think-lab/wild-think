@@ -2,7 +2,7 @@
 title: IPsec：站点互联里最容易"通一半"的协议
 description: IKE 两阶段、ESP 与 AH、隧道与传输模式、NAT-T 与常见参数错误，五个"能建隧道但业务不通"的原因。
 date: 2025-11-08
-tags: [网络, VPN, IPsec]
+tags: [网络,VPN,排障]
 ---
 
 ### 两大阶段

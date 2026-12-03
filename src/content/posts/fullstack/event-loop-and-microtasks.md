@@ -2,7 +2,7 @@
 title: 事件循环、微任务与渲染时机：为什么 Promise 比 setTimeout 先跑
 description: 把任务队列、微任务检查点、渲染与 requestAnimationFrame 串成一条时间线，才能解释"明明写在前面却后执行"的现象。
 date: 2026-05-08
-tags: [JavaScript, 事件循环, 异步, 前端]
+tags: [前端,后端,消息队列]
 ---
 
 面试常问"宏任务与微任务的区别"，但真正的价值在于能预测代码的执行顺序，并解释页面为什么"卡住"。

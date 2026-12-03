@@ -2,7 +2,7 @@
 title: 多租户 K8s：怎么让两个团队共用一个集群还不互相踩
 description: 三种隔离级别、命名空间隔离的四个必配、ResourceQuota 与 LimitRange 的实际效果，以及"多租户"做不到的三件事。
 date: 2024-03-11
-tags: [Kubernetes, 多租户, 隔离, 配额]
+tags: [Kubernetes,云原生,安全,调度]
 ---
 
 ### 三种隔离级别

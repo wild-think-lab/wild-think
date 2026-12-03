@@ -2,7 +2,7 @@
 title: PostgreSQL 运维要点：和 MySQL 不一样的那些地方
 description: 连接与内存模型、vacuum 与表膨胀、WAL 与归档、复制与逻辑订阅、以及 PG 上最容易误判的三个指标。
 date: 2022-07-24
-tags: [PostgreSQL, 数据库, 运维, 调优]
+tags: [PostgreSQL,数据库,运维,性能]
 ---
 
 ### 与 MySQL 的结构差异

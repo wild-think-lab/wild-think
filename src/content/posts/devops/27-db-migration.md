@@ -2,7 +2,7 @@
 title: 数据库变更流水线：别让 DBA 手工执行 SQL
 description: 迁移工具选型、向前兼容的三步走、回滚策略、五个"上线时 SQL 卡住"的原因。
 date: 2026-07-10
-tags: [数据库, DevOps, 交付]
+tags: [数据库,DevOps,流程]
 ---
 
 ### 为什么需要流水线

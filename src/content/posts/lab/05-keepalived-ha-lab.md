@@ -2,7 +2,7 @@
 title: 实验：BIND 主从 DNS，改一条记录怎么验证生效
 description: 两台 BIND 搭主从域，走通 allow-transfer 与 serial 同步，dig 验证主从，附预检与排查点。
 date: 2022-03-18
-tags: [实验, DNS, BIND, 主从同步]
+tags: [实验,DNS,主从复制]
 ---
 
 ### 起因：改完一条解析，前台半小时还跳老页面

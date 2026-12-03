@@ -2,7 +2,7 @@
 title: embedding 管线：批量生成、缓存与版本升级
 description: 讲清批量批次与 token 上限、normalize 与余弦相似度关系、缓存键组成、换版全量重算及可观测口径。
 date: 2025-04-22
-tags: [AI, 大模型, 架构, 性能]
+tags: [AI,大模型,架构,性能]
 ---
 
 ### 起因：换了 embedding 模型，老向量和新向量混在一张表里

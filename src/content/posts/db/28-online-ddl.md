@@ -2,7 +2,7 @@
 title: MySQL 字符集与排序规则：迁移时最容易踩的四个坑
 description: 梳理 utf8mb3 迁 utf8mb4 的截断风险、排序规则差异、索引前缀限制、唯一索引冲突与连接层错配的排查口径。
 date: 2025-06-12
-tags: [数据库, 字符集, 排序规则, 迁移]
+tags: [数据库,迁移,MySQL]
 ---
 
 ### 起因：一张表迁到 utf8mb4 之后，两个库 JOIN 直接报 Illegal mix of collations

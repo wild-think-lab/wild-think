@@ -2,7 +2,7 @@
 title: Milvus 与 pgvector：向量库到底选哪个
 description: 两种方案的定位、索引与召回、容量与运维成本、六个"选完才发现不合适"的判据。
 date: 2026-08-18
-tags: [AI, 向量库, 检索]
+tags: [AI,向量库,选型]
 ---
 
 ### 先看清定位

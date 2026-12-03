@@ -2,7 +2,7 @@
 title: systemctl start 失败之后：服务起不来的四层排查法
 description: 服务启动失败时，systemctl status 只给一行红字。真正要查的是 unit 解析、依赖顺序、权限与资源四层，按层往下走，比反复重启快。
 date: 2026-11-20
-tags: [Linux, systemd, 排障, 服务管理]
+tags: [Linux,排障,权限]
 ---
 
 `systemctl start nginx` 失败，屏幕上只有一行 `Job for nginx.service failed`。把它当成入口，而不是结论。

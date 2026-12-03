@@ -2,7 +2,7 @@
 title: Go HTTP 客户端：超时、连接复用与什么该重试
 description: 三个超时、连接复用、context 取消与重试边界：HTTP 客户端调外部接口时最容易踩的几块。
 date: 2022-08-30
-tags: [Go, HTTP, 客户端, 工程实践]
+tags: [Go,HTTP,前端,工程化]
 ---
 
 ### 起因：一个没设超时的请求挂住，goroutine 跟着漏了一批

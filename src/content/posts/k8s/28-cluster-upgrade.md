@@ -2,7 +2,7 @@
 title: 滚动更新参数：maxSurge、maxUnavailable 怎么配
 description: maxSurge、maxUnavailable 怎么取舍，minReadySeconds 配探针，卡住怎么判定与回滚。
 date: 2026-09-15
-tags: [滚动发布, 部署策略, 副本管理, 回滚]
+tags: [发布,Kubernetes,部署]
 ---
 
 ### 起因：一次发布卡住，新副本起不来，旧副本被逐个换下

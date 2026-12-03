@@ -2,7 +2,7 @@
 title: TiDB 值不值得上：和 MySQL 分库分表的正面比较
 description: TiDB 的架构、什么时候真的需要它、五个成本项、迁移路径，以及"上了 TiDB 反而更慢"的三个原因。
 date: 2023-09-07
-tags: [TiDB, MySQL, 数据库选型]
+tags: [数据仓库,MySQL,选型]
 ---
 
 ### TiDB 的架构

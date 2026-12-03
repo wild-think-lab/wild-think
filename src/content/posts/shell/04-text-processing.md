@@ -2,7 +2,7 @@
 title: 文本处理三剑客：grep / sed / awk 的实战用法
 description: 三个工具各自的定位、高频参数、日志统计的十个真实例子、性能差别，以及什么时候该换 Python。
 date: 2024-02-06
-tags: [Shell, awk, sed, grep, 文本处理]
+tags: [Shell,工具,日志]
 ---
 
 ### 三者的分工

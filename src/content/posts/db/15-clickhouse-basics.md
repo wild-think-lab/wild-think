@@ -2,7 +2,7 @@
 title: OLAP 引擎对比：ClickHouse、Doris 与 StarRocks 怎么选
 description: 对比三款 OLAP 引擎的存储模型、写入路径、join 能力与运维复杂度，按负载类型给出选型依据。
 date: 2023-05-13
-tags: [OLAP引擎, 数据分析, 选型, 大数据]
+tags: [数据仓库,大数据,选型]
 ---
 
 ### 起因：一个日志分析需求，三个人提了三个选型

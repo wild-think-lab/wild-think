@@ -2,7 +2,7 @@
 title: CNI 到底怎么让 Pod 通：从 veth 到 overlay
 description: 三种 CNI 模式（overlay/underlay/云原生）、MTU 与路由、NetworkPolicy 生效条件,以及五个"Pod 不通"的排查顺序。
 date: 2026-07-12
-tags: [Kubernetes, 网络, CNI]
+tags: [Kubernetes,网络,路由交换]
 ---
 
 ### 一个 Pod 拿到 IP 时发生了什么

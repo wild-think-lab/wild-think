@@ -2,7 +2,7 @@
 title: Go 结构化日志：slog 与日志采集怎么对接
 description: 用 slog 输出单行 JSON，固定 level、msg、time 键，讲清字段规范、脱敏与 stdout 交付。
 date: 2024-06-03
-tags: [Go, 日志, 可观测]
+tags: [Go,日志,可观测]
 ---
 
 ### 起因：日志能翻到人，但翻不到字段

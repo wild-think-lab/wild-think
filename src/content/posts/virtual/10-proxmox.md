@@ -2,7 +2,7 @@
 title: 虚拟机磁盘格式：qcow2、raw 与快照链
 description: 稀疏分配、内部快照与快照链，用 qemu-img 看清磁盘膨胀、合并回收和存储选择。
 date: 2025-09-10
-tags: [虚拟化, 磁盘, qcow2, Proxmox]
+tags: [虚拟化,磁盘,KVM,Proxmox]
 ---
 
 ### 起因：备份目录里的磁盘文件比虚拟机实际用量大一圈

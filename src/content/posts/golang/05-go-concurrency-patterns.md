@@ -2,7 +2,7 @@
 title: Go 指标暴露：expvar 与 prometheus/client_golang 怎么接
 description: expvar 适用场景、Prometheus 注册表与三类指标选择、promhttp 挂载，以及标签基数和端口隔离。
 date: 2023-07-05
-tags: [Go, 监控, 指标, Prometheus]
+tags: [Go,监控,Prometheus]
 ---
 
 ### 起因：接口变慢了，却分不清是请求变多还是单请求变慢

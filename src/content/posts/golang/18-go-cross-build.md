@@ -2,7 +2,7 @@
 title: Go 交叉编译与最小镜像交付
 description: 用 GOOS/GOARCH 交叉编译，配多阶段 Dockerfile 出最小镜像，讲清时区与 CA 证书缺失的坑。
 date: 2024-09-06
-tags: [Go, 交付, 容器, 构建]
+tags: [Go,流程,容器,构建]
 ---
 
 ### 起因：本地跑得起，容器里起不来

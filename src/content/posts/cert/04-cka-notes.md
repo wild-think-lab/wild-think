@@ -2,7 +2,7 @@
 title: CKA 备考：考什么、怎么练、哪些坑最容易丢分
 description: CKA 的题型与时间分配、必练的十二个场景、kubectl 速度技巧、文档怎么用、以及"能操作但拿不到分"的四个原因。
 date: 2023-06-16
-tags: [CKA, Kubernetes, 认证, 备考]
+tags: [认证,Kubernetes,排障]
 ---
 
 ### 考试形态

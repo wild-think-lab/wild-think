@@ -2,7 +2,7 @@
 title: rsync 增量同步：--delete、校验与断点续传
 description: 覆盖 --delete 镜像语义、校验判定、断点续传、排除限速与 --link-dest 硬链接增量快照用法。
 date: 2026-08-17
-tags: [存储, 备份, 工具, Linux]
+tags: [存储,备份,工具,Linux]
 ---
 
 ### 起因：同步跑完，目标目录里的旧文件也被清掉了

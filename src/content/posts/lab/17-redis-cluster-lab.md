@@ -2,7 +2,7 @@
 title: 实验：Redis 三主三从集群从零搭
 description: 单机起六个实例，用 redis-cli 建三主三从集群，验证槽位分配、MOVED 重定向与主节点掉线后的自动切换。
 date: 2025-07-23
-tags: [实验, Redis, 集群, 高可用]
+tags: [实验,Redis,Kubernetes,高可用]
 ---
 
 ### 目标：六个实例、三个分片、杀掉一个主节点后仍能读写

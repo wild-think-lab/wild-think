@@ -2,7 +2,7 @@
 title: 探针与优雅停机：readiness、liveness 与 preStop
 description: readiness 摘流量、liveness 重启、startup 扛慢启动，preStop 宽限与探针指错依赖的反例。
 date: 2025-04-09
-tags: [探针, 健康检查, 滚动发布, 优雅停机]
+tags: [监控,发布,后端]
 ---
 
 ### 起因：一次滚动更新，用户侧连续几十秒 502

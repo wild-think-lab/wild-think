@@ -2,7 +2,7 @@
 title: 服务间认证：mTLS 与 Token 怎么配合
 description: 讲清双向 TLS 握手与证书校验、JWT 与 mTLS 分工、网关鉴权取舍、证书轮换、NetworkPolicy 兜底。
 date: 2022-11-28
-tags: [mTLS, 服务认证, 证书, 网关]
+tags: [TLS,权限,网关]
 ---
 
 ### 起因：证书到期那天，三个服务同时开始 502

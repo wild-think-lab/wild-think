@@ -2,7 +2,7 @@
 title: 准入策略：用 Kyverno 把"规范"变成"强制"
 description: Kyverno 与 OPA 的分工、四条最该上线的策略、以及五个让策略"上线就崩"的坑。
 date: 2025-08-18
-tags: [Kubernetes, 安全, 策略]
+tags: [Kubernetes,安全,架构]
 ---
 
 ### 为什么需要准入策略

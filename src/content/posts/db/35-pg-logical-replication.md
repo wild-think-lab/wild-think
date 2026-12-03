@@ -2,7 +2,7 @@
 title: PostgreSQL 逻辑复制：双向同步的冲突怎么处理
 description: 逻辑复制按发布订阅把表级变更走 WAL 流到对端，DDL 与序列不同步，双向双写的主键冲突需在应用层收口。
 date: 2023-07-06
-tags: [PostgreSQL, 数据库, 架构, 排障]
+tags: [PostgreSQL,数据库,架构,排障]
 ---
 
 ### 起因：想把几张表同步到另一个库，流复制整库搬过去太重

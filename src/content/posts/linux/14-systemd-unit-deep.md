@@ -2,7 +2,7 @@
 title: systemd unit 写对了能省很多事
 description: 从"能起来"到"生产级"：依赖顺序、重启策略、资源限制、日志、安全加固、以及五个常见写错的配置。
 date: 2024-01-13
-tags: [Linux, systemd, 运维]
+tags: [Linux,运维,加固]
 ---
 
 ### 最小可用 vs 生产可用

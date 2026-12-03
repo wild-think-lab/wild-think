@@ -2,7 +2,7 @@
 title: 用 eBPF 看清系统：不重启、不埋点也能观测
 description: bpftrace 十行脚本解决常见问题、bcc 工具速查、以及五个"eBPF 也不是万能"的边界。
 date: 2024-12-26
-tags: [Linux, 可观测, eBPF]
+tags: [Linux,可观测,内核]
 ---
 
 ### 它凭什么好用

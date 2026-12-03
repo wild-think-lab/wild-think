@@ -2,7 +2,7 @@
 title: Go 错误处理：errors.Is、%w 包装与别把错吞了
 description: error 接口、%w 包装、errors.Is/As 判定、自定义错误类型与 panic/error 边界。
 date: 2022-03-29
-tags: [Go, 错误处理, 工程实践]
+tags: [Go,排障,工程化]
 ---
 
 ### 起因：日志里只剩一句「获取用户失败」，根因找了两个小时

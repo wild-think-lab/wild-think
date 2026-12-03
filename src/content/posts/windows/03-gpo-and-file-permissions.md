@@ -2,7 +2,7 @@
 title: 组策略与文件共享权限：企业里最容易扯皮的两件事
 description: GPO 怎么下发、为什么"策略没生效"，以及共享 + NTFS 双层权限叠加后到底谁说了算。
 date: 2022-09-08
-tags: [Windows, 组策略, 权限, SMB, 文件共享]
+tags: [Windows,域控,权限,NFS]
 ---
 
 ### 组策略（GPO）：一次配置，全网机器照做

@@ -2,7 +2,7 @@
 title: OSPF 邻居建立不起来的排查清单：从 Down 到 Full 卡在哪一步
 description: OSPF 邻居卡在 Init、Exstart、或者是永远 Down，对应的是完全不同的七类原因。按状态定位，比逐个参数撞运气快得多。
 date: 2026-06-22
-tags: [网络, OSPF, 路由交换, 排障]
+tags: [网络,路由交换,排障]
 ---
 
 `display ospf peer` / `show ip ospf neighbor` 里那个状态字段，是 OSPF 排障最重要的线索。先记状态语义，再对照原因。

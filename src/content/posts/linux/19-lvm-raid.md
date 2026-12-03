@@ -2,7 +2,7 @@
 title: LVM 与 RAID：盘坏了、满了、要扩的时候怎么办
 description: 扩容三步法、软 RAID 三种级别的取舍、盘故障替换流程，以及五个"扩容失败"的原因。
 date: 2025-03-22
-tags: [Linux, 存储, LVM]
+tags: [Linux,存储,磁盘]
 ---
 
 ### LVM 三层结构

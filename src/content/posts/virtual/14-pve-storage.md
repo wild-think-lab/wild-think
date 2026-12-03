@@ -2,7 +2,7 @@
 title: Proxmox VE 存储配置：local-lvm、NFS 与 Ceph
 description: 从 pvesm status 与 storage.cfg 讲起，分清本地 LVM-thin、NFS 共享与 Ceph 的适用内容，附共享存储对迁移和 HA 的影响及选型表。
 date: 2025-03-17
-tags: [虚拟化, Proxmox, 存储, Ceph]
+tags: [虚拟化,Proxmox,存储,Ceph]
 ---
 
 ### 起因：虚拟机要迁移，目标节点上找不到那块盘

@@ -2,7 +2,7 @@
 title: IIS 证书与 TLS 加固
 description: 从证书导入绑定、SNI 与续期重绑，到 SCHANNEL 协议版本与套件加固，理清 IIS 上 HTTPS 合规的落地步骤。
 date: 2026-02-03
-tags: [Windows, IIS, TLS, 加固]
+tags: [Windows,TLS,加固]
 ---
 
 ### 起因：浏览器能开，部分客户端却握手失败

@@ -2,7 +2,7 @@
 title: PowerShell 运维：比 Bash 更适合 Windows 的那一半
 description: 对象管道与 Bash 文本流的差异、批量管理服务与日志、远程执行、错误处理的坑，以及五个常用运维脚本。
 date: 2024-05-13
-tags: [Windows, PowerShell, 自动化, 运维]
+tags: [Windows,Shell,自动化,运维]
 ---
 
 ### 核心差异：对象 vs 文本

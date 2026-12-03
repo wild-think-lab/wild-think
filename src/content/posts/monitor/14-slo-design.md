@@ -2,7 +2,7 @@
 title: 指标保留与降采样：15s 到 5m 的取舍
 description: 保留期与磁盘估算、recording rules 降采样、raw 与聚合口径、远端分层，以及高基数下何时删数据。
 date: 2024-11-07
-tags: [监控, 指标, 存储, 降采样]
+tags: [监控,存储,容量]
 ---
 
 ### 起因：Prometheus 磁盘跑满，先看保留期还是先看基数

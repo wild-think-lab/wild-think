@@ -2,7 +2,7 @@
 title: 信号与 trap：脚本被 kill 时怎么收尾
 description: 用 trap 在退出、中断、终止时跑清理逻辑，讲清 TERM/KILL 的区别、128+N 退出码、进程组收尾与 set -e 的相互作用。
 date: 2023-05-16
-tags: [Shell, 运维, 脚本]
+tags: [Shell,运维,命令行]
 ---
 
 ### 起因：Ctrl+C 之后，目录里留了半个半成品文件

@@ -2,7 +2,7 @@
 title: Istio 流量治理：重试、超时、熔断与限流怎么配才不互相打架
 description: VirtualService 的四类治理能力、超时链怎么对齐、重试的爆炸风险、熔断阈值与连接池的关系，以及"配了但没生效"的排查。
 date: 2023-06-22
-tags: [Istio, Service Mesh, 流量治理, Kubernetes]
+tags: [服务网格,Kubernetes,云原生]
 ---
 
 ### 四类治理能力

@@ -2,7 +2,7 @@
 title: 搭一个 AD 域：从装角色到把电脑加进来
 description: 域控不是"装个角色就完事"，DNS 指向、SRV 记录、加入域失败的五种原因，全在这一篇。
 date: 2022-05-28
-tags: [Windows, AD域, DNS, 域控, 实验]
+tags: [Windows,域控,DNS,实验]
 ---
 
 ### 域到底解决了什么

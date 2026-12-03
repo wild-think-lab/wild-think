@@ -2,7 +2,7 @@
 title: 制品仓库：Nexus / Artifactory 该管什么、怎么管
 description: 代理与私服的差别、清理策略、依赖投毒防护、以及五个让仓库"越用越慢"的原因。
 date: 2024-11-17
-tags: [DevOps, 制品管理, Nexus]
+tags: [DevOps,CI/CD,镜像]
 ---
 
 ### 它解决的三件事

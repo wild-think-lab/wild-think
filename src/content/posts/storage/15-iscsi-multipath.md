@@ -2,7 +2,7 @@
 title: iSCSI 多路径：链路冗余怎么做并验证
 description: 从双控制器双链路的发现登录讲起，到 multipathd 配置、multipath -ll 输出解读和断链演练，附单路径与多路径的选型判据。
 date: 2024-11-09
-tags: [存储, iSCSI, 高可用, 网络]
+tags: [存储,NFS,高可用,网络]
 ---
 
 ### 起因：一条网线被拔，数据库跟着抖了一下

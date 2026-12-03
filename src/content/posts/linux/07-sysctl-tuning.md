@@ -2,7 +2,7 @@
 title: ulimit 与 limits.conf：句柄、进程数与 core
 description: 讲清句柄、进程数与 core 在 limits.conf 怎么配，以及登录会话与后台服务的生效差异。
 date: 2022-05-16
-tags: [资源限制, ulimit, 运维, 排错]
+tags: [调度,内核,运维,排障]
 ---
 
 ### 起因：服务跑久了报 too many open files

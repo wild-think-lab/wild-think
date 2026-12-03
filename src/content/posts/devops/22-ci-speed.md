@@ -2,7 +2,7 @@
 title: CI 太慢怎么办：把 20 分钟压到 5 分钟的六个手段
 description: 缓存、并行、增量、镜像预构建、runner 规格、失败快返，以及五个"加了缓存还是慢"的原因。
 date: 2025-08-11
-tags: [DevOps, CI, 效率]
+tags: [DevOps,CI/CD,工程化]
 ---
 
 ### 先测"时间花在哪"

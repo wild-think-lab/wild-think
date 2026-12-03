@@ -2,7 +2,7 @@
 title: Grafana 变量与面板复用：十张看板收成一张
 description: 三类 Grafana 变量、重复面板、ad hoc filters 与库面板复用，以及变量变多的取舍。
 date: 2025-12-25
-tags: [Grafana, 看板, 监控, 复用]
+tags: [Prometheus,监控,后端]
 ---
 
 ### 起因：十个环境各挂一张看板，改一个指标要复制十遍

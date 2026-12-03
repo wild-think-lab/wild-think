@@ -2,7 +2,7 @@
 title: GraphQL 实践：什么时候值得上，什么时候是自找麻烦
 description: 与 REST 的真实差别、N+1 问题的解法、null 与错误处理、鉴权与限流，以及五个"上了就后悔"的场景。
 date: 2025-03-15
-tags: [GraphQL, API, 后端]
+tags: [API,后端,认证]
 ---
 
 ### 它的两个真实优势

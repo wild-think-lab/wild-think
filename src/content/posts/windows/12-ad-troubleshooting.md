@@ -2,7 +2,7 @@
 title: Windows 域控排错：五类"用户登不进去"的定位法
 description: 加域失败、登录慢、信任关系丢失、GPO 不生效、时间不同步，五类症状对应的五条命令链。
 date: 2025-03-16
-tags: [Windows, AD, 域控, 排错]
+tags: [Windows,域控,排障]
 ---
 
 ### 总原则：先看客户端，再看网络，最后看 DC

@@ -2,7 +2,7 @@
 title: pgvector 调优：HNSW 参数、过滤与召回率
 description: 从建索引到 ef_search，pgvector 真正影响延迟与召回率的几个旋钮，以及"加了索引反而更慢"的排查路径。
 date: 2026-11-20
-tags: [向量检索, PostgreSQL, 性能]
+tags: [向量库,PostgreSQL,性能]
 ---
 
 这两年问得最多的一个问题是"pgvector 能不能替代 Milvus"。答案取决于你的规模与过滤方式，而不是谁的 benchmark 好看。这篇只谈 pgvector 自己的旋钮：建索引怎么给内存、`ef_search` 怎么调、带过滤的查询为什么召回率崩。

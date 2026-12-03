@@ -2,7 +2,7 @@
 title: BitLocker 与密钥托管：服务器磁盘加密怎么落地
 description: 落地服务器磁盘加密：TPM 保护器启用、恢复密钥托管 AD，以及无 TPM 取舍与更新恢复风险。
 date: 2026-01-17
-tags: [磁盘加密, BitLocker, 合规, Windows]
+tags: [磁盘,Windows,合规]
 ---
 
 ### 起因：等保过检要求系统盘加密，管理员手里没有恢复密钥不敢开

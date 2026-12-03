@@ -2,7 +2,7 @@
 title: Python 异步：asyncio 在 Web 服务里怎么用
 description: 讲清 async/await 与事件循环、FastAPI 异步路径、阻塞调用后果、超时连接池与 gather 并发上限。
 date: 2024-06-23
-tags: [异步编程, 并发控制, Web服务, Python]
+tags: [后端,并发,Python]
 ---
 
 ### 起因：接口里串行调三个内部服务，响应时间是三者之和

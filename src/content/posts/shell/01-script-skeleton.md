@@ -2,7 +2,7 @@
 title: 脚本参数解析：getopts、长选项与 usage
 description: 短选项用 getopts 解析，长选项手工解析，必填参数校验、空格引号与结束符用法。
 date: 2022-01-04
-tags: [Shell, 脚本, 参数解析, 自动化]
+tags: [Shell,自动化,命令行]
 ---
 
 ### 起因：靠位置参数传参，传错顺序全盘皆错

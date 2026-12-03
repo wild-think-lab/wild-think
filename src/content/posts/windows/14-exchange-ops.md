@@ -2,7 +2,7 @@
 title: Exchange 运维：邮件不通的七个断点与三条常用命令
 description: 从 DNS 到队列、从证书到反垃圾，把"发不出/收不到"拆成可检查的七段。
 date: 2025-10-07
-tags: [Windows, Exchange, 邮件]
+tags: [Windows,邮件,排障]
 ---
 
 ### 邮件流动的七段

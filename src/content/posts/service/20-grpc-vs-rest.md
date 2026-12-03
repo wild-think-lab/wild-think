@@ -2,7 +2,7 @@
 title: gRPC 还是 REST：微服务之间到底用什么
 description: 两者的真实差别、性能数据背后的前提、gRPC 的六个运维难点、以及"内网 gRPC + 对外 REST"的混合方案。
 date: 2024-04-14
-tags: [gRPC, REST, 微服务, 选型]
+tags: [API,分布式,选型]
 ---
 
 ### 一句话差别

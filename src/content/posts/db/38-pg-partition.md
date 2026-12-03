@@ -2,7 +2,7 @@
 title: PostgreSQL 分区表：从 attach 到日常维护的完整流程
 description: 声明式分区按时间范围挂子表，attach/detach 可并发执行，梳理滚动建分区与旧分区归档流程。
 date: 2024-12-05
-tags: [PostgreSQL, 数据库, 存储, 性能]
+tags: [PostgreSQL,数据库,存储,性能]
 ---
 
 ### 起因：一张日志表涨到几千万行，查询和 vacuum 都越来越吃力

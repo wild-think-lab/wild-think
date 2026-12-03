@@ -2,7 +2,7 @@
 title: 自建 DNS 与 DHCP：内网里最不该出错的两个服务
 description: 企业内网域名解析和地址分配怎么搭：dnsmasq 快速起步、BIND 主从、DHCP 与域环境的交互，以及故障时最先查什么。
 date: 2021-12-28
-tags: [DNS, DHCP, 内网服务, dnsmasq, BIND]
+tags: [DNS,网络,主从复制]
 ---
 
 ### 为什么这两个服务值得单独学

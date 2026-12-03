@@ -2,7 +2,7 @@
 title: performance_schema：MySQL 里比慢日志更细的一层
 description: 按 digest 聚合语句、按等待事件汇总 IO 与锁等待，给出全量分布，与慢日志的样本视角互补。
 date: 2025-11-14
-tags: [MySQL, 数据库, 性能, 排障]
+tags: [MySQL,数据库,性能,排障]
 ---
 
 ### 起因：慢日志只抓到几条样本，却说不出哪类语句占了大头

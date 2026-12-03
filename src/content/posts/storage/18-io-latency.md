@@ -2,7 +2,7 @@
 title: 磁盘时延与队列深度：iostat 那几个数字怎么读
 description: 逐个解释 iostat -x 的 r/s、await、aqu-sz、%util 等字段，讲清 %util 接近满载不等于盘满，附排查顺序与 iostat 失真场景判断表。
 date: 2025-02-13
-tags: [存储, 性能, 排障, Linux]
+tags: [存储,性能,排障,Linux]
 ---
 
 ### 起因：`%util` 挂在 99%，盘却还在往上堆请求

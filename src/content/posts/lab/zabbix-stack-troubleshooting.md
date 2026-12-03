@@ -2,7 +2,7 @@
 title: 实验：Zabbix 502 / 前端空白 / 数据库连不上的分层排错
 description: Zabbix 的故障几乎都能归到"PHP-FPM → Web 服务器 → MariaDB → zabbix-server"四层之一。按层给出日志位置、判据命令与常见根因。
 date: 2026-11-20
-tags: [Zabbix, PHP-FPM, MariaDB, CentOS7, 排错, 实验]
+tags: [监控,MySQL,Linux,排障]
 ---
 
 Zabbix 重装或迁移后最常见的三种表现：打开页面 **502 Bad Gateway**、页面**全白但 HTTP 200**、**"Database error"**。三者分别对应不同的层，混着查会浪费很多时间。

@@ -2,7 +2,7 @@
 title: SaltStack 还值得学吗：和 Ansible 的真实差别
 description: master-minion 架构、state 与 pillar、事件总线与 mine，以及"什么时候该用 Salt 而不是 Ansible"的四个判断。
 date: 2023-12-20
-tags: [SaltStack, 配置管理, 自动化]
+tags: [自动化,配置管理,工具]
 ---
 
 ### 一句话差别

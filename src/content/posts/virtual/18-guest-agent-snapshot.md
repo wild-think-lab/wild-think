@@ -2,7 +2,7 @@
 title: qemu-guest-agent 与快照一致性：数据库虚拟机怎么拍快照
 description: 讲清磁盘与文件系统一致性差别，覆盖 guest-agent 安装、quiesce 冻结、数据库备份与恢复校验。
 date: 2026-09-20
-tags: [虚拟化, 备份, KVM, 运维]
+tags: [虚拟化,备份,KVM,运维]
 ---
 
 ### 起因：拍完快照回滚，数据库起不来

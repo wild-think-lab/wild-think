@@ -2,7 +2,7 @@
 title: Redis Cluster 运维：分片、故障转移与"半数原则"
 description: 16384 槽的意义、集群故障转移的条件、扩容与缩容的实操、以及五个把集群搞挂的操作。
 date: 2023-11-04
-tags: [Redis, 集群, 运维]
+tags: [Redis,Kubernetes,运维]
 ---
 
 ### 为什么是 16384 个槽

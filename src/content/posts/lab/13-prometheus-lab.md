@@ -2,7 +2,7 @@
 title: 实验：Alertmanager 告警链路，从规则触发到收到通知
 description: 走通规则校验、Alertmanager 路由与 webhook 通知，amtool 造告警，分段定位触发到落地的链路。
 date: 2024-11-18
-tags: [实验, Prometheus, 告警, Alertmanager]
+tags: [实验,Prometheus,告警]
 ---
 
 ### 起因：CPU 飙满了，值班群里却一条通知都没有

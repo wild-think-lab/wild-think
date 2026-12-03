@@ -2,7 +2,7 @@
 title: PromQL 实用手册：告警表达式写错，比不监控更危险
 description: rate 用错窗口、increase 当成计数器、label 匹配写成全等——PromQL 的坑几乎都集中在"区间选择器"和"标签匹配"两处。给出一套能直接抄的告警表达式。
 date: 2026-11-20
-tags: [Prometheus, PromQL, 监控, SRE]
+tags: [Prometheus,监控,SRE]
 ---
 
 监控系统最贵的不是采集，是**误报**。一条 `rate()` 窗口写错的告警，能让值班同学在两周内学会忽略所有告警。

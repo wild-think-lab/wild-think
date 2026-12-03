@@ -2,7 +2,7 @@
 title: Go 接口与依赖注入：把实现和测试解耦
 description: 小接口原则、构造函数注入、httptest 替身，以及 fake 与 mock 的分界。
 date: 2026-06-19
-tags: [Go, 接口, 依赖注入, 测试]
+tags: [Go,API,后端,实验]
 ---
 
 ### 起因：单测必须连真实数据库，用例跑一半超时

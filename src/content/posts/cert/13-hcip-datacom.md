@@ -2,7 +2,7 @@
 title: 华为 HCIP 数通：和 CCNA 的差别在哪
 description: 从厂商命令、考试结构与国内设备场景三处对照 HCIP-Datacom 与 CCNA，附 VRP 与 IOS 命令对照。
 date: 2023-10-24
-tags: [认证, 网络, 职业, 华为]
+tags: [认证,网络,职业]
 ---
 
 ### 起因：简历上写 HCIP，敲出来全是 Cisco 命令

@@ -2,7 +2,7 @@
 title: GPU 掉卡与 Xid：从 dmesg 到换卡判断
 description: 从 dmesg 的 Xid 码分层定位引擎、显存与链路问题，读 ECC 计数，区分软件复位与换卡判据。
 date: 2025-12-18
-tags: [GPU, 排障, 运维, 监控]
+tags: [GPU,排障,运维,监控]
 ---
 
 ### 起因：训练跑到一半，一张卡从 nvidia-smi 里消失

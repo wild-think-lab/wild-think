@@ -2,7 +2,7 @@
 title: iptables 与 nftables：规则顺序、日志与迁移
 description: 规则编号与插入追加差别、表链匹配顺序、日志打点、落盘回滚，以及 iptables 到 nftables 的迁移。
 date: 2023-03-26
-tags: [网络, Linux, 安全, 排障]
+tags: [网络,Linux,安全,排障]
 ---
 
 ### 起因：规则明明写了，流量却还是被拒

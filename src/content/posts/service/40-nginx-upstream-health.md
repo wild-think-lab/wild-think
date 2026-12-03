@@ -2,7 +2,7 @@
 title: Nginx upstream 健康检查：max_fails 与 proxy_next_upstream 怎么配
 description: 上游失败的被动判定参数怎么配，主动健康检查开源版缺什么；重试条件、尝试次数与非幂等请求的风险边界。
 date: 2024-04-08
-tags: [Nginx, 高可用, 排障, 网络]
+tags: [Nginx,高可用,排障,网络]
 ---
 
 ### 起因：某台上游已经半死，Nginx 还在往它发请求

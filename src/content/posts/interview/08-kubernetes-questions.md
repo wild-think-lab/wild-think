@@ -2,7 +2,7 @@
 title: Kubernetes 面试题：从"会用"到"能答到点上"
 description: 20 道高频题的答案骨架，每道都给出"面试官在听什么"，以及那些一句话就能暴露经验的追问。
 date: 2022-12-17
-tags: [面试, Kubernetes, 求职]
+tags: [面试,Kubernetes,求职]
 ---
 
 ### 怎么用这篇

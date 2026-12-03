@@ -2,7 +2,7 @@
 title: 连接数打满之前：pgbouncer 的三种池模式怎么选
 description: 三种池模式决定连接归还时机，transaction 模式下预编译与会话级状态失效，梳理容量估算与泄漏排查。
 date: 2024-06-15
-tags: [PostgreSQL, 数据库, 性能, 架构]
+tags: [PostgreSQL,数据库,性能,架构]
 ---
 
 ### 起因：应用实例扩了一倍，数据库连接数直接顶到上限

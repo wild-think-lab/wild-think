@@ -2,7 +2,7 @@
 title: Linux 日志体系：journald 与 rsyslog 到底谁在写日志
 description: 搞清楚 journald、rsyslog 的分工与数据流，才能在两套日志之间快速定位故障，而不是把 /var/log 翻一遍碰运气。
 date: 2026-05-30
-tags: [Linux, journald, rsyslog, 日志, 排障]
+tags: [Linux,日志,排障]
 ---
 
 很多人在服务器上排障的第一反应是 `cat /var/log/messages`，然后发现"没有这条日志"，就判定"服务没报错"。实际上日志系统是两条并行链路，你看到的那份可能根本不是服务真实输出的那一份。

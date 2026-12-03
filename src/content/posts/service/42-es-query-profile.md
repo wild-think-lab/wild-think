@@ -2,7 +2,7 @@
 title: Elasticsearch 查询为什么慢：profile API 与慢查询日志
 description: profile 拆出查询与收集两段耗时，配慢查询日志阈值；计数成本、深分页上限与两种查询上下文的缓存差异。
 date: 2025-06-30
-tags: [ELK, 性能, 排障, 大数据]
+tags: [ELK,性能,排障,大数据]
 ---
 
 ### 起因：一个查询要七八秒，先知道慢在哪一段

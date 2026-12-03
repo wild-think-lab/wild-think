@@ -2,7 +2,7 @@
 title: 用 Makefile 把一套操作收成一条命令
 description: 为什么用 Make 而不是一堆 shell 脚本、PHONY 与依赖、多环境参数、Tab 的坑、以及"Make 不适合做什么"。
 date: 2024-02-22
-tags: [Makefile, 自动化, 工具]
+tags: [构建,自动化,工具]
 ---
 
 ### 为什么还要用 Make

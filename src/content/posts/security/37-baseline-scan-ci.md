@@ -2,7 +2,7 @@
 title: 基线核查自动化：OpenSCAP 与 Lynis 接进 CI
 description: Lynis 与 OpenSCAP 接进 CI 核基线，产出差异报告，高危阻断中危工单，处理误报例外，扫描只读。
 date: 2026-06-10
-tags: [安全, Linux, 加固, 自动化]
+tags: [安全,Linux,加固,自动化]
 ---
 
 ### 起因：加固清单改没改全，机器一多全靠记忆

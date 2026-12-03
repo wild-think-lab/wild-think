@@ -2,7 +2,7 @@
 title: Go 访问数据库：database/sql 与连接池
 description: 讲清 Open 只建池、Ping 验证、池参数按库容量反推，以及 rows 关闭、ErrNoRows 与超时控制。
 date: 2024-08-05
-tags: [Go, 数据库, 工程化]
+tags: [Go,数据库,工程化]
 ---
 
 ### 起因：连接数在发布后被打满

@@ -2,7 +2,7 @@
 title: 告警分级与通知路由：P0 打给谁、P2 走哪条路
 description: severity 分级判据、routes 树分发、值班升级链与电话 IM 工单三层渠道，以及分级做反的两种效果。
 date: 2024-03-04
-tags: [监控, 告警, Alertmanager, 值班]
+tags: [监控,告警,值班]
 ---
 
 ### 起因：凌晨三点一条磁盘水位告警把三个人都叫醒

@@ -2,7 +2,7 @@
 title: DNS 解析慢或解析错：把一条查询链路拆成六段来查
 description: 应用连不上时先怀疑网络是冤枉的。域名解析要经过 nsswitch、本地缓存、resolv.conf、递归服务器、权威服务器五道关，每段都有各自的可观测点。
 date: 2026-01-23
-tags: [网络, DNS, 排障, Linux]
+tags: [网络,DNS,排障,Linux]
 ---
 
 `getent hosts api.example.com` 卡 5 秒然后失败，`ping` 也一样，但 `ping 10.0.0.9` 秒通。这时候别再查网卡了，问题在解析链路。

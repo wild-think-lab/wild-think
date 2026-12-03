@@ -2,7 +2,7 @@
 title: Ceph 出问题时先看什么（PG 不干净、OSD down）
 description: 四个最常见故障的排查顺序、为什么"先等 ISR 收敛"比"立刻删 OSD"重要、以及限流避免业务被拖死。
 date: 2025-09-06
-tags: [Ceph, 存储, 排错, 分布式]
+tags: [Ceph,存储,排障,分布式]
 ---
 
 ### 排查的固定顺序

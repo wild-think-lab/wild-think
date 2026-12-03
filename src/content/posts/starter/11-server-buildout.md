@@ -2,7 +2,7 @@
 title: 防火墙与端口：ufw 与 firewalld 的够用配置
 description: 默认拒绝入站、最小开放服务，ufw 与 firewalld 放行重载，锁在门外自救，端口验证与安全组配合。
 date: 2024-09-08
-tags: [安全, 防火墙, Linux, 运维]
+tags: [安全,Linux,运维]
 ---
 
 ### 起因：默认拒绝之后，自己也进不来了

@@ -2,7 +2,7 @@
 title: Windows Server 备份与还原
 description: 梳理 wbadmin 下系统状态、整卷与裸机恢复三类备份口径、常用命令、目标盘限制，以及条目可见不等于可恢复的验证。
 date: 2025-12-30
-tags: [Windows, 备份, 还原]
+tags: [Windows,备份,域控]
 ---
 
 ### 起因：备份目录有条目，恢复时系统卷起不来

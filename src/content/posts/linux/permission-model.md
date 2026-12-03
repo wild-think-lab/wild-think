@@ -2,7 +2,7 @@
 title: Linux 权限模型：rwx、特殊位、ACL 与 capability 各自解决什么问题
 description: 权限问题几乎从不是"chmod 777 就能解决"，而是你没分清 DAC、特殊权限位、ACL 与 capability 这四层机制各管什么。
 date: 2026-08-25
-tags: [Linux, 权限, ACL, capability, 安全]
+tags: [Linux,权限,路由交换,安全]
 ---
 
 `Permission denied` 出现在 `ls -l` 看起来"权限没问题"的时候，通常意味着你只看了四层机制里的第一层。

@@ -2,7 +2,7 @@
 title: GPU 指标接入：DCGM Exporter 与 MIG 的观测口径
 description: 讲清裸命令口径与 DCGM 导出指标差别，MIG 维度变化、高利用率低吞吐判读和监控面板指标取舍。
 date: 2023-06-04
-tags: [GPU, 监控, Prometheus, AI基础设施]
+tags: [GPU,监控,Prometheus,AI]
 ---
 
 ### 起因：看板上 GPU 利用率 99%，推理吞吐却在往下掉

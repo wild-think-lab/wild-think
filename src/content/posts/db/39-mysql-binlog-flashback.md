@@ -2,7 +2,7 @@
 title: MySQL binlog 与闪回：误删之后能捞回多少
 description: ROW、FULL 镜像反推行变更，DELETE 反写成 INSERT，DDL 与 TRUNCATE 不可闪回。
 date: 2025-05-26
-tags: [MySQL, 数据库, 备份, 排障]
+tags: [MySQL,数据库,备份,排障]
 ---
 
 ### 起因：一条没带 WHERE 的 DELETE 跑掉，删了半张表

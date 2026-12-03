@@ -2,7 +2,7 @@
 title: Windows 侧的效率工具箱：包管理、终端与脚本
 description: 别再用"下载安装包 → 下一步 → 下一步"。winget/scoop 管软件、Windows Terminal + PowerShell 7 管终端、计划任务与 profile 管自动化。
 date: 2022-02-01
-tags: [Windows, 工具, winget, PowerShell, 效率]
+tags: [Windows,工具,Shell,工程化]
 ---
 
 ### 三件事把 Windows 变成能干活的环境

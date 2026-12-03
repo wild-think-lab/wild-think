@@ -2,7 +2,7 @@
 title: Windows Server：企业里躲不开的那一半
 description: 为什么公司内网总有几台 Windows Server、版本怎么选、装完先做哪五件事，一次说清。
 date: 2022-02-15
-tags: [Windows, 系统, 入门, 域控]
+tags: [Windows,架构,入门,域控]
 ---
 
 ### 一个不太舒服的事实

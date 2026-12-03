@@ -2,7 +2,7 @@
 title: 域内时间同步：Kerberos 失败的隐形原因
 description: 围绕 Kerberos 默认五分钟时钟偏差容忍度，理清 PDC 时间源、成员机按域层级同步与排障命令。
 date: 2026-03-04
-tags: [Windows, 域, 时间同步, 排障]
+tags: [Windows,域控,时间同步,排障]
 ---
 
 ### 起因：凭据没错，登录却被拒

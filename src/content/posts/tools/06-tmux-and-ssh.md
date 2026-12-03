@@ -2,7 +2,7 @@
 title: tmux 与 SSH 效率清单：把"一天敲 300 次"的活省掉
 description: tmux 的会话分离与窗口布局、SSH 的 config 与跳板复用、免密与 agent 转发、以及几条能立刻提速的操作习惯。
 date: 2022-10-09
-tags: [效率, tmux, SSH, 命令行]
+tags: [工程化,工具,SSH,命令行]
 ---
 
 ### tmux：断线不掉任务的底线保障

@@ -2,7 +2,7 @@
 title: 脚本里处理 JSON 与 YAML：jq 和 yq 的常用姿势
 description: 讲清 jq 取字段、传参防注入与条件判断，yq 读写 YAML，以及结构化数据何时该交给程序自己解析。
 date: 2023-03-12
-tags: [Shell, 工具, 运维]
+tags: [Shell,工具,运维]
 ---
 
 ### 起因：用 grep 从接口返回里抠字段，抠崩了一台灰度机

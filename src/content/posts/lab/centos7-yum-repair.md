@@ -2,7 +2,7 @@
 title: 实验：CentOS 7 YUM 源失效的四种修复路径
 description: CentOS 7 停止维护后，默认源返回 404 或镜像站改路径，yum 全面不可用。按"镜像站替换 / 本地仓库 / 内网代理 / 离线 RPM"四条路径给出可执行脚本与验证方式。
 date: 2026-03-21
-tags: [CentOS7, YUM, 源修复, 运维, 实验]
+tags: [Linux,运维,实验]
 ---
 
 CentOS 7 在 2024-06-30 结束维护，`mirrorlist.centos.org` 相关地址陆续失效。表现是 `yum makecache` 报 `404`、`Cannot find a valid baseurl`，或者卡在 `Determining fastest mirrors`。

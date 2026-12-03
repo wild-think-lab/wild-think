@@ -2,7 +2,7 @@
 title: API 网关选型：Kong、APISIX、Higress 怎么选
 description: 网关该承担什么、三家的架构差异、插件生态与性能量级、迁移成本，以及"要不要自建"的判断。
 date: 2023-05-15
-tags: [网关, Kong, APISIX, Higress, 架构]
+tags: [网关,架构,选型]
 ---
 
 ### 网关到底管什么

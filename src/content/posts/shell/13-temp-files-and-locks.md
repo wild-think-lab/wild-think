@@ -2,7 +2,7 @@
 title: 临时文件与锁：mktemp、flock 与原子写
 description: 用 mktemp 建临时文件并靠 trap 清理，用 flock 防并发重入，讲清原子替换、sync/fsync 与锁文件、PID 文件的区别。
 date: 2023-06-18
-tags: [Shell, 运维, 并发]
+tags: [Shell,运维,并发]
 ---
 
 ### 起因：两个定时任务同时写同一个归档，文件被截成两半

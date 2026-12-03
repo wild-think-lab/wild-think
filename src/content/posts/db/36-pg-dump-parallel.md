@@ -2,7 +2,7 @@
 title: pg_dump 与 pg_restore 并行：大库备份怎么压到原来的三分之一
 description: 目录格式配合 -j 并行备份恢复，梳理选择性恢复、分段灌入、extension 先行与恢复后 ANALYZE。
 date: 2023-12-26
-tags: [PostgreSQL, 备份, 数据库, 工具]
+tags: [PostgreSQL,备份,数据库,工具]
 ---
 
 ### 起因：几百 GB 的库，单线程备份跑到第二天凌晨

@@ -2,7 +2,7 @@
 title: conntrack 表满了：NAT 场景下最先崩的一环
 description: 读条目数与上限、插入失败计数，established 超时造成的表膨胀、NAT 条目翻倍、扩容代价与监控取值。
 date: 2023-10-19
-tags: [网络, Linux, 排障, 性能]
+tags: [网络,Linux,排障,性能]
 ---
 
 ### 起因：网关转发忽断忽续，CPU 与带宽都不高

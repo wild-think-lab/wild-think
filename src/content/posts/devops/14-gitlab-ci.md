@@ -2,7 +2,7 @@
 title: GitLab CI 从零到可用：一份能直接抄的流水线
 description: 从 .gitlab-ci.yml 的最小可用版本，到缓存、并行、制品、环境与手动审批，附十个常见报错。
 date: 2024-02-25
-tags: [GitLab CI, CI/CD, 流水线]
+tags: [Git,CI/CD,部署]
 ---
 
 ### 最小可用版本

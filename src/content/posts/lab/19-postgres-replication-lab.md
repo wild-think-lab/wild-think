@@ -2,7 +2,7 @@
 title: 实验：PostgreSQL 流复制与切换
 description: 从零搭一套一主一备流复制，核对 pg_stat_replication 与 WAL 接收状态，再演练备库提升与旧主回接。
 date: 2025-09-25
-tags: [实验, PostgreSQL, 复制, 高可用]
+tags: [实验,PostgreSQL,主从复制,高可用]
 ---
 
 ### 目标：主库写入能同步到备库，备库可提升为主

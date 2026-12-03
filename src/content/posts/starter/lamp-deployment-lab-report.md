@@ -2,7 +2,7 @@
 title: 实验报告式教程：从零源码部署一套 LAMP
 description: 按实验报告的格式走一遍——目的、环境、原理、步骤、验证、注意事项、附录脚本。做完你会真正理解"网站是由几层东西拼起来的"。
 date: 2025-07-26
-tags: [入门, LAMP, 实验报告, 零基础, Linux]
+tags: [入门,后端,实验,Linux]
 minutes: 45
 featured: true
 ---
