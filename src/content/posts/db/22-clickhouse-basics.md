@@ -1,268 +1,103 @@
 ---
-title: ClickHouse 上手：把 10 亿行日志查成 1 秒
-description: 表引擎怎么选、分区与排序键设计、六个让查询慢十倍的反模式，以及和 MySQL 的分工。
+title: ClickHouse 表引擎与分区：MergeTree 家族怎么选
+description: MergeTree 家族不是一堆同义选项。理清 Replacing、Summing、Aggregating、Collapsing 各引擎的去重与聚合语义，再看排序键与主键索引、分区键取舍、TTL 组合、FINAL 代价以及物化视图与目标表的搭配。
 date: 2024-06-25
-tags: [数据仓库,数据库,大数据]
+tags: [数据库,大数据,存储]
 ---
 
-### 它和 MySQL 的分工
+### 起因：一张日志表，选错引擎后更新和聚合都很痛
 
-```
-MySQL      ：点查、事务、强一致
-ClickHouse ：大宽表扫描、聚合、明细查询（OLAP）
-```
+早期把所有宽表都建成最普通的 `MergeTree`，写入没问题，但业务上同一主键会有多条版本记录，查询时要自己去重；按天聚合又每次全表扫。换成另一张表后才发现，ClickHouse 的表引擎不是简单的存储格式选择，而是直接决定了**合并时怎么做去重、求和或折叠**。引擎选错，后面无论查询怎么写都在补引擎没做的事。这一篇聚焦 MergeTree 家族的语义与分区、排序设计，不展开引擎选型对比与运维参数。
 
-**别拿 ClickHouse 当 MySQL 用**：
+### MergeTree 家族各引擎的语义与适用
 
-```
-① 不支持事务（没有回滚）
-② 单条 UPDATE/DELETE 很慢（要改整个 part）
-③ 点查（按主键取一行）不如 MySQL
-④ JOIN 能力有限（大表 JOIN 要谨慎）
-```
+基础 `MergeTree` 只负责有序存储、分区与后台合并，不做去重或聚合；家族其余引擎在合并（merge）阶段对相同排序键的行做处理：
 
-### 表引擎怎么选
+| 引擎 | 合并时的处理 | 典型场景 |
+| --- | --- | --- |
+| MergeTree | 不合并业务行，仅整理数据片段 | 明细日志、事件流，按查询模式自行聚合 |
+| ReplacingMergeTree | 相同排序键保留版本列最大的一行 | 带版本号的状态表，写入多次后只留最新 |
+| SummingMergeTree | 相同排序键对指定数值列求和 | 计数器、用量类指标，明细可丢弃 |
+| AggregatingMergeTree | 保存聚合函数的中间状态 | 物化视图预聚合，配合 -State/-Merge 函数 |
+| CollapsingMergeTree | 按 sign 列把成对的插入与撤销行折叠 | 业务上有撤销、回写事件的流数据 |
 
-**最常用三个**：
+要点：**这些去重与折叠只在后台 merge 时发生**，未合并的 part 里重复行依然存在；查询是否看到重复，取决于引擎、是否使用 `FINAL` 以及聚合方式。选型前先确认业务是"只留最新"还是"累加求和"，别指望引擎替你做它语义之外的事。
 
-```
-MergeTree         ：基础引擎（有序、可分区、可索引）
-ReplicatedMergeTree：带副本（ZooKeeper/ClickHouse Keeper 协调）
-Distributed       ：分布式表（查询入口，转发到本地表）
-```
+### ORDER BY 与主键索引的关系
 
-**标准架构**：
-
-```
-每个分片：ReplicatedMergeTree 本地表（xxx_local）
-全集群  ：Distributed 表（xxx）指向各分片的本地表
-```
+ClickHouse 靠排序键组织物理数据并构建稀疏主键索引。`ORDER BY` 既决定数据按什么顺序写，也决定主键索引的前缀；查询条件命中排序键前缀才能有效剪枝。多数表 `PRIMARY KEY` 默认等于 `ORDER BY`，也可以单独指定 `PRIMARY KEY` 让主键更短、把不进索引的列留在排序键里。
 
 ```sql
--- 本地表（每个分片各一份）
-CREATE TABLE logs_local ON CLUSTER cluster (
-    ts        DateTime,
-    level     LowCardinality(String),
-    service   LowCardinality(String),
-    msg       String
-) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/logs', '{replica}')
+-- 常用过滤条件是 service、level，时间由分区裁剪
+CREATE TABLE events_local (
+    ts      DateTime,
+    service LowCardinality(String),
+    level   LowCardinality(String),
+    msg     String
+) ENGINE = MergeTree
 PARTITION BY toYYYYMMDD(ts)
 ORDER BY (service, level, ts);
-
--- 分布式表（查询入口）
-CREATE TABLE logs ON CLUSTER cluster AS logs_local
-ENGINE = Distributed(cluster, default, logs_local, rand());
 ```
 
-**`LowCardinality` 是关键优化**：低基数字符串（如 level）用字典编码，省大量空间与扫描时间。
+排序键最前面放最常用来过滤、基数适中的列；把 `user_id` 这种高基数字段放最前面，索引前缀几乎失去裁剪意义。排序键一旦在大量数据上建好再改，代价很高，设计前先把主要查询条件列出来。
 
-### 排序键（ORDER BY）是性能的核心
+### 分区键：过多与过少的代价
 
-```
-ClickHouse 没有传统二级索引
-它靠"排序键 + 稀疏主键索引 + 跳数索引"来剪枝
-```
+分区是数据在磁盘上的粗粒度切分，查询可以按分区裁剪。常见按天 `toYYYYMMDD` 或按月 `toYYYYMM`。分区设计要在粒度之间平衡：
 
-**选排序键的规则**：
+- **分区过多**：每个分区产生一批 part，元数据与文件数量膨胀，后台 merge 压力大，查询要打开大量分区，管理成本上升。
+- **分区过少**：单分区数据量过大，裁剪粒度粗，查询仍要扫描大量数据，TTL 清理与备份也变重。
 
-```
-① 最常用的过滤字段放前面
-② 基数适中（不要放 user_id 这种百万基数字段在最前）
-③ 时间通常放较后（如果用分区已经按天切了）
-```
+经验上分区数量控制在百到千这个量级，具体取决于数据保留周期与单日写入量；保留 30 天的按天分区、保留一年的可考虑按月。分区键要和时间字段绑定，避免用高基数业务字段做分区。
 
-**例**：
+### TTL 与 MergeTree 的组合
+
+TTL 是表级的保留策略，配合 MergeTree 在后台异步清理过期数据，比定时批量删除友好。可以按表整体设置，也可以对单列单独设 TTL：
 
 ```sql
--- 查询大多是 WHERE service='api' AND level='error' AND ts > ...
-ORDER BY (service, level, ts)     -- 正确
-ORDER BY (ts)                     -- 差（无法按 service 剪枝）
-ORDER BY (msg)                    -- 极差（String 高基数）
-```
-
-**分区键（PARTITION BY）**：
-
-```
-按天/按月分区（toYYYYMMDD / toYYYYMM）
-分区数量控制在 100–1000 之间（太多会拖慢元数据）
-```
-
-**"分区过多"的后果**：
-
-```
-每个分区是一批 part
-part 太多 → 后台 merge 压力大 → 查询要打开大量文件
-```
-
-### 六个让查询慢十倍的反模式
-
-**① `SELECT *`**
-
-```
-ClickHouse 是列存，但 SELECT * 会把所有列都读一遍
-→ 只读需要的列，速度快几倍
-```
-
-**② 高基数 GROUP BY**
-
-```sql
-SELECT user_id, count() FROM logs GROUP BY user_id;  -- 百万组
-```
-
-**处理**：
-
-```
-① 用 uniq() 而不是 count(distinct)（近似去重，快很多）
-② 用 -State/-Merge 聚合函数（物化视图预聚合）
-③ 分页/采样（SAMPLE 子句）
-```
-
-**③ 大表 JOIN**
-
-```sql
-SELECT * FROM big_a JOIN big_b ON big_a.k = big_b.k;   -- 可能 OOM
-```
-
-**处理**：
-
-```
-① 小表放右边（ClickHouse 会广播右表）
-② 用 GLOBAL JOIN（分布式场景）
-③ 大表 JOIN 改用"预聚合 + 关联 key 冗余"
-```
-
-**④ 按字符串做范围过滤**
-
-```sql
-WHERE msg LIKE '%timeout%'    -- 全扫描，无法剪枝
-```
-
-**处理**：
-
-```
-① 用 tokenbf 跳数索引（对分词字段）
-② 提取关键字段（如 error_code）单独建列
-③ 用 bitmap 索引
-```
-
-**⑤ 频繁小批量写入**
-
-```
-每秒 insert 一条 → 产生大量小 part → merge 压力爆炸
-```
-
-**处理**：
-
-```
-① 攒批（每批 1000+ 行，或每 1–5 秒一批）
-② 用 Buffer 表或 Kafka 表引擎做缓冲
-③ 控制 part 数量（system.parts 监控）
-```
-
-**⑥ 用 Mutation 做大规模更新**
-
-```sql
-ALTER TABLE logs UPDATE status=1 WHERE ...;   -- 重写整个 part
-```
-
-**处理**：改用"重建表 + 换名"或"写入新版本 + 查询时取最新"。
-
-### 物化视图（预聚合）
-
-```sql
-CREATE MATERIALIZED VIEW mv_errors_daily
-ENGINE = SummingMergeTree
-PARTITION BY toYYYYMMDD(day)
-ORDER BY (service, level, day)
-AS SELECT
-    toDate(ts) AS day,
-    service,
-    level,
-    count() AS cnt
-FROM logs
-WHERE level = 'error'
-GROUP BY day, service, level;
-```
-
-**注意**：
-
-```
-① 物化视图只处理"新写入"的数据（不回填历史）
-② 要回填需手动 INSERT SELECT
-③ 聚合要用对应的 -State 函数（如 countState）
-```
-
-### 常用运维命令
-
-```sql
--- 磁盘与表大小
-SELECT database, table, formatReadableSize(sum(bytes)) AS size
-FROM system.parts WHERE active GROUP BY 1,2 ORDER BY size DESC LIMIT 10;
-
--- part 数量（过多要警惕）
-SELECT table, count() AS parts FROM system.parts WHERE active GROUP BY table;
-
--- 慢查询
-SELECT query, query_duration_ms, memory_usage
-FROM system.query_log
-WHERE type='QueryFinish' AND query_duration_ms > 1000
-ORDER BY query_duration_ms DESC LIMIT 10;
-
--- 正在跑的查询
-SELECT query_id, elapsed, read_rows, memory_usage, query FROM system.processes;
-
--- 杀掉查询
-KILL QUERY WHERE query_id = 'xxx';
-```
-
-**`system.query_log` 是排查的第一入口**。
-
-### 内存控制
-
-```xml
-<!-- users.xml -->
-<max_memory_usage>10000000000</max_memory_usage>  <!-- 单查询 10G -->
-<max_memory_usage_for_all_queries>30000000000</max_memory_usage_for_all_queries>
-```
-
-**"OOM killed" 常见原因**：
-
-```
-① 大 GROUP BY（基数爆炸）
-② 大 JOIN（右表太大）
-③ 未加 LIMIT 的 ORDER BY
-④ 用了 String 而非 LowCardinality
-```
-
-**应急**：
-
-```sql
-SET max_memory_usage = 2000000000;
-SET max_threads = 4;
-```
-
-### TTL 自动清理
-
-```sql
-ALTER TABLE logs_local ON CLUSTER cluster
+ALTER TABLE events_local
 MODIFY TTL ts + INTERVAL 30 DAY;
 ```
 
-**TTL 是"低成本保留策略"**，比定时删除友好得多（后台异步清理）。
+TTL 到期后数据由后台任务清理，不会在到期瞬间立刻全部删除；监控清理进度与磁盘水位，避免写入速度长期超过清理速度导致堆积。引擎的去重/聚合语义与 TTL 互不冲突，过期数据同样参与正常合并流程。
 
-### 检查清单
+### FINAL 的正确用法与代价
 
+用了 ReplacingMergeTree、CollapsingMergeTree 等引擎后，未合并的重复行会被查询直接看到。`FINAL` 修饰符会在查询时强制按引擎语义处理重复行，得到"去重后"的结果：
+
+```sql
+-- FINAL 强制合并去重后再聚合（额外开销明显，慎用）
+SELECT service, count() FROM events_local FINAL
+WHERE ts > now() - INTERVAL 1 DAY
+GROUP BY service;
 ```
-□ MergeTree + 分区（按天/月）
-□ 排序键按查询模式设计（常用过滤在前）
-□ 低基数字段用 LowCardinality
-□ 分区数控制在 100–1000
-□ 批量写入（不要逐条）
-□ 预聚合用物化视图
-□ 避免大表 JOIN / SELECT *
-□ uniq 代替 count(distinct)
-□ 配 TTL 自动清理
-□ 监控 part 数量与 system.query_log
-□ 设置内存上限（防 OOM）
-□ 不做事务性操作（认清定位）
+
+`FINAL` 的代价是查询时要在内存里归并排序键、等待合并，数据量大时显著拖慢查询并增加内存压力。它适合小范围、低频次的核对查询；高频线上查询应通过预聚合表或物化视图拿到已经去重/汇总好的数据，而不是每次都 `FINAL`。是否必须用、影响多大，以对应版本文档与实际执行计划为准。
+
+### 物化视图与目标表怎么搭配
+
+物化视图在写入时把数据按定义聚合后写入目标表，查询打在目标表上，避免每次扫描明细。目标表通常用 SummingMergeTree 或 AggregatingMergeTree，聚合状态用对应的 `-State` 函数保存：
+
+```sql
+CREATE MATERIALIZED VIEW mv_service_daily
+ENGINE = SummingMergeTree
+PARTITION BY toYYYYMMDD(day)
+ORDER BY (service, day)
+AS SELECT
+    toDate(ts) AS day,
+    service,
+    count() AS cnt
+FROM events_local
+GROUP BY day, service;
 ```
+
+两个容易踩的点：物化视图只处理建表之后新写入的数据，历史数据需要手动 `INSERT SELECT` 回填；AggregatingMergeTree 目标表里存的是聚合状态，查询时要用 `-Merge` 函数还原。视图、目标表与原始表的保留周期要对齐，避免明细已过期而汇总表长期堆积。
+
+### 本章要点
+
+- 基础 MergeTree 不做去重聚合；Replacing 留最新、Summing 求和、Aggregating 存状态、Collapsing 折叠成对事件，按业务语义选型。
+- 去重与折叠只在后台 merge 时发生，未合并 part 的重复行仍可能被查到。
+- `ORDER BY` 决定物理排序与稀疏主键前缀，常用过滤、基数适中的列放前面，高基数字段不宜置顶。
+- 分区粒度要平衡：过多压垮元数据与 merge，过少裁剪无力；按时间分区，数量控制在合理区间。
+- TTL 后台异步清理过期数据，监控清理进度与磁盘水位；`FINAL` 有明显查询代价，高频查询走预聚合表。
+- 物化视图只处理新写入，历史需回填；Aggregating 目标表配合 -State/-Merge 函数，视图与明细表保留周期对齐。

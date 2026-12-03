@@ -1,325 +1,106 @@
 ---
-title: Kubernetes Ingress 深入：从"能用"到"能撑住"
-description: Ingress、IngressClass、Gateway API 的区别，注解与 TLS、五种必须掌握的场景配置，以及 ingress-nginx 的调优。
+title: Ingress 规模化：上千域名、证书与配置分发
+description: 当 Ingress 规则从几十条涨到上千条，单 controller 的 reload 成本、证书管理与配置一致性都会成为瓶颈。看 controller 分片、cert-manager 证书自动化、GitOps 配置分发、金丝雀注解的能力边界，以及迁向 Gateway API 的时机。
 date: 2024-09-24
-tags: [Kubernetes,网络,Nginx]
+tags: [Kubernetes,部署,Nginx]
 ---
 
-### Ingress 是什么，不是什么
+### 起因：几百条路由规则塞进一个 controller，改一条就全量 reload
 
-```
-Ingress = "HTTP 层的路由规则声明"（只是资源对象）
-Ingress Controller = 真正干活的组件（如 ingress-nginx 的 Pod）
-```
+早期一个集群跑一两个 Ingress controller，规则写在 Ingress 对象里，改一条发布一条，一切正常。规模上来后，几十个团队、上千个域名挤进同一套 Ingress：任何一条规则变更都会触发 controller 重新生成并 reload 整套配置，规则越多 reload 越慢、抖动窗口越长；证书过期、重复签发、配置散落各处手工改，问题接连出现。Ingress 在小规模下是"声明几条路由"，到规模化阶段要回答的是**隔离、证书自动化与配置一致性**这组工程问题。
 
-**没有 Ingress Controller，Ingress 资源毫无作用**。这是新手最常踩的坑。
+### Ingress 数量爆炸后的 reload 成本
+
+ingress-nginx 这类控制器监听集群内所有匹配的 Ingress 对象，规则变化后合并生成一份 Nginx 配置再加载。对象数量少的时候 reload 无感；对象上千之后，配置体积变大、生成与校验耗时增加，频繁变更时 reload 互相叠加，可能出现短暂的配置不一致或延迟。
 
 ```bash
-# 确认有没有 controller
+# 先看集群里 Ingress 对象规模与 controller 状态
+kubectl get ingress -A | wc -l
 kubectl get pods -n ingress-nginx
-kubectl get ingressclass
+kubectl logs -n ingress-nginx deploy/ingress-nginx-controller --tail=100 | grep -i reload
 ```
 
-### IngressClass：K8s 1.18+ 的"指定用哪个 controller"
+排查时关注 reload 频率、单次耗时与 controller 资源占用。如果配置变更不频繁，reload 成本可以接受；如果规则随发布高频变动，就需要考虑分片与隔离，而不是继续往单 controller 堆规则。
+
+### 按 namespace 与团队拆分，controller 分片
+
+单 controller 承担所有团队的规则，风险集中：一个团队的配置错误可能影响全局，变更也互相干扰。规模化的做法是按团队、环境或业务域拆分 controller，用 IngressClass 与 `--ingress-class` 把不同 Ingress 对象绑定到不同控制器：
 
 ```yaml
 apiVersion: networking.k8s.io/v1
 kind: IngressClass
 metadata:
-  name: nginx
+  name: web-team
 spec:
   controller: k8s.io/ingress-nginx
 ```
 
+控制器启动参数通过 `--ingress-class`（或等价的 class 选择配置，具体以所用 controller 版本文档为准）只认领对应 class 的 Ingress。
+
+| 拆分维度 | 做法 | 收益与代价 |
+| --- | --- | --- |
+| 按团队 | 每团队独立 controller 与 IngressClass | 配置隔离、故障互不影响，副本与资源开销增加 |
+| 按环境 | 生产、测试各一套 controller | 变更互不干扰，跨环境规则需同步维护 |
+| 按业务域 | 核心交易与一般业务分开 | 核心链路资源优先，集群数量变多 |
+| 按流量规模 | 大流量域名单独控制器 | 大流量抖动不挤压小服务，调度更复杂 |
+
+分片越多，运维成本越高；拆分粒度要和团队规模、故障影响面匹配，不是拆得越细越好。
+
+### 证书自动化：cert-manager 与 issuer、速率限制
+
+域名上千后，手工申请、续期证书不可行，需要证书自动化。常见方案是 cert-manager：通过 `Issuer`（命名空间级）或 `ClusterIssuer`（集群级）对接 ACME 服务签发证书，Ingress 上注解开启自动签发，证书到期前自动续期。
+
 ```yaml
-apiVersion: networking.k8s.io/v1
-kind: Ingress
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
 metadata:
-  name: web
+  name: letsencrypt-prod
 spec:
-  ingressClassName: nginx      # 指向上面的 IngressClass
-  rules:
-  - host: app.example.com
-    http:
-      paths:
-      - path: /
-        pathType: Prefix
-        backend:
-          service:
-            name: web
-            port:
-              number: 80
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: ops@example.com
+    solvers:
+    - http01:
+        ingress:
+          class: nginx
 ```
 
-**`pathType` 三选一**：
+要注意证书签发有 CA 侧速率限制（例如同一注册域名下每周证书数、重复证书数都有上限，具体数值以对应 CA 官方策略为准）。批量上域名或通配符证书时提前规划，避免撞上限导致签发排队；同时监控证书剩余有效期与签发失败事件，过期前留出重试窗口。
 
-```
-Exact            ：精确匹配 /
-Prefix           ：前缀匹配（/api 匹配 /api、/api/x）
-ImplementationSpecific ：由 controller 决定（通常等价 Prefix）
-```
+### 配置分发：GitOps 让规则可追溯
 
-**注意 `Prefix` 是按"路径段"匹配的**：`/api` 不会匹配 `/apixxx`。这是 1.18 后的重要变化。
+规模化后最大的隐患是配置漂移：线上 Ingress 被 `kubectl edit` 直接改过，仓库里的版本对不上，下次发布又被覆盖回去。把所有 Ingress、IngressClass、证书与 controller 配置纳入 Git 管理，由 GitOps 工具按集群同步，线上状态以仓库为准。
 
-### 场景一：多域名单集群
-
-```yaml
-spec:
-  tls:
-  - hosts:
-    - app.example.com
-    - api.example.com
-    secretName: wildcard-tls
-  rules:
-  - host: app.example.com
-    http:
-      paths:
-      - path: /
-        pathType: Prefix
-        backend: { service: { name: web, port: { number: 80 } } }
-  - host: api.example.com
-    http:
-      paths:
-      - path: /v1
-        pathType: Prefix
-        backend: { service: { name: api, port: { number: 8080 } } }
+```text
+仓库目录（示例）
+clusters/prod/ingress/web-team/ingresses/*.yaml
+clusters/prod/ingress/web-team/issuer.yaml
 ```
 
-**通配符证书**（`*.example.com`）能覆盖所有子域，最省事。
+每条路由变更走 PR 评审，diff 可见；controller 副本数、ConfigMap、HPA 等同样入库。排障时先看仓库最近变更，再对照集群实际对象，避免在"谁改过线上"上反复猜。
 
-### 场景二：HTTPS 强制跳转
+### 灰度与金丝雀：annotations 的能力边界
+
+ingress-nginx 支持通过注解做金丝雀分流：在与主 Ingress 同 host/path 的额外 Ingress 上打 `canary` 注解，按权重或头部把一部分流量引到新版本。这套机制在小范围灰度时好用，但要清楚它的边界：分流能力依赖 controller 私有注解，换控制器可能失效；权重、header 匹配等行为随版本变化；复杂的流量编排（按用户分组、多版本逐步放量、跨服务灰度）单靠 Ingress 注解会越来越难维护。
 
 ```yaml
 metadata:
   annotations:
-    nginx.ingress.kubernetes.io/ssl-redirect: "true"
-    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/canary: "true"
+    nginx.ingress.kubernetes.io/canary-weight: "10"
 ```
 
-**`ssl-redirect` vs `force-ssl-redirect`**：
+超出注解能力的灰度需求，应评估专用灰度组件或服务层流量管理，而不是在 Ingress 上堆叠注解。
 
-```
-ssl-redirect：有 TLS 配置时才跳转
-force-ssl-redirect：即使 ingress 上没直接配 TLS（由外层终止）也跳
-```
+### 什么时候该迁向 Gateway API
 
-**如果 TLS 在负载均衡层终止**（Ingress 里看不到 TLS），要用 `force-ssl-redirect`。
+Ingress 的注解本质是各 controller 私有约定，能力扩展靠注解堆积；Gateway API 把路由匹配、流量拆分、跨命名空间引用等能力标准化。迁移时机大致是：新团队新集群、需要标准化多控制器能力、Ingress 注解已经难以表达流量规则时，可优先评估 Gateway API；存量成熟的 ingress-nginx 体系继续运行没有问题，不必为迁而迁。迁移前先确认所用 controller 对 Gateway API 的支持程度与现有注解能力的对应关系。
 
-### 场景三：重写路径
+### 本章要点
 
-```yaml
-metadata:
-  annotations:
-    nginx.ingress.kubernetes.io/rewrite-target: /$2
-spec:
-  rules:
-  - host: app.example.com
-    http:
-      paths:
-      - path: /api(/|$)(.*)
-        pathType: ImplementationSpecific
-        backend: { service: { name: api, port: { number: 8080 } } }
-```
-
-**`/$2` 是正则捕获组的引用**：
-
-```
-请求 /api/users → 转发到后端 /users
-```
-
-**README 里的捕获组写法在 Nginx 0.22+ 变了**：旧版用 `/$1` 配合 `(.*)`，新版要求带上 `(/|$)` 前缀组。**这是升级后"路径全错"的经典原因**。
-
-### 场景四：大文件上传
-
-```yaml
-annotations:
-  nginx.ingress.kubernetes.io/proxy-body-size: "100m"
-  nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
-  nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
-```
-
-**默认 `proxy-body-size` 是 1m**，上传稍大文件就 413。
-
-### 场景五：灰度与限流
-
-```yaml
-# 金丝雀（按 header 分流到 canary 版本）
-annotations:
-  nginx.ingress.kubernetes.io/canary: "true"
-  nginx.ingress.kubernetes.io/canary-weight: "10"
-  # 或按 header
-  nginx.ingress.kubernetes.io/canary-by-header: "x-canary"
-  nginx.ingress.kubernetes.io/canary-by-header-value: "always"
-```
-
-**金丝雀注解只在"额外的 Ingress 资源"上生效**（与主 Ingress 同 host/path），weight 是百分比。
-
-```yaml
-# 限流
-annotations:
-  nginx.ingress.kubernetes.io/limit-rps: "20"
-  nginx.ingress.kubernetes.io/limit-burst-multiplier: "5"
-  nginx.ingress.kubernetes.io/limit-connections: "10"
-```
-
-### 场景六：WebSocket 与 SSE
-
-**ingress-nginx 默认就支持 WebSocket**（升级时自动处理），但要注意超时：
-
-```yaml
-annotations:
-  nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
-  nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
-```
-
-**SSE 必须关 buffering**：
-
-```yaml
-annotations:
-  nginx.ingress.kubernetes.io/proxy-buffering: "off"
-```
-
-### 场景七：客户端真实 IP
-
-```yaml
-annotations:
-  nginx.ingress.kubernetes.io/use-forwarded-headers: "true"
-  nginx.ingress.kubernetes.io/enable-realip: "true"
-```
-
-**为什么重要**：
-
-```
-如果前面还有一层 SLB/CDN，Ingress 看到的 remote_addr 是 SLB 的 IP
-→ 日志、限流、风控全部失真
-```
-
-**`use-forwarded-headers`** 让 ingress 信任 `X-Forwarded-For`。
-
-**安全警告**：
-
-```
-只在"前面确实有一层可信代理"时开启
-如果 ingress 直接暴露公网，开了等于允许伪造 IP
-```
-
-### ingress-nginx 的调优
-
-**① controller 副本与资源**
-
-```yaml
-spec:
-  replicas: 2
-  template:
-    spec:
-      containers:
-      - args:
-        - --ingress-class=nginx
-        - --configmap=$(POD_NAMESPACE)/nginx-configuration
-        - --enable-ssl-passthrough
-        resources:
-          requests: { cpu: 100m, memory: 256Mi }
-          limits:   { cpu: "1", memory: 512Mi }
-```
-
-**为什么不用单副本**：
-
-```
-单副本 → 那个 Pod 挂了，所有流量中断（直到重建）
-双副本 → 滚动时仍有可用实例
-```
-
-**② 全局 configmap 改 worker 参数**
-
-```yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: nginx-configuration
-data:
-  worker-processes: "4"
-  worker-connections: "65535"
-  keep-alive-requests: "1000"
-  upstream-keepalive-connections: "32"
-  proxy-body-size: "20m"
-```
-
-**`worker-processes` 和 `worker-connections`** 是并发能力的基础。
-
-**③ HPA（按 CPU 扩容）**
-
-```yaml
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: ingress-nginx
-spec:
-  scaleTargetRef: { kind: Deployment, name: ingress-nginx-controller }
-  minReplicas: 2
-  maxReplicas: 6
-  metrics:
-  - type: Resource
-    resource: { name: cpu, target: { type: Utilization, averageUtilization: 60 } }
-```
-
-**注意**：扩容需要 30s+，突发流量顶不住，**不要把它当兜底方案**。
-
-### Gateway API：Ingress 的继任者
-
-```
-Ingress        ：能力有限（只有 host/path，注解全靠 controller 自定义）
-Gateway API    ：标准化了更多能力（header 匹配、流量拆分、跨命名空间路由）
-```
-
-**迁移建议**：
-
-```
-新项目如无特殊限制，可考虑 Gateway API（更规范）
-存量 ingress-nginx 继续用没问题（注解很成熟）
-```
-
-**Ingress 的注解本质是"controller 私有协议"**，换 controller 就失效 —— Gateway API 解决了这个。
-
-### 排查：404 / 503 / 502 在 Ingress 层
-
-```bash
-# 1. Ingress 是否真的绑到了 controller
-kubectl describe ingress web | grep -A5 Rules
-
-# 2. controller 日志
-kubectl logs -n ingress-nginx deploy/ingress-nginx-controller | tail -50
-
-# 3. 后端 Service 的 endpoints 是否就绪
-kubectl get endpoints web
-
-# 4. 直接在 controller 里访问后端
-kubectl exec -n ingress-nginx deploy/ingress-nginx-controller -- \
-  curl -s http://web.default.svc.cluster.local:80/
-```
-
-**三个典型结论**：
-
-```
-404：host/path 不匹配（最常见是 pathType 写错，或 host 拼错）
-503：endpoints 为空（Pod 没就绪 / selector 不匹配）
-502：后端响应异常（和后端服务排错同理）
-```
-
-**`kubectl get endpoints` 是快速判断后端是否可用的最佳命令**。
-
-### 检查清单
-
-```
-□ 确认 controller 存在且 ingresses 绑到 ingressClassName
-□ pathType 明确（Prefix/Exact）
-□ 多域名配通配符证书
-□ 按需开启 force-ssl-redirect
-□ rewrite 注意捕获组版本差异
-□ proxy-body-size 放开
-□ WebSocket/SSE 调超时且关 buffering
-□ 前端有代理时配 use-forwarded-headers（且仅信任可信代理）
-□ controller 至少 2 副本
-□ configmap 调 worker 参数
-□ 有 HPA（但知道它有延迟）
-□ 会看 endpoints + controller 日志排 404/503/502
-```
+- Ingress 规模上千后，单 controller 的配置生成与 reload 成本会成为瓶颈，先观测 reload 频率与耗时再决定是否拆分。
+- 用 IngressClass 与 `--ingress-class` 按团队、环境或业务域分片 controller，隔离故障与变更，但要控制分片数量带来的运维成本。
+- 证书交给 cert-manager 自动签发与续期，注意 CA 侧速率限制，监控有效期与签发失败。
+- 全部路由与控制器配置入库走 GitOps，杜绝线上手工改动造成配置漂移。
+- 金丝雀注解适合小范围灰度，复杂流量编排超出其边界，私有注解换控制器可能失效。
+- Gateway API 适合新集群与标准化诉求，存量 ingress-nginx 可平稳保留，迁移前先核对控制器支持度。

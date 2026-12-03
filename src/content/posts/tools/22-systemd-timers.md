@@ -1,165 +1,87 @@
 ---
-title: systemd timer 还是 cron：定时任务该怎么选
-description: 两者的差异、timer 的写法与校验、五个"任务没跑"的排查点。
+title: at 与 batch：一次性延迟任务与低优先级批处理
+description: at 的时间语法与队列、atq/atrm 管理、batch 按负载触发，at 与 cron/systemd timer 的边界，任务环境变量、日志与 at.allow/at.deny 安全策略。
 date: 2026-03-15
-tags: [Linux,运维,自动化]
+tags: [工具,调度,自动化]
 ---
 
-### 先看差异
+### 起因：低峰期要补跑一批积压导入，又不能让它抢在线服务的 CPU
 
-```
-cron      ：分钟级、按用户、日志少、没有状态
-systemd   ：秒级、有依赖、有日志、可持久化错过任务
-```
+某次线上一个批量导入任务积压，业务希望“晚上不忙了再跑”，但又不想写成每天固定点的 cron——这次是一次性补跑，跑完就结束。同时还有一批权重很低的清理任务，希望系统负载一降下来自己排队执行。这种“一次性延迟触发”和“按负载调度”的需求，正是 `at` 与 `batch` 的定位，而不是 cron 或 systemd timer。这篇讲清两者的时间语法、任务管理、环境与日志，以及安全策略和与定时调度器的边界。
 
-**"错过一次要不要补"** 是选择的关键（`Persistent=true` 能补）。
+### at 的时间语法与队列
 
-### 一个 timer 的最小写法
-
-```ini
-# /etc/systemd/system/backup.service
-[Unit]
-Description=Daily backup
-
-[Service]
-Type=oneshot
-User=backup
-ExecStart=/opt/backup/run.sh
-```
-
-```ini
-# /etc/systemd/system/backup.timer
-[Unit]
-Description=Run backup daily
-
-[Timer]
-OnCalendar=*-*-* 02:30:00
-Persistent=true
-RandomizedDelaySec=5m
-
-[Install]
-WantedBy=timers.target
-```
+`at` 提交的是一次性任务：到点执行一次，不重复。时间语法比较宽松，支持具体时刻、相对时间和关键词。
 
 ```bash
-systemctl daemon-reload
-systemctl enable --now backup.timer
-systemctl list-timers --all
-systemctl status backup.timer
+at 22:30                 # 今天 22:30，已过则排到明天
+at now + 2 hours         # 两小时后
+at tomorrow 03:15        # 明天凌晨
+at 01/15/2027 09:00      # 指定日期（月/日/年）
+at -q n now + 30 min     # 进入 n 队列
 ```
 
-**`Persistent=true`** 的意义：关机期间错过的任务，开机后补跑一次。
+队列用字母区分（`a` 是默认队列，`b` 常配合 batch）。队列本身不改变执行时机，主要用于把不同优先级的任务分组管理；`batch` 默认挂在 `b` 队列，并且只在系统负载低于阈值时才真正执行。
 
-### OnCalendar 语法（容易写错）
+### atq / atrm：查看、排队与删除
 
-```
-*-*-* 02:30:00        每天 02:30
-Mon..Fri 09:00        工作日 9 点
-*-*-01 03:00          每月 1 号
-hourly                每小时
-```
+任务提交后进入 spool 目录排队，用 `atq` 查看队列，`atrm` 按任务号删除。任务号在提交回显和 `atq` 第一列。
 
 ```bash
-systemd-analyze calendar "*-*-* 02:30:00"
-# 会打印下次触发时间 —— 写错了立刻发现
+atq                      # 列出等待任务：任务号 日期 时间 队列 用户
+atrm 17                  # 删除编号 17 的待执行任务
+at -c 17                 # 展开任务完整环境与脚本内容，用于核对
 ```
 
-### 五个"任务没跑"
-
-**① 没 enable**
-
-```
-只 start 了 timer 没 enable → 重启后没了
-```
-
-**② ExecStart 路径/权限不对**
-
-```
-User=backup 但脚本读不到配置
-→ journalctl -u backup.service 看错误
-```
-
-**③ timer 与 service 名字不匹配**
-
-```
-backup.timer 要对应 backup.service（同名前缀）
-```
-
-**④ OnCalendar 时区**
-
-```
-systemd 用系统时区；容器里可能是 UTC
-```
-
-**⑤ 上次没跑完，本次被跳过**
-
-```
-同一个 timer 不会并发执行（要手动处理重叠）
-```
-
-### 日志与告警
+`at -c` 会把提交时的环境变量、工作目录和命令一起展开打印，排查“任务跑起来环境不对”时先看它。`batch` 的提交方式与 `at` 相同，区别在于触发条件是负载：
 
 ```bash
-journalctl -u backup.service --since "2 days ago"
-systemctl show backup.service -p Result -p ExecMainStatus
+batch                    # 进入 batch 队列，负载低于阈值后执行
+echo 'cleanup.sh' | batch
 ```
 
-**判据**：
+负载阈值默认以 `atd` 配置为准，具体数值与单位以本机 `atd` 配置和 `at` 的 `--help`/官方文档为准，不同发行版可能调整。
 
-```
-Result=success 且 ExecMainStatus=0 → 成功
-```
+### 环境变量、工作目录与日志
 
-**"cron 邮件没人看"** → 改用 systemd + 把 Result 上报到监控。
+`at` 任务继承提交时的部分环境，但执行环境与交互式 shell 不同：PATH、当前目录、登录 shell 的 alias 都不保证保留。稳妥做法是脚本里用绝对路径，必要时在任务开头显式 `export` 需要的变量。
 
-### 一个"能上生产"的定时任务模板
+任务的标准输出与错误默认通过邮件发给提交用户；没有本地邮件服务时，输出会留在 spool 或被丢弃，排障时要主动重定向到文件。任务实体存放在 `/var/spool/at/`（路径以发行版为准），已执行的任务记录在 `atd` 或 `cron` 一类日志中，具体位置查本机日志配置。
 
-```ini
-[Service]
-Type=oneshot
-User=app
-WorkingDirectory=/opt/app
-ExecStart=/opt/app/job.sh
-TimeoutStartSec=30min
-Nice=10
-IOSchedulingClass=best-effort
-IOSchedulingPriority=7
-StandardOutput=journal
-StandardError=journal
+```bash
+# 提交时把输出落盘，避免依赖邮件
+echo '/opt/job/import.sh > /var/log/import.log 2>&1' | at 22:30
 ```
 
-```ini
-[Timer]
-OnCalendar=*-*-* 03:00:00
-Persistent=true
-AccuracySec=1m
-RandomizedDelaySec=15m
-Unit=app-job.service
-```
+另外 `at` 任务不继承交互登录里的 `nvm`、`pyenv` 这类靠 shell 初始化脚本加载的环境，脚本开头要自己初始化所需的运行时；任务执行的工作目录默认是提交时的目录，涉及相对路径时先 `cd` 到绝对路径。批量提交多个任务时，给每个任务起清晰的注释或输出文件名，`atq` 列表里才能分辨用途。
 
-**`RandomizedDelaySec`** 防止"全机同一秒启动"（集群里尤其重要）。
+### 安全：at.allow 与 at.deny
 
-### cron 什么时候仍然更合适
+`at` 的访问控制由两个文件决定：`/etc/at.allow` 和 `/etc/at.deny`。规则是：`at.allow` 存在时，只有文件内列出的用户能用 `at`；`at.allow` 不存在时，检查 `at.deny`，被列入者被拒绝；两个文件都不存在时，不同发行版策略不同，通常只允许 root。生产环境应明确策略，避免普通用户排队延迟任务。
 
-```
-① 很简单的"每 5 分钟跑一次"
-② 老系统/容器镜像里不想装 systemd
-③ 需要"按用户 crontab"分散管理
-```
+| 场景 | 推荐配置 | 说明 |
+| --- | --- | --- |
+| 只给运维账号用 at | 维护 at.allow 名单 | allow 存在即白名单，未列出一律拒绝 |
+| 禁止普通用户排批处理 | 用 at.deny 拒绝普通用户 | allow 不存在时 deny 才生效 |
+| 不确定默认策略 | 先查两个文件是否存在 | 两者皆无时行为以发行版文档为准 |
 
-**"容器里用 cron"** 很常见，但要自己处理日志与错过任务。
+### 与 cron、systemd timer 的边界
 
-### 检查清单
+三者容易混，判断依据是“要不要重复”和“要不要状态与日志”。
 
-```
-□ 名字同前缀（xxx.timer / xxx.service）
-□ 已 enable（重启后仍在）
-□ OnCalendar 用 systemd-analyze 校验
-□ Persistent 按需设置
-□ 有 RandomizedDelaySec（集群场景）
-□ 有超时（TimeoutStartSec）
-□ 有 Result 监控告警
-□ 时区正确
-□ 重叠执行有策略
-□ 有"补跑"机制或明确接受不补
-```
+| 调度器 | 触发方式与重复性 | 适合场景 |
+| --- | --- | --- |
+| at | 指定时刻或相对时间，一次性 | 一次性补跑、延迟执行 |
+| batch | 负载低于阈值后，一次性 | 低优先级清理、压测后处理 |
+| cron | 固定周期表达式，重复执行 | 例行巡检、定时备份 |
+| systemd timer | OnCalendar/OnBootSec，重复且有持久化与日志 | 有依赖、需要补跑和状态监控的周期任务 |
+
+一次性任务硬写成 cron，跑完还得记得删，容易留下“到点就跑一次废弃脚本”的隐患；周期任务用 `at` 则每次要重复提交。需要错过开机后补跑、需要 journal 日志和状态结果上报监控，优先 systemd timer。
+
+### 本章要点
+
+- `at` 管一次性延迟触发，时间支持时刻、相对时间和关键词；队列字母用于分组，默认 `a` 队列
+- `atq` 查队列、`atrm` 删任务、`at -c` 展开任务环境与脚本；`batch` 在负载低于阈值后才执行
+- 任务环境不保留交互 shell 的 PATH 与目录，脚本用绝对路径并显式导出变量，输出主动重定向落盘
+- 访问控制看 `at.allow`（白名单优先）与 `at.deny`，生产先确认默认策略
+- 一次性用 at/batch，周期用 cron，需要状态、补跑和日志监控用 systemd timer，不要把一次性任务留在 cron 里

@@ -5,191 +5,153 @@ date: 2021-12-21
 tags: [安全,加固,合规,SSH]
 ---
 
-### 基线是什么
+### 起因：系统"能跑"不等于"能过检查"，等保问题大多出在基础项
 
-基线就是**"这套系统上线前必须满足的最小安全状态"**。它不是高级技能，而是清单：
+基线是**系统上线前必须满足的最小安全状态**，本质是清单：无弱口令空口令、禁 root 直登、防火墙不全关、日志留够时间、补丁必打。等保检查 80% 的问题都在这些基础项上。
 
-- 不许有弱口令、空口令。
-- 不许 root 直接远程登录。
-- 不许防火墙全关。
-- 必须有日志，且日志留够时间。
-- 补丁必须打。
-
-等保二级/三级检查，80% 的问题都在这些"看起来很简单"的地方。
-
-### 账号与权限
+### 账号、权限与 SSH 加固
 
 ```bash
-# 空口令账号
 awk -F: '($2==""){print $1}' /etc/shadow
-
-# UID 为 0 的非 root 账号（后门高危）
 awk -F: '($3==0){print $1}' /etc/passwd
-
-# 可登录 shell 的账号清单
 grep -v '/sbin/nologin\|/bin/false' /etc/passwd
-
-# sudo 权限过大
 grep -r 'NOPASSWD' /etc/sudoers /etc/sudoers.d/
 ```
 
-处置：
+处置：删除无用账号（`userdel -r` 前确认无进程在用）；`NOPASSWD:ALL` 收敛到具体命令；口令策略写入 `/etc/security/pwquality.conf`：长度 8、三类字符、历史 5 次。
 
-- 删除无用账号（`userdel -r` 前先确认没有进程在用）。
-- `NOPASSWD:ALL` 必须收敛到具体命令。
-- 口令策略写进 `/etc/security/pwquality.conf`：最小长度 8、含三类字符、历史 5 次。
+| 基线项 | 检查命令 | 不合格的处置 |
+| --- | --- | --- |
+| 空口令账号 | `awk -F: '($2==""){print $1}' /etc/shadow` | 锁口令或删无用账号，策略写入 pwquality.conf |
+| UID 0 后门 | `awk -F: '($3==0){print $1}' /etc/passwd` | 停用并排查来源，轮换相关密钥 |
+| root 远程登录 | `grep -E '^PermitRootLogin' /etc/ssh/sshd_config` | 改 `no`，只留公钥，先 `sshd -t` 再 reload |
+| 监听端口 | `ss -tulnp` | 关无用端口，管理端口限制来源 IP |
+| 审计日志 | `systemctl is-active auditd` | 开启 auditd 并集中转发，保留 180 天 |
 
-### SSH 加固（收益最高的一步）
+**SSH 加固（收益最高的一步）**
 
 ```ini
 # /etc/ssh/sshd_config
 PermitRootLogin no
-PasswordAuthentication no          # 只允许公钥
+PasswordAuthentication no
 MaxAuthTries 3
 LoginGraceTime 30
 ClientAliveInterval 300
 ClientAliveCountMax 2
-AllowUsers ops deploy              # 白名单
+AllowUsers ops deploy
 Protocol 2
 ```
 
 ```bash
-sudo sshd -t           # 改完先测语法，否则重启失败会把自己锁在外面
+sudo sshd -t
 sudo systemctl reload sshd
 ```
 
-**务必先确认另一个会话能登录再 reload**。这是最常见把自己锁在门外的方式。
+**reload 前务必确认另一个会话能登录**，这是最常见把自己锁在门外的方式。
 
-### 防火墙与端口最小化
+### 防火墙最小化与强制访问控制
 
 ```bash
-ss -tulnp | sort -k4            # 看谁在监听
+ss -tulnp | sort -k4
 sudo firewall-cmd --list-all
 sudo ufw status verbose
 ```
 
-原则：只开业务端口 + 管理端口（且管理端口限制来源 IP）。
+原则：只开业务端口 + 管理端口（管理端口限制来源 IP）。
 
 ```bash
-# 只允许内网访问 22
 sudo ufw allow from 10.10.10.0/24 to any port 22
 sudo ufw default deny incoming
 sudo ufw enable
 ```
 
-### SELinux / AppArmor
+**SELinux / AppArmor**
 
 ```bash
-getenforce                       # 应为 Enforcing
+getenforce
 sestatus
-aa-status                        # Ubuntu 系
+aa-status
 ```
 
-要临时排查可以 `setenforce 0`，但**不允许长期停留在 Permissive**，那等于没开。
+临时排查可以 `setenforce 0`，但**不允许长期停留在 Permissive**，那等于没开。
 
-### 日志与审计
+### 日志审计与补丁内核加固
 
 ```bash
 sudo systemctl status auditd
 sudo auditctl -l
 ```
 
-最小要求：
-
-- `auditd` 开启，记录 `execve`、账号变更、权限变更。
-- 日志集中到一台日志服务器（rsyslog/journald 转发），本地被清也不影响取证。
-- 保留 180 天（等保三级要求 6 个月）。
+最小要求：`auditd` 开启，记录 `execve`、账号与权限变更；日志经 rsyslog/journald 集中转发，本地被清也不影响取证；保留 180 天。
 
 ```bash
-# 关键审计规则
 -w /etc/passwd -p wa -k user_modify
 -w /etc/shadow -p wa -k shadow_modify
 -w /etc/sudoers -p wa -k sudoers
 -a always,exit -F arch=b64 -S execve -k cmd_exec
 ```
 
-### 补丁与内核参数
+**补丁与内核参数**
 
 ```bash
-# 补丁
-sudo yum update --security -y        # RHEL/CentOS
-sudo unattended-upgrade -d           # Debian 系
-uname -r                             # 内核版本是否过旧
-
-# 内核加固（/etc/sysctl.d/99-hardening.conf）
+sudo yum update --security -y
+sudo unattended-upgrade -d
+uname -r
 kernel.randomize_va_space = 2
 net.ipv4.tcp_syncookies = 1
 net.ipv4.conf.all.accept_redirects = 0
 net.ipv4.conf.all.send_redirects = 0
-net.ipv4.ip_forward = 0              # 非路由器不要开
+net.ipv4.ip_forward = 0
 fs.suid_dumpable = 0
-```
-
-```bash
 sudo sysctl --system
 ```
 
-### 文件权限与危险文件
+### 文件权限与 Windows 对应项
 
 ```bash
-# 全局可写的目录/文件
 find / -xdev -type d -perm -0002 -print 2>/dev/null
 find / -xdev -type f -perm -0002 -print 2>/dev/null
-
-# 无主文件
 find / -xdev \( -nouser -o -nogroup \) -print 2>/dev/null
-
-# SUID 文件清单（对照白名单）
 find / -xdev -perm -4000 -type f -print 2>/dev/null
 ```
 
 `/tmp` 单独分区 + `nosuid,noexec,nodev` 挂载，能挡掉一批提权手法。
 
-### Windows 侧对应项
+**Windows 侧对应项**
 
 ```powershell
-# 本地管理员组成员
 Get-LocalGroupMember -Group Administrators
-
-# 缺省共享
 Get-SmbShare
-
-# 防火墙状态
 Get-NetFirewallProfile | Select Name, Enabled
-
-# 补丁与更新
 Get-HotFix | Sort InstalledOn -Descending | Select -First 5
 Get-Service wuauserv | Select Status
-
-# 远程桌面是否只允许 NLA
 Get-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication
 ```
 
-要点的四条：管理员组只留必要账号、关闭 `C$`/`ADMIN$` 之外的无用共享、RDP 强制 NLA 且限制来源、开启审核策略（登录事件、对象访问）。
+要点：管理员组只留必要账号；关闭 `C$`/`ADMIN$` 之外的无用共享；RDP 强制 NLA 并限制来源；开启登录与对象访问审核。
 
 ### 一键自查脚本思路
 
-不要手抄命令，写脚本：
+不要手抄命令，写脚本汇总报告：
 
 ```bash
 #!/usr/bin/env bash
 set -uo pipefail
 report=/var/log/baseline-$(hostname)-$(date +%F).txt
 {
-  echo "## 空口令";        awk -F: '($2==""){print $1}' /etc/shadow
-  echo "## UID0";          awk -F: '($3==0){print $1}' /etc/passwd
-  echo "## root 远程";     grep -E '^PermitRootLogin' /etc/ssh/sshd_config
-  echo "## 密码登录";      grep -E '^PasswordAuthentication' /etc/ssh/sshd_config
-  echo "## SELinux";       getenforce 2>/dev/null
-  echo "## 防火墙";        (firewall-cmd --state || ufw status) 2>/dev/null
-  echo "## 审计";          systemctl is-active auditd
-  echo "## 监听端口";      ss -tulnp
-  echo "## 全局可写";      find / -xdev -type d -perm -0002 -print 2>/dev/null | head -20
+  awk -F: '($2==""){print $1}' /etc/shadow
+  awk -F: '($3==0){print $1}' /etc/passwd
+  grep -E '^(PermitRootLogin|PasswordAuthentication)' /etc/ssh/sshd_config
+  getenforce 2>/dev/null
+  (firewall-cmd --state || ufw status) 2>/dev/null
+  systemctl is-active auditd
+  ss -tulnp
+  find / -xdev -type d -perm -0002 -print 2>/dev/null | head -20
 } > "$report" 2>&1
 echo "报告: $report"
 ```
 
-跑完拿报告对照清单，逐条修，修完再跑一次直到全绿。这就是"加固"的全部流程。
+跑完对照清单逐条修，修完再跑一次直到全绿。
 
 ### 加固的顺序（按风险收益）
 
@@ -201,4 +163,12 @@ echo "报告: $report"
 6. 文件权限与内核参数。
 7. 定期复查（每月一次脚本比对）。
 
-加固不是一次性任务，是**持续对照清单**。没人复查的基线，三个月后就回到加固前的样子。
+没人复查的基线，三个月后就回到加固前的样子。
+
+### 本章要点
+
+- 基线是上线前必须满足的最小安全状态，等保问题多在弱口令、root 直登、防火墙、日志、补丁等基础项
+- 账号清空口令、收敛 UID 0 与 NOPASSWD；SSH 禁 root、只留公钥与白名单，改完先 `sshd -t` 再 reload
+- 防火墙最小开放，只留业务端口和限源管理端口；SELinux/AppArmor 不允许长期停在宽容模式
+- 审计记录账号与命令变更，日志集中转发保留 180 天；及时打安全补丁并核对内核版本与 sysctl 加固项
+- 清理全局可写、无主文件与 SUID 清单，/tmp 单独挂载 nosuid/noexec；按风险收益排序并每月脚本复查

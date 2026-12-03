@@ -5,7 +5,7 @@ date: 2022-07-21
 tags: [网络,DNS,安全]
 ---
 
-### 地址结构
+### 起因：IPv6 不只是地址变长，双栈与防火墙逻辑都变了
 
 ```
 2001:0db8:0000:0000:0000:0000:0000:0001 / 64
@@ -16,7 +16,7 @@ tags: [网络,DNS,安全]
 
 关键差异：
 
-| | IPv4 | IPv6 |
+| 项目 | IPv4 | IPv6 |
 | --- | --- | --- |
 | 地址长度 | 32 位 | 128 位 |
 | 配置方式 | DHCP / 静态 | SLAAC / DHCPv6 / 静态 |
@@ -35,11 +35,11 @@ DHCPv6：服务器分配地址 + 下发选项（DNS、域名）
 
 三种常见组合：
 
-| 模式 | 地址来源 | DNS 来源 | 适用 |
-| --- | --- | --- | --- |
-| 纯 SLAAC | RA | RA 里的 RDNSS | 简单网络、家庭 |
-| SLAAC + DHCPv6 无状态 | RA | DHCPv6 | 企业常见 |
-| DHCPv6 有状态 | DHCPv6 | DHCPv6 | 需要集中管理租约 |
+| 模式 | 配置来源（地址 / DNS） | 适用 |
+| --- | --- | --- |
+| 纯 SLAAC | 地址与 DNS 都来自 RA（RDNSS） | 简单网络、家庭 |
+| SLAAC + DHCPv6 无状态 | 地址来自 RA，DNS 来自 DHCPv6 | 企业常见 |
+| DHCPv6 有状态 | 地址与 DNS 都来自 DHCPv6 | 需要集中管理租约 |
 
 Linux 上的开关在 `sysctl`：
 
@@ -151,3 +151,11 @@ ping6 -M do -s 1400 <目标>
 sum by (family) (rate(http_requests_total{status=~"5.."}[5m]))
 / sum by (family) (rate(http_requests_total[5m]))
 ```
+
+### 本章要点
+
+- 地址分全局前缀、子网 ID 与接口 ID，子网必须是 /64，否则 SLAAC 无法自动配置
+- SLAAC 靠 RA 自动算地址，DHCPv6 分配地址并下发选项；容器/云主机常因 accept_ra=0 拿不到 v6 地址
+- 双栈下客户端用 Happy Eyeballs 先试 v6 再回退 v4；应用要监听 `[::]`，后端与日志字段要支持 IPv6 格式
+- IPv6 设计上没有 NAT，每个地址默认全球可达，必须显式配防火墙与安全组，不能沿用"靠 NAT 挡入向"的习惯
+- 路由器不分片，ICMPv6 Packet Too Big 必须放通；上线先查地址、默认路由、AAAA 记录与出向，双栈是长期形态，不要急着去 IPv4

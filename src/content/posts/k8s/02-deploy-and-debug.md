@@ -5,7 +5,7 @@ date: 2022-01-14
 tags: [Kubernetes,排障,运维,内核]
 ---
 
-### 故障现场
+### 起因：Pod 20 分钟内重启 14 次，下单页偶尔 502
 
 监控告警：`web-7d9f8c-xxxx` 在 20 分钟内重启 14 次。业务侧反馈"下单页偶尔 502"。
 
@@ -22,6 +22,13 @@ kubectl describe pod web-7d9f8c-xxxx -n prod | sed -n '/Events/,$p'
 - `OOMKilled` → 内存超 limits 被杀。
 - `Liveness probe failed` → 探针失败触发重启。
 - `FailedScheduling` → 根本没跑起来，跟重启无关。
+
+| 现象 | 首查证据 | 处置动作 |
+| --- | --- | --- |
+| 反复 Back-off 重启 | `logs --previous` 看退出栈与报错 | 修配置/依赖/权限，不反复重启 |
+| Exit Code 137 / OOMKilled | describe 的 Last State + `top pod` 占用曲线 | 调 limits 或修内存泄漏，JVM 配 MaxRAMPercentage |
+| Liveness probe failed | describe 探针事件与探针配置参数 | 放宽 initialDelay/timeout，liveness 只查本地自检 |
+| Pod Pending 起不来 | describe Events + node Allocated resources | 查 requests、污点、PVC 绑定，与重启类问题分开 |
 
 ### 第一类：进程真的崩了
 
@@ -110,3 +117,11 @@ kubectl exec -it <pod> -n prod -- sh -c 'cat /proc/1/status | head -5'
 ```
 
 K8s 排障的核心不是记命令，而是**先分清"没跑起来"和"跑起来又挂了"**。前者看调度与镜像，后者看日志与退出码。方向对了，剩下的都是细节。
+
+### 本章要点
+
+- 先分清"没跑起来"（看调度与镜像）和"跑起来又挂了"（看日志与退出码），方向对了再查细节
+- 进程崩溃优先看 `logs --previous`，按配置缺失、依赖不可达、权限不足、迁移失败的概率排序
+- OOMKilled 看退出码 137 与占用曲线：持续爬升是泄漏，一启动就顶到 limits 是配额或堆参数问题
+- 探针误杀多为启动延迟太短、超时太紧、liveness 查了数据库；liveness 必须极度保守，readiness 才查依赖
+- 处置顺序先止血回滚、再留现场存档、然后改根因写进 Git，最后补齐重启/OOM/探针失败的告警

@@ -5,9 +5,17 @@ date: 2022-12-17
 tags: [面试,Kubernetes,求职]
 ---
 
-### 怎么用这篇
+### 起因：只会敲 kubectl 还不够，面试要能答到点上
 
 每题给三段：**问题**、**答题骨架**、**面试官在听什么**。别背原句，记住骨架里的因果链。
+
+| 问题类型 | 面试官想听 | 常见背诵式失分 |
+| --- | --- | --- |
+| 调度与资源 | 从 Events 说出原因类别，分清限流与被杀 | 只说"重启试试"，混淆 CPU 限流和 OOM Kill |
+| 网络与存储 | Endpoints/CNI/PV 的职责与排查顺序 | 背概念答不出追问，如 Endpoints 为空怎么查 |
+| 发布与运维 | 更新节奏、探针、回滚与摘流的依据 | 探针配得很激进，不知道会反复重启 |
+| 控制面原理 | apply 到起 Pod 的顺序与组件职责 | 答不出谁写 nodeName，说不清 etcd 挂了的影响 |
+| 排障实战 | 退出码、证据链、先定位哪一段 | 上来就猜原因，不给指标/日志/追踪证据 |
 
 ### 一、调度与资源
 
@@ -85,7 +93,9 @@ kubectl describe node <n> | grep -A5 Allocated
 
 骨架：`drain`（先驱逐，尊重 PDB）→ 维护 → `uncordon` → 验证调度恢复。有状态服务需先确认数据副本健康。
 
-### 五、控制面与原理
+### 控制面原理与排障实战
+
+**五、控制面与原理**
 
 **Q14：从 `kubectl apply` 到一个 Pod 跑起来，中间发生了什么？**
 
@@ -103,7 +113,7 @@ kubectl describe node <n> | grep -A5 Allocated
 
 骨架：减少 apiserver 压力、降低延迟；用 resourceVersion 做增量同步，配合本地缓存。
 
-### 六、排障实战
+**六、排障实战**
 
 **Q17：Pod CrashLoopBackOff 怎么查？**
 
@@ -130,3 +140,11 @@ kubectl describe node <n> | grep -A5 Allocated
 ```
 
 不做"现象 → 修好"的流水账。**能说清"为什么当时会这么设计、后来为什么不够用"，比说清"改了什么"更有分量。**
+
+### 本章要点
+
+- 答题按"问题—骨架—面试官在听什么"准备，记因果链而不是背原句，能从 Events/退出码直接分类
+- 资源问题分清 CPU 被限流与内存被 OOM Kill，QoS 决定节点压力时的驱逐顺序；网络沿 Service→Endpoints→kube-proxy→CNI 收敛
+- 存储分清 PV/PVC/StorageClass，StatefulSet 靠稳定标识、稳定存储与有序启停区别于 Deployment，备份必须演练过
+- 发布靠 maxSurge/maxUnavailable、readinessProbe 与 PDB 保证节奏；回滚要镜像 tag 可追溯、配置走 Git；控制面题讲清 apiserver、etcd、scheduler、kubelet 的职责顺序
+- 排障先看退出码与上次日志，NotReady 查运行时/CNI/资源压力，偶发超时按指标、链路追踪、系统层三层证据链定位；收尾用"现象—根因—改动—验证—沉淀"讲改进

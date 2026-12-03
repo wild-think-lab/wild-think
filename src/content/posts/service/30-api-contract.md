@@ -1,193 +1,74 @@
 ---
-title: API 契约：OpenAPI 不是文档，是"承诺"
-description: 契约先行的三个收益、spec 的六个必写部分、以及五个"文档和实现两张皮"的原因。
+title: OpenAPI 的契约测试：把 schema 变成 CI 里的断言
+description: 写了 OpenAPI 不等于实现遵守契约。契约测试把 schema 变成 CI 里的断言：用属性测试工具对运行中服务验证响应结构，用 diff 工具卡破坏性变更，再做 provider/consumer 双端校验与 mock 一致性核对。
 date: 2025-10-25
-tags: [后端,API,前端]
+tags: [API,CI/CD,工程化]
 ---
 
-### 契约先行的三个收益
+### 起因：spec 写得很漂亮，线上实现却对不上
 
-```
-① 前后端并行（不用等接口写完）
-② 自动生成类型/客户端（少一半联调）
-③ 变更可审查（diff 就是影响面）
-```
+接口文档里写着 `amount` 是整数、单位是分，上线后发现某个分支返回了字符串；404 的错误结构 spec 里没写，前端一直靠猜。这类问题靠人工联调很难穷尽——接口几十个、状态码五六种、字段组合更多，测试环境点几个正常路径根本覆盖不到。契约测试要解决的就是这件事：**把 OpenAPI 里的 schema 变成可执行的断言**，每次变更自动检查实现是否还遵守承诺，而不是等客户端报错才发现两张皮。
 
-**"先写 spec 再写代码"** 比"写完代码补文档"省时间，不是多花时间。
+### 契约测试与集成测试各管什么
 
-### spec 的六个必写部分
+两类测试不互相替代，分工先分清楚：
 
-```yaml
-openapi: 3.0.3
-info:
-  title: Orders API
-  version: 1.0.0
-servers:
-- url: https://api.example.com/v1
-paths:
-  /orders/{id}:
-    get:
-      summary: 查询订单
-      parameters:
-      - name: id
-        in: path
-        required: true
-        schema: {type: string, format: uuid}
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/Order'}
-        '404':
-          description: Not found
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/Error'}
-components:
-  schemas:
-    Order:
-      type: object
-      required: [id, status, amount]
-      properties:
-        id: {type: string, format: uuid}
-        status: {type: string, enum: [created, paid, shipped, cancelled]}
-        amount: {type: integer, description: 金额（分）}
-    Error:
-      type: object
-      required: [code, message]
-      properties:
-        code: {type: string}
-        message: {type: string}
-```
+| 测试类型 | 验证对象 | 典型失败信号 |
+| --- | --- | --- |
+| 集成测试 | 业务流程是否跑通：下单、扣库存、出账 | 流程中断、结果不符合业务预期 |
+| 契约测试 | 响应结构、字段类型、状态码是否符合 spec | 字段缺失、类型不符、错误响应未定义 |
+| 单元测试 | 函数内部逻辑与边界条件 | 计算错误、分支未覆盖 |
 
-**六个必写**：
+集成测试用的是挑选过的正常输入，即使通过也可能漏掉"边界参数下返回了未声明结构"；契约测试从 schema 出发自动生成输入，专门盯结构一致性。二者都要有：集成测试证明业务对，契约测试证明接口没跑偏。
 
-```
-① 版本与 servers
-② 每个响应码（含错误）
-③ 枚举值（不用魔法数字/字符串）
-④ 单位与格式（金额用分、时间用 RFC3339）
-⑤ 必填字段
-⑥ 错误结构统一
-```
+### 对运行中服务做属性测试：schemathesis / dredd
 
-### 三个"必写但最常漏"的细节
-
-**① 错误响应**
-
-```
-只写 200 → 前端不知道 404/409/422 长什么样
-```
-
-**② 单位**
-
-```
-amount: integer（分）  vs  amount: number（元）
-→ 不写清楚，必然有一方算错
-```
-
-**③ 分页参数**
-
-```
-page/size  vs  cursor
-→ 深分页时 page 方案会崩
-```
-
-**统一分页结构**：
-
-```yaml
-    Page:
-      type: object
-      properties:
-        items: {type: array, items: {$ref: '#/components/schemas/Order'}}
-        next_cursor: {type: string, nullable: true}
-```
-
-### 从 spec 生成代码
+常见做法是让契约测试工具读取 OpenAPI spec，对运行中的服务自动生成请求与边界输入，逐个检查响应码、字段类型、必填项与枚举是否符合定义。这类工具典型代表有 `schemathesis`、`dredd`，具体安装方式、参数名称与支持的 OpenAPI 版本以各自官方文档为准。
 
 ```bash
-# TypeScript 类型
-npx openapi-typescript spec.yaml -o src/api/types.ts
-
-# 客户端
-npx openapi-generator-cli generate -i spec.yaml -g typescript-fetch -o src/api
-
-# 服务端骨架（Go）
-oapi-codegen -package api spec.yaml > api.gen.go
-```
-
-**"生成类型"** 让前端不用手抄 interface（也不会写错字段）。
-
-### 五个"文档和实现两张皮"的原因
-
-**① 手写文档，不用 spec**
-
-```
-代码改了文档没改 → 三周后完全不可信
-```
-
-**② spec 不在 CI 里校验**
-
-```
-实现与 spec 不一致，没人发现
-→ 用契约测试（Dredd/Schemathesis）或"从 spec 生成服务端骨架"
-```
-
-**③ 只在"发布时"更新**
-
-```
-应该在"改接口的同一个 PR 里"更新
-```
-
-**④ 错误码各自定义**
-
-```
-A 接口返回 {code, msg}，B 接口返回 {error: {code}}
-→ 客户端要写两套解析
-```
-
-**⑤ 没版本化**
-
-```
-直接改字段语义 → 老客户端崩
-→ URL 版本 /api/v1 或 header 版本
-```
-
-### 契约测试怎么做
-
-```bash
-# 用 schemathesis 对运行中的服务做属性测试
+# 对运行中的服务做基于 spec 的属性测试（工具与参数以官方文档为准）
 schemathesis run https://api.example.com/openapi.json \
   --checks all --hypothesis-max-examples=50
 ```
 
-**"自动生成边界输入"** 能发现很多"文档没写但实现会崩"的情况。
+属性测试的价值在于自动覆盖空值、超长字符串、非法枚举等边界输入，发现"文档没写但实现会崩"或"实现返回了 spec 未声明字段"的情况。测试目标环境应是可随时重建的测试实例，不要直接压生产。
 
-### 一个"最小可行"的落地方式
+### 破坏性变更检测：openapi-diff 卡 CI
 
+结构不一致靠运行时测试抓，另一种风险是**变更本身破坏兼容**：删字段、收紧必填、改类型、改枚举取值。这类问题可以在合并前对比新旧 spec 直接判断。用 diff 类工具（如 `openapi-diff`，能力与命令以官方文档为准）比对基线 spec 与本次变更后的 spec，把破坏性差异作为 CI 阻断条件：
+
+```yaml
+# CI 示例：spec diff 出现 breaking change 则流水线失败
+- name: OpenAPI breaking change check
+  run: |
+    openapi-diff main:openapi.yaml pr:openapi.yaml || exit 1
 ```
-1) 新接口：先写 spec（PR 里一起）
-2) CI：spec lint（spectral）+ 生成类型
-3) 前端：从 spec 生成类型
-4) 变更：spec diff 审查（改了哪些字段/枚举）
-5) 老接口：分批补 spec（按调用量排序）
-```
 
-**"从新接口开始"** 比"要求全量补文档"现实。
+非破坏性变更（新增可选字段、新增接口、新增枚举值且客户端有默认分支）允许通过；破坏性变更必须走新版本或先通知消费者。diff 结果要写进 PR 描述，让评审人一眼看到影响面。
 
-### 检查清单
+### provider 与 consumer 双端校验
 
-```
-□ 接口有 spec（先写后写都要有）
-□ 每个响应码都定义
-□ 枚举明确（不靠约定）
-□ 单位与时间格式统一
-□ 错误结构统一
-□ 分页方案明确（深分页用 cursor）
-□ spec 在 CI 里 lint
-□ 从 spec 生成类型/客户端
-□ spec 变更走 review（看 diff）
-□ 有版本化策略
-□ 有契约测试
-```
+契约协作分两侧：provider（提供接口的服务）确保实现符合自己发布的 spec；consumer（调用方）确保自己依赖的字段、状态码与枚举在 spec 范围内。单测一侧都可能漏：provider 按旧习惯返回了字段，consumer 却没用到；或者 consumer 依赖了一个 spec 里根本没写的字段。
+
+双端校验的落地方式是：provider 侧跑契约测试与 diff 检查；consumer 侧从同一份 spec 生成类型与客户端，编译期就能发现用了不存在的字段。两侧引用同一份契约文件，而不是各自抄一份描述。
+
+契约文件的存放与版本也要有约定：spec 与服务代码同仓维护，随接口变更的同一个 PR 更新；跨团队共享的契约可以放到独立的契约仓库，按版本号发布，消费方锁定版本后再升级。这样 provider 改了什么、consumer 依赖哪个版本，在 diff 与提交记录里都能追溯，避免"接口已经改了，调用方还拿着旧约定开发"。
+
+### mock server 与契约的一致性
+
+前端常靠 mock server 并行开发。如果 mock 是手写的，很容易和真实 spec 漂移：mock 返回 `userName`，真实接口返回 `username`。稳妥做法是 mock 直接由 spec 生成，保证 mock 与契约同源；再用契约测试定期核对 mock 行为与运行中服务一致。mock 只用于并行开发与展示，不能替代对真实服务的契约校验。
+
+### 失败时的定位路径
+
+契约测试报错时，按从外到内的顺序定位：先看工具报告的是哪个路径、哪个状态码、哪个字段不符；再对照 spec 定义与实现响应，判断是实现漏了字段、类型错了，还是 spec 本身写错；最后确认该接口最近变更是否改过字段或枚举。修复要明确改哪一侧：实现不符合承诺就改实现，承诺本身不合理就改 spec 并同步通知消费方，不要在代码里打补丁绕过断言。
+
+团队还应约定契约测试在流水线中的位置：合并前跑 diff 检查，部署到测试实例后跑属性测试，任一步失败就阻断合并。长期把契约断言放在流程里，比事后在联调阶段争论"接口到底该返回什么"成本低得多。
+
+### 本章要点
+
+- 契约测试验证接口是否遵守 schema，集成测试验证业务流程是否跑通，二者互补不能替代。
+- 用 schemathesis、dredd 一类工具从 spec 自动生成边界输入，对可重建的测试实例做属性测试，工具参数以官方文档为准。
+- 用 diff 工具对比新旧 spec，把破坏性变更卡到 CI 合并前，非破坏性变更才允许通过。
+- provider 保证实现符合 spec，consumer 从同一份 spec 生成类型，双端引用同一契约。
+- mock 由 spec 生成并定期核对一致性，避免手写 mock 与真实接口漂移。
+- 报错先定位路径、状态码与字段，再判断改实现还是改 spec，不要用补丁绕过契约断言。

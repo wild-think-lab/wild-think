@@ -1,107 +1,108 @@
 ---
-title: 监控指标设计：把"CPU 高"换成"用户受影响了吗"
-description: 告警噪音的根因不是阈值定得不对，而是指标体系不完整——只有资源指标，没有服务指标。用 USE + RED 两套方法组合，再落到分级告警。
+title: 指标基数治理：cardinality 爆炸怎么收
+description: 高基数 label 是 Prometheus 内存与查询成本的主要来源。先靠 count by 与 promtool 定位高基数指标，再用标签收敛、relabel 丢弃与 recording rules 分层聚合，把序列数压回可控区间。
 date: 2026-06-04
-tags: [Prometheus,监控,告警,SRE]
+tags: [监控,Prometheus,性能]
 ---
 
-"CPU 85%，告警"——这类告警 90% 是噪音，因为它没回答一个关键问题：**用户此刻受影响了吗**。
+### 起因：一条带用户 ID 的 label，怎么把时序库撑爆
 
-## 一、两套方法各有分工
+一个服务上线半年，Prometheus 内存从 2G 涨到 16G，查询越来越慢，重启后还要花十几分钟重建索引。翻到指标定义才发现：HTTP 请求计数把完整 URL、用户 ID、订单号都塞进了 label，`/api/user/123456789` 这种序列每天新增几千条，旧序列又不会自动消失。基数（cardinality）指的是一个指标下 label 组合的去重数量；基数越高，存储的序列越多，内存占用、压缩成本与查询扫描范围都随之放大。基数治理不是"少打几个标签"那么随意，而是一套先发现、再收敛、最后用聚合分层兜底的固定流程。
 
-| 方法 | 关注对象 | 指标 | 适合 |
-| --- | --- | --- | --- |
-| **USE** | 资源（CPU、内存、磁盘、网络） | Utilization / Saturation / Errors | 定位"哪里紧" |
-| **RED** | 服务（请求/业务） | Rate / Errors / Duration | 判断"用户是否受影响" |
+### 基数爆炸通常来自哪里
 
-**告警应该主要由 RED 触发，USE 用于根因定位**。反过来就是"资源一抖就告警，用户毫无感知"。
+最常见的来源不是基础设施指标，而是业务代码里随手加的 label：
 
-## 二、先把四类黄金信号落地
+| 标签来源 | 典型写法 | 基数特征 |
+| --- | --- | --- |
+| 路径参数拼进 URL | `url="/api/user/12345"` | 每个用户或订单一条序列，无界增长 |
+| 自由文本当标签 | `error_message="timeout after 3s"` | 文案变体极多，组合近乎无限 |
+| 高维业务主键 | `order_id`、`trace_id`、`session_id` | 一天百万级，旧值永不回收 |
+| 低基数枚举 | `status`、`method`、`env` | 取值有限，属于安全维度 |
 
-对每个对外服务，至少采集：
+判断原则很直接：**取值集合有明确上界的才适合做 label；取值随业务无限增长的，放日志或链路追踪，不进指标**。一个标签今天有 100 个值、明天有 10 万个值，就是隐患。
 
-1. **流量**：QPS / 请求速率（按路由维度）
-2. **错误**：5xx 比例、业务错误码比例
-3. **延迟**：P50 / P90 / P99，而不是平均值
-4. **饱和度**：队列长度、连接池占用、线程池排队
+### 先定位：谁在贡献高基数序列
 
-Prometheus 里延迟用 histogram，别用平均值：
-
-```yaml
-# 应用侧暴露（示例：直方图桶要贴合业务 SLO，比如 50ms/100ms/300ms/1s）
-http_request_duration_seconds_bucket{le="0.05"}
-http_request_duration_seconds_bucket{le="0.1"}
-http_request_duration_seconds_bucket{le="0.3"}
-http_request_duration_seconds_bucket{le="1"}
-```
+治理的第一步是测量，而不是凭感觉删标签。Prometheus 可以直接按指标名统计序列数：
 
 ```promql
-# P99（按路由），这才是用户体感
-histogram_quantile(0.99,
-  sum by (route, le) (rate(http_request_duration_seconds_bucket[5m])
-))
+# 每个指标当前的序列数，按从高到低取前 20
+topk(20, count by (__name__) ({__name__=~".+"}))
 
-# 错误率
-sum(rate(http_requests_total{status=~"5.."}[5m))
-/
-sum(rate(http_requests_total[5m))
-
-# 资源饱和度：CPU 被限流的比例（容器场景最有用）
-rate(container_cpu_cfs_throttled_periods_total[5m])
-/
-rate(container_cpu_cfs_periods_total[5m])
+# 看某个指标下各 label 组合的序列数
+topk(20, count by (route, status) (http_requests_total))
 ```
 
-`container_cpu_cfs_throttled_periods` 比 `container_cpu_usage_seconds` 更有意义：**usage 高只说明忙，throttled 高说明被限流、真的在受影响**。
+如果手头有规则文件与配置，用 `promtool` 做静态检查，避免规则本身写出高基数表达式：
 
-## 三、告警分级：P0–P3 与响应动作绑定
+```bash
+promtool check rules rules/alerting.yml
+promtool check config prometheus.yml
+```
 
-分级不是为了好看，是为了让值班人一眼知道该不该起床。
+`promtool` 只做语法与配置校验，不会替你判断基数是否合理；序列规模要以上面的 PromQL 与 `prometheus_tsdb_head_series` 等指标为准。定位时重点看两类：序列数持续上涨且不回落的指标，以及一个 label 组合下序列数破万的指标。
 
-| 级别 | 判据 | 通知方式 | 响应 |
-| --- | --- | --- | --- |
-| P0 | 核心服务不可用 / 数据丢失风险 | 电话 + 短信 + 群 | 立即，5 分钟内 |
-| P1 | 核心服务降级（错误率 >1%、P99 超 SLO 2 倍） | 电话 + 群 | 15 分钟内 |
-| P2 | 非核心服务异常 / 资源接近瓶颈 | 群消息 | 工作时间内 |
-| P3 | 趋势类（磁盘 7 天将满、证书 15 天到期） | 日报/工单 | 排期处理 |
+### 收敛策略：去掉无界标签，必要时直接丢弃
 
-写告警规则时，把"判据"写在注释里，避免后人乱调：
+确认问题标签后，按代价从低到高处理：
+
+```yaml
+# 1) 应用侧先把路径模板化：/api/user/{id} 而不是 /api/user/12345
+# 2) 采集侧用 relabel 丢弃无界标签，不再入库
+metric_relabel_configs:
+  - source_labels: [url]
+    regex: '/api/user/[0-9]+'
+    action: drop
+  - source_labels: [error_message]
+    action: labeldrop
+```
+
+`action: drop` 是整条序列丢弃，`labeldrop` 是只去掉某个标签；前者用于不该采集的请求，后者用于标签本身多余。注意 relabel 只在抓取时生效，已经入库的高基数序列要等压缩与 TTL 自然回收，不会立刻消失。收敛后再观察一周序列曲线，确认增长被按住。
+
+### 聚合分层：用 recording rules 降基数
+
+有些维度在线排查时确实想看，但不适合在原始指标上长期保留。做法是分层：原始指标保留低基数维度，高基数组合通过预聚合的 recording rule 沉淀成一条汇总序列：
 
 ```yaml
 groups:
-  - name: svc-availability
+  - name: http-recording
     rules:
-      # P1：5xx 比例超过 1% 持续 5 分钟（判据：错误率，不是资源）
-      - alert: HighErrorRate
-        expr: |
-          sum(rate(http_requests_total{status=~"5.."}[5m)) by (job)
-          /
-          sum(rate(http_requests_total[5m)) by (job) > 0.01
-        for: 5m
-        labels: { severity: P1 }
-        annotations:
-          summary: "{{ $labels.job }} 5xx 比例 {{ $value | humanizePercentage }}"
-
-      # P2：磁盘 4 小时内将满（趋势类，提前量而非当前值）
-      - alert: DiskWillFillIn4Hours
-        expr: predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}[1h], 4*3600) < 0
-        for: 10m
-        labels: { severity: P2 }
+      # 原始指标只带 route/status，按 route 预聚合出 QPS
+      - record: http_requests:rate5m
+        expr: sum by (route, status) (rate(http_requests_total[5m]))
 ```
 
-`predict_linear` 是趋势告警的关键：**提前量告警比"已满告警"有用一个数量级**。
+查询告警与看板时优先用 recording rule 产出的聚合指标，而不是每次都在原始高基数数据上现算。这样原始层负责明细排障，聚合层负责稳定的趋势与告警，两层各取所需。
 
-## 四、三个常见设计错误
+### 成本与查询性能的权衡
 
-1. **只监控资源，不监控业务**。CPU 70% 但订单失败率 30%，告警却一片安静。
-2. **阈值拍脑袋**。阈值应从历史分位数与 SLO 推导：P99 长期 200ms，就把告警设在 400ms（2 倍 SLO），而不是"感觉 300ms 挺慢"。
-3. **告警没有 owner**。没人负责的告警一定会被静音，静音掉的告警等于没有。
+基数治理不是越狠越好。丢掉有用的排障维度，故障时又要回头补采集，等于返工。
 
-## 五、降噪的具体手法
+| 权衡项 | 保留高基数标签 | 收敛之后 |
+| --- | --- | --- |
+| 内存占用 | 序列多，head series 上涨快 | 序列受控，内存平稳 |
+| 查询成本 | 大范围扫描，慢查询多 | 聚合层查询更轻 |
+| 排障粒度 | 能定位到单个请求或用户 | 需结合日志与链路追踪下钻 |
+| 改造成本 | 零改动 | 应用、relabel、规则都要动 |
 
-- `for: 5m` 过滤瞬时抖动；对毛刺型指标用 `avg_over_time`。
-- 用 `unless` 做抑制：同一服务的"错误率告警"抑制其"延迟告警"，避免一次故障刷 20 条。
-- 维护期内静默（Alertmanager `silence`），并强制填写原因与时长。
-- 每月统计：告警总数、有效处置数、平均确认时间。**有效率低于 50% 就该整组重写**。
+实践上先砍明确无界的标签（主键、自由文本），再评估半可控维度（地区、渠道）；低基数枚举一律保留。所有取舍记录在指标登记表里，避免后人把删掉的标签又加回来。
 
-> 一句话：**指标回答"发生了什么"，SLO 回答"是否算故障"。没有 SLO 的告警体系，只能靠音量说话。**
+### 治理节奏：先发现，再收，再复盘
+
+基数问题通常不是一次清理就能结束的。建议按固定节奏滚动推进：
+
+1. **发现**：每周跑一次高基数指标榜单，标记序列数与增长率异常的指标。
+2. **收敛**：对确认无界的标签改模板化或 relabel 丢弃，变更走评审。
+3. **复核**：观察两到四周序列曲线、查询延迟与告警覆盖是否受影响。
+4. **沉淀**：把命名与标签规范写进评审清单，新指标默认禁止携带主键与自由文本。
+
+如果团队同时跑多个 Prometheus 实例，还要按服务与环境分别统计基数，避免一个大实例把所有问题混在一起看不清楚。
+
+### 本章要点
+
+- 基数爆炸的典型来源是把路径参数、用户主键、自由文本错误信息当成 label，取值无界增长。
+- 先用 `count by (__name__)` 与分维度 `topk` 定位高基数指标，再用 `promtool` 校验规则与配置。
+- 收敛顺序是：应用侧模板化 → 采集侧 relabel 丢弃或 labeldrop → recording rules 预聚合分层。
+- 治理要在内存成本、查询性能与排障粒度之间取舍，低基数枚举保留，无界维度下沉到日志与链路追踪。
+- 基数治理是持续过程：定期出榜单、变更评审、复核曲线，并把规范固化进指标评审清单。

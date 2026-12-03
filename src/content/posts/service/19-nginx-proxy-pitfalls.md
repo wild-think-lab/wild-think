@@ -1,277 +1,83 @@
 ---
-title: Nginx 反向代理的十个坑（都是上线后才发现的）
-description: 真实代理问题的十个高频坑：Host 头、真实 IP、缓冲、超时、gzip、连接复用、大文件、WebSocket、错误页与日志。
+title: Nginx 配置的模块化：include、map 与 snippet 怎么组织
+description: 按站点、上游、公共 snippet 拆分 Nginx 配置，讲清 include 覆盖规则、map 路由与灰度、upstream 复用及配置校验灰度发布。
 date: 2024-02-18
-tags: [Nginx,排障,日志]
+tags: [Nginx,部署,配置管理]
 ---
 
-### 坑 1：后端拿到的 Host 是错的
+### 起因：十三个站点的超时参数各写各的，改一处要翻十三份配置
+
+站点越接越多之后，配置散在十几个 server 块里：同样的上游连接设置、同样的请求头转发，在每份配置里抄了一遍。某次要统一调整 keepalive 参数，运维翻了十三份文件逐个改，其中一份漏改，线上行为出现差异。这一篇讲怎么把 Nginx 配置按站点、上游、公共片段拆开组织，用 include、map 和 snippet 消除重复；缓冲调优、超时链与 502/504 排查另有专篇，不在此重复。
+
+### 目录怎么拆：站点、上游、公共片段
+
+模块化的第一步是把配置按职责分层。主配置只保留全局参数，站点定义放 `conf.d` 或 `sites-enabled`，上游池单独存放，跨站点复用的公共片段放 `snippets`：
+
+| 片段类型 | 存放位置 | 复用内容 |
+| --- | --- | --- |
+| 站点定义 | conf.d/*.conf | server 块、域名、location 路由 |
+| 上游池 | conf.d/upstreams.conf | upstream 定义与连接池参数 |
+| 公共 snippet | snippets/*.conf | 请求头、代理参数、通用日志格式 |
+
+一个上游被多个站点复用时，定义只写一份，各站点 `include` 引用，避免同一池在不同文件里写出不同的服务器列表。片段命名按用途起清楚，`proxy-common.conf`、`upstream-api.conf` 这类名字一看就知道内容，比 `common.conf`、`test.conf` 好用。目录结构建议在仓库里固化成模板，新建站点时从模板复制，而不是照着老站点抄一份再改；模板里只放必须按站点填写的域名和上游，公共部分引用 snippet。站点文件按业务线或环境分目录，避免 `conf.d` 里堆几十个文件找不到归属。
+
+### include 顺序与覆盖规则
+
+`include` 不是简单拼接，要清楚加载顺序与覆盖规则：主配置先加载全局段，再按目录顺序 include 站点与上游；同名指令在不同位置重复定义时，以最终生效位置为准，Nginx 对重复定义的处理随指令类型不同，靠"后写覆盖"记忆很容易出错。稳妥做法是同一指令只在一处定义，公共参数收进 snippet，站点块只写自己的差异。
 
 ```nginx
-# 默认：Host 头被改成上游地址（部分情况下）
-proxy_pass http://backend;
+# nginx.conf 主体
+include /etc/nginx/conf.d/upstreams.conf;
+include /etc/nginx/conf.d/*.conf;
 
-# 正确：把原 Host 传下去
+# snippets/proxy-common.conf
+proxy_http_version 1.1;
+proxy_set_header Connection "";
 proxy_set_header Host $host;
-
-# 如果后端按域名区分，还要传端口
-proxy_set_header Host $host:$server_port;
-```
-
-**症状**：后端生成的绝对链接（如邮件里的链接、重定向）指向内网地址。
-
-**注意 `$host` 与 `$http_host` 的区别**：
-
-```
-$host            优先取 Host 头的域名部分，没有则用 server_name
-$http_host       原样取 Host 头（含端口）
-$proxy_host      上游地址（proxy_pass 里的）
-```
-
-### 坑 2：真实客户端 IP 全是 127.0.0.1
-
-```nginx
 proxy_set_header X-Real-IP $remote_addr;
 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-proxy_set_header X-Forwarded-Proto $scheme;
 ```
 
-**但要小心伪造**：`$proxy_add_x_forwarded_for` 会追加，客户端可以自己先塞一个假的。
+新增站点时先确认要复用哪些公共片段，再在站点块里写差异；不要为了一个站点的特殊需求去改公共 snippet，否则会波及所有引用方。
 
-安全做法（只信任自己的代理链）：
+### map 做变量路由与灰度标记
+
+`map` 适合把"按某个请求特征派生变量"的逻辑集中起来，比如按域名、按请求头、按灰度标记选择上游或返回不同行为，而不是在每个 location 里写一堆判断：
 
 ```nginx
-# 只有来自可信代理的请求才采信 XFF
-set_real_ip_from 10.0.0.0/8;
-real_ip_header X-Forwarded-For;
-real_ip_recursive on;
+map $http_x_canary $upstream_target {
+    default  backend_stable;
+    "1"      backend_canary;
+}
+
+server {
+    location / {
+        proxy_pass http://$upstream_target;
+    }
+}
 ```
 
-然后日志与业务都用 `$remote_addr`（已被 realip 模块修正）。
+灰度标记、环境路由这类规则集中在 map 里，调整时只改一处；map 的默认值必须显式给出，未匹配到的请求落到 default，避免变量为空导致代理到错误上游。map 派生的变量可以再接一层判断做限流、记录日志，复杂规则同样集中定义，不要散落在各 server 块里。
 
-### 坑 3：POST 请求偶发 502
+### upstream 复用与 keepalive
 
-**根因**：`proxy_buffering` 与大请求体。
+上游池复用的前提是连接池参数也跟着复用：keepalive 空闲连接数、keepalive_timeout、keepalive_requests 在 upstream 块里统一配置。引用该池的站点只需 `proxy_pass` 到池名，不必各自重复连接参数。复用带来的收益是后端 TIME_WAIT 减少；要注意 keepalive 生效需要 HTTP/1.1 并清空 Connection 头，这两项写在公共 snippet 里一次配齐。同一上游在不同站点配置不同的 keepalive 参数，本身就是需要消除的重复定义。
 
-```
-Nginx 默认先把请求体完整读进来（client_max_body_size 限制）
-再把响应缓冲后发给客户端
-```
+### 校验与灰度发布配置
 
-大文件上传时的症状：
-
-```
-413 Request Entity Too Large   → client_max_body_size 太小
-502                            → 上游等太久超时
-```
-
-```nginx
-client_max_body_size 100m;
-client_body_buffer_size 128k;      # 超过就写临时文件
-proxy_request_buffering off;        # 流式转发（上传大文件必开）
-```
-
-**`proxy_request_buffering off`** 让 Nginx 边收边转，不再等整个文件。
-
-### 坑 4：超时链没对齐
-
-```nginx
-proxy_connect_timeout 5s;
-proxy_send_timeout 60s;
-proxy_read_timeout 60s;
-send_timeout 60s;
-```
-
-**关键原则：上游超时要小于客户端超时**，否则会出现"客户端已经放弃，Nginx 还在等上游"。
-
-```
-常见链条：
-浏览器(30s) > Nginx(60s?) ✗ 反了
-正确：浏览器(120s) >= Nginx proxy_read_timeout(60s) >= 应用(30s) >= DB(10s)
-```
-
-**越靠下游，超时应该越短**。
-
-### 坑 5：gzip 压了但没生效
-
-```nginx
-gzip on;
-gzip_types text/plain text/css application/json application/javascript;
-gzip_min_length 1024;
-gzip_vary on;
-
-# 不要对已压缩的内容再压
-gzip_disable "msie6";
-```
-
-**注意**：
-
-```
-① gzip_types 默认只含 text/html，其他类型要显式加
-② 图片/视频不要加（已经压缩过）
-③ 代理场景下，如果上游已经 gzip，Nginx 不会再压
-```
-
-验证：
+配置改动上线前先做语法与生效校验：
 
 ```bash
-curl -H 'Accept-Encoding: gzip' -I https://example.com/ | grep -i content-encoding
+nginx -t
+nginx -T | grep -n "proxy_pass\|map "
 ```
 
-### 坑 6：上游连接不复用（性能杀手）
+`nginx -t` 只查语法，`nginx -T` 导出合并后的完整配置，用来确认 include 都加载到、重复定义没有打架。配置变更建议先在单台或灰度实例 reload 观察，再滚动到全部实例；回滚就是切回上一份配置文件后 reload，因此改动前要保留旧文件。模块化之后，重复定义导致的行为漂移会明显减少：每个参数只有一份出处，diff 配置时也能一眼看出站点间的真实差异。
 
-```nginx
-upstream backend {
-    server 10.0.0.1:8080;
-    keepalive 32;                      # 每个 worker 保持 32 个空闲连接
-    keepalive_timeout 60s;
-}
+### 本章要点
 
-server {
-    location / {
-        proxy_pass http://backend;
-        proxy_http_version 1.1;             # 必须 1.1
-        proxy_set_header Connection "";      # 清掉 close
-    }
-}
-```
-
-**`proxy_http_version 1.1` + `Connection ""`** 是复用的必要条件，缺一个都不生效。
-
-效果：高并发下后端看到的 TIME_WAIT 大幅减少。
-
-### 坑 7：大文件下载内存暴涨
-
-```nginx
-location /download/ {
-    proxy_buffering off;               # 不缓冲整个响应
-    proxy_max_temp_file_size 0;        # 或限制临时文件大小
-    sendfile on;
-}
-```
-
-**默认 `proxy_buffering on`** 会把大响应先写磁盘（`proxy_temp_path`），磁盘慢时会成为瓶颈。
-
-**取舍**：关闭缓冲会降低客户端慢时的保护，但对大文件是必要的。
-
-### 坑 8：WebSocket 连不上
-
-```nginx
-location /ws/ {
-    proxy_pass http://backend;
-    proxy_http_version 1.1;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection "upgrade";
-    proxy_read_timeout 3600s;          # 长连接要放宽
-}
-```
-
-**症状**：握手 101 但没有数据流 / 60 秒后断开。
-
-**60 秒断开** 通常就是 `proxy_read_timeout` 默认 60s 导致。
-
-### 坑 9：错误页把 JSON 接口搞坏了
-
-```nginx
-error_page 502 503 504 /50x.html;
-
-# 但 API 请求应该返回 JSON
-location /api/ {
-    proxy_intercept_errors off;        # 不要拦截上游的错误
-}
-```
-
-**`proxy_intercept_errors on`** 会把上游的 4xx/5xx 替换成 Nginx 错误页 → 客户端收到 HTML 而非 JSON。
-
-### 坑 10：日志里看不出问题
-
-```nginx
-log_format main '$remote_addr - $request_id [$time_local] '
-                '"$request" $status $body_bytes_sent '
-                '"$http_referer" "$http_user_agent" '
-                'rt=$request_time uct=$upstream_connect_time '
-                'uht=$upstream_header_time urt=$upstream_response_time';
-
-access_log /var/log/nginx/access.log main;
-```
-
-**四个时间字段的意义**：
-
-```
-$request_time           整个请求（含客户端传输）
-$upstream_connect_time  与上游建连耗时
-$upstream_header_time   上游返回首字节耗时
-$upstream_response_time 上游完整响应耗时
-```
-
-排"慢"的时候先看是哪一段慢：
-
-```
-connect 慢 → 网络/上游 accept 队列满
-header 慢  → 应用处理慢
-response 慢 → 响应体传输慢
-request 慢而 upstream 快 → 客户端慢（网络）
-```
-
-`$request_id` 用来串联链路（透传给上游，日志对齐）。
-
-### 附：一份基础可用的配置
-
-```nginx
-upstream app {
-    server 10.0.0.1:8080;
-    keepalive 32;
-    keepalive_timeout 60s;
-}
-
-server {
-    listen 80;
-    server_name app.example.com;
-
-    client_max_body_size 100m;
-
-    location / {
-        proxy_pass http://app;
-        proxy_http_version 1.1;
-        proxy_set_header Connection "";
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Request-Id $request_id;
-
-        proxy_connect_timeout 5s;
-        proxy_read_timeout 60s;
-        proxy_send_timeout 60s;
-
-        proxy_buffering on;
-        proxy_buffers 8 16k;
-        proxy_buffer_size 32k;
-    }
-
-    location /ws/ {
-        proxy_pass http://app;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_read_timeout 3600s;
-    }
-}
-```
-
-### 检查清单
-
-```
-□ proxy_set_header Host $host
-□ X-Real-IP / X-Forwarded-For / X-Forwarded-Proto
-□ real_ip 只信任可信代理段
-□ client_max_body_size 按业务设
-□ 大文件上传 proxy_request_buffering off
-□ 超时链：浏览器 > Nginx > 应用 > DB
-□ gzip_types 显式列出
-□ 上游 keepalive + HTTP/1.1 + Connection ""
-□ 大文件下载 proxy_buffering off
-□ WebSocket 有 Upgrade/Connection + 长 timeout
-□ API 路径 proxy_intercept_errors off
-□ 日志含四个 upstream 时间与 request_id
-```
+- 配置按站点、上游池、公共 snippet 分层，上游定义只写一份供多站点引用
+- include 顺序与覆盖规则要清楚，同一指令只在一处定义，差异留在站点块
+- map 集中处理按请求特征派生的路由与灰度变量，必须显式配置 default
+- keepalive 连接池参数随 upstream 复用，HTTP/1.1 与 Connection 清空放公共片段
+- 上线前 nginx -t 加 nginx -T 核对合并结果，配置先灰度 reload 再滚动全量

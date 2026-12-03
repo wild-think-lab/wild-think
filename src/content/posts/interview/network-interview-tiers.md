@@ -1,117 +1,75 @@
 ---
-title: 网络方向面试题：从三次握手问到丢包定位
-description: 网络题最容易答成背书。把每条结论挂到"能验证的现象"上，面试官就知道你真抓过包。
+title: 网络面试：BGP 与 OSPF 运维题怎么答
+description: BGP 邻居起不来的排查顺序、路由优选顺序口头表达、OSPF 邻居状态机与卡在 ExStart 的原因、区域划分与 LSA 类型、选路与负载分担，答题先给排查路径再给命令。
 date: 2026-11-20
-tags: [面试,网络,排障,抓包]
+tags: [面试,路由交换,网络]
 ---
 
-网络面试的高分答案有个共同特征：**每个结论后面跟着一个可验证的现象或命令**。
+### 起因：面试问“BGP 邻居一直 Idle，你怎么查”，先背协议定义不如先给排查路径
 
-## 一、TCP 建立与释放
+路由协议面试题，候选人最容易一上来讲 BGP 属性、OSPF 报文类型，但被追问“邻居起不来先看什么”时答不出顺序。运维题的高分答案是先给排查路径：先看邻居状态摘要，再按三层（IP 可达、端口/认证、参数匹配）逐层剥离，最后才落到具体命令。这篇按 BGP 邻居排查、路由优选、OSPF 状态机、区域与 LSA、选路分担五条线整理，命令以 Cisco/华为通用口径为主，具体参数随设备版本为准。
 
-### Q：为什么是三次握手，不是两次？
+### BGP 邻居起不来：排查顺序
 
-**结论**：两次无法让双方都确认"对方收到了我的初始序列号且我也收到了对方的"，也无法防止历史重复连接。
+**结论**：先看 `show ip bgp summary`（华为对应 `display bgp peer`），定位邻居处于 Idle/Active/Connect 哪一步，再按可达性、TCP 端口、认证与参数匹配逐层查。
 
-**原理**：第三次握手让服务端确认自己的 SYN+ACK 被收到，同时客户端借此确认服务端已就绪。序列号同步是可靠传输的前提。
+| 状态 | 含义 | 优先排查方向 |
+| --- | --- | --- |
+| Idle | 未开始或被策略拒绝 | 邻居配置、路由是否可达、认证 |
+| Active | 主动尝试 TCP 连接 | 对端是否监听、端口 179、更新源地址 |
+| OpenSent | TCP 已建，协商中 | AS 号、认证密钥、hold time、router-id |
 
-**追问**：SYN 洪水攻击怎么防？——`net.ipv4.tcp_syncookies=1` 开启后，SYN 队列满时用加密 cookie 回复，不占半连接队列；同时确认 `tcp_max_syn_backlog` 与 `somaxconn` 是否合理。
-
-### Q：四次挥手为什么不能三次？
-
-**结论**：TCP 是全双工，两个方向要各自独立关闭。收到 FIN 只说明对方没有数据要发了，我方可能还有数据要发，所以 ACK 与 FIN 不能合并。
-
-**追问**：为什么有 TIME_WAIT，等多久？——2MSL（Linux 实现 60s），保证最后 ACK 可重传、旧报文不在新连接中出现。
-
-### Q：服务端出现大量 CLOSE_WAIT 说明什么？
-
-**结论**：**应用层没有调用 `close()`**。这是代码问题，不是网络问题。
-
-**原理**：收到对方 FIN 后内核自动回 ACK 并进入 CLOSE_WAIT，等待应用关闭；应用不关就一直挂着，句柄泄漏直到耗尽。
-
-```bash
-ss -tan state close-wait | head
-lsof -p <pid> | wc -l      # 看句柄数量是否异常增长
+```text
+show ip bgp summary              # 看邻居状态与最后报错（Cisco 口径）
+ping <peer-ip>                   # 三层可达性
+show tcp brief | include 179     # TCP 179 是否建立
+show running-config | section router bgp
 ```
 
-## 二、连接与端口
+常见不匹配点：本地与对端 AS 号填反、`update-source` 指定的源地址与对端 neighbor 地址不一致、认证密钥两边不同、直连或非直连邻居缺少多跳设置。先确认配置里的 AS 号、邻居地址、更新源三处一致，再谈属性优选。
 
-### Q：一台服务器能支撑多少并发连接？
+### 路由优选顺序：口头表达怎么说
 
-**结论**：理论上受四元组数量限制（本地端口约 28k 个到同一目的），实际受 `ulimit -n`、内存（每连接 socket 缓冲）、应用架构限制。
+BGP 选路按属性顺序比较，常见口径是：weight（Cisco 私有）→ local preference → 本地始发 → AS-path 长度 → 起源类型 → MED → eBGP 优先于 iBGP → IGP 到下一跳的度量。答题时不用背完整表，重点讲清“先比本地可控的偏好，再比路径长短，最后比来源与度量”，并说明 MED 只在相邻 AS 间比较、默认不跨 AS。具体属性优先级以设备厂商文档为准。
 
-**原理**：`fs.file-max`、`nofile` 是硬门槛；`tcp_mem` 控制内核 TCP 内存。作为服务端时，四元组的"本地端口"是服务端口固定，因此限制来自客户端 IP×端口组合，可达数百万。
+### OSPF 邻居状态机与卡在 ExStart
 
-**追问**：怎么突破单机上限？——多进程/多 IP（`SO_REUSEPORT` + 多 listen）、连接复用（HTTP/2、长连接）、水平扩展。
+OSPF 邻居状态依次为 Down → Init → 2-Way → ExStart → Exchange → Loading → Full。卡在不同状态对应不同问题：
 
-### Q：`curl` 很慢但 `ping` 正常，可能是什么？
-
-**结论**：分层剥离。ping 只证明 ICMP 可达，TCP 建连与 TLS 握手可能才是瓶颈。
-
-```bash
-curl -w 'dns:%{time_namelookup} conn:%{time_connect} tls:%{time_appconnect} ttfb:%{time_starttransfer} total:%{time_total}\n' -o /dev/null -s https://example.com
+```text
+show ip ospf neighbor            # 看邻居停留在哪一状态
+show ip ospf interface <if>      # 看区域、Hello/Dead 间隔、网络类型
 ```
 
-- `time_namelookup` 大 → DNS 解析慢（换 DNS、查 `/etc/resolv.conf` 的 `options timeout`）
-- `time_connect` 大 → 建连慢（路由、防火墙、SYN 重传）
-- `time_appconnect` 与 `time_connect` 差大 → TLS 握手慢（证书链、会话复用、加密套件）
-- `time_starttransfer - time_appconnect` 大 → 服务端处理慢
+**卡在 ExStart 的常见原因**：MTU 不一致——双方在协商初始 DBD 报文时比较接口 MTU，一边 MTU 大于对端就无法进入 Exchange；其次是 router-id 冲突、邻居间网络类型不匹配（如一边 Broadcast 一边 point-to-point）。Hello/Dead 间隔不一致则通常卡在 Init/2-Way 之前。排查先核对 MTU、router-id、区域号、Hello/Dead 间隔与网络类型。
 
-## 三、丢包与延迟
+### 区域划分与 LSA 类型
 
-### Q：怎么定位丢包发生在哪一跳？
+**结论**：OSPF 用区域控制泛洪范围，骨干区域 Area 0 必须存在，非骨干区域都连到 Area 0；LSA 按类型传播不同范围的路由信息。
 
-**结论**：`mtr` 双向对比，注意 ICMP 限速会造成"假丢包"。
+| LSA 类型 | 产生者 | 传播范围 |
+| --- | --- | --- |
+| Type 1 Router LSA | 路由器自身 | 本区域 |
+| Type 2 Network LSA | DR | 本区域 |
+| Type 3 Summary LSA | ABR | 跨区域 |
+| Type 5 External LSA | ASBR | 自治系统内 |
 
-```bash
-mtr -n -c 100 target            # 逐跳丢包率
-# 反向也在目标机跑一遍，确认是单向还是双向
-```
+虚链路用于修补物理上未直连 Area 0 的区域，但属于临时补救；末梢区域（Stub）不接收 Type 5 外部路由，能减少路由器 LSDB 规模。具体区域类型与 LSA 行为以设备版本文档为准。
 
-判据：**只有某一跳 100% 丢包但后续跳正常 → 该设备不响应 ICMP，不是真丢包**；若某跳开始持续丢包且后续跳都丢 → 该链路真实丢包。
+### 选路与负载分担
 
-**追问**：TCP 丢包怎么确认？——`ss -ti` 看 `retrans`、`lost`；`netstat -s | grep -i retrans` 看全局重传率；抓包里出现重复 ACK 与快速重传即证实。
+OSPF 按开销（cost）选最短路径，支持等价路径负载分担；BGP 默认单路径优选，需要通过配置实现多路径。答题时区分两类：IGP 的等价分担看度量是否相等；BGP 多路径受限于 AS-path、MED 等是否一致，且厂商实现不同。现场要先确认当前路由表实际走哪条，再谈为什么分流不均。
 
-### Q：为什么带宽够但传输很慢？
+排查分流不均时，先看路由表里同一前缀有几条下一跳，再逐条比对 cost/metric 是否相等；只有度量完全一致的路径才会进入分担组。BGP 侧还要注意团体属性、路由策略可能把其中一条路径过滤或抬高了偏好，表面看两条邻居都在，实际只有一条进了路由表。这类题的回答顺序仍是：先查路由表现状，再回到邻居与属性配置，不要先假设是链路质量问题。
 
-**结论**：常见三因——**窗口太小（BDP 受限）、丢包导致拥塞窗口反复收缩、单流被限速**。
+### 答题套路：先路径后命令
 
-**原理**：吞吐 ≈ 窗口/RTT。长肥管道（高 RTT）必须开大窗口（`tcp_rmem/wmem` + 窗口缩放），否则带宽用不满。
+网络运维题先讲排查顺序，再给命令：状态摘要定位卡点 → 三层可达 → 端口与协议 → 参数匹配（AS/MTU/认证/间隔）→ 最后看属性与路由表。把结论挂到可观察的状态和命令输出上，比直接复述协议概念更能体现排障经验；涉及厂商私有参数时说明以官方文档和设备命令手册为准。
 
-```bash
-ss -ti | grep -E 'cwnd|rtt'
-sysctl net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_window_scaling
-```
+### 本章要点
 
-## 四、DNS 与 HTTP
-
-### Q：DNS 解析慢/失败怎么排查？
-
-**结论**：按"本地缓存 → 递归服务器 → 权威服务器"三段查。
-
-```bash
-dig +trace example.com         # 从根开始走一遍
-dig @8.8.8.8 example.com +short
-cat /etc/resolv.conf           # 注意 options timeout:1 attempts:2
-```
-
-容器里要注意 `/etc/resolv.conf` 被 Docker 改写为 `127.0.0.11`，宿主机 DNS 故障会放大成"所有服务变慢"。
-
-### Q：HTTP/1.1、HTTP/2、HTTP/3 的核心差异？
-
-| 版本 | 连接 | 并发 | 队头阻塞 |
-| --- | --- | --- | --- |
-| 1.1 | 每域 6 条 TCP | 靠多连接 | 有（同连接内串行） |
-| 2 | 单 TCP 多路复用 | 流并发 | TCP 层仍有（丢包阻塞所有流） |
-| 3 | QUIC over UDP | 流并发 | 基本消除（流级独立） |
-
-**追问**：为什么 HTTP/2 在丢包高的时候可能比 1.1 还慢？——单连接多路复用把鸡蛋放一个篮子，TCP 丢包会阻塞全部流。
-
-## 五、答题套路
-
-1. 先给判断（"这是 CLOSE_WAIT 堆积，属于应用没关连接"）
-2. 说机制（内核状态机怎么走）
-3. 给验证命令（`ss` / `mtr` / `curl -w` / `tcpdump`）
-4. 说边界（ICMP 限速、NAT 改写、容器网络差异）
-
-> 网络题最忌讳"概念正确但没有现象支撑"。能说出"用哪条命令看到什么"，就已经超过大多数候选人。
+- BGP 邻居排查先看 summary 状态：Idle 查配置与可达，Active 查 179 与更新源，OpenSent 查 AS 号、认证与参数
+- 优选顺序口头表达为本地偏好在前、路径长短其次、来源与度量在后；MED 默认只在相邻 AS 间比较
+- OSPF 状态机走到 Full 才算邻接成功；卡 ExStart 重点查 MTU、router-id 冲突与网络类型
+- Area 0 是骨干，LSA 1/2 限本区域、3 跨区域、5 传外部；Stub 区域过滤外部路由以减小 LSDB
+- 答题先给分层排查路径再落命令，厂商私有属性与版本差异以官方文档为准
