@@ -1,171 +1,87 @@
 ---
 title: 用 eBPF 看清系统：不重启、不埋点也能观测
-description: bpftrace 十行脚本解决常见问题、bcc 工具速查、以及五个"eBPF 也不是万能"的边界。
+description: eBPF 系统观测：一行脚本统计调用延迟与追踪新建连接，现成工具输出，内核支持前提与采集开销边界。
 date: 2024-12-26
 tags: [Linux,可观测,内核]
 ---
 
-### 它凭什么好用
+### 起因：线上进程偶尔卡顿，加埋点来不及，top 又看不出瓶颈
 
-```
-① 内核态执行，开销低
-② 不需要改代码、不用重启
-③ 能看到"系统调用/函数级"的真相
-```
+一台生产机某批进程偶发卡顿几秒，CPU 平均值不高，top、iostat 看不出瓶颈，业务怀疑是系统调用、网络连接或磁盘 IO 拖慢。来不及改代码埋点，也不能常驻重监控，这时用 eBPF 单次采集：临时挂载探针抓一段时间的调用延迟、新建连接和进程生命周期，不重启业务、不改代码，看清卡顿发生时内核在干什么。eBPF 适合不侵入、按需采集、看完即走的场景；但有内核版本、BTF 支持和开销边界，不是所有环境都能跑。
 
-**"进程到底卡在哪个系统调用"** 是传统工具（top/iostat）答不了的问题。
+### bpftrace 一行脚本：syscall 延迟与 tcp_connect
 
-### bpftrace 五条立即可用
-
-**① 谁在打开文件**
+bpftrace 用单行表达式就能挂载内核探针。按进程统计系统调用延迟，可在 `tracepoint:syscalls:sys_enter` 记录进入时间，在 `sys_exit` 计算耗时并按进程聚合；追踪 `tcp_connect` 则抓内核建立连接时的目标地址与端口。
 
 ```bash
-bpftrace -e 'tracepoint:syscalls:sys_enter_openat { printf("%s %s\n", comm, str(args->filename)); }'
+# 按进程统计 read/write 类 syscall 耗时（bpftrace 一行）
+bpftrace -e 'tracepoint:syscalls:sys_enter_write { @[comm] = nsecs; }
+  tracepoint:syscalls:sys_exit_write { $t = nsecs - @[comm]; @lat[comm] = hist($t); delete(@[comm]); }'
+
+# 追踪新建 TCP 连接：打印进程、目标 IP 与端口
+bpftrace -e 'kprobe:tcp_connect { printf("%s -> %s:%d\n", comm,
+  ntop(inet_saddr((struct sock *)arg0)),
+  ((struct sock *)arg0)->__sk_common.skc_dport); }'
 ```
 
-**② 哪个进程在疯狂 syscall**
+脚本判读：直方图（hist）把耗时按桶分布，长尾桶高说明存在慢调用；连接列表里反复出现同一内网地址或高端口，要核对是否连接池行为异常或外联失控。bpftrace 支持按 pid、进程名、容器过滤，避免全机采集放大输出。探针只在采集窗口挂载，结束即卸载，不长期留在内核里。
+
+写探针前先明确要回答的问题：是哪个进程慢、慢在哪个调用、卡在内核还是等待 IO。据此选 tracepoint、kprobe 或 uprobe：系统调用用 tracepoint，内核函数用 kprobe，用户态函数用 uprobe。在热路径上挂探针要克制，采集窗口从短到长，先抓几十秒看分布再决定是否延长。bpftrace 内置聚合函数（count、sum、hist、avg）足够做多数统计，复杂聚合放到用户态离线分析，不在内核里算。
+
+追踪连接时核对五元组和方向：本地地址、对端地址、端口与连接状态；异常外联要结合应用配置和访问日志确认是否合法。进程生命周期类脚本配合执行参数，能看到谁拉起了子进程、定时任务在跑什么。采集到的事件带时间戳，便于和业务报错时间点对齐。
+
+### bcc 工具：execsnoop 与 tcplife 的输出
+
+bcc 套件提供现成工具，不用自己写探针。`execsnoop` 追踪新进程创建，适合看谁在fork子进程、定时任务拉起了什么；`tcplife` 记录 TCP 连接从建立到关闭的存活时长与收发字节，适合发现短连接风暴、连接泄漏和慢连接。
 
 ```bash
-bpftrace -e 'tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }'
+# 实时追踪新执行的进程（命令行、父子进程）
+execsnoop
+
+# 记录 TCP 连接生命周期：源/目的、存活时间、收发字节
+tcplife
 ```
 
-**③ 文件读取延迟分布**
+典型输出中，`execsnoop` 每行一个新进程，含 PID、父 PID、命令行；`tcplife` 每行一条连接，显示 local/remote、age、RX/TX 字节。判读要点：同一命令高频出现说明有脚本循环拉起进程；连接存活极短且数量巨大是短连接问题；连接长期不关闭、字节不增长是空闲或泄漏。工具只读内核事件，不介入业务逻辑。
+
+### 内核版本、BTF 与加载前提
+
+eBPF 不是装上 bpftrace 就能跑，前提在环境。内核需要较新版本（主流发行版 4.15 以上逐步支持，5.x 后功能完整）；CO-RE（一次编译到处复用）依赖 BTF（BPF Type Format），内核要开启 `CONFIG_DEBUG_INFO_BTF`，或提供 vmlinux BTF 文件。缺 BTF 时，依赖结构体偏移的探针会加载失败，需要为内核匹配对应头文件。
+
+| 前提项 | 满足条件 | 不满足的表现 |
+| --- | --- | --- |
+| 内核版本 | 较新稳定版，功能与探针齐全 | 部分 tracepoint/kprobe 不存在，脚本无法挂载 |
+| BTF / CO-RE | 内核开启 DEBUG_INFO_BTF 或有 vmlinux | 结构体偏移解析失败，探针加载报错 |
+| 权限 | root 或 CAP_BPF/CAP_SYS_ADMIN | 探针被拒绝，报权限不足 |
+| 工具链 | bpftrace/bcc 与内核版本匹配 | 工具ABI 不兼容，加载或读取异常 |
+
+容器内使用还要核对宿主内核版本：容器共享宿主内核，探针能力取决于宿主而不是容器镜像；受限环境可能禁掉 BPF syscall。跑之前先用 `uname -r`、`grep BTF /boot/config-$(uname -r)` 确认前提，避免脚本写好却在目标机加载不了。
+
+### 单次采集的开销边界
+
+eBPF 探针本身开销很低，但采集规模决定总开销。事件量大时（每秒大量 syscall、海量连接），内核到用户态的事件传输和用户态聚合会成为瓶颈；全量抓取高流量接口，延迟和 CPU 占用可能明显上升。因此按需采集：先限定进程、端口或时间窗口，跑几十秒到几分钟看趋势，不常驻全量探针。
+
+开销还要看探针挂载位置：在每秒触发上万次的热路径上做地图更新或字符串处理，累积开销会被放大；只读计数、不做复杂聚合的探针影响很小。采集时对比前后 CPU、负载和业务延迟，若发现指标上升就缩短窗口或收紧过滤。eBPF 结果属于观测证据，要和传统指标、日志、抓包交叉印证，单靠一组探针下结论可能误判。
+
+长期观测仍交给常驻监控（指标、日志、链路追踪），eBPF 用于补全这些体系看不到的内核态细节：谁在调用、卡在哪个内核函数、连接从哪来到哪去。探针脚本要纳入版本管理，复杂脚本先在测试机验证加载与输出，避免在生产热路径上试错。
+
+eBPF 能力边界要清楚：它观测内核与系统调用层面，应用内部业务逻辑、数据库查询计划、前端渲染问题不在其视野；探针只能看经过内核的事件，用户态进程内部行为仍需应用日志或 profiling 工具补充。版本不匹配时新探针类型不可用，老内核能挂的探针有限；受限容器环境可能禁掉 BPF 系统调用，需要宿主侧授权。把 eBPF 作为观测工具箱里的一件，和指标、日志、抓包配合下钻，而不是单独依赖它定位全部问题。
 
 ```bash
-bpftrace -e '
-tracepoint:syscalls:sys_enter_read { @start[tid] = nsecs; }
-tracepoint:syscalls:sys_exit_read /@start[tid]/ {
-  @us = hist((nsecs - @start[tid]) / 1000);
-  delete(@start[tid]);
-}'
+# 限定采集时长，避免忘记停止
+timeout 60 bpftrace -e 'tracepoint:syscalls:sys_enter_openat { @[comm] = count(); }'
+
+# 只看指定进程的连接
+tcplife -P 12345
 ```
 
-**④ DNS 查询慢在哪**
+开销判断：采集窗口内对比前后 CPU、负载与业务延迟；输出量过大时缩小过滤条件或降低采样。eBPF 适合补全传统监控看不到的内核态细节，但它不替代指标体系：长期趋势、容量规划仍靠常驻监控；eBPF 用于专项排障和临时下钻。探针写得不当（在热路径上做复杂聚合）也会放大开销，单次采集优先选只读、低聚合的脚本。
 
-```bash
-bpftrace -e '
-kprobe:udp_sendmsg { @[comm] = count(); }
-interval:s:5 { print(@); clear(@); }'
-```
+### 本章要点
 
-**⑤ TCP 重传**
-
-```bash
-bpftrace -e 'kprobe:tcp_retransmit_skb { @[comm, kstack] = count(); }'
-```
-
-**"十行以内解决问题"** 是 bpftrace 的最大优势。
-
-### bcc 工具速查
-
-```bash
-execsnoop            # 实时新进程（抓"谁在偷偷起进程"）
-opensnoop            # 打开的文件
-biolatency           # 块设备 IO 延迟直方图
-biosnoop             # 每次 IO 的进程/偏移/延迟
-tcpretrans           # TCP 重传
-tcplife              # 连接生命周期
-gethostlatency       # DNS 解析延迟
-profile              # CPU 采样（火焰图数据）
-offcputime           # 谁让 CPU 空转等待
-runqlat              # 调度延迟
-cachestat            # 页缓存命中
-```
-
-**排障顺序常用**：
-
-```
-① execsnoop（有没有意外进程）
-② biolatency（磁盘慢不慢）
-③ runqlat（是不是 CPU 争抢）
-④ offcputime（卡在哪）
-⑤ gethostlatency（DNS）
-```
-
-### 火焰图
-
-```bash
-# CPU 火焰图
-profile-bpfcc -af 30 > out.stacks
-flamegraph.pl out.stacks > cpu.svg
-
-# off-CPU（阻塞）火焰图
-offcputime-bpfcc -df 30 > off.stacks
-flamegraph.pl --color=io off.stacks > off.svg
-```
-
-**"CPU 火焰图看'算得久'，off-CPU 火焰图看'等得久'"** —— 后者更能解释"CPU 不高但很慢"。
-
-### 五个边界（eBPF 不是万能）
-
-**① 内核版本要求**
-
-```
-老内核（< 4.9）不支持，或功能受限
-CentOS 7（3.10）需要 BCC 的兼容层，部分工具不可用
-```
-
-**② 需要特权**
-
-```
-需要 CAP_BPF / CAP_SYS_ADMIN
-→ 容器里跑通常需要 privileged 或特定 capabilities
-```
-
-**③ 对用户态函数需要符号**
-
-```
-uprobe 需要二进制带符号（strip 过的会失败）
-```
-
-**④ 有性能上限**
-
-```
-高频事件（每次 syscall 都跑脚本）会明显拉高 CPU
-→ 用过滤器 + 聚合（@map），别 printf 每个事件
-```
-
-**⑤ 不能替代业务埋点**
-
-```
-"为什么这个业务分支慢" —— eBPF 看不到业务语义
-```
-
-### 一个"排障实战"组合
-
-**现象**：应用 P99 从 50ms 涨到 800ms，CPU 只有 20%。
-
-```
-① runqlat → 调度延迟正常
-② biolatency → 磁盘延迟上升（p99 40ms）
-③ biosnoop → 看到某进程大量随机读
-④ 定位到"日志文件被频繁 fsync"
-⑤ 结论：日志同步写导致 IO 放大
-```
-
-**"CPU 不高但慢" → 一定在等什么（IO/锁/网络/调度）**，eBPF 能直接指出来。
-
-### 生产使用的注意
-
-```
-① 先在测试环境验证脚本（避免卡内核）
-② 加超时（bpftrace 用 `-d` 或外部 timeout）
-③ 脚本要能"可重复执行"（不要依赖残留状态）
-④ 记录"跑了什么脚本、结论是什么"（别只截图）
-```
-
-**"在线上跑一个没有超时的 bpftrace"** 有把机器拖住的风险。
-
-### 检查清单
-
-```
-□ 内核版本 ≥ 4.9（最好 ≥ 5.4）
-□ 有 bpftrace / bcc 可用
-□ 能用 execsnoop/biolatency/runqlat 三板斧
-□ 会看 CPU 与 off-CPU 两种火焰图
-□ 脚本有聚合与过滤（不 printf 每事件）
-□ 有超时保护
-□ 容器场景确认 capabilities
-□ 不把它当业务埋点替代品
-□ 排障结论有记录（脚本+现象+根因）
-```
+- bpftrace 一行脚本可按进程聚合 syscall 延迟、追踪 tcp_connect 目标；用直方图看长尾，按 pid/进程名/容器过滤缩小范围
+- bcc 的 execsnoop 看新进程与父子关系，tcplife 看连接存活与收发；高频短进程、短连接风暴、空闲泄漏都能从输出识别
+- 跑前核对内核版本、BTF/CO-RE、权限与工具链匹配；容器共享宿主内核，能力以宿主为准
+- 探针开销低但事件量大会放大传输与聚合成本，按需限定进程、端口与时间窗口，跑完即卸载
+- 采集时对比前后 CPU、负载与业务延迟；输出过大就收紧过滤或降采样，不在热路径做重聚合
+- eBPF 做专项下钻与临时观测，不替代常驻指标体系；长期趋势和容量规划仍靠常规监控

@@ -1,175 +1,114 @@
 ---
 title: TypeScript 工程化：类型不是装饰，是约束
-description: tsconfig 的关键项、类型收窄与泛型的实用写法、以及五个"用了 TS 还是满屏 any"的原因。
+description: 配置关键项与渐进式严格化，类型标注和运行时校验的边界，类型检查进流水线与声明文件发布，以及满屏兜底类型的原因。
 date: 2025-04-12
 tags: [前端,工程化,API]
 ---
 
-### 三个最该开的开关
+### 起因：仓库写了 .ts，线上照样报 undefined 不是函数
+
+项目迁入 TypeScript 后，线上还是冒出"undefined 不是函数"、下标取到空值这类错误。排查发现类型多靠兜底标注，配置没开严格检查，外部接口返回结构在前端凭空假设，类型只在编译期存在、运行时没人校验。TypeScript 的价值不是换后缀，而是用类型约束把错误拦在编译阶段。这篇讲配置关键项、渐进式严格化、类型与运行时校验边界、类型检查进流水线与声明文件发布；类型语法与泛型另文展开。
+
+### tsconfig：几个决定检查强度的关键项
+
+`tsconfig.json` 里真正影响约束强度的是一组严格开关，不是文件数量。先看清每项在拦什么问题：
 
 ```json
 {
   "compilerOptions": {
     "strict": true,
     "noUncheckedIndexedAccess": true,
-    "exactOptionalPropertyTypes": true
+    "moduleResolution": "bundler",
+    "target": "ES2020",
+    "skipLibCheck": true
   }
 }
 ```
 
-**`strict` 是总开关**（含 noImplicitAny、strictNullChecks 等）。
+`strict` 打开一整套严格检查，包含空值检查、隐式 any、函数参数类型等，是约束的基础。`noUncheckedIndexedAccess` 让数组下标与对象索引取值带上 `undefined`，逼开发者处理取不到的情况，正好挡住线上"下标取到空值"这类错误。`moduleResolution` 决定如何解析模块路径，与打包工具和包导出方式匹配，配错会出现类型找不到或路径解析不一致。
 
-**`noUncheckedIndexedAccess`** 让 `arr[0]` 的类型变成 `T | undefined`：
+`target` 决定编译输出的语法级别，`skipLibCheck` 跳过第三方声明文件检查以加快编译。严格项不是一次全打开最稳妥，老代码库直接全开可能冒出成百上千报错；关键是先确认这些开关在项目里的实际效果，再按模块逐步收敛。配置与打包工具的模块、路径别名保持一致，否则编辑器提示和构建结果会打架。
+
+模块解析方式要和依赖的导出形式匹配：用现代打包工具时选对应的 bundler 解析，按旧 Node 解析规则配置会导致类型找不到。路径别名在 tsconfig 与打包配置两侧都要声明，否则编辑器能跳转、构建却解析失败。strict 内部包含多个子项，单独关闭某项时清楚知道关掉的是空值检查还是隐式 any，不要笼统地把 strict 关掉了事。
+
+### 渐进式严格化：老仓库怎么一步步收紧
+
+已有大量 `any` 和隐式错误的仓库，一次性打开全部严格选项往往直接卡住 CI。可行路径是按优先级分批打开检查项，先拦最危险的空值与隐式 any，再收窄索引访问。
 
 ```
-很烦，但能挡住"数组越界"这类真实 bug
+第一批：strict 中的空值检查，处理可空返回与可选字段
+第二批：noUncheckedIndexedAccess，补数组/索引取值的判空
+第三批：noUnusedLocals、noExplicitAny 等风格与兜底项
 ```
 
-**"只开 strict 不开严格索引"** 是折中方案，视项目而定。
+新代码与老代码区分对待：新文件强制严格，遗留文件通过配置排除或临时标注，逐步消化而不是长期豁免。遇到报错优先改代码补类型，而不是用 `any` 压掉；每批开关打开后留下修复清单，避免同类错误反复出现。严格化的进度可度量：统计 `any` 数量、未处理空值报错数，随版本下降。
 
-### 类型收窄的四种方式
+团队约定统一规则：禁止新增无理由 `any`，接口边界必须显式定义类型；类型从数据源向调用方传递，不在中间层层断言。放宽检查要有评审，不能为了赶版本把严格开关关回去。
+
+代码评审把类型质量纳入检查项：函数参数与返回值有明确类型，外部输入有校验，不出现随手断言。存量兜底类型集中记录，随所在模块改动时顺手清理。类型重构小步提交，一次改动一个模块，便于回滚和排查引入的类型错误。新老规则过渡期间，用配置排除遗留目录并标注清理计划，避免豁免范围无限扩大。
+
+### 类型与运行时校验：编译期拦不住什么
+
+TypeScript 类型在编译后被擦除，运行时不存在类型信息。这意味着后端接口返回、本地存储、第三方输入这类运行时才拿到的数据，类型标注只是假设，真实结构不对照样在运行期报错。编译期类型和运行时校验要分清楚职责：
+
+- 编译期类型：约束代码内部调用、字段访问与传参，开发期提示错误。
+- 运行时校验：在数据进入系统的边界，解析并校验外部输入的真实结构。
+
+用 zod 这类库在接口边界做运行时校验，校验通过后再推断出类型：
 
 ```ts
-// ① typeof
-function f(x: string | number) {
-  if (typeof x === "string") return x.toUpperCase();
-  return x.toFixed(2);
-}
+import { z } from 'zod';
 
-// ② 判别联合（最推荐）
-type Result =
-  | { ok: true; data: User }
-  | { ok: false; error: string };
+const UserSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  email: z.string().email(),
+});
 
-function handle(r: Result) {
-  if (r.ok) return r.data.name;   // 这里有 data
-  throw new Error(r.error);       // 这里有 error
-}
-
-// ③ in 操作符
-type A = { a: string };
-type B = { b: number };
-function g(x: A | B) {
-  if ("a" in x) return x.a;
-}
-
-// ④ 自定义类型守卫
-function isUser(x: unknown): x is User {
-  return typeof x === "object" && x !== null && "id" in x;
+type User = z.infer<typeof UserSchema>;
+function parseUser(raw: unknown): User {
+  return UserSchema.parse(raw);
 }
 ```
 
-**"判别联合"是替代"一堆可选字段 + 到处判空"的最好方案**。
+边界原则：可信的内部数据靠类型约束即可，不可信的外部输入（接口响应、表单、消息队列、本地缓存）必须在入口做运行时解析。不要把类型断言 `as` 当作校验手段，断言只是告诉编译器"我确定"，运行时并不检查。校验失败要给出明确报错与兜底，而不是把脏数据带进业务逻辑。
 
-### 泛型的正确用法
+### CI 检查与 .d.ts 发布
 
-```ts
-// 好：约束关系清晰
-function first<T>(xs: T[]): T | undefined {
-  return xs[0];
-}
+类型检查要进流水线，避免错误只在本地编辑器里被看到。CI 里单独跑类型检查，不依赖打包是否成功：
 
-// 好：用 keyof 约束键
-function get<T, K extends keyof T>(obj: T, key: K): T[K] {
-  return obj[key];
-}
-
-// 差：泛型没用上
-function log<T>(x: T): void { console.log(x); }   // 直接用 unknown 即可
+```bash
+tsc --noEmit
 ```
 
-**"泛型只出现一次"基本都是多余的**。
+`--noEmit` 只做类型检查不产出文件，和构建命令分开；打包工具自身的转译可能不做完整类型检查，不能用打包通过代替类型检查。CI 检查失败即阻断合并，保证主干类型干净。配合编辑器保存时检查，让报错在开发阶段就暴露。
 
-### 常用工具类型
+发布给其他包使用的库，要随产物发布类型声明文件。`declaration` 选项生成 `.d.ts`，导出的公共 API 类型完整、内部实现不泄漏。包的 `types` 字段指向声明文件位置，消费方才能拿到类型提示。类型声明要和运行时代码版本对应，发布前确认导出类型没有引用未打包的内部模块。
 
-```ts
-Partial<T>            // 全可选
-Required<T>           // 全必填
-Pick<T, K>            // 选字段
-Omit<T, K>            // 排除字段
-Record<K, V>          // 映射
-Exclude<T, U>         // 联合排除
-Extract<T, U>         // 联合筛选
-ReturnType<F>         // 函数返回
-Parameters<F>         // 函数参数元组
-Awaited<P>            // 解 Promise
-```
+公共 API 变更时同步更新声明类型，避免运行时改了接口、类型还是旧版本。第三方缺类型时安装对应类型包，或在本地声明文件里补最小类型，不在调用处兜底。类型检查与单元测试在流水线里分开报告：类型错误阻断合并，测试失败单独跟踪，两者不要混在一个步骤里掩盖。
 
-**"手写一堆 interface"之前，先想能不能用 `Pick/Omit` 派生**。
+### 为什么用了 TS 还是满屏 any
 
-### 五个"用了 TS 还是满屏 any"的原因
+常见反例有几类：为了过检查随手写 `any`，类型从接口处就缺失，中间只能一路兜底；把外部数据直接断言成内部类型，跳过运行时校验；配置没开严格项，空值与索引问题编译器不提示；报错用类型断言压掉，而不是补类型。结果是 `.ts` 文件很多，类型约束几乎没起作用。
 
-**① 第三方库没类型**
+治理顺序是先把严格检查项打开、在边界补运行时校验，再逐步消除存量 `any`。类型服务于可读性与安全性，不为了指标追求零 `any`，但新增代码要有明确类型出处。遇到第三方库缺类型，补声明文件或用类型包，而不是在调用处堆 `any`。
 
-```
-没有 @types/xxx → 用 any 掩盖
-正确：写一个最小 d.ts 声明（只声明你用到的部分）
-```
+### 工程化判断表
 
-**② 从接口返回值直接 any**
+| 现象 | 问题环节 | 先核对的方向 |
+| --- | --- | --- |
+| 下标取值运行时空值报错 | 索引访问未判空 | 开 noUncheckedIndexedAccess，补判空 |
+| 接口返回结构前端假设错误 | 缺运行时校验 | 边界用 zod 解析再推断类型 |
+| 编译通过线上仍报类型错 | 类型被擦除、断言兜底 | 检查 as 断言与边界校验 |
+| CI 打包成功但本地报类型错 | 流水线没跑类型检查 | 加 tsc --noEmit 独立步骤 |
+| 第三方包无类型提示 | 缺声明文件 | 补类型包或本地 .d.ts |
+| 老仓库一开 strict 报错爆炸 | 未分批收敛 | 按空值、索引、风格分批收紧 |
 
-```ts
-const data: any = await res.json();
-// 正确：用 zod/valibot 校验并推导类型
-const schema = z.object({ id: z.number(), name: z.string() });
-const data = schema.parse(await res.json());   // 类型安全 + 运行时校验
-```
+### 本章要点
 
-**"外部数据必须校验"** —— 类型只在编译期有效，管不了运行时。
-
-**③ `as` 到处断言**
-
-```
-as 是"我知道我比你清楚"，用多了等于放弃类型检查
-```
-
-**④ 只用类型，不做 Lint**
-
-```json
-{
-  "rules": {
-    "@typescript-eslint/no-explicit-any": "error",
-    "@typescript-eslint/no-floating-promises": "error"
-  }
-}
-```
-
-**`no-floating-promises`** 能抓到"忘了 await"（真实事故源）。
-
-**⑤ 类型定义与后端不一致**
-
-```
-手写 interface，后端改了字段 → 运行时才炸
-→ 用 OpenAPI 生成类型（openapi-typescript）
-```
-
-### 项目结构建议
-
-```
-src/
-├── types/          # 全局类型（少量）
-├── api/            # 请求 + 校验（zod）
-├── features/
-│   └── orders/
-│       ├── model.ts      # 领域类型
-│       ├── service.ts    # 数据访问
-│       └── ui/
-└── shared/
-```
-
-**"类型跟着领域走"**，别建一个巨型 `types.ts`。
-
-### 检查清单
-
-```
-□ strict: true
-□ 不开"全局 any"
-□ 外部数据用 schema 校验（zod/valibot）
-□ 用判别联合替代"可选字段 + 判空"
-□ 泛型都有实际约束
-□ 派生类型用 Pick/Omit/Record
-□ Lint 禁 explicit any、禁 floating promises
-□ 接口类型从 OpenAPI 生成
-□ 不滥用 as
-□ 类型定义按领域组织（非单一 types.ts）
-```
+- strict、noUncheckedIndexedAccess、moduleResolution 是决定检查强度的关键项，配置与打包工具保持一致
+- 老仓库分批打开严格检查，新代码强制严格，存量 any 按清单消化，不为赶版本关回开关
+- 编译期类型擦除不参与运行时，外部输入必须在边界做运行时校验，断言不是校验
+- zod 等库在入口解析并推断类型，校验失败给明确报错与兜底
+- CI 独立跑 tsc --noEmit，库产物随附 .d.ts 并在包配置声明类型入口
+- 满屏 any 多来自边界缺类型与断言压错，先补边界校验再收敛存量

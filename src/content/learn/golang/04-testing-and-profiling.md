@@ -7,194 +7,195 @@ minutes: 55
 
 ## 一、先弄懂它是什么
 
-**Go 的错误是一个普通值，不是异常。** 这条设计带来三个连锁后果：
+一个函数写完不代表能上线：调用方会不会传错参数、并发下有没有数据竞争、热点在哪、内存涨在哪，都要靠测试与性能观测回答。这一章讲三件事：怎么用表驱动把多组用例写清楚，怎么跑竞争检测与覆盖率，怎么用基准测试和 pprof 找到真凶；错误包装只讲它和可观测性相关的一面，并发模型在并发那一章，起服务在第一个服务那一章。
 
-```
-① 必须显式检查 if err != nil（没有 try/catch 兜底）
-② 错误可以包装（%w），形成可追溯的链
-③ panic 只用于"程序无法继续"的不可恢复场景
-```
+### 表驱动测试
 
-### 错误包装与判断
+表驱动把输入、期望、说明放进一个切片，循环遍历每个用例调被测函数。好处是新增用例只加一行数据，断言集中；用例名用 `t.Run` 分开，失败时能定位到具体哪一组。相比为每种情况写一个函数，表驱动更短、更容易补齐边界值。
+
+### 竞争检测与覆盖率
+
+`-race` 在运行时插桩检查并发访问同一内存而无同步保护，发现数据竞争会打印访问栈与触发位置；`-cover` 统计被测试执行到的代码比例。覆盖率高不代表没有 bug，只说明这些行被跑到；未覆盖的分支与错误路径才是补测重点。
+
+### 基准测试与 benchmem
+
+`testing.B` 写 `BenchmarkXxx(b *testing.B)`，循环次数由框架控制；`-benchmem` 同时报告每次操作的内存分配次数与字节数。先看分配次数再看耗时：热点常常不是 CPU 算不动，而是循环里反复分配导致 GC 压力。基准要排除预热与计时抖动，正式对比前固定机器与版本。
+
+### pprof 抓 CPU 与内存
+
+CPU profile 记录各函数采样到的耗时占比，内存 profile 记录堆分配。`top` 按占比排序看大头，`list 函数名` 看某函数内部哪一行耗时；先抓 CPU，CPU 正常但延迟高再看堆与 GC。profile 是采样，短任务要先让它跑够采样窗口。
+
+### 逃逸分析
+
+`go build -gcflags="-m"` 打印变量是否逃逸到堆。堆分配越多，GC 压力越大；小对象能留在栈上就不必堆上分配。判断性能问题时，逃逸结论与基准分配数对照看。
+
+### 错误逐层包装的观测意义
+
+返回错误时用 `fmt.Errorf("上下文: %w", err)` 保留原始错误链，上层可以 `errors.Is` 判断类型；裸 `err` 直接返回会丢掉出错位置。包装不是为了写长，而是让排障时看得到上下文。
+
+这张表是本节字典：
+
+| 词 | 一句话解释 |
+| --- | --- |
+| 表驱动 | 用切片存输入期望，循环跑多组用例 |
+| 数据竞争 | 并发读写同一内存且无同步保护 |
+| 覆盖率 | 测试执行到的代码行比例，不代表无错 |
+| 基准测试 | 用 testing.B 量化函数耗时与分配 |
+| benchmem | 报告每次操作的分配次数与字节 |
+| pprof | CPU 与堆采样分析工具，top 看占比大头 |
+| 逃逸分析 | 判断变量留在栈上还是逃到堆上 |
+| 错误链 | 包装后保留原始错误，可 errors.Is 判断 |
+
+合格工程化与凑出来的，差别在用例成表、竞争与覆盖率跑起来、基准看分配、profile 定位到行：
+
+- 合格：边界值进表，`-race` 与 `-cover` 纳入流程，基准对比分配，pprof 找到热点函数。
+- 不合格：每个用例写一个函数，从不跑竞争，基准只看耗时忽略分配，出性能问题凭感觉猜。
+
+**底线：多组用例走表驱动；并发先跑 `-race`；基准同时看耗时与分配；pprof 从 top 下钻到行；栈上能放下就别让变量逃逸。**
+
+## 二、动手：一个可测、可观测的小模块
+
+1. 写被测函数与表驱动测试：
 
 ```go
-if err != nil {
-    return fmt.Errorf("load config %s: %w", path, err)   // %w 保留链
+// calc.go
+package calc
+
+func Sum(a, b int) int {
+    return a + b
 }
 ```
 
 ```go
-errors.Is(err, os.ErrNotExist)      // 判断链中是否有某个哨兵错误
-errors.As(err, &pathErr)            // 判断链中是否有某类型
-errors.Unwrap(err)                  // 取下一层
-```
+// calc_test.go
+package calc
 
-**判据**：日志里 `err.Error()` 只有最外层一句话 → 用了 `%v` 而不是 `%w`，链路断了。
+import "testing"
 
-### 表驱动测试
-
-```go
-func TestParse(t *testing.T) {
-    cases := []struct{ name, in string; want int; wantErr bool }{
-        {"empty", "", 0, true},
-        {"simple", "42", 42, false},
+func TestSum(t *testing.T) {
+    cases := []struct {
+        name       string
+        a, b, want int
+    }{
+        {"正数", 1, 2, 3},
+        {"含零", 0, 5, 5},
+        {"负数", -1, -2, -3},
     }
     for _, c := range cases {
         t.Run(c.name, func(t *testing.T) {
-            got, err := Parse(c.in)
-            if (err != nil) != c.wantErr { t.Fatalf("err=%v", err) }
-            if got != c.want { t.Errorf("got %d want %d", got, c.want) }
+            if got := Sum(c.a, c.b); got != c.want {
+                t.Errorf("Sum(%d,%d)=%d, want %d", c.a, c.b, got, c.want)
+            }
         })
     }
 }
 ```
 
-**这是 Go 测试的唯一主流写法**：一表多用例，失败定位到 `t.Run` 名字。
+新增边界值只需往切片里加一行；失败时 `t.Run` 的名字告诉是哪一组没通过。
 
-### 基准测试不是"跑一遍看时间"
-
-```go
-func BenchmarkParse(b *testing.B) {
-    for i := 0; i < b.N; i++ { Parse("42") }
-}
-```
-
-```
-b.N 由框架自动调整，直到耗时稳定
--go test -bench=. -benchmem  会给出 ns/op 与 B/op（分配次数是性能关键）
-```
-
-### pprof 看什么
-
-| profile | 回答的问题 |
-| --- | --- |
-| `cpu` | 时间花在哪个函数 |
-| `heap` | 谁在分配、谁占着内存 |
-| `goroutine` | 谁阻塞了、栈在哪 |
-| `block` | 谁在等锁/等 channel |
-| `mutex` | 锁竞争热区 |
-
-```go
-import _ "net/http/pprof"   // 挂在默认 mux 的 /debug/pprof/
-```
+2. 跑测试、竞争检测与覆盖率：
 
 ```bash
-go tool pprof http://localhost:8080/debug/pprof/heap
-(pprof) top10
-(pprof) list MyFunc
+go test ./... -race -cover
+# 预期：通过则打印 ok 与覆盖率百分比；有竞争则报告访问栈与触发位置
 ```
 
-**重要**：pprof 端点必须只在内网/受控端口暴露，公网开放等于把内存与调用栈交给别人。
+有竞争先修同步问题再谈性能；覆盖率低的分支补用例，而不是追求数字好看。
 
-## 二、动手：一个可测、可观测的小模块
-
-```go
-// parse.go
-package parse
-
-import (
-	"fmt"
-	"strconv"
-	"strings"
-)
-
-var ErrEmpty = fmt.Errorf("empty input")
-
-func Int(s string) (int, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, ErrEmpty
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil {
-		return 0, fmt.Errorf("parse %q: %w", s, err)
-	}
-	return n, nil
-}
-```
+3. 写基准并看分配：
 
 ```go
-// parse_test.go
-package parse
-
-import (
-	"errors"
-	"testing"
-)
-
-func TestInt(t *testing.T) {
-	cases := []struct {
-		name     string
-		in       string
-		want     int
-		sentinel error   // 需要精确匹配的哨兵错误，nil 表示只要求"有错"
-		wantErr  bool
-	}{
-		{"ok", " 42 ", 42, nil, false},
-		{"empty", "  ", 0, ErrEmpty, true},
-		{"bad", "4x2", 0, nil, true},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got, err := Int(c.in)
-			if c.wantErr {
-				if err == nil {
-					t.Fatalf("want error, got nil")
-				}
-				if c.sentinel != nil && !errors.Is(err, c.sentinel) {
-					t.Fatalf("err=%v want %v", err, c.sentinel)
-				}
-				return
-			}
-			if err != nil || got != c.want {
-				t.Fatalf("got=%d err=%v", got, err)
-			}
-		})
-	}
-}
-
-func BenchmarkInt(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		_, _ = Int("42")
-	}
+func BenchmarkSum(b *testing.B) {
+    for i := 0; i < b.N; i++ {
+        _ = Sum(1, 2)
+    }
 }
 ```
 
 ```bash
-go test ./... -v
-go test -bench=BenchmarkInt -benchmem
-go test -race ./...
-go tool cover -func=coverage.out
+go test -bench=. -benchmem
+# 预期：打印每次操作耗时 ns/op 与分配次数 B/op、allocs/op
 ```
 
-**观察点**：`-benchmem` 会显示 B/op。如果每次解析都分配 2~3 次，说明 `TrimSpace` + `Atoi` 有分配；优化空间就在这里，而不是"换更快的解析库"。
+`allocs/op` 大于零说明循环里有分配；热点先消分配，再优化计算。
+
+4. 抓 CPU profile 并读 top：
+
+```bash
+go test -bench=BenchmarkSum -cpuprofile cpu.out
+go tool pprof -top cpu.out
+# 预期：top 按采样占比列出函数；再用 list 下钻到具体行
+```
+
+占比最高的函数先看；如果大头在运行时而非业务代码，再转向 GC 与内存分配。
+
+5. 看逃逸与错误包装：
+
+```bash
+go build -gcflags="-m" ./calc.go
+# 预期：标注哪些变量逃逸到堆；未逃逸的小对象留在栈上
+```
+
+```go
+if err := doThing(); err != nil {
+    return fmt.Errorf("doThing 失败: %w", err)
+}
+// 预期：上层可用 errors.Is 匹配原始错误，上下文不丢
+```
+
+包装保留错误链，排障时能看到出错环节；逃逸多的对象结合基准分配数一起判断。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 错误日志只有一行"failed" | 未用 `%w` 包装 | 逐层 `fmt.Errorf(... %w)` |
-| `errors.Is` 永远 false | 哨兵错误被 `%v` 丢掉 | 包装方式 |
-| 测试偶发失败（CI 特有） | 依赖时间/顺序/并发 | `-race`、固定随机种子 |
-| 基准数字每次差很多 | 未固定 `b.N` 预热/环境噪声 | 多跑几轮、绑核 |
-| heap profile 显示某函数一直分配 | 循环内新建对象/字符串拼接 | 复用缓冲、`strings.Builder` |
-| mutex profile 有热点 | 锁粒度过粗 | 分段锁/atomic/无锁结构 |
+| `-race` 报告数据竞争 | 并发读写同一变量无锁或无通道同步 | 看竞争栈上的两处访问，补互斥或通道保护 |
+| 覆盖率高仍出 bug | 未覆盖错误分支与边界值 | 补异常路径用例，不只看行覆盖 |
+| 基准耗时高且 allocs/op 不为零 | 循环内反复分配，GC 压力大 | 先消除循环内分配，复用对象再测耗时 |
+| CPU top 大头在运行时 | 频繁堆分配触发 GC | 查逃逸与分配次数，减少堆对象 |
+| 基准对比结果抖动 | 机器负载不均或未预热 | 固定环境、多次运行，排除预热干扰 |
+| 上层判断不到错误类型 | 错误被裸返回丢了包装链 | 用 %w 包装，errors.Is 匹配原错误 |
+| 小对象大量堆分配 | 变量逃逸到堆 | 看 gcflags=-m 输出，缩小对象或值传递 |
+| 测试只覆盖正常路径 | 用例只写了输入 happy path | 补零值、边界、错误返回用例 |
 
 ## 四、五个坑
 
-1. **`if err != nil { log.Fatal(err) }` 在库里**：库不该决定进程生死。
-2. **用字符串比较错误**：`err.Error() == "..."` 一改文案就崩，用 `errors.Is`。
-3. **测试只覆盖 happy path**：异常分支从没被执行过。
-4. **benchmark 里做无关初始化**：测的是初始化而不是目标函数。
-5. **pprof 开在公网端口**：信息泄露 + 可被用来打 CPU。
+1. **每个用例单独写测试函数**
+   现象：同类分支写了十几个相似测试，加边界值要复制粘贴。
+   原因：没用表驱动收纳多组输入期望。
+   怎么避免：输入期望进切片循环跑，用例名用 t.Run 区分。
+
+2. **只跑测试从不跑竞争检测**
+   现象：本地单测通过，上线后并发偶发崩溃。
+   原因：无并发触发路径没被执行到，竞争未暴露。
+   怎么避免：`go test -race` 纳入提交流程，并发代码必跑。
+
+3. **基准只看耗时不看分配**
+   现象：耗时差不多，线上 GC 却很频繁。
+   原因：`-benchmem` 没看，分配次数被忽略。
+   怎么避免：基准同时记录 ns/op 与 allocs/op，先消分配再比耗时。
+
+4. **profile 抓错类型**
+   现象：CPU 正常却延迟高，还在反复抓 CPU profile。
+   原因：问题在堆分配或锁等待，不在 CPU 计算。
+   怎么避免：先 CPU，CPU 正常再抓堆与阻塞，按症状选 profile 类型。
+
+5. **错误裸返回丢上下文**
+   现象：线上只看到底层一句报错，不知道哪一步失败。
+   原因：逐层 return err 没有包装上下文。
+   怎么避免：用 %w 包装保留错误链，排障能沿链定位环节。
 
 ## 五、检查清单
 
 ```
-[ ] 错误逐层 `%w` 包装，对外用 `errors.Is/As` 判断
-[ ] 库函数不 panic、不 Fatal
-[ ] 关键逻辑都有表驱动测试，覆盖错误分支
-[ ] CI 跑 `go vet` + `-race` + 覆盖率
-[ ] 性能问题先用 pprof 定位，再改代码
-[ ] pprof 只在内网/鉴权后暴露
+[ ] 会用切片组织输入期望，写表驱动测试并用 t.Run 分组命名
+[ ] 知道 -race 查数据竞争、-cover 看覆盖率且覆盖率不等于无错
+[ ] 会写 testing.B 基准，用 -benchmem 看分配次数与字节
+[ ] 会抓 CPU profile 并用 top 按占比找大头，再 list 下钻
+[ ] 能用 gcflags=-m 看变量是否逃逸到堆
+[ ] 分得清 CPU 热点与堆分配、GC 压力各自该抓哪种 profile
+[ ] 会用 %w 包装错误并保留错误链，errors.Is 判断类型
+[ ] 知道基准要固定环境、多次运行排除抖动
+[ ] 会补零值、边界与错误返回路径的用例
+[ ] 有练习目录，敢故意制造一处竞争并用 -race 复现再修掉
 ```

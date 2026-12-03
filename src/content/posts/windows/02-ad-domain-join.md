@@ -1,96 +1,116 @@
 ---
 title: 搭一个 AD 域：从装角色到把电脑加进来
-description: 域控不是"装个角色就完事"，DNS 指向、SRV 记录、加入域失败的五种原因，全在这一篇。
+description: 加域流程：DNS 指向与 SRV 记录，加域命令与连通验证，域控诊断，时间容差，重名残留账号与信任关系。
 date: 2022-05-28
 tags: [Windows,域控,DNS,实验]
 ---
 
-### 域到底解决了什么
+### 起因：新机器加域，报"找不到网络路径"
 
-没有域，每台电脑自己管自己的账号：10 台机器 10 套密码，改一个人要动 10 次。有域之后：
+一台新工作站加域，弹窗报"找不到网络路径"，换管理员账号重试仍失败。检查发现 DNS 还指向家用路由器，解析不到域控 SRV 记录；改指域控后又遇"信任关系失败"，是同名机器账号在 AD 残留过。加域失败表面是网络问题，实际常是 DNS、SRV、时间同步、机器账号一串前置条件没对齐。本篇拆开加域前提、命令、域控诊断、Kerberos 时间容差与重名残留，给验证命令和判读依据，按顺序定位比反复重装域控有效。
 
-- **一处改，全网生效**：账号、密码、权限、策略都在域控上。
-- **统一身份**：登录任意加入域的电脑，桌面、权限、映射盘都一样。
-- **策略下发**：组策略统一控制 U 盘、屏保、防火墙、软件安装。
+### 加域前提：DNS 指向域控与 SRV 记录
 
-一句话：域是"集中身份与策略"，不是"多一台服务器"。
-
-### 装 AD DS 角色
-
-在准备做域控的机器上（Administrator 打开 PowerShell）：
+客户端找域控靠的是 DNS 里的 SRV 记录，而不是直接猜 IP。加域前必须满足：客户端首选 DNS 指向域控（或能解析域控 SRV 的内部 DNS），网络放通域控所需端口，机器名不与现有账号冲突。
 
 ```powershell
-Install-WindowsFeature AD-Domain-Services -IncludeManagementTools
-Install-WindowsFeature DNS -IncludeManagementTools
-```
-
-然后用向导提升为域控（新建林）：
-
-```powershell
-Import-Module ADDSDeployment
-Install-ADDSForest `
-  -DomainName "corp.lab" `
-  -DomainNetbiosName "CORP" `
-  -InstallDns:$true `
-  -SafeModeAdministratorPassword (ConvertTo-SecureString "P@ssw0rd!Lab" -AsPlainText -Force) `
-  -Force
-```
-
-执行完会自动重启。**域控的 DNS 必须指向自己**（`127.0.0.1` 或本机固定 IP），指向外部 DNS 会导致客户端找不到域。
-
-### 验证域控真的活了
-
-```powershell
-Get-ADDomain
-Get-Service NTDS, DNS, KDC, Netlogon
+# 客户端先确认 DNS 能解析域名与域控 SRV 记录
+nslookup corp.lab
 nslookup -type=SRV _ldap._tcp.dc._msdcs.corp.lab
 ```
 
-第三条是关键：客户端找域控靠 **SRV 记录**，查不到 SRV 就一定加入域失败。很多"域控装好了但加不进去"的根因就在这。
+第一条返回域控 IP，第二条能列出域控的主机名与端口，才算定位到域控。域控自身的 DNS 也要指向本机（127.0.0.1 或固定 IP），指向外部 DNS 会导致客户端找不到域。SRV 记录缺失或被删，是"域控装好了但机器加不进去"最常见的根因；记录由 Netlogon 服务注册，服务异常时记录不会自动出现。
 
-### 把一台电脑加入域
+网络层面还要放通域控依赖的端口：DNS 53、LDAP 389、Kerberos 88、SMB 445、RPC 135 与动态端口范围。客户端通常把网卡配置文件设为"域网络"，防火墙规则才放行域内通信；公网配置文件会拦掉这些端口。加域前先 `Test-NetConnection -ComputerName <DC> -Port 389` 逐个验证连通，避免 DNS 通了但端口被拦。客户端机器名也不要超过 15 个字符，NetBIOS 名超限会在加域或登录时出问题。
 
-客户端侧（DNS 先改成域控 IP）：
+### 加域命令：Add-Computer 与 nltest 验证
+
+图形入口是 `sysdm.cpl` → 更改 → 域，输入域名；命令行用 `Add-Computer`，提供域凭据后重启生效。
 
 ```powershell
-# 图形方式：sysdm.cpl → 更改 → 域，输入 corp.lab
-# 命令行方式（需要重启）
-Add-Computer -DomainName "corp.lab" -Credential (Get-Credential) -Restart
+# 加入指定域，使用域管理员凭据，完成后重启
+Add-Computer -DomainName "corp.lab" `
+  -Credential (Get-Credential) -Restart
+
+# 不重启，仅加入，稍后手动重启
+Add-Computer -DomainName "corp.lab" -Credential (Get-Credential)
 ```
 
-加入成功后，登录界面会出现 `CORP\用户名`。
+加入后用 `nltest` 验证能否联系到域控、当前安全通道是否正常：
 
-### 加入域失败的六种原因
+```powershell
+# 查询指定域的域控，确认客户端能发现 DC
+nltest /dsgetdc:corp.lab
 
-| 报错 | 原因 | 处理 |
+# 验证本机与域控之间的安全通道
+nltest /sc_query:corp.lab
+```
+
+`/dsgetdc` 返回域控主机名、地址与站点信息，说明发现与连通正常；`/sc_query` 返回安全通道状态，`Status = 0` 表示通道可用。登录界面出现 `CORP\用户名` 即加域成功；若仍用本地账号登录，要确认登录时选择的是域身份。
+
+退域再加入时，先从域内正常退出到工作组，重启后再加入；不要在断网状态下强行改工作组。加域用的账号要有把计算机对象写入对应 OU 的权限，普通域用户默认只能在 Computers 容器建有限数量的机器账号；受限环境下让域管理员代加，或提前授权目标 OU。加入后计算机对象在 AD 里归属哪个 OU，决定它继承哪组 GPO，规划机器命名与 OU 结构时一并考虑。
+
+### 域控健康：dcdiag 与 Netlogon 服务
+
+客户端加不上域，有时问题在域控侧。用 `dcdiag` 跑系统诊断，重点看 DNS 测试；服务状态核对 NTDS、DNS、KDC、Netlogon。
+
+```powershell
+# 域控上运行 DNS 专项诊断
+dcdiag /test:dns
+
+# 核对关键服务状态
+Get-Service NTDS, DNS, KDC, Netlogon
+
+# 检查域对象与默认策略
+Get-ADDomain
+```
+
+`dcdiag /test:dns` 报记录缺失、委派或反向解析问题时，先修 DNS；Netlogon 停止会导致 SRV 记录不注册。多域控环境还要看 AD 与 SYSVOL 复制是否完成，新加的域控在复制同步前，客户端可能解析到还没就绪的副本。域控时间本身也要与域内一致，KDC 依赖时间票据生效。
+
+### Kerberos 时间偏移容差
+
+Kerberos 票据有时间有效性窗口，客户端与域控时间差超过默认容差（约 5 分钟），认证被拒绝，报错常表现为"时间偏差过大"或票据无效。
+
+```powershell
+# 查看本机时间与域控同步状态
+w32tm /query /status
+# 强制重新同步
+w32tm /resync
+```
+
+排查时先比对客户端与域控的本地时间、时区；虚拟机快照恢复、双系统时间错位、NTP 未配置都容易造成偏差。时间同步源应指向域控或内部 NTP，不要让域成员各自对外部时钟。时间问题在加域阶段和日常登录阶段都会出现，报错指向 Kerberos 时先查时间，再查票据与账号。虚拟机克隆后若沿用了母机时间或快照时钟，开机后不会自动跳回正确时间；域成员应配置域控作为时间源，域控再向上游 NTP 同步，形成层级一致的时间域。
+
+### 重名、残留机器账号与 SID 信任关系
+
+机器账号在 AD 里是带 SID 的对象。两种典型问题：一是机器名与已有计算机对象重名，加域时冲突；二是旧机器重装或域成员退出后，AD 里残留了旧计算机对象，新机器用同名加入时安全通道对不上，报"信任关系失败"。
+
+```powershell
+# 在 AD 中查找同名计算机对象
+Get-ADComputer -Filter { Name -eq "WS01" }
+# 确认残留后删除旧对象，再重新加域
+Remove-ADComputer -Identity "WS01" -Confirm:$false
+```
+
+处理顺序：先在"Active Directory 用户和计算机"里找到同名或残留对象，确认无其他机器使用后删除，再让客户端重新加入；不要直接在客户端反复点重试。信任关系损坏也可用 `Test-ComputerSecureChannel` 检查，必要时修复或退域再加域。SID 冲突排查要看对象 SID 是否唯一，克隆系统未重封 SID（用 sysprep 或专用工具处理）会导致域内身份重复。
+
+### 加域排错顺序
+
+| 报错现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| `找不到网络路径` | DNS 指向错，或网络不通 | 客户端 `nslookup corp.lab` 必须返回域控 IP |
-| `指定的域不存在` | 域名拼错、SRV 缺失 | 域控上查 SRV 记录 |
-| `登录失败：用户名或密码错误` | 用的是本地账号，不是域账号 | 输入 `CORP\user` |
-| `信任关系失败` | 机器账号在 AD 里重复/残留 | AD 用户和计算机里删旧计算机对象再加 |
-| `时间偏差过大` | 客户端与域控时间差 >5 分钟 | `w32tm /resync` |
-| `RPC 服务器不可用` | 防火墙挡住 135/445/动态端口 | 放行域网络配置文件 |
+| 找不到网络路径 | DNS 指向错误或网络不通 | `nslookup corp.lab` 是否返回域控 IP |
+| 指定的域不存在 | 域名拼错或 SRV 记录缺失 | 域控上查 SRV 记录与 Netlogon 服务 |
+| 用户名或密码错误 | 误用本地账号而非域账号 | 登录凭据用 `CORP\user` 格式 |
+| 信任关系失败 | 同名残留机器账号或 SID 冲突 | AD 中查同名对象，清理后重加 |
+| 时间偏差过大 | 客户端与域控时间超容差 | `w32tm /query /status` 比对时间与时区 |
+| RPC 服务器不可用 | 防火墙挡 135/445 与动态端口 | 放通域网络配置文件所需端口 |
 
-排这六条，比反复重装域控有效得多。
-
-### 常用域账号操作
-
-```powershell
-New-ADUser -Name "zhangsan" -SamAccountName "zhangsan" `
-  -UserPrincipalName "zhangsan@corp.lab" `
-  -Path "OU=Users,DC=corp,DC=lab" `
-  -AccountPassword (ConvertTo-SecureString "Init@12345" -AsPlainText -Force) `
-  -Enabled $true
-
-Get-ADUser -Filter * | Select-Object Name, Enabled
-Add-ADGroupMember -Identity "Domain Admins" -Members "zhangsan"
-```
-
-**OU 不是装饰**：组策略、权限、委派都挂在 OU 上。建之前先想清楚组织架构（部门还是站点），后面改起来很麻烦。
+排错按"解析域控 → 联系域控 → 认证票据 → 机器账号"的顺序推进：先 DNS 解析，再网络连通，再时间与 Kerberos，最后查账号对象。每一步用命令取证据，而不是凭报错文字猜。
 
 ### 本章要点
 
-- 域的核心价值是集中身份与策略，不是多一台机器。
-- 域控 = AD DS + DNS，DNS 必须指向自己。
-- 客户端找不到域控，先查 SRV 记录。
-- OU 结构决定后面所有策略与委派的难度。
+- 加域前提是 DNS 指向域控并能解析 SRV 记录，Netlogon 服务负责注册这些记录。
+- `Add-Computer` 加域后用 `nltest /dsgetdc` 发现域控、`/sc_query` 验证安全通道。
+- 域控侧用 `dcdiag /test:dns` 与关键服务状态诊断，多域控先确认复制完成。
+- Kerberos 容差约 5 分钟，时间或时区错位先 `w32tm /resync` 同步到内部 NTP。
+- 重名与残留机器账号会造成信任关系失败，先在 AD 清理旧对象再重新加入。
+- 排错按 DNS、连通、时间票据、账号对象分层推进，每步取命令证据。

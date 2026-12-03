@@ -1,201 +1,97 @@
 ---
 title: Shell 脚本的"安全阀"：set -euo pipefail 到底做了什么
-description: 三个选项各自的真实行为、哪些情况它救不了你、trap 清理的正确写法、以及调试脚本的四种手段。
+description: 脚本三个严格开关逐项机制，失败例外与缺省变量写法，管道状态查看，头部配置，加了仍出事的常见写法。
 date: 2024-10-18
 tags: [Shell,排障,SRE]
 ---
 
-### 三个选项的真实行为
+### 起因：脚本某步失败，后面还接着往下跑
 
-```bash
-set -euo pipefail
-```
+Shell 脚本里一条命令退出码非零，默认不会让脚本停止，后面步骤照样执行，错误被一路带到底，结果错误还难定位。`set -euo pipefail` 常被当成固定头照抄，但每个开关拦什么、哪些写法绕开保护并不清楚。本篇聚焦三个开关机制、失败例外、缺省变量、管道状态、配置位置与调试配合，以及加了开关仍出事的常见写法。
 
-| 选项 | 作用 | 常见误解 |
-| --- | --- | --- |
-| `-e` | 命令失败（非 0）立即退出 | **在 `if`/`while`/`&&`/`\|\|` 里的失败不触发** |
-| `-u` | 使用未定义变量时报错 | `$1` 未传也会报错（要有默认值） |
-| `-o pipefail` | 管道中任一命令失败即整体失败 | 不加时只看最后一个命令 |
+### set -e：命令失败即退出
 
-**`-e` 的坑**（它比你想的弱）：
+`set -e` 让脚本在任一命令以非零退出码结束时立即退出，避免失败后继续执行。它作用于简单命令；进入子 shell、函数或管道时行为有细节，需要配合其他开关理解。默认不加 `-e` 时，命令失败只返回非零，脚本继续往下走，这是最常见的失控来源。
 
 ```bash
 set -e
-false || true        # 不退出（在 || 里）
-if false; then ...; fi   # 不退出（在条件里）
-local x=$(false)     # 不退出（local 的返回值掩盖了）
+cp important.conf /backup/      # 失败则脚本立即退出，不继续覆盖
+echo "备份完成"
 ```
 
-`local x=$(cmd)` 是经典陷阱：`local` 本身成功，所以 `-e` 看不到 `cmd` 失败。
+`-e` 也有例外：被 `if`、`while`、`||`、`&&` 条件判断中的命令不会触发退出；管道中命令的失败默认只看最后一个命令，这要靠 `pipefail` 补；函数内命令失败是否外传，取决于调用方式与上下文。需要容忍某步可能失败时，显式写条件判断，而不是依赖默认继续跑。`-e` 不等于捕获错误，退出后没有专门清理，清理动作由 trap 负责（另篇）。
 
-**正确写法**：
+命令在子 shell、后台任务里失败不会中断主脚本；`( cd dir && cmd )` 内的错误只影响子 shell。函数被 `|| true` 包裹时整体返回成功，内部失败被吞。赋值语句右侧命令失败是否影响退出，依 shell 规则而定，关键命令不要藏在赋值里。需要判断可选命令是否存在时，用 `command -v` 或条件测试显式处理，不靠 `-e` 兜底。
+
+### set -u：未定义变量报错
+
+`set -u` 引用未设置的变量时直接报错退出，避免空变量参与命令造成误操作（例如路径变量为空导致删到根目录）。未定义与空值不同：变量声明为空字符串不算未定义，真正未赋值的名字才触发。
 
 ```bash
-local x
-x=$(cmd) || { echo "cmd failed"; exit 1; }
+set -u
+: "${OUTPUT_DIR:?OUTPUT_DIR 未设置}"
+echo "写入 ${OUTPUT_DIR}/app.log"
 ```
 
-### 完整脚本骨架
+允许变量缺省时给默认值：`${var:-default}` 在未设置或为空时取默认；`${var:=default}` 同时赋值回去；`${var:?message}` 缺失时报错提示。引用位置参数（`$1`、`$2`）也要先判断是否传入。脚本开头对必需变量统一校验，比在各处散落默认值更清楚。数组展开在 `-u` 下空数组可能报错，按需用 `${arr[@]}` 并先判空。
+
+### pipefail 与 PIPESTATUS
+
+管道默认退出码是最后一个命令的状态，前面命令失败被末尾成功命令掩盖。`set -o pipefail` 让管道返回链中最右的非零状态，任一环节失败都能被 `-e` 捕获。管道每一步的状态仍可通过 `PIPESTATUS` 数组查看。
+
+```bash
+set -euo pipefail
+some-producing-command | grep -q "ready"
+echo "管道各步状态: ${PIPESTATUS[*]}"
+```
+
+`PIPESTATUS` 在每条管道后立即读取，下一条命令会覆盖；数组下标从 0 对应管道第一环。排查管道失败时先看哪一环非零。注意 `pipefail` 与 `-e` 配合才会在失败时退出，单设 `pipefail` 只是返回正确状态码。命令替换、进程替换的状态单独判断。grep 无匹配返回 1，在管道里会按失败处理，需要无匹配也算正常时显式判断退出码。
+
+### 写在脚本头还是行内，set -x 调试
+
+开关通常写在脚本开头 shebang 之后，对后续整个脚本生效；行内 `set +e`/`set -e` 可局部放宽再收回，但作用域要清楚，避免临时关闭后忘记恢复。复杂脚本把严格模式统一放头部，个别确需容忍失败的步骤局部处理并注释原因。
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-IFS=$'\n\t'
-
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly LOG="/var/log/$(basename "$0" .sh).log"
-
-log()  { printf '%s [%s] %s\n' "$(date '+%F %T')" "$1" "$2" | tee -a "$LOG"; }
-die()  { log ERROR "$*"; exit 1; }
-
-cleanup() {
-    local rc=$?
-    log INFO "exit rc=$rc"
-    # 清理临时文件、解锁、停掉子进程
-    [[ -n "${TMPDIR_WORK:-}" ]] && rm -rf "$TMPDIR_WORK"
-    exit $rc
-}
-trap cleanup EXIT
-
-trap 'log ERROR "line $LINENO interrupted"; exit 130' INT TERM
+# 调试时临时打开：打印执行到的命令
+# set -x
 ```
 
-**`trap ... EXIT` 一定要保留 `$?`**：否则退出码被 `exit 0` 覆盖，上层无法判断成败。
+`set -x` 把将要执行的命令展开打印到跟踪输出，配合排障看变量与展开结果；定位后关闭，避免生产日志刷屏。`-x` 与严格模式互不冲突，可单独开关。调试入口与 shellcheck 静态检查的分工：`-x` 看运行展开，静态检查看写法问题（另篇展开）。开关写法用 `set -euo pipefail` 合并，或分开 `set -o pipefail`，保持脚本风格一致。
 
-### trap 的三个实用场景
+### 加了开关还出事的三种写法
 
-**① 临时文件必删**
+第一种：条件与反例绕过 `-e`。命令放在 `if` 后、用 `|| true` 兜底，失败被吞掉，脚本继续跑；本应中断的步骤变成静默跳过。第二种：管道只看末尾，未开 `pipefail`，中间环节失败但末尾成功，退出码仍是 0。第三种：空变量拼接路径，`-u` 拦住未定义变量，但变量被赋了空值仍可能参与危险命令，需要显式校验非空与路径存在。
 
-```bash
-TMPDIR_WORK=$(mktemp -d)
-trap 'rm -rf "$TMPDIR_WORK"' EXIT
+```text
+常见漏网写法：
+- cmd || true            # 失败被兜底吞掉，未评估是否可跳过
+- a | b | c              # 未开 pipefail，只看 c 的状态
+- rm -rf "${DIR}/app"    # DIR 为空时路径退化为相对/危险位置
+- 函数内失败             # 调用方式不当，错误未传回主流程
 ```
 
-**② 中途失败也要恢复配置**
+其他漏网：后台任务、子 shell 内的失败不影响主脚本；`cd` 失败后在错误目录继续操作；通配符未匹配展开成字面量。危险操作前先校验变量非空、目录存在，关键命令返回值显式判断。严格开关是底线保护，不能替代对命令本身安全性的审查。
 
-```bash
-cp /etc/nginx/nginx.conf /tmp/nginx.bak
-trap 'cp /tmp/nginx.bak /etc/nginx/nginx.conf; nginx -s reload' ERR EXIT
-```
+### 常见误配与边界
 
-**③ 防止并发执行**
+`set -euo pipefail` 不是万能：它拦不住逻辑错误、权限误配与通配符误伤；脚本仍需参数校验、路径检查与分步验证。不同 shell 对开关细节有差异，脚本 shebang 指定 bash，不假设 POSIX sh 支持全部行为。跨平台运行时注意命令选项与路径差异。开关配置与脚本注释一起说明，方便后人理解哪些步骤有意容忍失败。
 
-```bash
-LOCK=/var/run/backup.lock
-exec 9>"$LOCK"
-flock -n 9 || die "another instance running"
-```
+编写顺序上，先校验输入参数与目标路径，再执行变更类命令；危险动作前判断变量非空、目录存在，必要时先 dry-run 打印将执行的操作。关键命令单独检查退出码并给出错误提示，而不是依赖开关静默退出。脚本顶部统一开启严格模式，局部需要容忍失败的命令用条件判断包起来，并注释原因，结束后不残留宽松设置。调试用 `set -x` 追踪展开，定位后关闭；配合静态检查发现未引用变量与可疑写法。严格开关减少低级失控，但脚本的安全仍取决于命令本身的审慎使用。发布与删除类命令先核对目标变量与路径，必要时加确认或 dry-run；脚本在受控环境先试运行，确认展开结果符合预期再正式执行。变量引用加引号防止路径含空格被拆分，数组与通配符展开先在 dry-run 下核对目标。
 
-`flock` 比"检查 pid 文件"可靠得多（进程崩溃后锁自动释放）。
+| 开关 | 作用 | 典型漏网 |
+| --- | --- | --- |
+| set -e | 命令非零即退出 | if/|| 条件中失败被吞 |
+| set -u | 未定义变量报错 | 空字符串变量未校验非空 |
+| pipefail | 管道取最右非零状态 | 未开启时只看末尾命令 |
+| PIPESTATUS | 查管道各环状态 | 被下一条命令覆盖 |
+| set -x | 展开打印命令跟踪 | 定位后忘记关闭刷屏 |
 
-### 四种调试手段
+### 本章要点
 
-**① `bash -x`**
-
-```bash
-bash -x script.sh 2>&1 | head -50
-```
-
-输出每一行展开后的命令，前缀 `+`。
-
-**② 局部调试**
-
-```bash
-set -x              # 从这里开始
-...要调试的代码...
-set +x              # 关掉
-```
-
-**③ `PS4` 带行号**
-
-```bash
-export PS4='+ ${BASH_SOURCE}:${LINENO}: '
-bash -x script.sh
-```
-
-**④ `shellcheck`**
-
-```bash
-shellcheck script.sh
-```
-
-它会抓出：未引用变量、`[ ]` 与 `[[ ]]` 混用、`for f in $(ls)`、未处理 `cd` 失败等。
-
-**每次提交脚本前跑一遍 shellcheck**，能避免 80% 的低级问题。
-
-### 变量引用必须加引号
-
-```bash
-# 差：路径含空格 / 空变量时会炸
-rm -rf $DIR/*
-
-# 好
-rm -rf "${DIR:?DIR is empty}"/…
-```
-
-`${VAR:?msg}` 在变量为空时直接报错退出，**比 `rm -rf /` 安全得多**。
-
-**危险脚本必备**：
-
-```bash
-: "${TARGET_DIR:?must set TARGET_DIR}"
-[[ "$TARGET_DIR" == / ]] && die "refuse to operate on /"
-```
-
-### 参数解析
-
-**少量参数**（< 3 个）：
-
-```bash
-usage() { echo "usage: $0 -e env -f file"; exit 1; }
-while getopts ":e:f:h" opt; do
-  case $opt in
-    e) ENV=$OPTARG ;;
-    f) FILE=$OPTARG ;;
-    h) usage ;;
-    :) die "option -$OPTARG requires a value" ;;
-    *) usage ;;
-  esac
-done
-[[ -n "${ENV:-}" && -n "${FILE:-}" ]] || usage
-```
-
-**多参数/长选项**：用 `getopt`（不是 `getopts`）：
-
-```bash
-OPTS=$(getopt -o e:f: --long env:,file: -n "$0" -- "$@") || exit 1
-eval set -- "$OPTS"
-while true; do
-  case "$1" in
-    -e|--env) ENV=$2; shift 2 ;;
-    -f|--file) FILE=$2; shift 2 ;;
-    --) shift; break ;;
-  esac
-done
-```
-
-### 日志与输出分离
-
-```bash
-# 数据走 stdout（可被管道处理），日志走 stderr
-log() { echo "$*" >&2; }
-
-# 只在需要时输出结果
-result=$(compute_something)
-echo "$result"
-```
-
-这样 `./script.sh > data.txt` 时日志不会污染数据。
-
-### 检查清单
-
-```
-□ 开头 set -euo pipefail
-□ IFS 设为换行与制表（按行处理更安全）
-□ trap EXIT 保留退出码
-□ 临时文件用 mktemp + trap 清理
-□ 并发用 flock 而不是 pid 文件
-□ 变量一律加引号，危险变量用 ${VAR:?}
-□ 危险路径做白名单校验
-□ 提交前跑 shellcheck
-```
+- `set -e` 命令失败即退出，但条件判断、`||` 兜底中的命令例外；容忍失败要显式判断并注明原因。
+- `set -u` 拦截未定义变量，缺省用 `${var:-default}`、赋值用 `${var:=}`、缺失报错用 `${var:?msg}`，必需变量开头统一校验。
+- `pipefail` 让管道返回最右非零状态，配合 `-e` 才退出；`PIPESTATUS` 在管道后立即读取各环退出码。
+- 严格开关写脚本头部，局部放宽用 `set +e` 并注释；`set -x` 打印命令展开用于调试，定位后关闭。
+- 三种漏网：条件吞失败、管道只看末尾、空变量拼危险路径；另有后台子 shell、cd 失败与通配符未匹配，危险操作前先校验路径与变量。

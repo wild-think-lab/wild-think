@@ -1,85 +1,112 @@
 ---
 title: Nginx 静态资源服务：缓存头、压缩与 Range
-description: 讲清缓存头与协商缓存的差别、gzip/brotli 常见漏配、sendfile 边界、Range 分段与 CDN 取舍。
+description: 静态资源服务：缓存头与协商缓存、压缩取舍、sendfile 边界、Range 分段续传与热加载校验。
 date: 2023-01-23
 tags: [Nginx,前端,缓存,存储]
 ---
 
-### 起因：发版后老用户打开页面还是旧的 JS
+### 起因：静态页面与资源加载慢，缓存头和压缩都没配齐
 
-某次前端发版，新版脚本已经上传，测试环境怎么刷都是新的，线上却有一批用户长期停留在旧页面。抓包看响应头，旧文件返回的缓存头过期时间很长，浏览器根本没回源，自然拿不到新文件。问题不在文件本身，而在静态资源的缓存策略没有按"内容是否变"来设计。这篇谈 Nginx 直接对外提供静态文件时，缓存头、压缩和分段请求这几件事怎么配。
+前端打包后的 JS、CSS、图片放在 Nginx 上提供，用户反馈首屏慢、刷新重复下载。检查发现响应没有缓存头，浏览器每次回源；文本资源未压缩，传输体积偏大；大文件下载不支持分段，中断只能重来。静态服务优化集中在：缓存头与协商缓存、文本压缩选择、高效发送文件的内核参数、Range 分段，以及变更后的校验与热加载。这些是低风险高收益的基础配置，配错会直接影响加载速度与更新及时性。
 
-### expires 与 Cache-Control 的差别
+### 缓存头与协商缓存
 
-`expires` 是响应头里写一个具体的过期时间点，浏览器在这个时间之前不再回源；`Cache-Control: max-age` 写的是相对秒数，优先级高于 `expires`，时间计算以响应到达时间为准。两者属于强缓存：命中强缓存时浏览器连请求都不发，直接用本地副本。
-
-文件内容会变的资源（比如入口 `index.html`）不能强缓存，否则更新推不下去；带内容哈希的文件名（`app.a1b2c3.js`）内容不变，才适合长缓存。协商缓存用 `ETag`（文件内容指纹）或 `Last-Modified`，浏览器下回源带上 `If-None-Match`，服务端比对一致就返回 304，不带正文。
+缓存分强缓存与协商缓存。`expires` 与 `Cache-Control: max-age` 设置强缓存有效期，有效期内浏览器直接用本地副本，不发请求；文件带内容哈希命名时可以给长缓存，文件名一变 URL 即变，不会读到旧版本。不带哈希的 HTML 入口文件缓存时间要短，保证更新能及时生效。协商缓存通过 `ETag` 或 `Last-Modified` 让浏览器带条件请求，资源未变返回 304，变了才返回新内容。
 
 ```nginx
-location ~* \.(?:js|css|png|jpg|svg|woff2)$ {
+# 静态资源缓存示例
+location ~* \.(js|css|png|jpg|svg|woff2)$ {
     expires 30d;
     add_header Cache-Control "public, immutable";
-    etag on;
+    add_header ETag on;
 }
 
+# HTML 入口短缓存，便于及时更新
 location = /index.html {
-    expires -1;
+    expires 5m;
     add_header Cache-Control "no-cache";
 }
 ```
 
-`no-cache` 不是不缓存，而是每次用之前必须回源协商；`no-store` 才是完全不留存。怎么验证生效：对哈希资源第二次访问应直接命中磁盘缓存、无请求；对 HTML 访问应每次带 `If-None-Match` 并拿到 200 或 304。
+判读要点：强缓存过长又不加哈希，发版后用户仍用旧资源；`no-cache` 不是不缓存，而是每次都要协商校验。`ETag` 基于文件校验，`Last-Modified` 看修改时间，两者配合减少重复传输。缓存策略要区分带哈希的静态资产与入口 HTML，前者长缓存，后者短缓存或协商。响应头用 `curl -I` 核对实际下发值，确认 `Cache-Control`、`ETag` 是否生效。
 
-### gzip 与 brotli 的常见漏配
+### gzip 与 brotli 的取舍
 
-gzip 在传输前压缩文本资源，减少网络字节数。默认 `gzip_types` 只含 `text/html`，`text/css`、`application/javascript`、`application/json` 常常漏掉，需要显式补上。brotli 压缩率通常更好，但要求 Nginx 编译时带上对应模块，且客户端在 `Accept-Encoding` 里声明支持。压缩只对文本有意义，图片、视频、字体二进制再压一遍收益很小，反而吃 CPU。
+文本类资源（JS、CSS、HTML、SVG）压缩后体积明显下降，是传输优化重点。gzip 兼容性好、几乎所有浏览器与代理都支持；brotli 压缩率更高，文本压缩后体积更小，但需要 Nginx 编译对应模块并确认浏览器与中间链路支持。静态文件可在发布时预压缩，服务端按请求头选择返回压缩版本。图片、视频等已压缩格式不再重复压缩，压缩收益有限反而浪费 CPU。
 
 ```nginx
+# gzip 压缩配置
 gzip on;
 gzip_comp_level 5;
+gzip_types text/css application/javascript image/svg+xml text/html;
 gzip_min_length 1k;
-gzip_types text/css application/javascript application/json image/svg+xml text/plain;
 
+# brotli 需模块支持，按 Accept-Encoding 返回
 brotli on;
-brotli_comp_level 5;
-brotli_types text/css application/javascript application/json image/svg+xml;
+brotli_types text/css application/javascript image/svg+xml;
 ```
 
-怎么验证生效：抓包看响应头 `Content-Encoding`，文本资源应出现 `gzip` 或 `br`；未在类型表里的文件不被压缩。压缩级别是 CPU 与体积的折中，别拉满。
+取舍建议：兼容性优先用 gzip；带宽敏感、现代浏览器为主的场景上 brotli 获得更高压缩比。压缩级别权衡 CPU 与体积，级别过高增加压缩耗时，静态资源在发布期预压缩更划算。核对压缩是否生效看响应 `Content-Encoding` 头；中间有 CDN 或代理时，确认透传了压缩头，避免重复压缩或解压后再压。
 
-### sendfile、tcp_nopush 与 open_file_cache 的边界
+### sendfile 与 tcp_nopush
 
-`sendfile on` 让内核直接在磁盘文件与套接字之间传数据，减少用户态拷贝，静态文件服务基本都该开。`tcp_nopush on` 在 `sendfile` 前提下把数据包攒到 MSS 再发，配合大文件传输避免小包。`open_file_cache` 缓存文件的打开句柄、大小和修改时间元信息，减少频繁打开文件的系统调用；它缓存的不是文件正文，别当成内容缓存用。
+`sendfile` 让内核直接在内核态发送文件，减少用户态与内核态之间的数据拷贝，是静态文件高效发送的基础参数。`tcp_nopush` 在发送时合并数据包，配合 `sendfile` 优化 TCP 帧封装，减少小包。这两个参数通常在 http 或 server 块开启，对本地静态文件服务收益明显；反向代理到上游时作用不同，不必照搬。
 
 ```nginx
+# 高效文件发送参数
 sendfile on;
 tcp_nopush on;
-open_file_cache max=10000 inactive=20s;
-open_file_cache_valid 30s;
-open_file_cache_min_uses 2;
+tcp_nodelay on;
 ```
 
-怎么验证生效：高并发下用 `open_file_cache` 相关状态项看命中与未命中比例；若文件更新后元信息异常，先调小 `open_file_cache_valid` 再排查。
+判读：`sendfile` 开启后磁盘文件不经用户态缓冲往返；大文件发送关注磁盘 IO 与网卡带宽，而不是 CPU。参数冲突较少，但要注意发送大文件时的连接超时与缓冲设置。静态服务压测对比开启前后的吞吐与延迟，确认内核发送路径生效；磁盘与带宽是瓶颈时，调文件参数收益有限。
 
-### Range 请求与视频拖动
+### Range 分段与断点续传
 
-播放器拖动进度条时，请求带 `Range: bytes=起始-结束`，服务端按段返回 206 Partial Content。静态文件模块默认支持 Range，前提是没在响应里把正文整体缓冲改写。视频、大 PDF 这类长资源必须支持分段，否则用户每次拖动都要从头下载一遍。
+大文件下载支持 Range 请求后，客户端可按字节区间分段获取，中断后续传已下载部分，不必从头再来。Nginx 静态文件默认支持 Range，响应包含 `Accept-Ranges: bytes`，请求带 `Range` 头时返回 206 与对应区间内容。分段下载还能并行拉取加速大文件；配置上确认未关闭文件分段，代理层正确透传 Range 头与 206 状态。
 
-### 静态资源要不要走 CDN
+```bash
+# 验证 Range 支持：请求前 1024 字节
+curl -I -H "Range: bytes=0-1024" http://host/bigfile.zip
 
-| 资源类型 | 推荐配置 | 别这么配 |
+# 期望：Accept-Ranges: bytes，状态 206，Content-Range 标明区间
+```
+
+常见问题：代理或应用层把 Range 头剥掉，导致分段失效；大文件被缓冲到代理再转发，失去分段与流式优势。提供下载服务时，确认 `Content-Disposition` 与文件类型正确，避免浏览器内联打开或类型错乱。断点续传体验依赖客户端实现，服务端保证区间响应正确即可。
+
+### 配置校验与热加载
+
+改 Nginx 配置后先做语法检查再重载，避免线上配置错误导致服务不可用。`nginx -t` 校验语法与配置引用，通过后用 `nginx -s reload` 热加载，在不断开在途连接的情况下应用新配置。重载后核对响应头、压缩与 Range 行为是否符合预期；配置文件纳入版本管理，变更留记录，出现问题可快速回滚到上一版。
+
+```bash
+# 校验配置语法
+nginx -t
+
+# 平滑重载，不断开现有连接
+nginx -s reload
+
+# 重载后验证缓存头与压缩
+curl -I http://host/app.js
+```
+
+排障顺序：资源没更新先查缓存策略与哈希命名；压缩没生效查 `Content-Encoding` 与中间代理；分段失效查 Range 头透传。配置变更避免直接 reload 未校验文件；多实例部署时各节点配置同步发布。静态服务优化以加载速度和更新及时性为目标，缓存、压缩、发送参数与分段互相配合，而不是孤立开启某一项。
+
+| 优化项 | 配置手段 | 验证方式 |
 | --- | --- | --- |
-| 带哈希的 JS/CSS/图片 | 内网直连，多地区访问或源站带宽紧张时走 CDN，长缓存 | HTML 入口文件也长缓存 |
-| 视频、大下载包 | 公网分发走 CDN，服务端支持分段响应 | 源站直接扛拖拽分段流量 |
-| 入口 HTML | 直连并禁止强缓存，每次回源协商 | CDN 节点长时间缓存 HTML |
-| 接口数据 | 不走静态文件缓存 | 把 POST 接口当静态文件缓存 |
+| 强缓存 | expires、Cache-Control、哈希长缓存 | curl -I 看缓存头 |
+| 协商缓存 | ETag / Last-Modified 条件请求 | 304 与校验头核对 |
+| 文本压缩 | gzip / brotli 按类型与级别 | Content-Encoding 头 |
+| 文件发送 | sendfile、tcp_nopush | 吞吐延迟对比 |
+| 分段续传 | Range 区间、206 响应 | 区间请求与 Content-Range |
+| 变更生效 | nginx -t 校验后 reload | 重载后行为复核 |
 
-CDN 解决的是就近访问与源站减压，不改变缓存头的判断原则：不可变资源长缓存，可变资源每次协商。怎么验证生效：回源抓包确认 CDN 节点遵守了源站的 `Cache-Control`，HTML 没有被边缘节点钉死。
+静态资源服务的稳定性同样重要：目录权限、文件类型限制、访问日志与错误日志配置完整；对外暴露的静态目录不放置敏感文件。把缓存、压缩、发送与分段配置固化进模板，新站点复用，避免每个项目重新摸索参数。
 
 ### 本章要点
 
-- `expires` 写时间点、`max-age` 写相对秒数，后者优先；强缓存不回源，协商缓存靠 ETag/Last-Modified 比对
-- HTML 每次回源协商，哈希文件名资源才配长缓存，`no-cache` 不等于 `no-store`
-- gzip_types 默认只压 HTML，CSS/JS/JSON 要显式补；brotli 依赖模块，只压文本
-- sendfile 减少拷贝，open_file_cache 只缓存句柄元信息，不要当成正文缓存
-- Range 支持分段拖动，长资源必须具备；CDN 只做就近分发，缓存策略仍按可变性划分
+- 带哈希的静态资产给长缓存，HTML 入口短缓存或协商；`no-cache` 仍需校验，强缓存过长会发版后残留旧资源
+- 文本资源用 gzip 保兼容，现代场景用 brotli 提压缩比；已压缩的图片视频不再重复压缩，级别权衡 CPU 与体积
+- `sendfile` 内核态直发减少拷贝，`tcp_nopush` 合并数据包，配合优化静态文件发送路径
+- Range 支持分段下载与断点续传，确认代理透传 Range 头与 206 响应，大文件避免被整体缓冲
+- 配置先 `nginx -t` 校验再 `reload` 热加载，变更纳入版本管理，重载后核对缓存、压缩与分段行为
+- 优化以加载速度与更新及时性为目标，各参数配合使用；静态目录权限、类型限制与日志一并配置完整

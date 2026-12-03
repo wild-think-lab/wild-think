@@ -7,129 +7,192 @@ minutes: 35
 
 ## 一、先弄懂它是什么
 
-想象家里的工具箱：螺丝刀、卷尺、剪刀出厂就配好，不用自己打铁做一把。**标准库**就是 Python 随安装一起带来的这套工具箱，处理文件路径、时间、JSON 这类通用活，`import` 就能用，不用再去网上下载。
+常规需求——拼路径、计数分组、循环取序列、读写 JSON、解析命令行参数——Python 标准库大多已经提供成熟实现。自己手写容易在跨平台边界、空值、编码上出错。这一章讲几类高频标准库的正确姿势，以及什么时候该用标准库、什么时候引第三方。语言基础在前面章节。
 
-一句话定义：标准库是随 Python 一起安装、无需 pip 下载的内置模块；它只提供文件、时间、JSON 这类通用能力，不替你判断业务规则对不对。
+### pathlib 处理路径
 
-这张表是本节的字典，卡住时回来查一行就行。
+`pathlib.Path` 用对象表示路径，斜杠拼接自动适配系统，不用手写字符串拼接。支持 `/` 连接、`name`、`suffix`、`parent` 取组成部分，读写文件可直接调对象方法。相比手写字符串拼路径，pathlib 不会漏处理分隔符与相对目录。
+
+### collections 计数与分组
+
+`Counter` 统计可迭代对象中元素出现次数，一行完成词频与 Top 统计；`defaultdict` 给缺失键自动建默认容器，适合分组累加；`namedtuple` 给元组字段命名。需要计数、分组、默认值时先查 collections，不要手写字典判空累加。
+
+### itertools 序列处理
+
+`itertools` 提供惰性迭代工具：`chain` 串联多序列、`groupby` 相邻分组、`islice` 切片、`product` 笛卡尔积。迭代器惰性求值，不一次性展开全量，适合大序列。需要组合、切片、分组序列时优先用标准工具。
+
+### json 读写
+
+`json.dumps` 序列化对象为字符串，`json.loads` 解析字符串；读写文件用 `dump`/`load`。注意中文默认转义，要保留中文传 `ensure_ascii=False`；解析失败抛 `JSONDecodeError`。数字、布尔、空值与 Python 类型对应要清楚。
+
+### argparse 命令行参数
+
+`argparse` 定义位置参数、选项与帮助信息，自动生成用法说明。脚本需要带参运行时用它解析，不必手写 `sys.argv` 拆分。支持类型转换、默认值、必填校验与帮助文本。
+
+### dataclasses 替代手写类
+
+`@dataclass` 自动生成构造、比较与表示方法，存放纯数据的类不必手写 `__init__` 与 `__repr__`。行为复杂的类仍用普通类；只装字段数据时 dataclass 更简洁。
+
+### 标准库与第三方库的分界
+
+标准库覆盖通用、稳定的基础能力；专项需求（数据表格、Web 框架、科学计算）用成熟第三方库。分界原则：先查标准库有没有，有就不自己造；标准库不覆盖的领域，选维护活跃的第三方包。
+
+这张表是本节字典：
 
 | 词 | 一句话解释 |
 | --- | --- |
-| 模块 | 一个 `.py` 文件，里面装着一组相关函数和数据，用 `import` 引入 |
-| 标准库 | 随 Python 安装自带的模块集合，不用 pip 下载 |
-| pathlib | 用对象方式处理文件路径的模块，跨平台拼接路径 |
-| os | 提供操作系统层面接口的模块，如取当前目录、列目录 |
-| sys | 解释器相关信息的模块，如命令行参数、退出状态 |
-| datetime | 处理日期与时间的模块，负责解析、格式化、时间加减 |
-| json | 读写 JSON 文本的模块，在字典与 JSON 字符串之间转换 |
-| 时区感知（aware） | 带时区信息的时间对象；不带时区的叫 naive，跨时区容易错乱 |
+| Path | pathlib 的路径对象，跨平台拼接与取部件 |
+| Counter | 元素计数的字典子类 |
+| defaultdict | 缺失键自动生成默认值的字典 |
+| itertools | 惰性序列组合与切片工具集 |
+| json | JSON 序列化与解析模块 |
+| argparse | 命令行参数解析与帮助生成 |
+| dataclass | 自动生成数据类样板方法 |
+| 惰性求值 | 迭代器按需产出元素，不一次展开全量 |
 
-首次出现的说法先就地讲清：**naive 时间**就是没写属于哪个时区的时间，机器一换就对不上；**aware 时间**则明确标注了时区。
+合格用法与手写轮子的差别在先查标准库、用对象接口、注意编码与异常：
+
+- 合格：路径用 Path，计数分组用 collections，序列用 itertools，JSON 注意中文与异常，参数用 argparse，数据类用 dataclass。
+- 不合格：手写拼路径字符串，字典判空累加，自己解析命令行，手写数据类构造，重复造标准库已有工具。
+
+**底线：路径用 pathlib，计数分组用 collections，序列组合用 itertools，JSON 注意 ensure_ascii 与异常，参数用 argparse，纯数据类用 dataclass；标准库没有再引第三方。**
 
 ## 二、动手：路径、JSON、时间各跑一遍
 
-**Step 1｜确认这些模块都能直接导入**
-
-标准库不用安装，先验证五个模块在当前解释器里都能引入。
-
-```bash
-python3 -c "import os, sys, json, datetime; from pathlib import Path; print('ok')"
-# 预期：打印 ok
-```
-
-若报 `ModuleNotFoundError`，说明当前解释器安装不完整或用错了解释器；先 `which python3` 核对路径。
-
-**Step 2｜用 pathlib 拼接路径并建目录**
-
-路径不要用字符串手拼分隔符，交给 pathlib 的 `/` 操作符，换系统也不会错。
+1. 用 pathlib 拼路径取部件：
 
 ```python
 from pathlib import Path
 
-p = Path("~/lab") / "reports"
-p.mkdir(parents=True, exist_ok=True)
-print(p.exists())
-# 预期：True；reports 目录被建好
+p = Path("data") / "report.csv"
+print(p.name, p.suffix, p.parent)
+# 预期：report.csv、.csv、data；斜杠拼接自动适配系统分隔符
 ```
 
-若目录没建成，先看 `parents=True` 是否带上（父目录不存在时一并创建），以及当前目录有没有写权限。
+路径拼接不再手写 `/` 与 `os.path.join`；取文件名、后缀、父目录用对象属性。
 
-**Step 3｜读写 JSON 文件**
+2. 用 Counter 与 defaultdict 统计分组：
 
-把字典写成 JSON 文本，再读回来；中文要保留、编码要显式指定。
+```python
+from collections import Counter, defaultdict
+
+words = ["a", "b", "a", "c", "b", "a"]
+print(Counter(words))
+# 预期：Counter({'a': 3, 'b': 2, 'c': 1})
+
+groups = defaultdict(list)
+for w in words:
+    groups[w].append(w)
+# 预期：缺失键自动建空列表，不用先判空
+```
+
+词频与分组累加先查 collections，避免手写字典初始化判断。
+
+3. 用 itertools 串联与切片：
+
+```python
+from itertools import chain, islice
+
+combined = chain([1, 2], [3, 4])
+print(list(islice(combined, 2)))
+# 预期：[1, 2]；迭代器惰性取值，不一次展开全部
+```
+
+大序列组合用迭代器工具，减少中间列表占用。
+
+4. 读写 JSON 保留中文：
 
 ```python
 import json
-from pathlib import Path
 
-cfg = {"name": "demo", "level": 3}
-Path("cfg.json").write_text(
-    json.dumps(cfg, ensure_ascii=False, indent=2),
-    encoding="utf-8")
-back = json.loads(Path("cfg.json").read_text(encoding="utf-8"))
-print(back["name"])
-# 预期：demo
+data = {"name": "野生思考", "tags": ["blog", "linux"]}
+text = json.dumps(data, ensure_ascii=False)
+print(text)
+# 预期：中文不转义；解析用 json.loads，失败捕获 JSONDecodeError
 ```
 
-若中文变成 `\uXXXX`，是 dumps 没加 `ensure_ascii=False`；若读文件抛 `UnicodeDecodeError`，是读写时漏了 `encoding="utf-8"`。
+需要写文件用 `json.dump`，读用 `json.load`；解析坏 JSON 要处理异常。
 
-**Step 4｜用 datetime 取时间并做加减**
-
-存储时间先带上 UTC 时区，展示时再格式化，避免跨时区差几小时。
+5. 用 argparse 解析参数：
 
 ```python
-from datetime import datetime, timezone, timedelta
+import argparse
 
-now = datetime.now(timezone.utc)
-print(now.strftime("%Y-%m-%d %H:%M:%S"))
-print(now - timedelta(days=1))
-# 预期：打印当前 UTC 时间与前一天的同一时刻
+parser = argparse.ArgumentParser()
+parser.add_argument("--input", required=True)
+parser.add_argument("--count", type=int, default=1)
+args = parser.parse_args()
+print(args.input, args.count)
+# 预期：自动校验必填与类型，缺参打印帮助信息
 ```
 
-若比对出来差 8 小时，多半是用了不带时区的本地时间；检查 `datetime.now()` 是否传了 `timezone.utc`。
+脚本带参运行走 argparse，帮助文本与类型转换自动生成。
 
-**Step 5｜看 sys 与 os 的常用项**
-
-脚本拿到命令行参数、知道自己跑在哪个目录，是工具化的起点。
+6. 用 dataclass 装纯数据：
 
 ```python
-import sys, os
+from dataclasses import dataclass
 
-print(sys.argv)
-print(os.getcwd())
-# 预期：argv 是命令行参数列表；getcwd 是当前工作目录
+@dataclass
+class Point:
+    x: int
+    y: int
+# 预期：自动生成构造、比较与字符串表示，不必手写 __init__
 ```
 
-`sys.argv` 第一个元素永远是脚本名，后面才是传入的参数；若取不到预期参数，先打印整个列表核对顺序。
+只装字段的数据用 dataclass；带复杂行为与方法的类仍写普通类。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| `FileNotFoundError` | 文件路径不对，或目录还没建 | Path 拼出的完整路径、mkdir 是否执行 |
-| `UnicodeDecodeError` 或中文乱码 | 读写没指定 `encoding="utf-8"` | open、read_text、write_text 的 encoding 参数 |
-| JSON 里中文变成 `\uXXXX` | dumps 用了默认 `ensure_ascii=True` | dumps 加上 `ensure_ascii=False` |
-| 时间跨时区比对差几小时 | 存了不带时区的 naive 时间 | datetime 是否带 `timezone.utc` |
-| 取 JSON 字段报 `KeyError` | 字段不存在或拼写不一致 | 先打印整个字典核对键名 |
-| 路径在 Windows 与 Linux 表现不一致 | 用字符串手拼路径分隔符 | 改用 Path，用 `/` 拼接路径 |
+| 路径在别的系统分隔符出错 | 手写字符串拼路径 | 改用 pathlib.Path 斜杠拼接 |
+| 计数字典反复判空初始化 | 没用 Counter 或 defaultdict | 计数用 Counter，分组累加用 defaultdict |
+| 大序列拼出多个中间列表 | 没用惰性迭代工具 | 用 itertools chain、islice 按需取值 |
+| JSON 中文变成转义码 | dumps 未设 ensure_ascii=False | 序列化时保留中文，核对编码 |
+| 解析坏 JSON 直接崩溃 | 未捕获解析异常 | 捕获 JSONDecodeError 并给错误提示 |
+| 命令行参数手写 sys.argv 拆分 | 没用 argparse | 改用 argparse 定义选项、类型与必填 |
+| 数据类手写一堆样板方法 | 没用 dataclass | 纯数据字段用 @dataclass 自动生成 |
+| 标准库已有能力却自写实现 | 没先查标准库 | 按需求对照标准模块，优先复用 |
 
 ## 四、五个坑
 
-1. **读写文件不指定 encoding**：Windows 默认编码不是 UTF-8，中文读写会乱码或抛 `UnicodeDecodeError`。`open`、`read_text`、`write_text` 都要显式写 `encoding="utf-8"`。
-2. **用字符串拼路径**：手写 `"dir" + "/" + name"` 在 Linux 能用，到 Windows 分隔符不同就出错。路径交给 pathlib 的 `/` 拼接，目录创建用 `mkdir(parents=True, exist_ok=True)`。
-3. **存数据库用不带时区的本地时间**：`datetime.now()` 是 naive 时间，换台机器或跨时区比较就差几个小时。存储用 UTC aware 时间，展示时再转本地。
-4. **JSON 转存中文依赖默认参数**：默认 `ensure_ascii=True` 把中文转成 `\uXXXX`，人读不了、体积也更大。对外文件一律 `ensure_ascii=False`，并带上缩进方便核对。
-5. **指望标准库替你做业务校验**：标准库只给通用能力，字段是否齐全、数值是否合法仍要自己判断；不要以为 json 读成功就代表数据没问题。
+1. **手写字符串拼路径**
+   现象：换系统后分隔符不一致，路径拼接出错。
+   原因：没用跨平台路径对象。
+   怎么避免：用 Path 斜杠拼接，取部件用属性方法。
+
+2. **字典计数反复判空**
+   现象：累加前写 if 键不存在再初始化，代码冗长易错。
+   原因：没用 collections 现成结构。
+   怎么避免：计数用 Counter，分组累加用 defaultdict。
+
+3. **JSON 中文被转义**
+   现象：输出里中文变成一串 u 开头转义。
+   原因：dumps 默认 ensure_ascii 为 True。
+   怎么避免：传 ensure_ascii=False 保留中文，注意文件编码。
+
+4. **自己解析命令行参数**
+   现象：必填校验、类型转换、帮助文本都要手写。
+   原因：没用 argparse。
+   怎么避免：参数定义交给 argparse，复用类型转换与帮助生成。
+
+5. **纯数据类手写构造与比较**
+   现象：类里一大段样板 __init__ 与 __repr__。
+   原因：没用 dataclass。
+   怎么避免：只装字段的数据用 @dataclass，复杂行为再写普通类。
 
 ## 五、检查清单
 
-```text
-[ ] 知道标准库随 Python 自带，import 即可用，不用 pip 下载
-[ ] 能用 pathlib 的 / 拼接路径，并用 mkdir 建好父目录
-[ ] 能用 json.dumps / json.loads 在字典与 JSON 文本间转换，中文不乱码
-[ ] 读写文件时记得显式传 encoding="utf-8"
-[ ] 能用 datetime 取 UTC 时间、格式化字符串、做天数加减
-[ ] 能分清 naive 时间与带时区的 aware 时间
-[ ] 知道 sys.argv 是命令行参数列表、os.getcwd 是当前目录
-[ ] 有自己的练习目录（如 ~/lab），敢删掉生成的文件再跑一遍
+```
+[ ] 会用 pathlib.Path 拼接路径并取 name、suffix、parent
+[ ] 会用 Counter 做元素计数与 Top 统计
+[ ] 会用 defaultdict 自动建默认容器做分组累加
+[ ] 认得 chain、islice、groupby、product 等 itertools 工具
+[ ] 会用 json dumps/loads 与 dump/load，注意 ensure_ascii=False
+[ ] 知道 JSON 解析失败抛 JSONDecodeError 需处理
+[ ] 会用 argparse 定义位置参数、选项、类型与必填
+[ ] 会用 @dataclass 简化纯数据类的样板方法
+[ ] 理解标准库优先，专项需求再选成熟第三方库
+[ ] 有练习目录，敢把一段手写的路径、计数或参数解析换成标准库写法
 ```

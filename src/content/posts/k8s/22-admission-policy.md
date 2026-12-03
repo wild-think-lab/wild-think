@@ -1,231 +1,107 @@
 ---
 title: 准入策略：用 Kyverno 把"规范"变成"强制"
-description: Kyverno 与 OPA 的分工、四条最该上线的策略、以及五个让策略"上线就崩"的坑。
+description: 用策略禁用 latest 标签并强制资源声明，讲清审计到强制的切换节奏、被拒报错解读与误伤排查。
 date: 2025-08-18
 tags: [Kubernetes,安全,架构]
 ---
 
-### 为什么需要准入策略
+### 起因：规范写在文档里，镜像标签和资源配额一直没人照做
 
-```
-口头规范：没人遵守
-CI 检查：绕过 CI 直接 kubectl apply → 无效
-准入策略：在 API Server 层面拦截 → 强制生效
-```
+团队约定镜像不用 latest 标签、每个容器都要声明 CPU 和内存配额，但这些只存在于文档和评审口头提醒，实际提交到集群的应用仍频繁违反。靠人工评审既漏又慢，需要在集群入口把规范变成强制检查。准入控制器在资源写入 API 前拦截校验，Kyverno 用声明式策略把规则写成可复用配置。本篇聚焦策略片段、audit 到 enforce 的节奏、被拒报错和误伤排查，不展开与其他策略引擎的完整对比，也不覆盖全量策略清单。
 
-**"只有准入层才能拦住所有写入路径"**。
+### ClusterPolicy：两条最常用的规则
 
-### Kyverno vs OPA/Gatekeeper
-
-| 维度 | Kyverno | OPA/Gatekeeper |
-| --- | --- | --- |
-| 配置方式 | YAML 原生（K8s 资源） | Rego 语言 |
-| 学习成本 | 低 | 高 |
-| 表达能力 | 足够大多数场景 | 更强（复杂逻辑） |
-| 变更/mutate | 原生支持 | 需要额外处理 |
-| 生成资源 | 支持（generate） | 不支持 |
-
-**"规范类（禁止 latest、必须有 limits）"用 Kyverno 就够**。
-**"复杂合规推理"考虑 OPA**。
-
-### 四条最该先上线的策略
-
-**① 禁止 latest 镜像标签**
+第一条禁止使用 latest 镜像标签，校验容器镜像字段，匹配到 latest 就拒绝；第二条要求容器声明资源请求和上限，缺失则拦截。策略用规则描述匹配目标对象、校验条件和拒绝信息，作用范围按命名空间或集群定义。
 
 ```yaml
 apiVersion: kyverno.io/v1
 kind: ClusterPolicy
 metadata:
-  name: disallow-latest-tag
-spec:
-  validationFailureAction: Enforce
-  rules:
-  - name: require-image-tag
-    match:
-      any:
-      - resources:
-          kinds: [Pod]
-    validate:
-      message: "不允许使用 latest 标签，请指定明确版本"
-      pattern:
-        spec:
-          containers:
-          - image: "!*:latest"
-```
-
-**"latest"意味着"每次重启可能换版本"**，事故来源之一。
-
-**② 必须设置 resources**
-
-```yaml
-  - name: require-resources
-    match:
-      any:
-      - resources:
-          kinds: [Pod]
-    validate:
-      message: "必须设置 resources.limits"
-      pattern:
-        spec:
-          containers:
-          - resources:
-              limits:
-                memory: "?*"
-                cpu: "?*"
-```
-
-**没有 limits 的 Pod 会打爆节点**。
-
-**③ 禁止特权容器**
-
-```yaml
-  - name: disallow-privileged
-    match:
-      any:
-      - resources:
-          kinds: [Pod]
-    validate:
-      message: "不允许 privileged"
-      pattern:
-        spec:
-          =(ephemeralContainers):
-          - =(securityContext):
-              =(privileged): "false"
-          =(initContainers):
-          - =(securityContext):
-              =(privileged): "false"
-          containers:
-          - =(securityContext):
-              =(privileged): "false"
-```
-
-**④ 强制标签（团队/成本归属）**
-
-```yaml
-  - name: require-team-label
-    match:
-      any:
-      - resources:
-          kinds: [Deployment]
-    validate:
-      message: "必须设置 team 标签"
-      pattern:
-        metadata:
-          labels:
-            team: "?*"
-```
-
-**"标签缺失"会让成本分摊与归属治理全部失效**。
-
-### 渐进上线（最重要的一条）
-
-```
-第一步：Audit（只记录不拦截）
-第二步：观察一周，看"会拦哪些现有资源"
-第三步：修存量 → 切换 Enforce
-```
-
-**"直接 Enforce"在生产上大概率会拦住现有工作负载**，导致大面积异常。
-
-```yaml
+  name: require-image-and-resources
 spec:
   validationFailureAction: Audit
+  rules:
+    - name: no-latest-tag
+      match:
+        any:
+          - resources:
+              kinds: [Deployment, StatefulSet]
+      validate:
+        message: "镜像禁止使用 latest 标签，请指定明确版本"
+        pattern:
+          spec:
+            containers:
+              - image: "!*latest"
+    - name: require-resources
+      match:
+        any:
+          - resources:
+              kinds: [Deployment, StatefulSet]
+      validate:
+        message: "容器必须声明 resources 请求与上限"
+        pattern:
+          spec:
+            containers:
+              - resources:
+                  requests:
+                    memory: "?*"
+                  limits:
+                    memory: "?*"
 ```
 
-**上线前必须"对着现有资源跑一遍"**。
+策略先跑 Audit 模式只记录不阻断，确认规则覆盖和误报情况，再切到 Enforce 真正拦截。规则匹配对象要排除系统组件和已豁免的工作负载，避免策略对平台自身生效。规则写好后先在测试命名空间验证，再提升到集群范围。
 
-### 五个让策略"上线就崩"的坑
+规则编写时把匹配范围写准：按资源种类、命名空间和标签选择目标，避免一条规则匹配所有对象。校验 pattern 对照真实工作负载清单填写，字段层级与部署模板一致，否则规则不生效或误判。除了拒绝规则，还可以写生成或修补类规则自动补全缺失字段，但强制校验和自动修补要分清场景：能标准化的用修补，必须人工确认的用拒绝。策略本身也按代码管理，评审后再上线。
 
-**① 没排除系统命名空间**
+### audit 与 enforce 的切换节奏
 
-```
-kube-system 里的组件往往不满足策略
-→ 必须 exclude
-```
+Audit 模式下违规资源照常创建，策略结果记录在报告里，团队先看有多少存量违反、规则是否误判；运行一段时间收敛问题后，再把 validationFailureAction 切到 Enforce，新的违规写入被拒绝。不要一上来全量强制：规则没验证就拦截，可能挡住正常发布，造成上线受阻。切换按命名空间或应用分批，先非核心业务，再核心链路。
 
-```yaml
-    exclude:
-      any:
-      - resources:
-          namespaces:
-          - kube-system
-          - kyverno
-```
+| 模式 | 行为 | 适用阶段与风险 |
+| --- | --- | --- |
+| Audit | 只记录违规不阻断 | 规则验证摸底，无强制约束 |
+| Enforce | 违规写入被拒绝 | 确认无误后，误伤会挡发布 |
+| 豁免 | 标记对象跳过策略 | 特殊负载，豁免过宽削弱约束 |
+| 策略报告 | 历史违规留档 | 作为整改跟踪与评审依据 |
 
-**② 策略拦住了"控制器自己创建的资源"**
+切换前统计存量违规数量和整改进度，存量未清完就强制拦截，会把历史问题集中堵在发布入口。策略本身也要纳入版本管理，变更走评审，保留回退到 Audit 的配置开关。
 
-```
-Deployment 创建 ReplicaSet/Pod 时会被再校验一次
-→ 报错信息看起来"莫名其妙"
-```
+Audit 阶段定期导出策略报告，按团队和命名空间归类违规，推动应用整改。Enforce 切换前留出沟通期，让开发知道哪些规范即将被强制拦截。分批切换时每批观察拦截量和误伤反馈，稳定后再推进下一批。豁免清单单独维护，注明豁免原因和到期时间，避免长期搁置成为例外通道。
 
-**③ 策略过于严格导致"临时排障也做不了"**
+### 被拒后的报错原文
+
+Enforce 拦截时，kubectl 提交会返回策略定义的拒绝信息，说明违反了哪条规则、哪个字段。报错里能看到策略名称、规则名和 message，据此定位是标签问题还是资源缺失。
 
 ```
-连 debug 用的 Pod 都创建不了
-→ 需要"例外机制"（特定标签/命名空间放行）
+Error: admission webhook denied the request:
+require-image-and-resources/no-latest-tag: 镜像禁止使用 latest 标签，请指定明确版本
 ```
 
-**④ 忘了 Kyverno 自身的高可用**
+应用侧根据报错修改镜像标签或补齐配额后重新提交。报错信息要写得具体，让提交者知道改哪里，而不是只返回"策略不允许"。策略结果也可在策略报告里回看历史违规记录，作为整改和评审依据。报错文案里带上规则名和字段要求，减少来回沟通确认。
 
-```
-Kyverno 挂了 + failurePolicy=Fail → 整个集群无法创建资源
-```
+报错信息设计上避免暴露集群内部细节，同时给出可操作的修改方向。提交者被拒后先看 message 指向的规则，再对照自己的部署清单补字段。 admission 拦截发生在写入前，资源不会落集群，排查时同时看客户端报错和策略报告，确认是哪条规则命中。多规则同时校验时，报错可能只返回第一条违规，修复后再提交看后续问题。
 
-**建议**：
+### 策略误伤的排查
 
-```
-非关键策略：failurePolicy=Ignore
-关键策略：Fail，但 Kyverno 要多副本
-```
+策略误伤指正常对象被错误拒绝。排查顺序：先看被拒对象的实际字段和策略匹配条件，确认是规则写错、通配过宽，还是对象确实缺字段；再核对豁免标签是否按预期生效；检查策略是否匹配到不该管的系统工作负载。放宽匹配范围或修正 pattern 后，先回 Audit 观察，确认不误伤再恢复 Enforce。
 
-**⑤ 策略数量爆炸**
+常见问题包括：pattern 字段层级写错导致全量不匹配，镜像正则把合法版本误判成 latest，资源规则对 sidecar 或 init 容器误报。策略变更同样走评审和灰度，保留回滚到 Audit 的能力。排查时拉取被拒对象的完整清单，逐条对比规则条件，不要凭报错文案猜测规则问题。
 
-```
-50 条策略 → 每次 API 调用都走一遍 → 延迟上升
-```
+误伤定位先区分是规则不匹配还是过度匹配：对象没被规则覆盖是漏报，对象被错误命中是误伤。把被拒对象的 YAML 与策略 pattern 逐项对照，重点看容器数组、标签和命名空间条件。对平台自带的 sidecar、初始化容器和系统命名空间，在策略匹配或豁免里显式排除。修完规则先在 Audit 跑一段时间，收集报告确认命中合理，再切回强制。
 
-**按"风险"排序，只上真正重要的**。
+### 策略治理与上线核对
 
-### 一个"预算"参考
+策略集要随规范演进：新增规则先 Audit 观察，成熟后再强制；定期回看豁免清单，把不再需要豁免的对象移除。每条规则对应一条明确的团队规范，不为了凑数量写模糊规则。上线前核对：策略是否排除系统命名空间，匹配的工作负载类型是否完整，报错信息是否可操作，回退开关是否可用。
 
-```
-策略执行开销 ≈ 每条 1–3ms（复杂策略更高）
-→ 20 条以内通常无感
-→ 超过 50 条要评估 API 延迟
-```
+策略治理还要关注策略自身的性能：规则数量和匹配复杂度影响准入延迟，过重的校验会拖慢所有写入。定期回看哪些规则实际拦截了问题，哪些长期零命中，后者评估是否保留。规范变更时同步更新策略，避免文档和强制规则脱节。新成员上手时，通过策略报告和报错理解集群规范，比翻文档更直接。策略发布前在命名空间级测试，确认匹配和校验行为符合预期，再提升为集群级。多条规则之间避免重复校验同一字段，减少准入阶段的重复计算。
 
-### generate 的用法
+策略还要和发布流程配合：CI 可以提前跑同类校验，把问题挡在推送前，集群入口作为最后一道拦截。记录每条策略的负责人和对应规范出处，规范更新时同步评估策略是否需要调整。对暂时无法整改的存量应用，用带期限的豁免过渡，到期重新评估，而不是长期跳过。
 
-```yaml
-  - name: default-network-policy
-    match:
-      any:
-      - resources:
-          kinds: [Namespace]
-    generate:
-      kind: NetworkPolicy
-      name: default-deny
-      namespace: "{{request.object.metadata.name}}"
-      data:
-        spec:
-          podSelector: {}
-          policyTypes: [Ingress, Egress]
-```
+### 本章要点
 
-**"新命名空间自动带上默认拒绝策略"** —— 这类"自动补规范"很有价值。
-
-### 检查清单
-
-```
-□ 先 Audit 再 Enforce
-□ 排除 kube-system / kyverno 命名空间
-□ 核心四条：禁 latest、必需 limits、禁 privileged、必需标签
-□ 有例外机制（特定标签放行）
-□ Kyverno 多副本 + failurePolicy 评估
-□ 策略数量控制在可接受范围
-□ 策略有版本管理（Git）
-□ 变更策略走评审
-□ 有"策略拦截量"指标（看是否误拦）
-□ 定期回顾策略（清理过期规则）
-```
+- ClusterPolicy 声明校验规则，常用禁 latest 标签和强制资源配额两类
+- 先 Audit 摸底记录、验证规则，分批切 Enforce，避免一上来全量拦截
+- 拦截报错带策略名、规则和具体信息，便于提交者定位修改字段
+- 误伤先核对对象字段、匹配条件和豁免，修正后回 Audit 观察再恢复强制
+- 规则匹配排除系统组件，豁免范围受控并定期回收，防止约束被架空
+- 策略纳入版本管理，变更走评审灰度，保留退回 Audit 的回滚能力

@@ -1,128 +1,106 @@
 ---
 title: Redis 运维治理：内存、淘汰策略与热 Key
-description: 线上 Redis 最常见的四类问题：内存涨到打满、大 Key 拖慢全库、热 Key 打爆单核、持久化影响延迟。逐个给出定位命令与治理手段。
+description: 读内存碎片率选淘汰策略，讲持久化组合与重写边界、慢日志判读，以及大键热键扫描命令的使用限制与运维信号。
 date: 2022-01-30
 tags: [Redis,缓存,性能,运维]
 ---
 
-### 先认清它的定位
+### 起因：内存涨到八成，命中率却一直在掉
 
-Redis 是**内存数据库**，不是磁盘数据库的替代品。所有治理问题的根都在一句：**内存有限，而数据会无限增长。**
+线上 Redis 内存逼近上限，命中率却持续下滑，值班想先扩容，又担心大 Key 拖慢主线程。内存数据库的治理根源是内存有限而数据增长：不先分清哪些数据可丢、哪些不可丢，盲目加内存或调策略都可能把队列、会话清掉。运维要先读懂内存与碎片指标，按用途选淘汰策略，再处理大 Key、热 Key 与持久化延迟。这篇讲内存与碎片率、淘汰选型、持久化组合与重写、慢日志判读及扫描命令边界；缓存失效模式另文展开。
 
-所以第一件事不是调参，是给每个实例定一个明确用途：
+### 内存与碎片率：INFO memory 怎么读
 
-| 用途 | 建议 | 备注 |
-| --- | --- | --- |
-| 缓存 | 可丢，开 LRU 淘汰 | 最常用 |
-| 会话 | 可丢但影响登录 | 单独实例，别和缓存混 |
-| 队列 | 不可丢 | 开 AOF，不要设淘汰 |
-| 计数/排行榜 | 可重建 | 定期落盘 |
+判断内存是否吃紧，先看内存信息里的实际占用、峰值、上限与碎片率：
 
-**混用是最常见的错误**：缓存把内存挤满 → 淘汰策略把队列数据删了 → 业务丢消息。
-
-### 内存打满怎么查
-
-```bash
-redis-cli info memory | egrep 'used_memory_human|used_memory_peak|maxmemory_human|mem_fragmentation_ratio'
-redis-cli --bigkeys                 # 扫描各类最大 Key（生产建议低峰执行）
-redis-cli --memkeys                 # 按内存排序（更准，但更慢）
-redis-cli dbsize
+```
+$ redis-cli info memory | egrep 'used_memory_human|used_memory_peak|maxmemory_human|mem_fragmentation_ratio'
+used_memory_human: 3.21G
+used_memory_peak_human: 3.40G
+maxmemory_human: 4.00G
+mem_fragmentation_ratio: 1.34
 ```
 
-关键指标：
+`used_memory` 是 Redis 实际分配给数据的内存，接近 `maxmemory` 说明已达上限；`used_memory_peak` 看历史峰值，判断是否反复触顶。碎片率 `mem_fragmentation_ratio` 大于 1 表示存在内存碎片，1.5 以上通常碎片偏重，可能需要重启整理或开启主动碎片整理；明显小于 1 则说明有部分内存被换出，要警惕内存不足。
 
-- `used_memory` 接近 `maxmemory` → 已达上限。
-- `mem_fragmentation_ratio > 1.5` → 碎片严重，考虑重启或 `activedefrag`。
-- `evicted_keys` 在涨 → 正在大量淘汰，缓存命中率一定下降。
+除总量外还要看淘汰计数与连接拒绝：`evicted_keys` 持续上涨说明正在大量淘汰，缓存命中率必然下降；`rejected_connections` 大于 0 表示连接数打满被拒。先给每个实例定明确用途：缓存可丢、会话可丢但影响登录、队列不可丢、计数排行榜可重建。不同用途混用在一个实例里是最常见错误，缓存把内存挤满后淘汰策略会把队列数据一并删掉。
 
-### 淘汰策略怎么选
+### 淘汰策略：按数据可丢性选型
+
+内存到上限后怎么处理新写入，由淘汰策略决定。先显式设定 `maxmemory`，禁止裸跑不设上限：
 
 ```ini
 maxmemory 4gb
 maxmemory-policy allkeys-lru
 ```
 
-| 策略 | 行为 | 适用 |
+各策略行为不同：`noeviction` 满了直接拒绝写入，适合队列等不可丢数据；`allkeys-lru` 在全部键里淘汰最久未用的，是纯缓存最常用的选择；`volatile-lru` 只淘汰设了过期时间的键，适合缓存与持久数据混用；`allkeys-random` 随机淘汰，访问分布均匀时可用；`volatile-ttl` 优先淘汰快过期的，适合短生命周期缓存。
+
+选型先看实例用途：纯缓存选 allkeys-lru，不可丢数据选 noeviction，混用场景用 volatile 系列。比淘汰策略更有效的是给每个缓存键设 TTL，没有过期时间的缓存迟早变成主数据库。策略调整要结合命中率与淘汰计数观察，不能只看内存用量；频繁淘汰说明要么容量不足，要么键没有合理过期。
+
+### 持久化：RDB/AOF 组合与重写
+
+持久化方式在数据安全与延迟之间取舍。RDB 是周期性快照，恢复快但可能丢最后一段时间数据；AOF 记录写入命令，everysec 档位秒级持久、文件偏大恢复较慢，always 档位基本不丢但延迟明显上升。生产常用 RDB 与 AOF 混合持久化，兼顾恢复速度与数据安全。
+
+```
+RDB：快照，恢复快，可能丢最后几分钟
+AOF everysec：秒级持久，文件较大、恢复较慢
+混合：RDB 底加 AOF 增量，恢复与安全折中（4.0+）
+```
+
+持久化会触发 fork，复制页表在大内存实例上造成延迟抖动。内存大于 10G 的实例做 `save` 或重写期间可能有明显卡顿，常见做法是主从结构里让从库承担持久化，主库只服务内存读写。AOF 重写由 `BGREWRITEAOF` 触发，后台压缩 AOF 文件，重写期间仍写旧文件，完成后替换；重写同样 fork 子进程，要避开业务高峰并观察内存与 IO。
+
+重写不是越频繁越好，按 AOF 文件增长速度与磁盘空间安排。持久化状态也要监控：`rdb_last_bgsave_status`、`aof_last_write_status` 非 ok 说明上次保存或写入失败，要及时排查。队列这类不可丢数据必须开 AOF 且不设淘汰，和缓存实例物理隔离。
+
+### 大 Key 与热 Key：扫描命令的用法边界
+
+单线程模型下，一个操作巨型集合就会阻塞主线程，所有请求排队。大 Key 表现为一次 `DEL`、大范围读取耗时几百毫秒；热 Key 表现为单个键被高频访问，集群再多节点也只有一个节点在扛。
+
+定位命令各有边界：`--bigkeys` 抽样扫描各类最大键，`--memkeys` 按内存排序更准但更慢；`--hotkeys` 需要开启 LFU 或把淘汰策略设为 lfu 才能统计热度。这些扫描命令都会遍历键空间，生产上必须低峰在从库执行，不能在主库高峰直接跑；`monitor` 只能短时采样看访问分布，长时间挂着会拖慢实例。
+
+```
+$ redis-cli --bigkeys          # 低峰、从库；抽样找各类最大键
+$ redis-cli --hotkeys          # 需 LFU 策略或开启 LFU
+$ redis-cli memory usage mykey
+```
+
+治理上，大集合拆成分片结构，删除用 `UNLINK` 异步释放而不是阻塞的 `DEL`，遍历用 `SCAN` 不用 `KEYS *`。热 Key 先在应用侧加本地缓存挡住进程内请求，再把键打散成多份分片读时轮询，必要时走副本读。扫描结果只是定位线索，确认大小时用 `memory usage` 与元素数量复核，避免抽样误差误判。
+
+### 慢日志与监控告警
+
+慢日志记录超过阈值的命令，是定位拖慢实例语句的直接入口：
+
+```
+$ redis-cli slowlog get 10
+1) 1) (integer) 1287
+   2) (integer) 1733000000
+   3) (integer) 42100
+   4) 1) "LRANGE"
+      2) "queue:list"
+      3) "0"
+      4) "20000"
+```
+
+每条记录含慢日志编号、时间戳、耗时微秒与命令参数。看耗时集中在哪些命令、作用于哪些键，区分是大集合操作、复杂聚合还是热 Key 高频读写。慢日志阈值按业务延迟设定，过大会漏掉问题，过小会淹没正常命令。
+
+监控告警盯四条：内存使用率超过 80%、命中率低于 90%、`rejected_connections` 大于 0、持久化状态非 ok。再结合 `instantaneous_ops`、`blocked_clients` 看吞吐与阻塞情况。实例规范上：每实例显式 `maxmemory`，缓存键带 TTL，禁止线上 `KEYS`、`FLUSHALL`，主从加哨兵或集群不做单点，缓存与队列物理隔离。
+
+### 运维信号判断表
+
+| 观察到的信号 | 问题环节 | 先核对的方向 |
 | --- | --- | --- |
-| noeviction | 满了就报错 | 队列、不可丢数据 |
-| allkeys-lru | 全部 Key 里淘汰最久未用 | 纯缓存（最常用） |
-| volatile-lru | 只淘汰设了过期时间的 | 缓存与持久数据混用 |
-| allkeys-random | 随机淘汰 | 访问分布均匀 |
-| volatile-ttl | 优先淘汰快过期的 | 短生命周期缓存 |
+| used_memory 逼近 maxmemory，evicted_keys 上涨 | 内存不足或键无过期 | 查键 TTL 与命中率，评估扩容或清理 |
+| 碎片率高于 1.5 | 内存碎片偏重 | 评估主动碎片整理或择机重启 |
+| 偶发主线程阻塞、请求排队 | 大 Key 操作 | 慢日志定位大集合命令，拆分改 UNLINK |
+| 单节点 CPU 倾斜、访问集中 | 热 Key | hotkeys 定位，本地缓存加键打散 |
+| 持久化期间延迟抖动 | fork 重写占资源 | 从库持久化，避开高峰重写 AOF |
+| rejected_connections 大于 0 | 连接数打满 | 查客户端连接池与空闲回收 |
 
-**给每个 Key 设 TTL** 比任何淘汰策略都有效。没有 TTL 的缓存，迟早变成主数据库。
+### 本章要点
 
-### 大 Key：一次操作卡死全库
-
-Redis 单线程，一个 `DEL` 一个 200 万元素的 Hash，会阻塞主线程几百毫秒，所有请求排队。
-
-定位：
-
-```bash
-redis-cli --bigkeys
-# 或按元素数量近似判断
-redis-cli object encoding mykey
-redis-cli memory usage mykey
-```
-
-治理：
-
-1. **拆分**：`user:1:profile`、`user:1:orders` 分开存，别塞一个巨型 Hash。
-2. **删除用 `UNLINK`**（异步释放），不要用 `DEL`。
-3. **扫描用 `SCAN`**，不要用 `KEYS *`。
-4. 大集合做分页结构（`zset` 分段 1000 条一片）。
-
-### 热 Key：单核打爆
-
-一个 Key 每秒被访问几十万次，即使集群有 10 个节点，也只有 1 个节点在扛。
-
-发现方式：
-
-```bash
-redis-cli --hotkeys            # 需要开启 LFU 或 maxmemory-policy 为 lfu
-redis-cli monitor | head -100  # 只用于短时采样，生产慎用
-```
-
-治理：
-
-- **本地缓存**：应用侧加一层 Caffeine/guava，把热 Key 挡在进程内。
-- **Key 打散**：`hotkey:{0..9}` 拆成 10 份，读时随机或轮询。
-- **读写分离**：热 Key 走副本读。
-- **预生成**：排行榜这类周期性热点，提前算好放多个副本。
-
-### 持久化与延迟
-
-| 方式 | 特点 | 风险 |
-| --- | --- | --- |
-| RDB | 快照，恢复快 | 可能丢最后几分钟数据 |
-| AOF everysec | 秒级持久 | 恢复慢，文件大 |
-| AOF always | 基本不丢 | 延迟显著上升 |
-| 混合（RDB+AOF） | 推荐 | 需 4.0+ |
-
-`fork` 时复制页表会造成延迟抖动，内存大于 10GB 的实例 `save` 期间有明显卡顿。解法：主从结构里让从库做持久化，主库只读内存。
-
-### 监控该看什么
-
-```bash
-redis-cli info stats | egrep 'instantaneous_ops|keyspace_hits|keyspace_misses|evicted_keys|rejected_connections'
-redis-cli info clients | egrep 'connected_clients|blocked_clients'
-redis-cli info persistence | egrep 'rdb_last_bgsave_status|aof_last_write_status'
-```
-
-配告警的四条：
-
-1. 内存使用率 > 80%。
-2. 命中率 < 90%（缓存失效或穿透）。
-3. `rejected_connections > 0`（连接数打满）。
-4. 持久化状态非 `ok`。
-
-### 一页运维规范
-
-- 每实例 `maxmemory` 显式设定，禁止裸跑。
-- 所有缓存 Key 必须有 TTL，最长 24 小时为主。
-- 禁止 `KEYS`、`FLUSHALL`、在线上跑 `--bigkeys`（低峰 + 从库）。
-- 大集合用 `UNLINK` 删除。
-- 主从 + 哨兵或 Cluster，别单点。
-- 缓存与队列物理隔离实例。
-
-Redis 用起来极简单，治理起来极考验规范。它的所有事故，几乎都能追到"没人管 Key 的生命周期"这一条。
+- 先读 used_memory、峰值、碎片率与淘汰计数，判断内存是不足还是碎片偏重
+- 淘汰策略按用途选：纯缓存 allkeys-lru，不可丢 noeviction，混用 volatile 系列，键优先带 TTL
+- RDB 快但可能丢数据，AOF 安全但延迟高，生产用混合持久化，大实例从库承担持久化
+- bigkeys、hotkeys 低峰在从库抽样执行，monitor 不长挂，删除大集合用 UNLINK
+- 慢日志按命令与键定位阻塞点，告警盯内存、命中率、拒绝连接与持久化状态
+- 缓存与队列会话分实例，每实例设上限与过期策略，治理根因是管好键生命周期

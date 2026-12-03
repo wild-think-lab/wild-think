@@ -1,112 +1,123 @@
 ---
 title: 实验：BIND 主从 DNS，改一条记录怎么验证生效
-description: 两台 BIND 搭主从域，走通 allow-transfer 与 serial 同步，dig 验证主从，附预检与排查点。
+description: BIND 主从实验：改记录后逐层验证同步，序列号开关、传输与 reload 判读，TTL 与缓存造成的延迟。
 date: 2022-03-18
 tags: [实验,DNS,主从复制]
 ---
 
-### 起因：改完一条解析，前台半小时还跳老页面
+### 起因：改了一条 A 记录，客户端拿到的还是旧 IP，不知道卡在哪一层
 
-一次排障：主库上把某条 A 记录改成新地址，在主库机器上 `dig` 已经是新值，用户那边解析出来仍旧 IP。顺着查下去，从库一直没拿到新记录，根因是改完 zone 文件忘了递增 `serial`，从库不认为数据有更新。这个实验就把主从同步的触发条件和验证手段完整走一遍。
+实验环境两台 BIND 服务器搭主从域名，运维在主上把一台业务主机的 A 记录改成新 IP，保存后让客户端访问，结果解析出来仍是旧地址。主上记录看着已经改对，从上是否同步无从判断；再加上本机缓存、递归缓存和 TTL 的影响，"看着没生效"可能改对了主、没传到从，也可能记录早同步了只是缓存还没过期。这次实验把主从同步机制、同步开关、逐层验证命令和缓存延迟现象走一遍，学会判断一条记录到底卡在哪一层。
 
-### 准备：两台 BIND 主机与实验前提
+### 主从同步机制与 named.conf 片段
 
-实验用两台同网段机器，主库 `192.168.56.10`，从库 `192.168.56.11`，域名 `lab.example.test`。两台都装好 BIND，防火墙放通 53 端口的 TCP 与 UDP；zone 文件放在 `/var/named/` 下。实验域名不对外，记录值用内网地址即可。
+BIND 主从架构里，主服务器保存区域权威数据，从服务器按计划或通知向主拉取区域副本。同步靠两种触发：主在区域变更后通过 notify 通知从，从收到通知后发起传送；从也会按 SOA 记录的刷新周期定期检查。配置上主要开放区域传输权限给从的地址，从要指定主的地址。关键指令在 `named.conf` 的区域块里：`allow-transfer` 限制谁能拉取区域，`also-notify` 指定额外通知对象，`masters`（旧版 `also-notify` 之外）在从端声明主服务器。
+
+```conf
+# 主服务器 /etc/named.conf 区域片段
+zone "lab.example" {
+    type master;
+    file "named.lab.example";
+    allow-transfer { 10.0.0.12; };   # 仅允许从机拉取区域
+    also-notify { 10.0.0.12; };
+};
+
+# 从服务器区域片段
+zone "lab.example" {
+    type slave;
+    file "slave/named.lab.example";
+    masters { 10.0.0.11; };
+};
+```
+
+判读配置要点：`allow-transfer` 不要放开到任意地址，避免区域数据被外部拉取；主从时间应基本同步，序列号与日志时间才好对照。从机区域文件由 BIND 自动维护，不要手工编辑。配置改完要检查语法并重载服务，配置错误会导致 notify 不发、传输被拒或从区域为空。防火墙要放行 DNS 的 UDP/TCP 53 端口，区域传输走 TCP，只开 UDP 会让传送失败。
+
+### SOA 序列号：同步的开关与判断依据
+
+SOA 记录里第一个数字就是序列号（serial），它是主从判断数据是否需要同步的核心依据。主上每次修改区域记录，应当把序列号递增；从比较自己副本的序列号与主的序列号，主的更大才发起传送。序列号常见格式是年月日加序号，如 2026120301。如果改了记录却忘了递增序列号，从看到两边序列号相同，就认为数据无需更新，改动不会传过去；反过来序列号回退变小，也会干扰同步判断。
 
 ```text
-软件：BIND 9.x
-主机：master 192.168.56.10，slave 192.168.56.11
-目录：/etc/named.conf，/var/named/
-端口：53/udp、53/tcp 两边互放通
+; 主区域文件 named.lab.example 的 SOA 记录
+@  IN  SOA  ns1.lab.example. admin.lab.example. (
+              2026120301   ; 序列号，每次修改递增
+              3600         ; 刷新周期（秒）
+              600          ; 重试间隔
+              86400        ; 过期时间
+              3600 )       ; 否定缓存 TTL
 ```
 
-### 操作一：主库的 zone 与 allow-transfer
+操作习惯：改完一条 A 记录，同时把序列号加一，再重载主服务。验证同步时先比对主从序列号是否一致，序列号不一致说明还没传过去；序列号一致仍解析旧值，问题才落到缓存或解析路径上。序列号不是越大越好，跨区域、多主场景要避免序号冲突，递增规则在团队内统一约定。
 
-主库 `named.conf` 里声明一个主区域，`type master`，并通过 `allow-transfer` 只允许从库地址拉取区域数据。不设限制等于把整个 zone 开放给任意查询者。
+### dig @master 与 dig @slave 分别验证
 
-```ini
-zone "lab.example.test" {
-    type master;
-    file "lab.example.test.zone";
-    allow-transfer { 192.168.56.11; };
-    also-notify { 192.168.56.11; };
-};
-```
-
-zone 文件头部 `serial` 是主从同步的关键字段：格式常用 `YYYYMMDDNN`，每次改记录都要在当天序号上加一。从库靠 serial 比较判断要不要拉新数据，serial 不增，从库不动。
-
-```ini
-$TTL 300
-@   IN  SOA  ns1.lab.example.test. admin.lab.example.test. (
-        2026031801 ; serial
-        3600       ; refresh
-        900        ; retry
-        86400      ; expire
-        300 )      ; minimum
-@       IN  NS   ns1.lab.example.test.
-@       IN  NS   ns2.lab.example.test.
-ns1     IN  A    192.168.56.10
-ns2     IN  A    192.168.56.11
-app     IN  A    192.168.56.20
-```
-
-改配置后先用 `named-checkzone` 预检语法，再 reload：
+验证要分层做，不能只问递归解析器。直接向主查询、再直接向从查询，比较两边返回的记录与序列号，才能区分是主没改对、从没同步，还是中间缓存。`dig` 指定服务器地址绕过本地递归，看到的是该权威服务器当下的回答；加 `+noall +answer` 精简输出，查 SOA 看序列号，查 A 记录看地址。
 
 ```bash
-named-checkzone lab.example.test /var/named/lab.example.test.zone
-rndc reload lab.example.test
+# 直接向主查询 A 记录
+dig @10.0.0.11 app.lab.example A +noall +answer
+
+# 直接向从查询同一记录，对比地址是否一致
+dig @10.0.0.12 app.lab.example A +noall +answer
+
+# 分别查 SOA，对比序列号
+dig @10.0.0.11 lab.example SOA +noall +answer
+dig @10.0.0.12 lab.example SOA +noall +answer
+```
+
+判读顺序：主返回新地址、从返回旧地址，说明同步没完成，查 notify、传输权限与从日志；主从都返回新地址，但客户端仍拿到旧值，问题在递归缓存或本机缓存；主返回旧值，说明主上记录没保存或改错区域文件。直接查权威服务器绕过了中间缓存，是定位"哪一层没生效"的关键一步。
+
+### rndc reload、status 与日志判读
+
+重载与状态用 `rndc` 工具：`rndc reload` 重新加载区域配置，`rndc status` 查看服务运行状态、版本与配置摘要。从机同步情况要看 BIND 日志，传输成功或失败都会记录；`journalctl -u named`（或 named 服务名）查看近期传送、通知与报错。常见失败原因：主没开放传输权限、防火墙挡 TCP 53、从配置的主地址错误、区域文件语法错误导致主重载失败。
+
+```bash
+# 重载主配置并查看状态
+rndc reload
 rndc status
+
+# 查看 BIND 日志中的区域传送与报错
+journalctl -u named --since "30 min ago" | grep -iE 'transfer|notify|zone|error|fail'
+
+# 校验主区域文件语法
+named-checkzone lab.example /var/named/named.lab.example
 ```
 
-### 操作二：从库配置与初始同步
+日志判读：出现 transfer failed、refused 多为权限或网络问题；notify sent 但从无回应，查从机配置与防火墙；zone file 语法错误会让该区域不可用。`rndc status` 里若提示配置未加载成功，先回滚最近改动，用 `named-checkconf` 检查 `named.conf` 语法。每次重载后都应直接 dig 主从确认，而不是假设重载即生效。
 
-从库 `named.conf` 里声明同名区域为 `type slave`，写主库地址。从库会自动把 zone 拉到本地缓存目录，不需要手动建 zone 文件。
+### TTL 与缓存：为什么记录同步了"看着还是旧的"
 
-```ini
-zone "lab.example.test" {
-    type slave;
-    file "slaves/lab.example.test.zone";
-    masters { 192.168.56.10; };
-};
-```
-
-加载后观察从库日志，应看到 zone 传输完成。怎么验证生效：在从库上 `dig` 该域名，能解析出主库里的记录；从库 `slaves/` 目录下出现区域副本文件。
-
-### 操作三：改一条记录并递增 serial
-
-把 `app` 的地址改成 `192.168.56.21`，同时把 serial 从 `2026031801` 改成 `2026031802`。保存后在主库做预检并 reload：
+即使主从都已更新，客户端和递归解析器仍可能持有旧记录副本，直到 TTL 到期。TTL 决定一条记录在缓存里能停留多久：记录自身 TTL、SOA 否定缓存 TTL、递归服务器缓存都会影响。修改记录前应先把 TTL 调低并等待旧缓存过期，再做正式变更；变更后短期内解析结果不一致是缓存正常现象，不代表同步失败。排查时在客户端清本机缓存，或直接 dig 权威服务器绕过缓存对比。
 
 ```bash
-named-checkzone lab.example.test /var/named/lab.example.test.zone
-rndc reload lab.example.test
+# 查看记录当前 TTL 与返回值
+dig @10.0.0.11 app.lab.example A +noall +answer
+
+# 客户端清空本机 DNS 缓存（按系统不同）
+# Windows: ipconfig /flushdns
+# Linux: systemd-resolve --flush-caches 或重启 nscd
+
+# 绕过递归，直接对比权威主从
+dig @10.0.0.11 app.lab.example A
+dig @10.0.0.12 app.lab.example A
 ```
 
-主库通过 notify 通知从库；从库收到后比对 serial，发现更新就发起区域传输。等待 `refresh` 周期内同步完成，再分别向两台机器验证：
+缓存延迟的判断：权威主从已返回新值，仅递归或本机仍是旧值，等待 TTL 到期即可；TTL 很长时变更会拖很久才全网生效，规划阶段就要为将来修改预留短 TTL。实验中记录完整变更顺序：改记录、递增序列号、重载主、验证主、等同步、验证从、再观察客户端缓存，每一步留下命令与结果，便于复盘是同步问题还是缓存问题。
 
-```bash
-dig @192.168.56.10 app.lab.example.test +short
-dig @192.168.56.11 app.lab.example.test +short
-```
-
-两条结果都应是新地址 `192.168.56.21`。只在主库 dig 得到新值不算完成，从库结果一致才算同步成功。
-
-### 验证：从库延迟与"改了没生效"的排查点
-
-从库不是实时推送，存在一个刷新周期内的延迟；`also-notify` 会缩短这个等待，但仍要给同步留时间。下面四个点按出现顺序排：
-
-| 排查点 | 典型现象 | 怎么判断 |
+| 验证层级 | 命令 | 期望结果 |
 | --- | --- | --- |
-| serial 没递增 | 主库新值、从库旧值长期不一致 | 对比两边 zone 文件 serial 与 SOA 记录 |
-| allow-transfer 没放行 | 从库日志报传输拒绝 | 查主库 53 访问与 ACL，不是改刷新时间能解决 |
-| 主库没 reload | 文件改了，服务仍用旧配置 | `rndc status` 与日志，重新 `rndc reload` |
-| 预检没做 | reload 后区域加载失败 | `named-checkzone` 先跑，按报错行修语法 |
+| 主权威记录 | dig @master 查 A 与 SOA | 返回新地址、序列号已递增 |
+| 从权威记录 | dig @slave 查 A 与 SOA | 地址与序列号和主一致 |
+| 配置语法 | named-checkzone / named-checkconf | 无报错，区域可加载 |
+| 传送日志 | journalctl -u named | 无 transfer failed、refused |
+| 客户端缓存 | 清缓存后 dig 或直接查权威 | 缓存过期后拿到新地址 |
 
-怎么验证生效：连续两次 dig 主从结果一致，从库 SOA serial 与主库相同，实验才算通过。
+主从同步排障按"主记录→序列号→传输权限与网络→从区域文件→缓存"的顺序逐层下钻；每层用一条命令验证，把同步问题和缓存延迟区分开，避免在缓存未过期时反复改配置。
 
 ### 本章要点
 
-- 主库用 `type master` + `allow-transfer` 限定拉取方，从库用 `type slave` + `masters` 指向主库
-- serial 递增才触发同步，改记录不改 serial 是"从库不更新"最常见的原因
-- `named-checkzone` 预检语法，`rndc reload` 加载，`rndc status` 看运行状态
-- 验证必须分别 dig 主库与从库，两边记录和 serial 一致才算生效
-- 同步存在刷新周期延迟，排查按 serial、ACL、reload、语法四个点逐层走
+- 主通过 `allow-transfer`/`also-notify` 开放同步，从用 `masters` 指定主地址；区域传输走 TCP 53，防火墙需放行
+- SOA 序列号是同步开关，改记录必须递增序列号，从比较序列号决定是否传送；序列号回退会干扰判断
+- 直接 dig 主、dig 从对比记录与序列号，先区分主没改对、从没同步，还是中间缓存问题
+- `rndc reload`/`status` 配合 BIND 日志判读传送成败，权限拒绝、网络阻断、文件语法错误是常见原因
+- 权威已更新但客户端仍是旧值，多为 TTL 与递归/本机缓存所致；变更前先调短 TTL，变更后等待缓存过期
+- 排障按主记录、序列号、权限网络、从文件、缓存逐层下钻，每层留命令与结果便于复盘

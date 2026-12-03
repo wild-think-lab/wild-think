@@ -1,160 +1,119 @@
 ---
 title: Istio 流量治理：重试、超时、熔断与限流怎么配才不互相打架
-description: VirtualService 的四类治理能力、超时链怎么对齐、重试的爆炸风险、熔断阈值与连接池的关系，以及"配了但没生效"的排查。
+description: 服务网格治理：重试超时叠加放大、熔断与连接池配置，各类策略冲突导致雪崩的案例与配了不生效的排查。
 date: 2023-06-22
 tags: [服务网格,Kubernetes,云原生]
 ---
 
-### 四类治理能力
+### 起因：线上偶发雪崩，重试、超时、熔断、限流都配了，结果互相打架
+
+服务网格上线后做了一套治理配置：接口配了重试，调用方和下游各设了超时，熔断与限流规则也加上。平时运行正常，某次下游变慢，请求却越堆越多，整条链路被拖垮。复盘发现各层策略没有对齐：重试在超时预算内反复放大流量，熔断阈值与连接池配置冲突，限流位置与重试叠加，慢节点没被及时摘除。流量治理不是把策略开关都打开就行，重试、超时、熔断、限流必须围绕同一套延迟与容量目标配合，否则策略之间会互相抵消甚至放大故障。
+
+### VirtualService 与 DestinationRule 配置片段
+
+Istio 流量治理主要由两类资源承载：`VirtualService` 定义路由、重试、超时与流量分流；`DestinationRule` 定义负载均衡、连接池、熔断（离群检测）与出站策略。两者配合才能把请求按规则送到目标服务，并在下游异常时限制影响面。先把基础路由与策略写成清晰片段，再逐项核对参数取值。
 
 ```yaml
-apiVersion: networking.istio.io/v1
+# VirtualService：路由到订单服务，配置重试与超时
+apiVersion: networking.istio.io/v1alpha3
 kind: VirtualService
-metadata: { name: order }
+metadata:
+  name: order
 spec:
-  hosts: [order.example.com]
+  hosts: [order]
   http:
-  - route:
-    - destination: { host: order-svc, port: { number: 8080 } }
-      weight: 90
-    - destination: { host: order-svc-canary, port: { number: 8080 } }
-      weight: 10
-    timeout: 3s
-    retries:
-      attempts: 3
-      perTryTimeout: 1s
-      retryOn: "5xx,reset,connect-failure"
+    - route:
+        - destination:
+            host: order
+            subset: v1
+      retries:
+        attempts: 2
+        perTryTimeout: 2s
+      timeout: 5s
 ```
-
-四类能力对应四个字段：
-
-| 能力 | 字段 | 解决什么 |
-| --- | --- | --- |
-| 路由/灰度 | `route.weight` | 按比例分流 |
-| 超时 | `timeout` / `perTryTimeout` | 防止无限等待 |
-| 重试 | `retries` | 应对瞬时抖动 |
-| 熔断/限流 | `outlierDetection` / EnvoyFilter | 保护下游 |
-
-### 超时链：必须层层递减
-
-```
-客户端超时 5s
-  └─ 网关（Istio）timeout 3s
-       └─ 应用内部 RPC 超时 2s
-            └─ 数据库查询超时 1s
-```
-
-原则：**外层超时必须大于内层**，否则内层还没结束，外层已经放弃，日志里会出现"上游超时但下游其实成功了"的困惑。
-
-常见错误：
 
 ```yaml
-timeout: 100ms        # 网关
-# 但应用内部默认 500ms，永远等不到结果
+# DestinationRule：连接池与离群检测（熔断）
+apiVersion: networking.istio.io/v1alpha3
+kind: DestinationRule
+metadata:
+  name: order
+spec:
+  host: order
+  trafficPolicy:
+    connectionPool:
+      tcp: { maxConnections: 100 }
+      http: { http1MaxPendingRequests: 100, maxRequestsPerConnection: 10 }
+    outlierDetection:
+      consecutive5xxErrors: 5
+      interval: 10s
+      baseEjectionTime: 30s
 ```
 
-排查方法：在链路追踪里看 span 的耗时与状态，若大量 span 显示 `cancelled` 且发生在固定时间点，就是超时链不匹配。
+配置判读：`timeout` 是整个调用的总预算，`perTryTimeout` 是单次尝试时长，重试次数受总超时约束；连接池限制并发连接与挂起请求，离群检测连续 5xx 达到阈值就临时摘除异常节点。策略层级要清楚：网格策略在 Sidecar 生效，下游服务自身也可能有超时与重试，两边叠加时必须对齐。
 
-### 重试的爆炸风险
+### 重试与超时的叠加放大
+
+重试是最容易放大故障的策略。下游变慢时，第一次请求还没返回，重试就发起第二次、第三次，请求量成倍增加；如果调用方、网关、网格多层都配了重试，放大系数相乘，本来只是慢一点的下游会被重试流量压垮。重试必须受总超时严格约束：单次尝试超时加起来不能超过整体预算，重试次数克制，且只对幂等、可安全重复的请求开启。
 
 ```yaml
+# 重试取值示例：总超时 5s，单次尝试 1s，最多 2 次
 retries:
-  attempts: 3
+  attempts: 2
   perTryTimeout: 1s
+timeout: 5s
 ```
 
-`attempts: 3` 意味着最多 3 次尝试（含首次）。风险在于**重试会放大下游压力**：
+叠加放大的典型场景：下游接口偶发 5xx，网格重试两次，上游客户端又重试两次，故障期间实际流量翻数倍，连接池被占满，健康节点也被拖入超时。设置重试时核对：请求是否幂等、重试是否有退避、总超时是否包含重试时间、上层是否还有重复重试。非幂等的写请求不应盲目重试，避免重复下单或重复扣款。
 
-```
-下游已经过载 → 超时 → 重试 → 压力 ×3 → 更过载
-```
+### 离群检测与连接池
 
-所以：
-
-1. **只对幂等请求重试**（GET、幂等 PUT）。非幂等（下单）重试会造成重复订单。
-2. `retryOn` 只选 `connect-failure`、`reset` 这类"没到业务层"的错误，不要把 `5xx` 全开（业务 500 重试通常还是 500）。
-3. 配熔断，让"持续失败"的服务停止被重试。
+熔断（离群检测）负责把持续出错的节点临时摘除，避免请求反复打到坏实例；连接池限制到下游的并发连接与挂起请求，防止压力无边界扩散。两者要和容量目标匹配：阈值太松，坏节点长期在池里；阈值太紧，正常波动也被摘除。连接池大小结合实例数、下游处理能力与并发上限设定，离群检测的连续错误次数、检测间隔与摘除时长按业务容忍度调整。
 
 ```yaml
-retryOn: "connect-failure,reset,retriable-4xx"
+# 离群检测：连续 5 次 5xx 摘除 30 秒，每 10 秒检查一次
+outlierDetection:
+  consecutive5xxErrors: 5
+  interval: 10s
+  baseEjectionTime: 30s
 ```
 
-### 熔断（outlierDetection）
+连接池满后的行为要明确：新请求排队还是快速失败。`http1MaxPendingRequests` 控制挂起上限，超出后应快速拒绝而非无限等待；`maxRequestsPerConnection` 影响长连接复用。熔断摘除节点后，隔离期结束会重新放少量流量探测，恢复后再回到池中。观察指标：被摘除实例数、挂起请求数、连接占用率，判断池配置是过紧还是过松。
 
-```yaml
-trafficPolicy:
-  outlierDetection:
-    consecutive5xxErrors: 5
-    interval: 10s
-    baseEjectionTime: 30s
-    maxEjectionPercent: 50
+### 配置冲突导致雪崩的案例
+
+一个真实雪崩链路：下游某实例变慢返回超时，网关侧重试两次，网格 VirtualService 又重试两次；调用总超时设得过长，慢请求长时间占用连接；连接池未限制挂起请求，排队请求持续堆积；离群检测阈值偏高，慢节点一直没被摘除。结果故障期间流量被重试放大数倍，健康实例的连接也被耗尽，整链超时扩散。整改方向：收敛重试层数与次数，统一总超时预算，收紧连接池挂起上限，调低离群检测阈值及时摘除坏节点，限流在入口先拦住超出容量的流量。
+
+```text
+# 雪崩复盘要点
+# 1. 重试在哪几层：网关 / 网格 / 客户端，放大系数是否相乘
+# 2. 总超时是否覆盖重试，单次尝试时长是否合理
+# 3. 连接池是否限制并发与挂起，超限是排队还是快速失败
+# 4. 离群检测是否及时摘除坏节点，阈值是否过松
+# 5. 限流位置是否在入口兜底，超出容量是否快速拒绝
 ```
 
-含义：10 秒内连续 5 个 5xx，就把这个实例"弹出"30 秒，期间不给它流量。
+冲突常见来源：不同团队在不同层重复配置同类策略；超时数值各写各的，上层超时小于下层导致频繁中断；熔断与限流阈值不配套，只熔断不限流。治理配置应统一评审，明确每层职责：入口限流兜底容量，网格重试与超时控制单次调用，熔断摘除坏节点，避免同一动作多层重复。
 
-三个参数要一起看：
+### 配了但没生效的排查
 
-- `maxEjectionPercent: 50`：**最多弹出一半实例**，否则全弹出等于全站不可用。
-- `baseEjectionTime` 与 `interval` 的比例：弹出时间太短（如 5s），实例还没恢复就又接流量。
-- 实例数少时（如 2 个），熔断容易变成"全挂"，要慎重。
+策略不生效先查资源是否被正确加载、目标服务标签与子集是否匹配、Sidecar 是否注入、配置语法是否通过。重试没生效可能是路由未匹配 hosts 或 subset；熔断没摘除节点可能是错误类型不在检测范围、阈值过高；连接池限制不生效多为规则未应用到对应出口。用网格管理命令查看配置下发状态，结合请求指标定位是策略未加载还是参数取值问题。
 
-### 限流
+| 排查项 | 常见原因 | 核对方向 |
+| --- | --- | --- |
+| 重试未生效 | hosts/子集不匹配、路由未命中 | 核对 VirtualService 目标与路由规则 |
+| 熔断未摘除 | 错误类型不匹配、阈值过高 | 查 5xx 统计与 ejection 指标 |
+| 连接池超限 | 挂起上限未设、排队无界 | 核对 pending 请求上限与拒绝行为 |
+| 超时频繁中断 | 上层超时小于下层处理时间 | 对齐各层超时预算 |
+| 策略整体不生效 | Sidecar 未注入、配置未下发 | 查注入状态与资源加载结果 |
 
-Istio 原生没有"按租户限流"，需要 LocalRateLimit（EnvoyFilter）或外接：
+流量治理上线前在预发模拟下游变慢、实例错误、突发并发等场景，验证重试、超时、熔断、限流的配合行为。线上变更灰度进行，观察延迟、错误率、摘除实例与队列水位。治理策略服务于稳定性目标，不是配置越多越好；每一项规则都要能回答保护了什么、代价是什么、与其他策略是否冲突。
 
-```yaml
-# EnvoyFilter 片段（local rate limit）
-typedConfig:
-  '@type': type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
-  statPrefix: http_local_rate_limiter
-  tokenBucket:
-    maxTokens: 100
-    tokensPerFill: 100
-    fillInterval: 1s
-```
+### 本章要点
 
-本地限流是"每 Envoy 实例"的，多副本时实际限额是 N 倍。需要全局限额就得用 Redis 之类的集中计数（这又回到"网关该不该做限流"的老问题）。
-
-判断：**保护自身（防打爆）用本地限流；按租户计费/配额用集中限流。**
-
-### "配了但没生效"的排查
-
-```bash
-# ① 确认 VirtualService 被正确绑定到 Gateway
-istioctl analyze
-istioctl proxy-config routes deploy/istiod | grep order
-
-# ② 确认 Envoy 实际配置里有你的规则
-istioctl proxy-config clusters <pod>.<ns>
-istioctl proxy-config endpoint <pod>.<ns>
-
-# ③ 看请求实际走了哪个子集
-istioctl proxy-config log <pod>.<ns> --level debug
-```
-
-三个常见原因：
-
-1. **host 不匹配**：`hosts` 写的是域名，但请求用的 IP 或另一个域名。
-2. **Gateway 选择器不匹配**：VirtualService 没绑定到实际承载流量的 gateway。
-3. **规则顺序**：Istio 按顺序匹配，前面的规则把流量截走了。
-
-### 与 Ingress 的分工
-
-| 层 | 做什么 |
-| --- | --- |
-| Ingress | 域名接入、TLS、基础路由 |
-| VirtualService | 灰度、重试、超时、熔断、流量镜像 |
-
-不建议两者都做灰度（会冲突）。**选一层做治理**，另一层只做接入。
-
-### 一条检查清单
-
-```
-□ 超时链层层递减，无"外层小于内层"
-□ 重试只对幂等请求，且 retryOn 不含全部 5xx
-□ 熔断有 maxEjectionPercent 上限
-□ 实例数 < 3 的服务慎用熔断
-□ 限流明确了"本地"还是"全局"
-□ istioctl analyze 无 warning
-□ 用 istioctl proxy-config 验证规则真的进了 Envoy
-```
+- VirtualService 管路由、重试、超时与分流，DestinationRule 管连接池、负载均衡与离群检测，两类资源配合生效
+- 重试受总超时严格约束，只对幂等请求开启；多层重试相乘放大流量，是故障扩散的常见源头
+- 连接池限制并发连接与挂起请求，超限应快速拒绝而非无限排队；离群检测按错误阈值临时摘除坏节点
+- 雪崩多为重试放大、超时过长、池无界、坏节点未摘除叠加；整改要收敛层数、统一预算、收紧上限
+- 策略统一评审分层定责：入口限流兜底容量，网格控制单次调用，熔断摘除坏节点，避免重复配置
+- 不生效先查 Sidecar 注入、资源下发、路由匹配与参数阈值，预发模拟故障场景验证配合行为

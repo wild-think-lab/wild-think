@@ -1,105 +1,100 @@
 ---
 title: Linux 权限模型：rwx、特殊位、ACL 与 capability 各自解决什么问题
-description: 权限问题几乎从不是"chmod 777 就能解决"，而是你没分清 DAC、特殊权限位、ACL 与 capability 这四层机制各管什么。
+description: rwx 在文件与目录上的语义差别，umask 作用点，粘滞位与 SUID 风险，ACL 补位授权与逐层排障顺序。
 date: 2026-08-25
 tags: [Linux,权限,路由交换,安全]
 ---
 
-`Permission denied` 出现在 `ls -l` 看起来"权限没问题"的时候，通常意味着你只看了四层机制里的第一层。
+### 起因：权限位看着没问题，访问却还是被拒
 
-## 一、第一层：基础 DAC（rwx）
+Permission denied 出现在 ls -l 看着权限没问题的时候，通常意味着只看了基础 rwx 这一层。Linux 权限不是一个数值能概括：基础读写执行、特殊位、ACL 扩展授权、能力拆分各管一件事，还有强制访问控制、文件属性与挂载选项。分层搞清楚，遇到拒绝才能按顺序定位，而不是一句 777 了事。这篇讲 rwx 在文件与目录上的语义差别、umask 作用点、粘滞位与 SUID 风险、ACL 补位授权与排障顺序。
 
-文件：`r` 读内容，`w` 写内容，`x` 执行/进入。目录的语义不同：`r` 列目录、`w` 增删改条目、`x` 进入并可访问其中的 inode。
+### 基础 DAC：rwx 在文件与目录上语义不同
 
-判定顺序是**内核按 UID/GID 逐级匹配后立即停止**，不是"取最大权限"：owner 命中就用 owner 的三位，owner 不命中再看 group，最后 other。所以"给 group 加了 w 但 owner 自己没有"是无效的——owner 匹配优先生效。
+自主访问控制是最基础的一层，文件与目录上的 rwx 含义并不一样。文件：`r` 读内容，`w` 写内容，`x` 执行；目录：`r` 列目录条目，`w` 在目录里增删改条目，`x` 进入目录并访问其中 inode。目录没有 `x` 时，即使知道文件名也进不去；目录有 `r` 没 `x`，只能看到名字而无法访问文件本身。
+
+判定顺序是内核按 UID/GID 逐级匹配后立即停止，不是"取最大权限"：owner 命中就用 owner 的三位，owner 不命中再看 group，最后 other。所以给 group 加了写权限而 owner 自己没有，对 owner 本人是无效的。root 也并非无限制：执行仍需要文件带 `x` 位，写入只读文件系统或带 immutable 属性的文件同样会失败。
 
 ```bash
-# 查看 umask，决定新建文件的默认权限（文件 666、目录 777 减去 umask）
 umask
-# 数值法 / 符号法
 chmod 750 deploy.sh
 chmod u+x,g-w,o-rwx deploy.sh
 ```
 
-`root` 并非无限制：执行 `x` 位仍然需要文件本身可执行；写入只读文件系统或 `immutable` 属性时同样会失败。
+数值法直接给三位权限，符号法按 u/g/o 增减位，改动范围更精确。判断文件能不能访问时，先分清是读文件内容、执行程序，还是进入目录，再对照对应语义，避免把目录缺 `x` 当成文件权限不够。
 
-## 二、第二层：特殊权限位
+权限位三位分别对应读、写、执行，数值相加：读 4、写 2、执行 1。属主、属组、其他各一组，`ls -l` 开头十位里后九位就是这三组。一个程序能执行，既要文件带执行位，也要路径上每一级目录有进入权限；只给文件加执行位而父目录进不去，仍然跑不起来。其他用户能读文件，前提是目录可进入；目录列条目依赖读位，实际打开文件依赖执行位，两者要分别满足。属主与属组在 `ls -l` 里分开显示，改名文件属主不会自动跟随，批量部署时注意核对。
 
-| 位 | 八进制 | 作用 | 典型场景 |
-| --- | --- | --- | --- |
-| SUID | 4000 | 执行时以文件 owner 身份运行 | `passwd`、部分自定义提权工具 |
-| SGID | 2000 | 文件：以 group 身份运行；目录：新建文件继承该目录 group | 协作目录 |
-| Sticky | 1000 | 目录内文件只有 owner 可删除 | `/tmp` |
+### umask：新建项默认权限从哪来
 
-协作目录的标准做法：
+新建文件与目录的默认权限由 umask 决定。新建文件基础权限是 666、目录是 777，减去当前 umask 屏蔽掉的位，就是落地后的权限。查看当前 umask：
+
+```bash
+umask
+umask 027    # 会话内调整屏蔽位
+```
+
+默认 umask 常见 022：新建文件 644、目录 755；改成 027 后属组与其他权限更收紧。umask 只影响新建项，不会回头改已有文件；脚本里创建配置或私钥前先看 umask，避免私钥落成 644 被其他用户读走。需要不同默认权限时，创建后再显式 chmod 到目标值，比依赖全局 umask 更明确。shell 配置里改 umask 要确认作用范围，交互式与登录会话加载的配置文件可能不同。
+
+注意文件基础权限不含执行位（666），目录基础权限含执行位（777），所以同一 umask 算出来文件与目录结果不同。脚本生成可执行脚本时，创建后要单独加执行位，不能指望默认权限带上。安全敏感的凭据文件按最小权限落地，必要时创建后立即收紧。查看已有文件权限用 ls -l，判断新建默认行为才需要看 umask，两者不要混用。
+
+### 特殊权限位：SUID、SGID 与粘滞位
+
+除了普通 rwx，还有三个特殊位。SUID（4000）让程序执行时以文件 owner 身份运行；SGID（2000）对文件是以 group 身份运行，对目录则让新建文件继承该目录的 group；粘滞位（1000）让目录内文件只有 owner 能删除，`/tmp` 就是典型。
+
+协作目录的标准做法是给目录加 SGID，保证新文件继承协作组：
 
 ```bash
 sudo groupadd devops
 sudo chgrp devops /srv/app
-sudo chmod 2775 /srv/app      # 2 = SGID，保证新文件继承 devops 组
+sudo chmod 2775 /srv/app
 ```
 
-SUID 是安全审计的重点。全盘排查：
+SUID 是安全审计重点，全盘排查带 SUID 的可执行文件：
 
 ```bash
 sudo find / -xdev -perm -4000 -type f -ls 2>/dev/null
 ```
 
-发现 SUID 的 `bash`、`cp`、`vim` 基本等于已经失守——它们能被直接用来保权。这类文件应改为最小必要集。
+发现 SUID 的 `bash`、`cp`、`vim` 这类能起 shell 的程序，基本等于已经失守，应改为最小必要集。粘滞位保护共享目录里别人的文件不被误删；SGID 解决协作组继承，但不要和 SUID 的提权作用混淆。特殊位在 `ls -l` 里表现为 owner/group 执行位上的 `s` 或 `t`，排查时一并看出来。
 
-## 三、第三层：ACL，当"三位"不够用时
+### ACL：当三位权限不够用时
 
-场景：`/data/reports` 需要对 3 个不同用户给不同权限，而他们不在同一个组里。改 group 会牵连其他人，属主也不能换。这时用 ACL。
+场景：`/data/reports` 需要对几个不同用户给不同权限，而他们不在同一个组里，改 group 会牵连其他人，属主也不能换。这时用 ACL 在基础 rwx 之外单独授权。
 
 ```bash
-# 需要文件系统挂载时带 acl（现代发行版 ext4/xfs 默认开启）
-mount | grep acl
-# 查看与设置
 getfacl /data/reports
 setfacl -m u:alice:rx,u:bob:r /data/reports
-setfacl -m d:g:devops:rwx /data/reports    # d: 前缀是默认 ACL，对新建子项生效
+setfacl -m d:g:devops:rwx /data/reports
+setfacl -b /data/reports
 ```
 
-注意 `ls -l` 权限位末尾会出现 `+`，这才是"ACL 生效"的标志，此时用 `ls -l` 判断权限必然误判。
+`u:` 给用户授权，`g:` 给组授权，`d:` 前缀是默认 ACL，对新建子项生效；`setfacl -b` 清除所有 ACL。注意 `ls -l` 权限位末尾出现 `+` 才是 ACL 生效的标志，此时只看 rwx 三位必然误判。授权遵循最小必要：只读场景不给写，协作完成后及时收回多余 ACL。现代发行版 ext4/xfs 默认挂载带 ACL，若文件系统不支持，需要在挂载选项里开启后再用。
 
-清除：
+ACL 与基础权限叠加判断：最终权限取 ACL 授权与基础位中满足访问的一方，授权列表里有专门条目就按条目算。默认 ACL 只对创建时新建的子项生效，已有子项不会自动继承，需要时单独补设。递归给目录设 ACL 用 `-R`，但要分清是改已有项还是只设默认继承。排查时先 getfacl 看完整授权列表，别只看 ls -l 的三位。ACL 条目过多会让权限关系变复杂，长期维护优先用组与目录结构组织，ACL 只处理少数例外授权。
 
-```bash
-setfacl -b /data/reports          # 删所有 ACL
-setfacl -k /data/reports          # 只删默认 ACL
-```
+### 还有几层容易被忽略
 
-## 四、第四层：capability，把 root 拆成零件
+权限被拒不只有 rwx 一层。SELinux/AppArmor 是 DAC 之上的强制访问控制，上下文不对时会拦截；文件属性 immutable 带 `i` 标志，root 也不能改；挂载选项 `noexec`、`nosuid`、`ro` 会让权限位失效；NFS/SMB 服务端 root_squash 会把 root 映射成 nobody，现象是"我是 root 却写不进去"。
 
-容器与非 root 服务需要绑定低端口、改网络配置时，传统做法是给 SUID 或干脆 root 跑。capability 允许只授予某一项能力。
+遇到 `Permission denied` 先 `id` 确认真实 UID/GID 与所属全部组，再 `ls -l` 看 owner/group 和是否带 `+`；用 `namei -l` 逐级检查路径上每一层目录的执行权限，文件本身权限对但访问不了，九成卡在父目录缺 `x`。之后再依次看 getfacl、getcap、lsattr、安全上下文与挂载选项。`chmod -R 777` 不是修复，是把问题从一个服务起不来变成整台机器不可审计。
 
-```bash
-# nginx 需要绑定 80，只给这一项
-sudo setcap 'cap_net_bind_service=+ep' /usr/sbin/nginx
-getcap /usr/sbin/nginx
+### 权限问题判断表
 
-# 查看进程实际持有的能力集合
-grep Cap /proc/<pid>/status
-capsh --decode=$(grep CapEff /proc/<pid>/status | awk '{print $2}')
-```
+| 观察到的现象 | 机制层 | 先核对的方向 |
+| --- | --- | --- |
+| 文件属主不匹配、权限位看着够 | 基础 DAC | id 与属主组，逐级匹配到哪一层 |
+| 目录进不去但文件名可见 | 目录缺 x | namei -l 看父目录执行位 |
+| 私钥落成 644 可被他人读 | umask 过宽 | 建文件前 umask 与创建后显式 chmod |
+| 协作目录新文件组不对 | 缺 SGID | 目录位 2775 并核对 group |
+| 个别用户权限与三位不符 | ACL 生效 | ls -l 末尾 + 号，getfacl 查看 |
+| root 也写不进、提示只读或锁定 | 属性/挂载/安全上下文 | lsattr、findmnt、ausearch 查拦截 |
 
-常见能力：`CAP_NET_BIND_SERVICE`（<1024 端口）、`CAP_NET_ADMIN`（网络配置）、`CAP_SYS_TIME`（改时钟）、`CAP_DAC_OVERRIDE`（绕过文件权限检查，等价半根）。
+### 本章要点
 
-容器里 `--cap-add` / `--cap-drop` 本质就是改这套位图。默认应 `--cap-drop=ALL` 再按需加，这是最小权限原则最直接的落地方式。
-
-## 五、还有几层容易被忽略
-
-- **SELinux / AppArmor**：DAC 之上还有强制访问控制。`Permission denied` 但 `ls -Z` 上下文不对时，先 `ausearch -m avc -ts recent` 看是不是被 SELinux 拦了，别急着改权限。
-- **文件属性 `immutable`**：`lsattr` 能看到 `i` 标志，此时 root 也不能改，`chattr -i` 才行。
-- **挂载选项**：`noexec`、`nosuid`、`ro` 会让权限位失效，`findmnt` 先看挂载参数。
-- **NFS / SMB**：服务端 `root_squash` 会把 root 映射成 `nobody`，客户端看到的现象是"我是 root 却写不进去"。
-
-## 六、排障顺序（照这个顺序走，少走弯路）
-
-1. `id` 确认当前真实 UID/GID，以及所属全部组（`groups` 只显示主组之外，容易漏）。
-2. `ls -l` 看 owner/group，注意是否有 `+`（ACL）。
-3. `namei -l /path/to/file` 逐级检查**路径上每一层目录**的执行权限——90% 的"文件权限对但访问不了"卡在父目录。
-4. `getfacl` / `getcap` / `lsattr` / `ls -Z` 依次排查 ACL、能力、属性、安全上下文。
-5. `findmnt` 看挂载选项与服务端映射。
-
-> `chmod -R 777` 不是修复，是把问题从"一个服务起不来"变成"整台机器不可审计"。真正常见的正解是第 3 步：父目录缺 `x`。
+- rwx 在文件上控读写执行，在目录上控列条目、增删条目与进入，语义不同
+- 判定按 owner→group→other 逐级命中即停，不是取最大权限
+- umask 用 666/777 减屏蔽位决定新建项默认权限，只影响新建不影响已有
+- SUID 提权风险最高，SGID 用于目录组继承，粘滞位保护共享目录删除权
+- 三位不够用时用 ACL 单独授权，`+` 号是 ACL 生效标志，清权用 setfacl -b
+- 排障先 id 与父目录执行位，再查 ACL、能力、属性、上下文与挂载，不要 777 兜底

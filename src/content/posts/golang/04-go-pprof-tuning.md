@@ -1,142 +1,91 @@
 ---
 title: Go 的性能分析：pprof 三件套与 benchmark 怎么跑
-description: CPU/内存/阻塞三种 profile 分别看什么、benchmark 的正确写法与常见误用、pprof 火焰图怎么读、以及线上服务怎么安全地开 profile。
+description: 性能分析三类轮廓采集入口，火焰图与 top 读法，基准测试单次耗时与分配读数，内存降不下来常见原因。
 date: 2023-02-01
 tags: [Go,性能,并发]
 ---
 
-### 三种 profile，各看各的
+### 起因：接口变慢，说不清是 CPU、内存还是锁等待
 
-| 类型 | 回答的问题 | 典型症状 |
+服务偶发延迟升高或内存持续上涨，只看告警现象并说不清瓶颈到底在哪：可能是计算密集耗满了 CPU，可能是堆对象分配过多压住 GC，也可能是协程卡在锁或通道等待上。凭感觉动手优化往往改不到点子上，还容易把运行时保留的空闲页误判成真泄漏。本篇聚焦性能分析：三类轮廓采集入口、火焰图与 top 读法、基准测试分配读数，以及内存降不下来的常见原因。
+
+### pprof 三类采集入口
+
+pprof 通过采样把运行时状态汇总成轮廓文件，三类常用轮廓对应不同瓶颈。CPU 轮廓统计函数占用 CPU 时间，适合找计算热点；heap 轮廓记录堆分配，看对象数量与内存大小；block 轮廓记录协程阻塞在锁、通道上的等待时间，适合定位并发卡点。
+
+```bash
+# 采样 30 秒 CPU 轮廓
+go tool pprof http://localhost:6060/debug/pprof/profile?seconds=30
+# 查看堆分配轮廓
+go tool pprof http://localhost:6060/debug/pprof/heap
+# 查看阻塞轮廓
+go tool pprof http://localhost:6060/debug/pprof/block
+```
+
+Web 服务引入 `net/http/pprof` 后通过 `/debug/pprof/` 暴露；离线程序可用 `runtime/pprof` 在测试或 main 里手写采集入口。采集要在问题可复现的负载下进行，短时间随机样本说明不了稳态问题。三类轮廓分开看：CPU 高不等于内存高，block 等待与真实执行也要区分。采集期间记录负载规模与时间，便于对比优化前后。
+
+采集时长覆盖典型请求周期，太短采不到偶发热点，太长轮廓文件过大且打扰服务。CPU 轮廓在负载出现时采样，空转期间采不到真实瓶颈；heap 轮廓可看当前分配与存活两类视角，前者定位分配热点，后者定位持有对象。block 与 goroutine 轮廓配合查看，能发现协程数堆积。生产环境 pprof 端口不对公网暴露，通过内网或隧道访问；采集后及时留存轮廓文件用于复盘。不同版本运行时采样率有默认值，必要时按文档调整，但优先保证场景可复现。
+
+### top 与火焰图怎么读
+
+进入 pprof 交互界面后，`top` 按采样占比列出函数，flat 是函数自身占用，cum 是含调用子函数的累计占用；先看 cum 找链路，再看 flat 定位热点函数。火焰图用 `-http` 启动浏览器视图，方块宽度代表占比，自上而下是调用链，宽块即热点。
+
+```bash
+# 启动交互式网页火焰图
+go tool pprof -http=:8080 cpu.pprof
+```
+
+读火焰图沿宽块向下找叶子热点；区分自身占比高的函数和只是调用了热点的父函数。heap 轮廓可切换分配空间与对象数量视图，大对象看字节数，频繁小对象看分配次数。block 轮廓看等待最久的同步原语。轮廓是采样近似，占比排序看趋势，不必纠结零点几个百分点；优化后重新采集对比同负载。
+
+top 列表里 cum 高而 flat 低，说明热点在被调用的子函数，继续沿调用链下钻；flat 高才是函数自身耗时。火焰图找到最宽的叶子块后，回到代码确认是否有重复计算、不必要的拷贝或低效循环。父子块颜色与宽度帮助区分自身占用与传递占用。对比两个轮廓可用 pprof 的 diff 功能，直观看出优化前后增减的函数。读轮廓先确认采集场景与负载，避免把启动初始化的一次性开销当成稳态热点。
+
+### benchmark -benchmem 数据怎么读
+
+基准测试用 `go test -bench` 跑函数性能，`-benchmem` 输出每次操作的分配量与分配次数：
+
+```bash
+go test -bench=BenchmarkEncode -benchmem -benchtime=1s
+```
+
+输出里 `ns/op` 是每次操作耗时，`B/op` 是每次操作分配字节，`allocs/op` 是每次操作分配次数。耗时看 CPU 与延迟，分配字节与次数看内存压力；优化目标按场景选：降 `ns/op` 提升吞吐，降 `allocs/op` 减少 GC 压力。基准测试要排除初始化干扰，用 `b.ResetTimer()` 重置计时，循环次数由 benchmark 框架控制；预热与一次性数据准备放在计时开始之前。
+
+对比两次基准结果同负载下读数变化；`allocs/op` 降到 0 说明热路径无堆分配。基准只测被测函数，外部依赖要隔离或 mock，避免把网络数据库耗时算进去。多次运行取稳定结果，单次抖动不作为结论。CPU 与内存读数结合：分配次数高通常伴随 GC 压力与额外耗时。
+
+### 内存不降的三类常见原因
+
+一类是热路径频繁分配小对象：循环里拼接字符串、构造临时切片 map，每次操作都产生堆分配，GC 持续回收。对策是复用对象（sync.Pool）、预分配容量、用缓冲写法减少临时对象。二类是对象被长生命周期结构持有：缓存、全局 map、回调引用没有释放，存活对象一直不回收，表现为堆只涨不降。对策是清理过期条目、弱引用或加容量上限，排查引用链。
+
+三类是 Go 运行时向系统申请的内存不立即归还：堆空闲页保留在进程地址空间用于复用，RSS 偏高但可被再分配，不等于内存泄漏。区分方式看 heap 轮廓的存活对象与 `runtime.MemStats`；若存活对象稳定、RSS 波动属正常归还行为。
+
+```text
+内存排查顺序：
+1. heap 轮廓看对象数量与字节，定位分配热点函数
+2. 看对象被谁引用，判断是否被长生命周期持有
+3. 核对存活堆与 RSS 差异，区分未归还与真泄漏
+```
+
+泄漏要结合goroutine 数量与阻塞轮廓：协程泄漏长期堆积也会占用内存。优化后用基准与 heap 轮廓验证分配下降，不要只看进程内存数字。
+
+定位持有对象时沿 heap 轮廓的引用链向上找：哪个全局集合、缓存或闭包一直引用该对象，释放引用或加过期清理。对象复用前确认无残留状态，避免 Pool 取出脏数据。内存优化前后各跑一组 benchmark 对比 allocs/op 与 B/op，配合 heap 轮廓确认热点消失。大对象关注单次分配尺寸，小对象关注分配次数，两类优化手段不同。GC 频率与堆增长趋势辅助判断是否真泄漏，存活对象稳定而 RSS 不降多为运行时保留。
+
+### 常见误配与边界
+
+常见问题：在低负载下采轮廓，热点不明显；只看 CPU 不看 heap 与 block，漏掉并发瓶颈；基准测试包含初始化或外部依赖，读数失真；把运行时保留的空闲页当成泄漏。pprof 采样有开销，生产采集控制时长与频率，不在高峰期长时间采样。
+
+火焰图与 top 结合：图看调用链形态，top 看量化排序。轮廓文件保留样本负载信息，便于复盘复现。并发问题优先看 block 与 goroutine 数，内存问题优先看 heap。不同 Go 版本运行时指标略有差异，以当前版本工具输出为准。
+
+| 轮廓类型 | 回答的问题 | 主要字段/视图 |
 | --- | --- | --- |
-| CPU（`profile`） | 时间花在哪 | CPU 高、吞吐上不去 |
-| 内存（`heap`） | 内存被谁占了 | RSS 上涨、GC 频繁 |
-| 阻塞（`block`/`mutex`） | 谁在等谁 | 延迟高但 CPU 不高 |
+| CPU profile | 时间耗在哪些计算 | top flat/cum，火焰图调用链 |
+| heap profile | 哪些对象占内存 | 字节数与分配次数视图 |
+| block profile | 卡在哪些锁/通道等待 | 阻塞原语与等待时长 |
+| benchmark | 单次耗时与分配 | ns/op、B/op、allocs/op |
+| MemStats | 存活堆与归还差异 | 区分泄漏与空闲保留 |
 
-**CPU 高先看 CPU，延迟高先看 block/mutex，内存涨看 heap。** 抓错类型等于白忙。
+### 本章要点
 
-### 在代码里加 HTTP 端点（最简单）
-
-```go
-import (
-	"net/http"
-	_ "net/http/pprof"
-)
-
-func main() {
-	// 只监听本机，别暴露到公网
-	go func() {
-		_ = http.ListenAndServe("127.0.0.1:6060", nil)
-	}()
-	// 业务服务
-}
-```
-
-采集：
-
-```bash
-go tool pprof -http=:8080 http://127.0.0.1:6060/debug/pprof/profile?seconds=30   # CPU 30 秒
-go tool pprof -http=:8080 http://127.0.0.1:6060/debug/pprof/heap                 # 内存快照
-go tool pprof -http=:8080 http://127.0.0.1:6060/debug/pprof/block                # 阻塞
-curl http://127.0.0.1:6060/debug/pprof/goroutine?debug=1                          # goroutine 栈
-```
-
-`-http` 会启动一个本地网页，直接看火焰图、调用图、源码热区。比命令行 `top`/`list` 直观得多。
-
-### 关键命令
-
-```bash
-go tool pprof -top -cum profile.pb.gz        # 按累积耗时排序
-go tool pprof -list 'handlerFunc' profile.pb.gz   # 具体函数逐行耗时
-go tool pprof -peek 'json.Marshal' profile.pb.gz   # 谁调用了它
-```
-
-`-cum` 很重要：默认按自身耗时排序，而瓶颈往往在"自己没花时间但调用了很慢的东西"的函数上。
-
-### 火焰图怎么读
-
-- **横轴是调用栈宽度**（占采样比例），越宽越耗时。
-- **纵轴是调用栈深度**，下层是上层调用的。
-- 找"又宽又深"的块：宽代表占比大，深代表调用链长。
-- 常见的坏形状：一整条平坦的宽块（说明某一步占了 80% 时间）；大量细碎的小块（说明频繁的小调用、GC 压力）。
-
-### benchmark 的正确写法
-
-```go
-func BenchmarkParseOrder(b *testing.B) {
-	data := loadFixture()          // 准备数据放循环外
-	b.ResetTimer()                 // 重置计时，别把准备时间算进去
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			_, _ = ParseOrder(data)
-		}
-	})
-}
-```
-
-```bash
-go test -bench=. -benchmem -count=5 ./...
-```
-
-`-benchmem` 给出每次操作的分配次数与字节数，比单纯 ns/op 更能指向问题：`8 allocs/op` 通常意味着可以复用对象或改值类型。
-
-三次以上重复（`-count=5`）才能区分噪声与真实差异，用 `benchstat` 比对：
-
-```bash
-go test -bench=. -count=5 ./... > old.txt
-# 改代码
-go test -bench=. -count=5 ./... > new.txt
-benchstat old.txt new.txt
-```
-
-### benchmark 的五个误用
-
-1. **在循环里做 IO**：benchmark 测的是 CPU 逻辑，带网络会把噪声放大一百倍。
-2. **没有 `b.ResetTimer()`**：准备数据的耗时被算进结果。
-3. **编译器把结果优化掉了**：把结果赋给包级变量或用 `b.ReportAllocs()` 配合 `sink` 变量。
-4. **只跑一次**：`-count=1` 的数字容易被 CPU 频率与 GC 时机影响。
-5. **用 `time.Since` 手写计时**：拿不到分配统计，还容易漏掉预热。
-
-### 编译期与运行期的手段
-
-```go
-// 逃逸分析：看变量是否被分配到堆
-go build -gcflags='-m' ./...
-
-// 内联决策
-go build -gcflags='-m -m' ./... | grep 'inlining'
-
-// 逃逸到堆的对象越多，GC 压力越大
-GOGC=50 ./app          # 更激进地回收（CPU 换内存）
-GOMEMLIMIT=1GiB ./app  # 软上限，容器里很有用
-```
-
-`GOMEMLIMIT`（Go 1.19+）是容器环境的关键：让 GC 知道"内存上限是多少"，避免 RSS 一路涨到被 cgroup 杀掉。
-
-### 线上安全地开 profile
-
-三条纪律：
-
-1. **只监听 127.0.0.1 或内网**，绝不暴露公网（profile 端点会泄露调用栈与内存内容）。
-2. **采样有成本**：CPU profile 默认 100Hz，能接受；`heap` 会触发 STW 一小段，别在高峰频繁抓。
-3. **抓完就关**：用环境变量控制开关，默认关闭。
-
-```go
-if os.Getenv("ENABLE_PPROF") == "1" {
-	go func() { _ = http.ListenAndServe("127.0.0.1:6060", nil) }()
-}
-```
-
-### 一张排查顺序表
-
-| 症状 | 先看 | 常见结论 |
-| --- | --- | --- |
-| CPU 100% | CPU profile | 序列化/正则/加密占大头 |
-| 内存缓慢上涨 | heap（inuse_space） | 缓存无上限、goroutine 泄漏 |
-| GC 占比高 | `GODEBUG=gctrace=1` | 分配太频繁或 GOGC 太激进 |
-| 延迟高、CPU 不高 | block/mutex | 锁竞争、channel 阻塞、DB 等待 |
-| goroutine 数暴涨 | goroutine 栈 | 每请求起 goroutine 未退出 |
-
-### 一句话总结
-
-pprof 的价值不在"能出图"，而在**用数据替换猜测**：先确定是哪一类问题，再抓对应 profile，最后 `-cum` + `-list` 定位到具体行。
+- CPU、heap、block 三类轮廓分别对应计算热点、堆分配与并发阻塞，在可复现负载下采集并记录负载条件。
+- `top` 看 flat 与 cum，`-http` 火焰图沿宽块定位叶子热点，优化前后同负载重新采样对比。
+- benchmark `-benchmem` 读 ns/op、B/op、allocs/op，ResetTimer 排除初始化，隔离外部依赖，多次取稳定值。
+- 内存不降分三类：热路径频繁小分配、对象被长生命周期持有、运行时空闲页未归还，分别用复用/清理/核对存活堆处理。
+- 采集控制生产开销，结合 goroutine 与 block 查并发泄漏，不把空闲保留页误判成真泄漏。

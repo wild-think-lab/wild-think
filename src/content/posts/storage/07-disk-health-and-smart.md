@@ -1,182 +1,98 @@
 ---
 title: 磁盘故障预警：SMART 告诉你硬盘还剩几天
-description: SMART 里哪几个属性真正有用、RAID 卡与 SSD 的特殊情况、怎么批量巡检、以及"Pending Sector"出现后该做什么。
+description: smartctl 关键属性判读：重映射、待定扇区、CRC 错误与 SSD 磨损度，长自检与日志，SMART 之外的 IO 报错与阵列降级，批量巡检与告警阈值。
 date: 2024-06-23
 tags: [存储,磁盘,运维]
 ---
 
-### 只看一个指标：Pending Sector
+### 起因：盘还没坏，但数据已经在丢的边缘
 
-`smartctl -a` 输出几十项，但真正决定"该换了"的只有几个：
+磁盘故障往往不是瞬间发生，而是先出现可观测的退化迹象：扇区读取不稳定、重映射计数增长、SSD 磨损接近上限。等到机器报错掉盘、文件系统损坏才发现，数据恢复成本已经很高。SMART 是硬盘自带的健康自检机制，系统通过工具读取其属性，能在彻底损坏前看到预警信号。但 SMART 输出几十项，大部分日常用不到，关键就几项；而且 SMART 不是唯一征兆，内核 IO 报错、阵列降级同样要纳入巡检。这篇讲哪些属性真正决定要不要换盘、怎么读 smartctl、怎么做长自检、SMART 之外看什么，以及批量巡检与告警阈值怎么定。
 
-| ID | 属性 | 含义 | 危险信号 |
-| --- | --- | --- | --- |
-| 5 | Reallocated_Sector_Ct | 已重映射扇区 | **> 0 就要关注** |
-| 187 | Reported_Uncorrect | 无法纠正的错误 | **> 0 立即换** |
-| 197 | Current_Pending_Sector | 待映射扇区 | **> 0 说明读不出来** |
-| 198 | Offline_Uncorrectable | 离线不可纠正 | **> 0 立即换** |
-| 9 | Power_On_Hours | 通电时长 | 参考寿命 |
-| 194 | Temperature | 温度 | HDD > 50℃ 偏高 |
+### SMART 关键属性：HDD 与 SSD 各看哪几项
 
-**判读顺序**：
+机械盘与固态盘关注点不同。HDD 重点看扇区重映射与待定扇区：重映射扇区计数增长说明已有坏道被备用扇区替换；待定扇区计数出现说明有扇区反复读取不稳定，尚未重映射，是临近故障的信号。两者持续增长要尽快安排换盘。`UDMA_CRC_Error_Count` 记录传输校验错误，多来自线缆或接口问题，不一定是盘体损坏，但增长需要排查线缆与连接。
 
-```
-197 / 198 > 0  → 数据已经读不出来，立即备份并更换
-187 > 0        → 介质错误，换
-5 持续增长      → 盘在退化，计划更换（1–2 周内）
-```
+SSD 看磨损与健康度：`Percentage_Used`（寿命已用百分比）接近上限说明闪存写磨损接近设计寿命；`Media_Wearout` 类属性反映磨损余量。SSD 还关注剩余备用块与写入错误计数。SSD 故障有时更突然，磨损度与备用块余量要持续跟踪。不同厂商属性编号与名称有差异，以型号手册为准，不要只按编号套。
 
-其他属性（如 `Raw_Read_Error_Rate`）在不同厂商含义不同，**不要当通用指标**。
+| SMART 属性 | 含义 | 危险信号 |
+| --- | --- | --- |
+| Reallocated Sectors | 已重映射到备用扇区的坏道 | 计数非零且持续增长，优先安排换盘 |
+| Pending Sectors | 读取不稳定、待重映射的扇区 | 出现计数即预警，伴随读写错误需尽快处理 |
+| UDMA CRC Error | 数据传输校验错误 | 增长先查线缆/接口，排除连接问题 |
+| SSD Percentage Used | 寿命磨损已用比例 | 接近上限，提前规划更换 |
+| Media_Wearout / 备用块 | 闪存磨损与备用块余量 | 余量下降过快或耗尽，准备换盘 |
 
-### 单盘检查
+属性还要看原始值与归一化值的区别：有的厂商原始值是计数、归一化值是评分，判断趋势看原始计数随时间是否增长，而不是单次评分高低。同一盘多次采样对比，单项偶发不一定立即换盘，持续爬升才是退化信号。温度也在 SMART 输出里，过高温度独立于盘体磨损，需要改善散热。
+
+### 怎么读 smartctl 输出：-a 与 -x
+
+用 smartctl 读取盘上的 SMART 信息。`-a` 输出基础属性表，`-x` 输出更完整的信息，包括容量、固件、自检结果与厂商专属属性。先确认设备名与盘对应，再读属性。
 
 ```bash
-# 基础信息 + 健康状态
-smartctl -H /dev/sda
-# 全部属性
+# 读取基础 SMART 属性与完整扩展信息
 smartctl -a /dev/sda
-# 短自检（2 分钟）与长自检（数小时）
-smartctl -t short /dev/sda
+smartctl -x /dev/nvme0
+```
+
+输出里重点定位上表几项：属性名、原始值、归一化值与阈值。NVMe 盘的指标结构与 SATA 不同，磨损度、介质错误、备用块在 NVMe 专用字段里查看。RAID 卡后面的盘，直接读物理盘可能被卡屏蔽，需要用卡厂商工具透传读取，或在卡管理界面看各盘状态。输出保存留档，便于对比前后变化。读不出 SMART 不代表盘健康，可能是驱动或直通配置问题，要先确认采集通路正常。
+
+### 长自检与自检日志
+
+SMART 分短自检与长自检。短自检快速检查电路与机械部分，长自检遍历全盘表面，能发现潜伏的扇区问题；长自检耗时长，大容量盘要在低峰安排。`-t long` 发起长自检，结束后用日志查看结果。
+
+```bash
+# 发起长自检，完成后读自检日志
 smartctl -t long /dev/sda
 smartctl -l selftest /dev/sda
 ```
 
-关键输出：
+自检日志记录每次自检的结果、失败段与错误类型。自检报错指向具体磁盘位置，可结合读写错误判断坏道范围。自检期间盘负载升高，不要在业务高峰对核心存储盘跑长自检。自检通过不代表盘永久健康，退化是渐进过程，要周期性重复。NVMe 与阵列环境的自检方式以平台工具为准，长自检安排进巡检计划而不是临时手动跑一次。
 
+### SMART 之外的征兆：内核报错与阵列降级
+
+SMART 不是全部信号。内核与系统日志里的 IO 报错同样要盯：读写超时、I/O error、扇区不可读、文件系统错误，是盘或链路出问题的直接表现。这些可能在 SMART 属性还没爬升时就出现，日志是第二道预警。
+
+```text
+内核日志关注：
+  I/O error、read/write timeout、buffer I/O error
+  文件系统 remount 只读、校验错误
+  dmesg 中磁盘重置与链路断开记录
 ```
-SMART overall-health self-assessment test result: PASSED
-197 Current_Pending_Sector  0x0032   100   100   000    Old_age   Always  -  0
-```
 
-### RAID 卡后面的盘
+阵列层面看降级状态：RAID 有盘故障后阵列进入降级，冗余丢失，再坏一块就有数据风险。阵列卡日志记录掉线盘与重建情况。虚拟机或云盘场景还要看宿主机与底层存储的告警，虚机内 SMART 未必能读到物理盘。系统监控里的磁盘 IO 延迟、错误率突增也纳入观察。把 SMART 属性、内核日志、阵列状态三类证据合在一起判断，比单看一项可靠。
 
-RAID 卡会把盘"藏起来"，`smartctl -a /dev/sda` 看到的是虚拟盘。
+### 批量巡检与告警阈值
+
+机器多了不能逐台手动看 SMART，做成批量巡检脚本：遍历本机磁盘读取关键属性，解析重映射、待定扇区、CRC、SSD 磨损度，超阈值就上报。脚本输出统一格式，便于采集到监控平台集中告警。
 
 ```bash
-# 通过 RAID 卡透传（LSI/MegaRAID）
-smartctl -a -d megaraid,0 /dev/sda     # 第 0 块物理盘
-smartctl -a -d megaraid,1 /dev/sda
-
-# 先看有几块
-storcli /c0 /eall /sall show
-```
-
-**SAS 盘**用 `-d sat` 或 `-d scsi`：
-
-```bash
-smartctl -a -d sat /dev/sdb
-```
-
-### SSD 的特殊项
-
-| 项 | 含义 |
-| --- | --- |
-| `Percentage Used`（NVMe） | 寿命消耗，100% 表示到设计寿命 |
-| `Media and Data Integrity Errors` | 数据完整性错误，> 0 要换 |
-| `Available Spare` | 备用块剩余，低于阈值报警 |
-| `Wear_Leveling_Count` | 磨损均衡次数 |
-
-```bash
-nvme smart-log /dev/nvme0
-# percentage_used : 3%
-# media_errors : 0
-```
-
-**NVMe 的 `media_errors` 一旦 > 0，就该换盘**——它表示已经发生过无法纠正的数据错误。
-
-### 批量巡检
-
-```bash
-#!/usr/bin/env bash
-# 巡检所有盘，输出可疑项
-for d in /dev/sd? /dev/nvme?n1; do
-  [ -b "$d" ] || continue
-  echo "=== $d"
-  smartctl -H "$d" 2>/dev/null | grep -E 'result'
-  smartctl -A "$d" 2>/dev/null | awk '
-    $1==5 || $1==187 || $1==197 || $1==198 {
-      if ($10+0 > 0) printf "  ALERT attr=%s raw=%s\n", $1, $10
-    }'
+# 巡检思路：遍历磁盘，抽取关键属性计数（字段按 smartctl 版本调整）
+for disk in /dev/sd[a-z] /dev/nvme0n1; do
+  smartctl -a "$disk" | grep -E 'Reallocated|Pending|UDMA_CRC|Percentage_Used'
 done
 ```
 
-挂到 cron 每天跑一次，有 ALERT 就发告警。
+告警阈值按属性类型定：重映射或待定扇区出现非零即预警，持续增长升级为紧急；CRC 错误增长先排查链路再决定是否换盘；SSD 磨损度设警告线与更换线，到线提前排期。阈值区分机械盘与固态盘，不套用同一数字。巡检周期按磁盘重要性定，核心存储频率高一些。巡检结果留历史趋势，看计数爬升速度而不是只看当前值。告警排除已知外接盘与不可读设备，避免误报堆积。
 
-### Pending Sector 出现后
+### 属性异常后的处置判断
 
-处理顺序：
+看到异常先判断是盘体退化还是连接问题。重映射、待定扇区、SSD 磨损增长指向盘体本身，安排备份后换盘；CRC 错误优先检查线缆、接口与背板，重插或更换链路后观察是否继续增长。有数据冗余的阵列，先确认降级状态与重建健康，再计划替换故障盘。
 
-```
-① 立即确认 RAID/副本状态（是否还有冗余）
-② 备份该盘上的数据（不要先做修复）
-③ 尝试"触发重映射"：全盘读一遍，让盘把坏块换掉
-   dd if=/dev/sda of=/dev/null bs=1M conv=noerror,sync
-④ 复检 197 是否下降
-⑤ 仍存在 → 更换
-```
+| 异常现象 | 优先排查方向 | 处置动作 |
+| --- | --- | --- |
+| 重映射/待定扇区增长 | 盘体坏道退化 | 确认备份后尽快更换，避免数据丢失 |
+| CRC 错误增长 | 线缆、接口、背板连接 | 更换链路后观察计数是否停止增长 |
+| SSD 磨损接近上限 | 闪存寿命耗尽 | 提前排期更换，余量不足优先处理 |
+| 阵列降级或 IO 报错 | 阵列状态与底层链路 | 核对冗余与重建，必要时迁移数据后换盘 |
 
-**不要对出问题的盘做 `fsck -y` 或在线修复**，那可能加速损坏。
+换盘前先确认备份完整，替换过程按阵列或单盘流程操作。异常盘不要继续承载关键数据，观察期内迁移走业务。故障盘的属性与日志留档，用于判断故障模式与批次问题。处置结论记录到巡检台账，闭环跟踪更换结果。磁盘是渐进退化设备，定期巡检加阈值告警，目标是在掉盘前完成更换，而不是事后恢复数据。
 
-### 温度与振动
+### 本章要点
 
-```
-HDD 长期 > 50℃：寿命明显缩短
-SSD 长期 > 70℃：可能降速（NVMe 会 thermal throttle）
-机箱振动：机械盘的隐形杀手（共振会导致重映射增加）
-```
-
-```bash
-# 温度
-smartctl -A /dev/sda | grep -i temp
-# NVMe 温度
-nvme smart-log /dev/nvme0 | grep temperature
-```
-
-### 寿命预测
-
-```
-HDD：
-- Power_On_Hours 超过 5 年（约 4.4 万小时）→ 进入高故障期
-- 重映射扇区 3 个月内增长 > 10 → 快速退化
-
-SSD：
-- Percentage Used 超过 80% → 计划更换
-- 写入量（Data Units Written）接近 TBW 标称值
-```
-
-**真实经验**：机械盘故障曲线是"浴盆形"——前 1 年和 5 年后故障率高，中间稳定。所以"服役 5 年以上的盘"要主动替换，别等坏。
-
-### 监控接入
-
-```yaml
-# textfile collector
-# /var/lib/node_exporter/textfile/disk_health.prom
-smartmon_health{disk="sda"} 1
-smartmon_pending_sectors{disk="sda"} 0
-smartmon_reallocated{disk="sda"} 0
-```
-
-告警规则：
-
-```yaml
-- alert: DiskPendingSector
-  expr: smartmon_pending_sectors > 0
-  for: 1h
-  labels: { severity: warning }
-  annotations: { summary: "磁盘 {{ $labels.disk }} 出现待映射扇区" }
-
-- alert: DiskHealthFail
-  expr: smartmon_health != 1
-  labels: { severity: critical }
-```
-
-### 检查清单
-
-```
-□ 所有盘都纳入 SMART 巡检（含 RAID 后面的物理盘）
-□ 关注 5/187/197/198 四项
-□ NVMe 看 media_errors 与 percentage_used
-□ 有每日巡检脚本 + 告警
-□ 出问题的盘先备份再处理
-□ 服役 5 年以上的盘有计划替换
-```
+- HDD 看重映射扇区、待定扇区与 CRC 错误；SSD 看磨损百分比、备用块与介质磨损；以厂商手册属性为准
+- `smartctl -a/-x` 读属性，看原始计数趋势而非单次评分；RAID 后盘需卡工具透传，NVMe 字段结构不同
+- 长自检遍历全盘表面，低峰发起，日志看失败段；短自检覆盖不了潜伏坏道，需周期重复
+- SMART 之外盯内核 IO 报错、文件系统只读与阵列降级；三类证据合起来判断更可靠
+- 批量巡检解析关键属性并上报，阈值按属性与盘型分类：坏道类非零即预警，磨损设警告与更换线
+- 重映射/待定与磨损增长走换盘，CRC 优先查链路；换盘前确认备份，异常盘先迁走业务并留档

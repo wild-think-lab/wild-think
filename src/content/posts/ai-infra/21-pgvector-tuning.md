@@ -1,144 +1,99 @@
 ---
 title: pgvector 调优：HNSW 参数、过滤与召回率
-description: 从建索引到 ef_search，pgvector 真正影响延迟与召回率的几个旋钮，以及"加了索引反而更慢"的排查路径。
+description: pgvector 调优：两类索引怎么选，关键参数如何定，查询旋钮怎么调，并用执行计划确认索引真被命中。
 date: 2026-11-20
 tags: [向量库,PostgreSQL,性能]
 ---
 
-这两年问得最多的一个问题是"pgvector 能不能替代 Milvus"。答案取决于你的规模与过滤方式，而不是谁的 benchmark 好看。这篇只谈 pgvector 自己的旋钮：建索引怎么给内存、`ef_search` 怎么调、带过滤的查询为什么召回率崩。
+### 起因：上了向量索引反而更慢，问题多半出在选型和参数
 
-## 先把三种距离算子分清
+业务把召回换成向量检索后，延迟没降、过滤查询反而更慢；有人听说 HNSW 召回高就直接建上，结果内存吃重，批量写入还拖慢入库。索引不是建了就生效：类型要匹配规模和更新频率，参数按维度和召回目标定，查询侧还要用执行计划确认索引真被用到。本篇只讲调优落地：两类索引怎么取舍，关键参数怎么定，查询旋钮怎么调，批量写入后 vacuum 如何影响索引，以及几种加了索引反而更慢的误配。
 
-```sql
--- 余弦距离（要求向量已归一化，否则先 normalize）
-SELECT id FROM docs ORDER BY embedding <=> $1 LIMIT 10;
+### IVFFlat 与 HNSW：先按数据量和更新频率选
 
--- 内积（返回负值，越小越相似）
-ORDER BY embedding <#> $1 LIMIT 10;
-
--- L2
-ORDER BY embedding <-> $1 LIMIT 10;
-```
-
-**坑**：`<=>` 是余弦**距离**（1 - 相似度），不是相似度。如果向量没归一化，余弦距离与内积结果会不一致，你会在"离线评测很好、线上排序乱"之间反复。
-
-统一做法：写入前 `embedding = embedding / norm`，之后只用 `<=>` 或 `<#>` 之一。
-
-## 建索引：内存比参数更重要
+两种索引的结构不同，适合的场景也不同。IVFFlat 把向量按聚类分成若干列表（list），查询时只搜相邻的几个 list，构建快、内存占用小，但召回依赖聚类质量，数据分布变化后需要重建，适合写入相对稳定、规模中小、能接受偶尔召回波动的场景。HNSW 是多层邻近图，查询走图上贪心搜索，召回和延迟更稳定，适合频繁插入、对召回和尾延迟敏感的场景；代价是构建参数影响内存，图结构在大批量写入后可能需要重建维护。
 
 ```sql
-SET maintenance_work_mem = '4GB';
+-- IVFFlat：列表数通常按行数 / 聚类预估，小样本下先取百级
+CREATE INDEX ON docs USING ivfflat (embedding vector_cosine_ops)
+  WITH (lists = 100);
 
+-- HNSW：m 为图中每个节点的连接数，ef_construction 为建图时搜索宽度
 CREATE INDEX ON docs USING hnsw (embedding vector_cosine_ops)
   WITH (m = 16, ef_construction = 64);
 ```
 
-判据：
+选型时先看三件事：向量总量与维度、写入是批量导入还是持续流式、能接受的召回下限。小数据量上两种索引都可能比顺序扫描还慢，因为索引自身有遍历和元数据开销，行数不足时先不建 ANN 索引。持续流式写入选 HNSW 更省心；一次性灌库后基本不动，IVFFlat 的构建成本和内存更友好。距离操作符要和索引类型匹配，cosine、L2、inner product 各有对应 opclass，混用会导致索引无法使用。
 
-| 参数 | 默认 | 加大收益 | 代价 |
-| --- | --- | --- | --- |
-| `m` | 16 | 召回率更好、图更连通 | 索引更大、构建更慢 |
-| `ef_construction` | 64 | 构建质量更高 | 构建时间线性上升 |
-| `maintenance_work_mem` | 64MB | 构建不落盘、快数倍 | 吃内存 |
+### 关键参数怎么定：lists、m、ef_construction
 
-经验区间：
-
-```
-100 万条 1536 维：m=16 ef_construction=64 约 5-15 分钟（4 核）
-                  索引大小约为原始向量的 1.2-1.6 倍
-```
-
-**"建索引报 out of memory"** → 不是参数问题，是 `maintenance_work_mem` 太小，构建时反复写临时文件。
-
-## 查询：ef_search 是延迟与召回的开关
+参数不是越大越好，都是在召回、延迟、内存之间权衡。IVFFlat 的 lists 过多会让每个 list 样本变少、聚类破碎，查询要扫描的 list 数上升；过少则单个 list 过大，退化成近似全扫。经验起点是按行数除以每列表期望样本数估算，再用评测集调。HNSW 的 m 决定图连接密度，m 越大图越密、召回越好，但内存和写入维护成本上升；ef_construction 控制建图时搜索多宽，越大构建质量越高、构建时间越长。
 
 ```sql
-SET hnsw.ef_search = 100;    -- 默认 40
+-- 查看索引定义与行数，作为参数估算基础
+SELECT relname, reltuples, pg_size_pretty(pg_relation_size(relid))
+  FROM pg_class, pg_index
+ WHERE pg_index.indexrelid = pg_class.oid
+   AND indrelid = 'docs'::regclass;
+
+-- 批量导入后重建 IVFFlat 索引，让列表聚类跟上新数据
+REINDEX INDEX docs_embedding_idx;
 ```
 
-```
-ef_search 越大 → 召回率越高、延迟越高（近似线性）
-```
+定参数必须靠评测集，而不是凭感觉取大值：固定一批查询与标准结果，分别调 lists 或 m、ef_construction，记录召回率和平均延迟，找到满足召回下限下延迟最低的组合。维度高、向量稀疏时图连接数要适度提高；维度低、数量小则用偏保守的参数即可。生产上线前把参数区间记录到文档，后续数据量翻倍时要重新评估，而不是沿用初始值。
 
-建议流程：
+### 查询侧：ef_search 与执行计划确认索引真命中
 
-```
-① 用 1000 条带标注的查询集，扫 ef_search ∈ {40, 80, 120, 200}
-② 记录 recall@10 与 P95 延迟
-③ 取"召回率达标的最低值"（常见 80-120）
-```
-
-**"调大 ef_search 没变化"** → 检查是否在会话里设的（连接池复用会重置），或用 `SET LOCAL` 在事务内。
-
-## 带过滤的查询：召回率为什么崩
-
-这是 pgvector 最容易翻车的地方。
+索引建好了不等于查询走索引。HNSW 查询时的 `ef_search` 控制单次搜索的候选宽度，默认值可能偏低，召回不够时先调它，而不是急着改建图参数。IVFFlat 查询时也会限制搜索的 list 数。更关键的一步是用 `EXPLAIN ANALYZE` 看执行计划，确认是索引扫描还是顺序扫描；过滤条件把可选行限定得很少时，规划器可能认为顺序扫描更便宜，ANN 索引被跳过。
 
 ```sql
--- 过滤条件命中率低时，HNSW 先按图搜 40 个候选，再过滤 → 可能只剩 2 条
-SELECT id FROM docs
-WHERE tenant_id = 42 AND embedding <=> $1
-ORDER BY embedding <=> $1 LIMIT 10;
+-- 调大 HNSW 查询候选宽度，提升召回，代价是单查询候选增多
+SET hnsw.ef_search = 100;
+
+-- 执行计划：看是否出现 vector index scan，估算行数与实际耗时
+EXPLAIN ANALYZE
+SELECT id, embedding <-> :query AS distance
+  FROM docs
+ ORDER BY embedding <-> :query
+ LIMIT 20;
 ```
 
-三种解法：
+执行计划里如果仍是 Seq Scan，先核对：操作符与 opclass 是否匹配、过滤选择性是否过高导致规划器走顺序扫描、索引是否刚建完尚未被统计信息采纳。`ANALYZE docs` 更新统计信息后再看。`ef_search` 是会话级参数，可在连接池里按接口延迟与召回要求设置；提高它会增加每次查询的遍历候选，要同时观察 p95 延迟，不能只看平均。
 
-```
-① 部分索引（按租户/分区，过滤变成"索引级"）
-② 先过滤再搜（子查询 + 足够大的 ef_search）
-③ 迭代扫描（pgvector 0.8+ 的 hnsw.iterative_scan）
-```
+### 批量写入后的 vacuum 与索引维护
+
+向量表通常伴随大批量导入，插入、删除会产生死元组，索引条目不会自动立即清理，需要 vacuum 回收。长期不 vacuum 会让表膨胀、索引体积变大，查询要遍历的无效条目增多，延迟随之上升。pgvector 索引在 vacuum 清理后未必自动收紧，必要时需要重建。
 
 ```sql
--- 部分索引：租户隔离的硬办法
-CREATE INDEX ON docs USING hnsw (embedding vector_cosine_ops)
-  WHERE tenant_id = 42;
+-- 查看死元组与膨胀情况
+SELECT relname, n_live_tup, n_dead_tup, last_autovacuum
+  FROM pg_stat_user_tables WHERE relname = 'docs';
+
+-- 手动回收并更新统计信息；大表在低峰期执行
+VACUUM ANALYZE docs;
 ```
 
-**判据**：过滤后候选 < 10 条 → 召回率必然崩，必须换方案而不是继续调大 ef_search。
+批量导入流程建议：先导数据，再建索引，最后统计分析；先建索引再灌库会让索引在每次插入时重复维护，耗时明显更长。删除量大的场景要关注 autovacuum 触发阈值是否跟得上写入速度，死元组堆积会同时影响表和索引。HNSW 图在大量删除后邻近关系可能出现空洞，召回下降时重建索引；IVFFlat 在数据分布漂移后同样需要重建。重建是在线还是停机窗口做，按表大小和业务可接受的重建耗时决定。
 
-## 换个类型省一半内存
+### 常见误配：加了索引反而更慢的几种情况
 
-```sql
--- 半精度（1536 维约省一半）
-ALTER TABLE docs ALTER COLUMN embedding TYPE halfvec(1536);
-CREATE INDEX ON docs USING hnsw (embedding halfvec_cosine_ops);
-```
+调优时最容易踩的坑，是把"索引"当成万能开关，忽略结构、参数和查询写法的配合。下面几类现象在生产上反复出现，先对照排查再动参数。
 
-代价：精度下降，需要用你的评测集确认 recall 掉多少（通常 1-3 个点）。
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 建索引后延迟没降反升 | 数据量太小，索引开销大于扫描 | 行数与执行计划，必要时先不建索引 |
+| 过滤查询不走向量索引 | 选择性过高，规划器选顺序扫描 | EXPLAIN ANALYZE 与过滤条件选择性 |
+| 召回率忽高忽低 | IVFFlat 聚类未随数据更新 | 数据分布变化后 REINDEX 重建 |
+| 内存占用随写入持续上涨 | HNSW 的 m 取值偏大或图未维护 | 索引大小、m 参数与重建时机 |
+| 批量导入明显变慢 | 导入前已建索引，边写边维护索引 | 调整为先导数据再建索引 |
 
-## 五个"加了索引反而更慢"
+判断索引是否有效，要用同一份评测集对比建索引前后的召回和延迟，而不是只看单次查询体感。参数调优留对比记录，回滚方便；不同环境数据分布不同，开发机上的最优参数不能直接套到生产。
 
-**① 每次查询都算距离两次**（`ORDER BY` 写了两遍，或用子查询包了一层）
+### 本章要点
 
-**② 索引没被用上**：`EXPLAIN` 里出现 `Seq Scan` → 向量列类型与 opclass 不匹配
-
-**③ 过滤条件让规划器选了顺序扫描**：行数少时正常，行数大时要 `ANALYZE`
-
-**④ 并发太高导致内存抖动**：HNSW 查询吃内存，`work_mem` 太小会频繁换出
-
-**⑤ 写入与查询抢资源**：批量导入期间索引重建，查询延迟翻倍
-
-## 一条可执行的验证命令
-
-```sql
-EXPLAIN (ANALYZE, BUFFERS)
-SELECT id FROM docs ORDER BY embedding <=> $1 LIMIT 10;
-```
-
-看三件事：是否 `Index Scan using ...hnsw`、`Execution Time`、`Buffers` 是否异常大。
-
-## 检查清单
-
-```
-□ 向量已归一化（或明确只用一种算子）
-□ maintenance_work_mem 足够（构建不落盘）
-□ m / ef_construction 有评测依据
-□ ef_search 在会话内设置（连接池注意）
-□ 有 recall@10 评测集与基线
-□ 带过滤查询有专门方案（部分索引/迭代扫描）
-□ 大表已 ANALYZE
-□ 内存类型按需换 halfvec
-□ 有 P95 延迟与召回率监控
-□ 批量导入与查询错峰
-```
+- IVFFlat 构建快、内存小，适合写入稳定的中小规模；HNSW 召回与延迟更稳，适合持续流式写入，内存和维护成本更高。
+- lists、m、ef_construction 都在召回、延迟、内存间权衡，必须用评测集定参，按数据量翻倍后重新评估。
+- 查询侧调 `ef_search` 改善召回，用 `EXPLAIN ANALYZE` 确认走的是向量索引扫描，被跳过要核对操作符匹配与统计信息。
+- 大批量写入先导数据再建索引，之后 vacuum 回收死元组、更新统计信息，索引膨胀或召回下降时重建。
+- 小数据量索引可能不如顺序扫描，过滤选择性过高会让规划器跳过 ANN 索引，参数与查询写法要配合。
+- 调优以评测集召回和 p95 延迟为准，保留对比记录，不同环境不直接套用参数。

@@ -1,187 +1,117 @@
 ---
 title: Git 进阶四个命令：rebase、cherry-pick、reflog、bisect
-description: 每个命令解决什么真实问题、搞错了怎么救回来、以及团队协作时哪些用法会害人。
+description: 进阶变基：压缩改写提交，工作树并行开发，二分定位引入缺陷的提交，引用日志找回误删，范围对比两次修订。
 date: 2023-09-08
 tags: [Git,协作,排障]
 ---
 
-### rebase：把分叉"捋直"
+### 起因：分支越攒越乱，误删提交找不回，还不知道 bug 是哪次进来的
 
-**问题**：本地分支落后主干 20 个提交，直接 merge 会产生一个混乱的合并节点。
+日常提交多了，分支上挤着一串半成品；想同时改两个分支只能反复切、stash 来回倒；线上出缺陷不知道哪次提交引入；误删分支或重置过头又找不回。这些都是进阶命令能解决的场景，但用错 rebase 会打乱协作历史。本篇不重复基础提交推送，聚焦五个实战能力：交互式 rebase 压缩改写、worktree 并行开发、bisect 二分定位、reflog 找回误删，以及 range-diff 对比同一改动的两次修订。
 
-```bash
-git fetch origin
-git rebase origin/main
-```
+### rebase -i：压缩、重排与改写提交
 
-效果：把你的提交"搬到"主干最新位置，历史变直线。
-
-**冲突处理**：
+交互式 rebase 用来整理尚未推送的本地提交：把多个零碎提交压成清晰的几个、修改提交信息、调整顺序。操作前确认这些提交还没推到共享分支，已经发布的历史不要强行改写，否则协作者会遇到冲突和重复提交。
 
 ```bash
-git rebase origin/main
-# 冲突 → 解决 → 
-git add <file>
-git rebase --continue
+# 对最近 5 个提交进入交互整理
+git rebase -i HEAD~5
 
-# 搞砸了
-git rebase --abort
+# 常用动作：pick 保留，squash 压缩进上一条，reword 改信息
+# 整理完成后如遇冲突，解决后 git rebase --continue
 ```
 
-**黄金规则**：**只在"没推送过"的本地分支上 rebase**。已推送到共享分支的提交不要 rebase，会重写别人的历史。
+整理时把"修复上个提交"这类噪音提交合并，让每个提交自成一个可回溯的变更。改写完用 `git log --oneline` 核对提交序列；若中途搞乱，`git rebase --abort` 回到整理前。注意 rebase 会重写提交哈希，基于旧分支拉取的同事需要重新对齐，共享分支上优先用 merge 保留历史。
 
-如果确实需要（自己一个人的分支）：
+### worktree：同一仓库并行多个工作目录
+
+需要同时切到两个分支改东西时，worktree 能在不同目录检出同一仓库的不同分支，不必来回切换、不必反复 stash。每个工作目录有独立文件状态，提交都回到同一个仓库历史。
 
 ```bash
-git push --force-with-lease
+# 为已有分支新建独立工作目录
+git worktree add ../project-hotfix hotfix/123
+
+# 查看所有工作目录与对应分支
+git worktree list
+
+# 用完移除工作目录
+git worktree remove ../project-hotfix
 ```
 
-`--force-with-lease` 比 `--force` 安全：如果别人在此期间推过，会拒绝。
+worktree 适合排查问题、跑旧版本复现、并行评审改动。注意同一分支不能在两个工作目录同时检出；删除工作目录前确认改动已提交或 stash，避免文件残留。worktree 共享同一个 `.git`，分支引用和提交历史是一致的，不产生额外仓库。临时目录多了记得清理，否则容易忘记哪个目录还挂着哪条分支。
 
-### cherry-pick：只摘一个提交
+### bisect：二分定位引入缺陷的提交
 
-**场景**：在 `develop` 上修了个 bug，现在要把它单独拿到 `release` 分支。
+缺陷在当前版本出现，不知道从哪次提交开始坏的，用 bisect 在历史里二分查找：标记一个已知好的提交和一个已知坏的提交，git 逐个检出中间提交，根据测试结果标记好坏，逐步缩小范围。
 
 ```bash
-git log --oneline -5           # 找到 commit hash
-git switch release
-git cherry-pick a1b2c3d
-```
-
-**一次摘多个**：
-
-```bash
-git cherry-pick a1b2c3d..f4e5d6a      # 区间（不含起点）
-git cherry-pick a1b2c3d f4e5d6a       # 指定多个
-```
-
-**只要改动不要提交信息**：
-
-```bash
-git cherry-pick -n a1b2c3d     # 应用到工作区，不提交
-```
-
-**冲突**：
-
-```bash
-git cherry-pick --continue
-git cherry-pick --abort
-```
-
-**注意**：cherry-pick 会产生"内容相同但 hash 不同"的提交。以后两个分支合并时，Git 通常能识别（patch-id 相同），但**不是 100% 可靠**，复杂冲突时可能出现重复改动。
-
-### reflog：救命用的
-
-**场景**：`git reset --hard` 之后发现删错了，或者 rebase 搞乱了历史。
-
-```bash
-git reflog
-# a1b2c3d HEAD@{0}: reset: moving to HEAD~3
-# 9f8e7d6 HEAD@{1}: commit: 加了个功能
-```
-
-恢复：
-
-```bash
-git reset --hard 9f8e7d6        # 回到那个提交
-# 或只恢复某个文件
-git checkout 9f8e7d6 -- path/to/file
-```
-
-**reflog 会保留 90 天**（`gc.reflogExpire` 默认 90 天），这期间几乎所有"误删"都能找回。
-
-**日常救急三板斧**：
-
-```
-① 我刚 commit 错了 → git commit --amend
-② 我 reset 错了 → git reflog + git reset --hard <hash>
-③ 我 rebase 乱了 → git reflog + git reset --hard HEAD@{N}
-```
-
-### bisect：二分定位是哪个提交引入的 bug
-
-**场景**：300 个提交里有一个引入了 bug，不知道是哪个。
-
-```bash
+# 开始二分：当前为坏，指定一个已知好提交
 git bisect start
-git bisect bad                 # 当前版本有问题
-git bisect good v1.2.0         # 这个 tag 是好的
+git bisect bad
+git bisect good v2.1.0
 
-# Git 会 checkout 中间的提交，你测试后告诉它结果
-# 循环约 log2(300) ≈ 8 次
-git bisect good / git bisect bad
-```
-
-**自动化**（有测试脚本时最爽）：
-
-```bash
-git bisect start HEAD v1.2.0
-git bisect run ./test.sh
-# test.sh 返回 0 = good，非 0 = bad
-```
-
-Git 会自动跑完并告诉你"第一个坏提交是 xxx"。
-
-**结束**：
-
-```bash
+# 每个中间提交测试后标记
+git bisect good   # 该提交正常
+git bisect bad    # 该提交复现缺陷
+# 定位完成后退出，回到原分支
 git bisect reset
 ```
 
-### 四个容易害人的用法
+bisect 效率取决于能否自动判断好坏：有稳定复现的测试脚本最理想，可以把判断命令挂上去自动跑。定位到嫌疑提交后，重点看那次的变更和提交说明；坏结果可能受环境、数据影响，标记前确认复现条件一致。找不到干净的历史节点时，先缩小到相关模块的提交区间再二分，比全历史扫一遍快。
 
-**① 在共享分支上 rebase**
+### reflog：找回被重置或删除的提交
 
-会重写别人的提交历史，导致所有人冲突。**共享分支只用 merge**。
-
-**② `git push -f` 不带 lease**
-
-覆盖别人刚推的提交。永远用 `--force-with-lease`。
-
-**③ `git reset --hard` 前不 commit**
-
-工作区改动直接消失（reflog 里没有，因为没提交过）。
+误删分支、reset 过头、rebase 搞乱后，提交往往还在对象库里，reflog 记录 HEAD 的每一次移动，能按时间找回原先指向的提交。reflog 是本地记录，只对当前仓库有效，过期的记录会被定期清理。
 
 ```bash
-# 想丢弃改动但留个后路
-git stash -u        # 包括未跟踪文件
+# 查看 HEAD 移动历史，按时间倒序
+git reflog
+
+# 找到目标提交哈希后，用它恢复分支或重置
+git checkout -b recovered <hash>
+git reset --hard <hash>
 ```
 
-**④ cherry-pick 后又 merge 同一分支**
+找回时先看清每条记录对应的动作（提交、切换、重置、rebase），别把哈希拿错。恢复分支基于 reflog 里的提交，验证内容正确后再推送。日常养成在大改动前记一下当前提交哈希的习惯，比事后翻 reflog 更稳。reflog 救不回从未进入过仓库的内容，也救不回已被垃圾回收且过期的对象。
 
-可能出现同一改动被应用两次（内容冲突或重复）。建议：**要么 cherry-pick，要么 merge，别两者都用**。
+### range-diff：对比同一改动的两次修订
 
-### 三个实用别名
+评审迭代改动时，range-diff 对比两组提交序列之间的差异，回答"这次修订相对上次改了哪些提交"，比直接 diff 两个分支更能看出提交层面的增删改。它常用于压测修订、变更评审，看清作者在两轮之间调整了哪些提交。
 
 ```bash
-git config --global alias.lg "log --oneline --graph --decorate -20"
-git config --global alias.undo "reset --soft HEAD~1"     # 撤销最后一次提交，改动留在工作区
-git config --global alias.last "log -1 --stat"
+# 对比旧序列与新序列的提交差异
+git range-diff origin/feat HEAD~3..HEAD
 ```
 
-### 团队协作的三条约定
+判读输出：左侧旧提交、右侧新提交，相同内容的提交对应连线，被重写、拆分、丢弃的提交单独标出。配合 `git log --oneline` 看序列整体变化。range-diff 关注提交演进，代码最终差异仍可用普通 diff 核对。多人协作时用它 review 修订版，能快速判断哪些提交是新增、哪些被改写。
 
-```
-① 主干（main）只接受 PR/MR，不直接 push
-② 个人分支用 rebase 保持整洁，合并时用 squash merge
-③ 提交信息统一格式：type(scope): subject
-```
+### 常见误用与协作边界
 
-提交信息示例：
+进阶命令威力大，误用也容易打乱历史。下面几类场景要格外注意。
 
-```
-feat(api): 增加订单导出接口
-fix(db): 修复连接池耗尽问题
-docs(readme): 补充部署说明
-```
+| 场景 | 风险 | 正确做法 |
+| --- | --- | --- |
+| 改写已推送的共享分支 | 协作者历史冲突、提交重复 | 只整理本地未推送提交，共享分支用 merge |
+| bisect 标记受环境干扰 | 好坏判断不准，定位跑偏 | 固定复现条件，优先用自动化脚本判断 |
+| worktree 检出同一分支 | 工作目录状态冲突 | 每个分支只在一个目录检出 |
+| reset --hard 前未确认 | 未提交改动丢失 | 先提交或 stash，看清 reflog 再操作 |
+| 把 reflog 当远程备份 | 换仓库/换机记录不存在 | 重要改动及时推送远端 |
 
-### 检查清单
+命令使用前先想清楚当前状态：分支是否共享、改动是否已提交、目标提交哈希是否核对。出问题优先用 reflog 回退，而不是继续叠加操作。进阶能力的目的是让历史清晰、排障有据，不是为了在分支上做复杂操作炫技。
 
-```
-□ 只在自己未推送的分支上 rebase
-□ 强推用 --force-with-lease
-□ reset 前先 commit 或 stash
-□ 会看 reflog（误操作的第一救援手段）
-□ 用 bisect + 测试脚本定位回归
-□ 共享分支只 merge 不 rebase
-```
+
+交互式 rebase 不是只能压缩提交，还能把顺序错乱的提交重排、把拆分不当的改动合并、把写坏的提交信息改干净；但协作分支一旦推送过，重写历史会让远端和本地分叉，需要强制推送并通知协作者，公共分支上一般不做 rebase。压缩提交时保留一条能说明意图的提交信息，别把多个无关改动糊成一个大提交，回头 bisect 和回溯都会变难。
+
+worktree 适合同时在多个分支上工作，不同目录共享同一份仓库对象库，省去反复 stash 和切换；新增 worktree 时注意它和主工作区共享分支引用，删除时要把目录一起清理，避免残留旧检出。bisect 二分前先给出可复现的判定标准，用一次命令或测试明确标成好坏，二分次数随历史长度对数下降；定位到提交后再用 range-diff 对比原始修订和当前改动，确认差异只在预期范围内。reflog 记录的是 HEAD 与分支引用的移动轨迹，误删分支、误 reset 后能按时间戳找回，过期前及时把找回的提交固化成分支。
+
+
+协作中推送前先 rebase 到最新主干保持线性历史，冲突在本地解决；不要在共享分支上改写已推送的提交，需要回退优先用 revert 提交反向记录，保留可追溯的变更轨迹。
+
+### 本章要点
+
+- rebase -i 只整理本地未推送提交，压缩噪音提交、改信息，冲突时 continue 或 abort，共享分支不强行改写。
+- worktree 在独立目录并行检出分支，共享同一仓库，同分支不可双开，用完清理目录。
+- bisect 用好坏标记二分定位嫌疑提交，条件固定、尽量自动化判断，结束 reset 回原分支。
+- reflog 按动作和时间找回误删提交，恢复前核对哈希，它是本地记录且会过期。
+- range-diff 对比两组提交序列的演进，看清新增、改写、丢弃的提交，最终代码差异另用 diff 核对。
+- 改写共享历史、硬重置、环境干扰 bisect 是高频坑，操作前确认状态，出问题先回退。

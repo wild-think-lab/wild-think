@@ -1,13 +1,17 @@
 ---
 title: 慢查询定位：从慢日志到执行计划的完整链路
-description: 定位慢 SQL 不是"看 EXPLAIN 就行"。先确认慢日志是否开着、抓的是不是真凶，再用执行计划与统计信息判断瓶颈在 CPU、I/O 还是锁。
+description: 先确认慢日志是否开启并聚合排序，按总耗时而非单次耗时定位真凶，附 PG 统计语句与三类慢查询的初步分流方向。
 date: 2026-11-20
 tags: [MySQL,索引,性能,数据库]
 ---
 
-线上卡顿，第一反应是"数据库慢了"。但"慢"至少分三种：SQL 本身写得差、执行计划选错、等锁。三者处理方式完全不同。
+### 起因：线上卡顿，先找到底是哪条 SQL 在拖时间
 
-## 一、先确认慢日志真的开着
+线上反馈接口变慢，第一反应是数据库慢了，但慢至少分三种：SQL 写得差、计划选错、在等锁，处理方式完全不同。定位第一步不是直接看执行计划，而是先确认慢日志开着、抓的是不是真凶，再按耗时聚合排序挑出高频语句。这篇聚焦先发现哪条慢：MySQL 慢日志开启与聚合判读、PG 统计语句、按总耗时排序的理由与三类慢初步分流；执行计划判读与实例参数另文展开。
+
+### 先确认慢日志真的开着
+
+很多时候查不到慢查询，是因为慢日志根本没开，或阈值设得太高。先看当前参数：
 
 ```sql
 SHOW VARIABLES LIKE 'slow_query_log%';
@@ -15,7 +19,7 @@ SHOW VARIABLES LIKE 'long_query_time';
 SHOW VARIABLES LIKE 'log_queries_not_using_indexes';
 ```
 
-`long_query_time` 默认 10s，线上建议 1s 甚至 0.5s；`log_queries_not_using_indexes` 打开后日志会暴增，只在排查期短期开启。
+`long_query_time` 默认 10 秒，线上建议调到 1 秒甚至 0.5 秒，才能把中等耗时的语句也抓出来；`log_queries_not_using_indexes` 打开后日志量会暴增，只在排查期短期开启，不要长期挂着。确认需要开启时再改全局参数并指定日志文件：
 
 ```sql
 SET GLOBAL slow_query_log = ON;
@@ -23,84 +27,74 @@ SET GLOBAL long_query_time = 1;
 SET GLOBAL slow_query_log_file = '/var/log/mysql/slow.log';
 ```
 
-## 二、聚合分析，而不是逐条翻
+改完用新的会话复现一次慢操作，再确认日志文件里确实落了记录。日志路径与磁盘空间也要核对，慢日志写满磁盘会反过来影响数据库。阈值调整属于排查手段，长期保留过低阈值会让日志体积失控，排查结束后按业务基线调回合理值。
+
+慢日志记录的是语句完成后的耗时，包含排队等待与执行时间，日志里看不到内部阶段拆分。先确认日志格式是否包含锁等待、扫描行数等辅助信息，字段不全时结合性能视图补充判断。如果业务有明确的接口超时目标，慢查询阈值按这个目标的一部分设定，比套用默认十秒更贴合业务。排查期间保留一段完整日志窗口，覆盖高峰时段，避免只在低峰采样就下结论。日志滚动策略也要确认，需要回溯时旧日志还在可查。
+
+### 聚合分析：pt-query-digest 输出怎么读
+
+逐条翻慢日志效率很低，先做聚合，把相似语句归成一类看整体表现。
 
 ```bash
-# 用 mysqldumpslow 做初步聚合
-mysqldumpslow -s c -t 20 /var/log/mysql/slow.log      # 按次数
-mysqldumpslow -s t -t 20 /var/log/mysql/slow.log      # 按总耗时
-
-# 更专业的 pt-query-digest（Percona Toolkit）
+mysqldumpslow -s t -t 20 /var/log/mysql/slow.log
 pt-query-digest /var/log/mysql/slow.log > slow-report.txt
 ```
 
-看报告时关注三个数：**执行次数 × 单次平均耗时 = 总耗时**。一条 50ms 但每秒跑 1000 次的 SQL，比一条 3s 但一天跑 3 次的更值得优化。
+`mysqldumpslow -s t` 按总耗时排序、`-s c` 按次数排序，适合快速摸底；`pt-query-digest` 输出更细，按语句指纹分组，给出每条的次数、平均耗时、占比与时间分布。报告里重点看三组数字：执行次数、单次平均耗时、总耗时（次数乘单次耗时）。报告顶部通常先列出最耗资源的语句指纹，往下翻看每一类的时间分布与样本 SQL。先锁定排名靠前的指纹，再拿样本语句到测试环境复现，不要凭一条偶发记录就动手优化。
 
-## 三、EXPLAIN 该看哪几列
+同类语句的字面量会被归一化成占位符，报告里看到的是模板而不是具体参数值；定位到模板后，再按业务条件找实际执行的语句。时间分布要看是否有长尾：均值不高但少数请求特别慢，可能是特定参数走了不同计划。报告里还会列出语句占总慢查询时间的比例，占比高的指纹优先处理。多次采样对比前后两份报告，确认优化后某类语句的次数与耗时是否下降，而不是只看单次报告。
 
-```sql
-EXPLAIN FORMAT=JSON SELECT ...;
-EXPLAIN ANALYZE SELECT ...;      -- 8.0.18+，给真实耗时与行数
-```
+### 为什么按总耗时，而不是单次耗时排序
 
-| 列 | 关注点 |
-| --- | --- |
-| `type` | `const`/`eq_ref`/`ref` 好；`range` 可接受；`index` 是扫索引全表；`ALL` 是全表扫 |
-| `key` | 实际用了哪个索引；`NULL` 说明没用上 |
-| `rows` | 估算扫描行数，与实际差一个数量级说明统计信息过期 |
-| `filtered` | 过滤比例，太低说明索引选择性差 |
-| `Extra` | `Using filesort`、`Using temporary` 是重点，`Using index` 是好事 |
+判断优先优化哪条语句，排序口径是总耗时而不是单次最慢。一条单次 50 毫秒但每秒跑上千次的 SQL，累计占用的数据库时间远高于一条 3 秒但一天只跑三次的语句；前者拖慢的是整体吞吐，后者影响面小得多。总耗时反映语句对数据库的实际消耗，也对应业务上被影响的请求量级。
 
-**`Using filesort` 不一定慢**：小结果集排序在内存里很快。真正的信号是 `rows` 很大且 `Using filesort` 同时出现，此时排序落盘，代价陡增。
+按单次耗时排，容易把精力放在低频重查询上，忽略高频轻查询堆出来的系统性压力。报告里同时看次数与均值：次数高、均值不低的语句最先处理；次数低、均值极高的大查询单独评估，看是否需要拆分或预聚合。优化顺序还要结合业务重要性，核心链路语句即使总耗时不是最高，也优先保障。排序口径在报告里要交代清楚，避免团队对"哪条最该优化"产生分歧。
 
-## 四、三种典型瓶颈的判别
+### PG：用 pg_stat_statements 找到最耗资源的语句
 
-### 1. 计划选错（统计信息失真）
-
-现象：同样的 SQL，昨天走索引今天全表。判断：
+PostgreSQL 侧靠 `pg_stat_statements` 扩展聚合统计，不用开慢日志也能按累计资源消耗排序。先确认扩展已加载，再按总耗时、调用次数查排名：
 
 ```sql
-SELECT * FROM mysql.innodb_table_stats WHERE table_name='orders';
-ANALYZE TABLE orders;
+SELECT queryid, calls, total_exec_time, mean_exec_time, rows
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 20;
 ```
 
-优化器估算行数来自统计信息（采样页），大批量写入后统计信息会偏。定期 `ANALYZE TABLE`，或对大表用 `innodb_stats_persistent` 持久化统计。
+`calls` 是调用次数，`total_exec_time` 是累计总耗时，`mean_exec_time` 是平均单次，`rows` 是返回行数。按 `total_exec_time` 降序与 MySQL 聚合口径一致，先看累计消耗；再用 `mean_exec_time` 筛单次特别慢的语句。统计信息是实例自上次重置以来的累计值，判断时结合采集时间窗口，避免把历史积压当成当前问题。语句被归一化后只显示模板，参数值看不到，定位到具体业务语句再按条件到测试库复现。
 
-### 2. 锁等待（看起来"慢"，其实在排队）
+除执行时间外，还可结合读块、命中缓存等字段判断瓶颈偏 I/O 还是偏计算；pg_stat_statements 按数据库、用户分组时加对应过滤列。扩展需要在配置里加载并创建，未启用时先确认安装状态。重置统计前先留一份基线，否则优化前后无法对比。查询结果里长 SQL 被截断时，按 queryid 关联再取完整语句，避免凭片段猜业务含义。
+
+### 三类慢的初步分流：SQL、计划还是锁
+
+锁定语句后，先做初步分流，再决定进哪篇专题：
 
 ```sql
--- 8.0 直接查阻塞关系
-SELECT * FROM performance_schema.data_lock_waits\G
-SELECT * FROM sys.innodb_lock_waits\G
-
--- 看当前事务与执行的语句
-SELECT trx_id, trx_state, trx_started, trx_query FROM information_schema.innodb_trx;
+-- MySQL：看是否处于锁等待
+SELECT trx_id, trx_state, trx_started, trx_query
+FROM information_schema.innodb_trx;
 ```
 
-如果 `trx_state` 是 `LOCK WAIT`，问题在长事务持有锁，不在 SQL 本身。找持有者：`sys.innodb_lock_waits` 的 `blocking_pid`。
+第一类是 SQL 本身写法问题：返回列过多、大段函数包裹字段、大范围聚合，属于语句改写范畴。第二类是执行计划选错：同样 SQL 昨天走索引今天全表扫，多与统计信息失真有关，计划逐列判读另文展开。第三类是锁等待：语句本身不慢，只是排在长事务持有的锁后面，现象是 `LOCK WAIT`，要找阻塞源头而不是改这条 SQL。分流时先确认是在排队还是真在执行，方向错了改索引也不会见效。实例级参数（缓冲池、连接数等）属于调优专题，不在本篇展开。
 
-### 3. 排序/临时表落盘
+分流后还要看慢是偶发还是持续：高峰时段集中出现，可能是数据量增长或并发上来后计划变化；全天稳定偏慢，多为写法或索引形状问题。多条慢语句可能互相影响，一个大查询占用资源会拖慢同实例其他语句，先处理最耗资源的那条观察整体。定位阶段保留语句样本、触发条件与时间窗口，便于复现和优化后对比。这一步的目标是把"数据库慢"拆成具体可处理的对象，而不是停留在笼统的性能吐槽上。
 
-```sql
-SHOW STATUS LIKE 'Created_tmp_disk_tables';
-```
+### 慢查询分流判断表
 
-这个值增长快，说明有大量排序超出 `tmp_table_size`/`sort_buffer_size`。优先改 SQL（减少排序结果集），其次才是调参数。
+| 观察到的信号 | 初步归类 | 先核对的方向 |
+| --- | --- | --- |
+| 次数高、单次不高、累计耗时靠前 | 高频轻查询 | 是否循环调用、能否合并或加缓存 |
+| 次数低、单次耗时极高 | 低频重查询 | 结果集大小、聚合范围与索引形状 |
+| 事务状态为 LOCK WAIT | 锁等待排队 | 找阻塞事务与持有锁的语句 |
+| 同样 SQL 计划前后不一致 | 执行计划选错 | 统计信息是否过期，另文看计划列 |
+| 慢日志为空但接口慢 | 日志未开或阈值过高 | 核对慢日志开关与 long_query_time |
+| PG 累计耗时靠前但单次正常 | 高频调用堆积 | 按 total_exec_time 排序看调用次数 |
 
-## 五、优化动作的优先级
+### 本章要点
 
-1. **改 SQL**：减少返回列、去掉函数包裹、拆大 IN、避免 `SELECT *`。
-2. **加/改索引**：按上文的覆盖与最左前缀原则。
-3. **拆查询**：大范围聚合拆成预聚合表或增量物化。
-4. **调参数**：`innodb_buffer_pool_size`、连接池大小——这是最后一步，参数救不了烂 SQL。
-5. **架构层**：读写分离、分库分表、缓存前置。
-
-## 六、验证闭环
-
-改完必须验证三件事：
-
-- `EXPLAIN ANALYZE` 的实际耗时与扫描行数下降；
-- 慢日志里这条 SQL 消失（或耗时进到 100ms 内）；
-- **写入侧没有变慢**：对比 `SHOW GLOBAL STATUS LIKE 'Innodb_rows_inserted'` 与业务写入延迟。
-
-> 一次真实案例：某订单查询 3s，`EXPLAIN` 显示 `type=ALL`。原因是 `WHERE user_id = ? AND status = 1 ORDER BY create_time DESC`，只建了 `(user_id)` 单列索引，排序要靠 filesort。改成 `(user_id, status, create_time)` 联合索引后，`Using index condition` + 索引有序直接输出，降到 8ms。**结论不是"加索引"，而是"索引要匹配 ORDER BY 的形状"。**
+- 定位先确认慢日志开关与阈值，MySQL 改全局参数后复现一次再核对日志落盘
+- 聚合报告按语句指纹归并，先看次数、均值、总耗时三组数字，拿样本再复现
+- 优先按总耗时排序，高频轻查询的累计压力常大于低频重查询
+- PG 用 pg_stat_statements 按 total_exec_time 降序，结合 calls 与 mean 判断
+- 初步分流出 SQL 写法、计划选错、锁等待三类，再进入对应专题
+- 执行计划判读与实例参数调优另文展开，本篇只负责先发现哪条慢

@@ -1,188 +1,103 @@
 ---
 title: RabbitMQ 运维：队列堆积、连接风暴与消息不丢
-description: 三类常见故障的定位命令、镜像队列的取舍、以及五个"消息丢了/卡了"的真实原因。
+description: RabbitMQ：四类交换器路由差异，消息确认与预取语义，队列状态判读，死信队列，消息堆积处置顺序。
 date: 2025-07-05
 tags: [后端,消息队列,排障]
 ---
 
-### 三个必看的命令
+### 起因：消息堆了几十万，消费者却好像没在跑
+
+业务高峰后队列大量堆积，消费速率上不去，有时消息还莫名丢失；连接数异常上涨占满通道。RabbitMQ 问题多半出在路由、消费确认和容量假设，不单纯是机器不够。本篇围绕运维场景：四类 exchange 路由差异，消费者 ack 与 prefetch 语义，队列状态命令怎么判读，死信队列怎么用，以及消息堆积按什么顺序处置。
+
+### 四类 exchange：路由怎么把消息送到队列
+
+exchange 决定消息按什么规则绑定到队列。直连 exchange 按精确路由键匹配；主题 exchange 用通配符按模式匹配；扇出 exchange 把消息广播到所有绑定队列；头交换按消息头属性匹配，少用。路由配错是消息不到达队列的常见原因。
+
+```text
+exchange 类型：
+- direct：路由键精确相等才投递
+- topic：路由键按 . 分段通配，* 匹配一段，# 匹配多段
+- fanout：忽略键，广播到全部绑定队列
+- headers：按消息头属性匹配，性能开销较大
+```
+
+排查消息丢失先确认：消息发到了哪个 exchange、绑定键是什么、队列绑定是否匹配。主题通配符写错（多段少段）会导致消息进不了期望队列。一个队列可绑定多个 exchange，一个 exchange 可绑多个队列；广播场景用 fanout，按类别分发用 topic。生产拓扑要清晰，避免绑定关系混乱导致消息重复或错投。
+
+### ack 与 prefetch：消费端语义
+
+消费者处理完消息后要显式确认（ack），RabbitMQ 才把消息从队列移除；未确认的消息在消费者断开后会重新投递。prefetch 限制未确认消息的上限，避免一次性推给消费者过多消息压垮处理方。
 
 ```bash
-rabbitmqctl status
-rabbitmqctl list_queues name messages consumers memory
-rabbitmqctl list_connections peer_host state
+# 消费端：手动 ack，prefetch 限制未确认条数
+# channel.basicQos(prefetchCount=10)
+# 处理成功 channel.basicAck(deliveryTag, false)
+# 失败 basicNack 或 basicReject，决定是否重回队列
 ```
 
-**`list_queues` 是排查第一站**：
+自动确认（ack 自动）吞吐高但可能丢消息：处理过程中消费者崩溃，消息已被确认却没真正处理完。关键业务用手动确认，处理成功再 ack。nack 重回队列要警惕毒消息：反复失败的消息重回队列会形成循环，应转死信或记录后丢弃。prefetch 过大，内存里堆积未确认消息；过小则消费并发上不去，按单条处理耗时和并发线程数调整。
 
-```
-messages  ：堆积数量
-consumers ：有没有消费者（0 = 没人消费）
-memory    ：队列占用
-```
+### 队列状态命令怎么判读
 
-**"堆积 + consumers=0"** → 消费者挂了/连不上，不是 RabbitMQ 的问题。
-
-### 队列堆积的四个原因
-
-```
-① 没人消费（消费者/进程挂了）
-② 消费慢于生产（下游慢）
-③ prefetch 太小（消费者空转等）
-④ 单队列单消费者（未做并发消费）
-```
-
-**排查顺序**：
+用 `rabbitmqctl` 查看队列概况：消息总数、待确认数、消费者数量。堆积看 ready 消息，未确认看 unacked，消费者为零说明消费端没连上或没启动。
 
 ```bash
-rabbitmqctl list_queues name messages consumers message_stats.publish_details.rate message_stats.deliver_get_details.rate
+# 查看各队列消息数、消费者数与就绪/未确认拆分
+rabbitmqctl list_queues name messages messages_ready messages_unacknowledged consumers
+
+# 查看连接与通道概况
+rabbitmqctl list_connections name channels state
 ```
 
-**"publish rate > deliver rate"** → 消费跟不上。
+判读组合：ready 高、consumers 为零，是消费端没起来；ready 高、consumers 正常，是消费速率跟不上生产；unacked 高，可能是消费者处理慢或 prefetch 过大、连接卡住。连接风暴看连接数和通道数，异常增长通常是客户端没正确关闭连接。队列长期堆积要结合生产速率和消费速率算追赶时间，判断是否需要临时扩容消费者。
 
-### prefetch（最容易被忽略的调参）
+### 死信队列：处理失败消息
 
-```
-prefetch = 每个消费者预取多少条
-太小 → 消费者往返频繁，吞吐低
-太大 → 单消费者囤积，负载不均
-```
+处理失败、被拒绝或过期的消息可以转入死信交换机（DLX），再路由到死信队列，避免毒消息在主队列反复重试。死信队列单独观察，人工或定时程序分析后决定重放、修复还是丢弃。
 
-**经验值**：
-
-```
-① 消费耗时长（>100ms）→ prefetch 1–10
-② 消费很快（<5ms）→ prefetch 50–250
-③ 多消费者时 prefetch 要小，才能公平分配
+```text
+死信触发条件：
+- 消息被 reject/nack 且未重回队列
+- 消息 TTL 过期
+- 队列达到最大长度，挤出旧消息
 ```
 
-**"30 个消费者但只有一个在干活"** → prefetch 太大。
+死信不是自动恢复机制，它把坏消息隔离出来。主队列配置死信交换机和绑定，死信队列设置独立监控告警。进死信的消息要保留原始内容、失败原因和时间，便于回放。重试次数在应用层控制，超过次数再进死信，不要靠无限重回队列。定期清理和分析死信堆积，否则死信队列本身也会变成积压点。
 
-### 连接风暴
+### 堆积处置顺序
 
-```
-现象：连接数暴涨 → 内存涨 → 节点不稳
-原因：应用没有复用连接（每个请求建一条）
-```
+消息堆积时按顺序排查，不要一上来就加机器。先看消费者是否在线、消费速率和失败原因，再看生产是否突增，最后评估扩容和临时分流。
 
-**检查**：
-
-```bash
-rabbitmqctl list_connections | wc -l
-rabbitmqctl list_connections peer_host state | sort | uniq -c | head
-```
-
-**治理**：
-
-```
-① 应用侧用连接池（不要每次新建）
-② 设置 connection_max / channel_max
-③ 心跳（heartbeat）合理（默认 60s，别关掉）
-```
-
-**"关掉心跳"** 会让"死连接"长期占用资源（故障叠加）。
-
-### 镜像队列 vs 仲裁队列
-
-| 类型 | 说明 | 现状 |
+| 堆积情形 | 判读依据 | 处置动作 |
 | --- | --- | --- |
-| 经典镜像队列 | 全量复制到多个节点 | 已不推荐（同步开销大） |
-| 仲裁队列（quorum） | Raft 复制，多数派提交 | 3.8+ 推荐 |
+| 消费者为零 | list_queues 无 consumers | 重启/修复消费端连接与配置 |
+| 消费慢 | ready 高、消费者在线 | 扩容消费者、排查处理耗时与下游瓶颈 |
+| 毒消息循环 | 反复 nack 重回队列 | 转死信，限制重试次数 |
+| 生产突增 | 入队速率远超历史基线 | 评估限流或临时扩容消费能力 |
+| 下游阻塞 | 消费卡在外部调用 | 解耦下游、超时与降级 |
 
-```bash
-rabbitmqctl set_policy ha-quorum "^orders" \
-  '{"queue-master-locator":"min-master","dead-letter-exchange":"dlx"}' \
-  --apply-to queues --priority 1
-```
+处置时先保住主队列不继续恶化：必要时对生产侧限流，避免堆积继续扩大。扩容消费者受下游数据库、接口能力限制，单纯加消费者可能把压力转到下游。堆积清理后复盘根因：是容量规划不足、消费代码慢，还是消息设计不合理。积压消息的顺序和重复投递要在消费端做好幂等，重放时不产生重复业务。
 
-**注意**：
+### 常见误配与边界
 
-```
-仲裁队列要求磁盘 fsync 能力好
-→ 磁盘慢会导致 "queue stalled"
-```
+RabbitMQ 运维常见误区是把队列当无限缓冲，或依赖自动确认保证不丢。下面几类要避开。
 
-### 五个"消息丢了/卡了"
+常见误配要避开：自动确认关键消息会在崩溃时丢消息，关键业务应手动 ack、成功后再确认；没有死信隔离毒消息会让失败消息循环阻塞主队列，应配死信交换机、超限重试转死信；prefetch 过大会造成内存堆积和处理超时，要按处理耗时设未确认上限；连接不释放会引发连接通道风暴，客户端要正确关闭连接并监控连接数；只看消息总数分不清就绪与未确认，应拆分 ready、unacked、consumers 判读。
 
-**① 生产端没开 confirm**
+队列容量和积压要有告警基线，不能等几十万才发现。消息可靠性还依赖生产者确认、持久化和集群高可用，单端 ack 不能覆盖全链路。上线前压测生产消费速率，评估峰值下的追赶能力和扩容空间。
 
-```
-basic_publish 不确认 → 连接断了也不知道消息是否到达
-```
 
-**② 消费端 autoAck**
+四类 exchange 按路由方式区分：direct 按键精确匹配，topic 按通配符模式，fanout 广播到全部绑定，headers 按头属性匹配；队列绑定键和路由键配错会导致消息进不了队列。消费端 ack 要在业务处理成功后发送，自动确认会在崩溃时丢消息；prefetch 限制未确认消息数量，过大会在内存堆积，过小则并发不足。
 
-```
-autoAck=true → 消息一投递就"确认"，消费崩了消息就没了
-```
+队列状态要看 ready、unacked、consumers 等分项，不能只看消息总数；消费者为零先修连接和配置，消费慢要排查处理耗时和下游阻塞，毒消息反复 nack 应转死信并限制重试次数。死信交换机把超限或被拒绝的消息隔离到独立队列，便于人工复查和重放。堆积处置先保可恢复：确认无消费者还是消费能力不足，再决定扩容、限流还是解耦下游；连接异常上涨时检查客户端是否正确关闭连接与通道，避免连接风暴拖垮节点。
 
-**必须手动 ack（`basic_ack`）**。
 
-**③ 没有持久化**
+堆积处置还要区分消息是否可重复消费：幂等的消息可安全重放，非幂等消息重投要谨慎，避免重复扣款或重复下单。消费速率长期上不去时回看生产速率与消费能力的差值，扩容要配合下游承载，单纯加消费者可能把瓶颈转移到数据库或外部接口。
 
-```
-queue durable=false 或 message delivery_mode=1
-→ broker 重启，消息全没
-```
+### 本章要点
 
-**④ 消费端抛异常没 nack**
-
-```
-消息既没 ack 也没 reject → 卡在 unacked
-→ 表现为"队列 messages=0 但 consumers 不推进"
-```
-
-**⑤ 死信队列没配**
-
-```
-消费失败的消息被反复重投 → CPU 打满
-→ 配 DLX + 最大重试次数
-```
-
-### 三个"看起来相似"的现象区分
-
-| 现象 | 含义 | 动作 |
-| --- | --- | --- |
-| messages 高 + consumers>0 | 消费慢 | 扩容消费者/优化逻辑 |
-| messages 高 + consumers=0 | 无消费者 | 检查消费者进程/连接 |
-| messages=0 + unacked 高 | 消费卡住 | 检查消费者处理时长/ack |
-
-```bash
-rabbitmqctl list_queues name messages messages_unacknowledged consumers
-```
-
-### 一个"可靠"的生产者/消费者写法
-
-```python
-# 生产：confirm + 持久化
-ch.confirm_delivery()
-ch.basic_publish(exchange='', routing_key='orders',
-                 body=msg,
-                 properties=pika.BasicProperties(delivery_mode=2))
-
-# 消费：手动 ack + prefetch
-ch.basic_qos(prefetch_count=10)
-def on_msg(ch, method, props, body):
-    try:
-        handle(body)
-        ch.basic_ack(method.delivery_tag)
-    except Exception:
-        ch.basic_nack(method.delivery_tag, requeue=False)  # 进死信
-```
-
-**`requeue=False` + DLX** 才能避免"毒消息无限重投"。
-
-### 检查清单
-
-```
-□ 队列/消息都持久化
-□ 生产者开 confirm
-□ 消费者手动 ack + prefetch 合理
-□ 配 DLX + 最大重试
-□ 连接池复用（不新建）
-□ 心跳开启
-□ 队列用仲裁队列（新部署）
-□ 有堆积告警（messages 阈值）
-□ 有消费者数监控（=0 立即告警）
-□ 磁盘 fsync 性能达标（SSD）
-```
+- direct/topic/fanout/headers 路由规则不同，消息不到达先核对 exchange、绑定键与队列匹配。
+- 关键业务手动 ack，处理成功再确认；prefetch 限制未确认消息，按处理耗时调整并发。
+- list_queues 拆分 ready、unacked、consumers 判断堆积类型，连接风暴看连接与通道数。
+- 死信交换机隔离失败、过期和被挤出的消息，保留原因与内容，超限重试不无限重回队列。
+- 堆积先查消费者在线与速率，再看生产突增和下游阻塞，必要时限流与扩容，消费端保证幂等。
+- 队列容量与积压设告警，可靠性结合生产者确认、持久化与高可用，上线前压测峰值速率。

@@ -1,204 +1,77 @@
 ---
 title: Shell 脚本健壮性：从"能跑"到"敢放到 cron 里"
-description: 六个必备开关、错误处理与清理、日志与并发锁，以及五个"脚本在生产上翻车"的原因。
+description: 错误开关各自边界与失效场景，trap 退出与出错钩子，临时目录清理，shellcheck 告警实际含义。
 date: 2026-11-20
 tags: [Shell,运维,并发]
 ---
 
-### 六个必备开关
+### 起因：脚本进 cron/管道后静默失败
+
+几个脚本终端手动跑没问题，定时任务却半途终止，退出码像成功；报错被管道吞掉，临时目录留在 /tmp 没人清。根因是错误开关没开全、对失效边界理解不够，也没 trap 兜底与静态检查。本篇讲 set -euo pipefail 各自管什么、哪些场景失效，trap ERR/EXIT 写法，mktemp 配合清理，以及 shellcheck 告警对应什么问题。骨架与参数解析另文展开。
+
+### set -euo pipefail 各自边界与失效场景
+
+四个开关解决不同问题，要一起理解各自边界：
 
 ```bash
-#!/usr/bin/env bash
 set -euo pipefail
-IFS=$'\n\t'
 ```
 
-**逐个解释**：
+`-e`：命令非零退出即终止脚本。失效场景包括：命令在条件判断（`if`、`&&`、`||`、`!`）里、函数被条件调用、子 shell 中失败未上抛、被 `|| true` 抵消。`-u`：引用未定义变量报错，避免空变量拼进命令造成误删；但要兼容可选参数时用 `${var:-default}` 显式给默认值。`-o pipefail`：管道中任一段失败则整条管道返回非零，否则只有最后一段退出码生效。
 
-```
--e          ：命令失败即退出
--u          ：使用未定义变量即退出
--o pipefail ：管道中任一命令失败即失败
-IFS         ：按换行/制表符分词（避免文件名带空格出错）
-```
+常见误判：开了 `-e` 就以为所有失败都会终止，实际上条件上下文里的失败被忽略；管道没开 pipefail 时，前段失败被后段成功掩盖。逐项核对脚本在哪些条件分支、子 shell、管道里运行，确认开关是否真的覆盖到关键命令。`-e` 对某些内置命令与已知容错命令（如 `grep` 无匹配）会中断脚本，需要时对这类命令显式处理返回码。
 
-**"没有 -e"的脚本"出错继续跑"，最后写出一堆脏数据**。
+举例：`cmd || true` 抵消了失败，`if cmd; then ... fi` 里的 cmd 失败不会终止脚本，函数在条件中被调用时内部失败也不上抛。管道未开 pipefail 时，`producer | consumer` 只看 consumer 退出码，producer 崩溃仍返回成功；开了 pipefail 取管道最右侧非零码。排查"手动成功、定时失败"时，先列关键命令分别处于条件、子 shell 还是管道中，确认开关是否覆盖到。`-u` 对拼写错误的变量名立刻报错，避免空值拼进删除命令；可选变量统一用 `${var:-default}` 提供默认值。
 
-**加上 trap**：
+### trap ERR/EXIT 写法
+
+`trap` 在指定信号或退出动作触发时执行命令。`EXIT` 在脚本退出时无论成败都执行，适合清理；`ERR` 在命令非零时触发（受 `-e` 与 shell 实现影响），适合记录失败现场：
 
 ```bash
-trap 'echo "[ERROR] line $LINENO failed" >&2' ERR
+cleanup() { rm -rf "$TMP_DIR"; }
+on_err() { echo "[$(date +%T)] 失败于第 ${BASH_LINENO[0]} 行" >&2; }
+trap cleanup EXIT
+trap on_err ERR
 ```
 
-### 错误处理与清理
+`EXIT` 钩子保证正常退出与异常终止都清理；`ERR` 钩子能取到出错行号（`BASH_LINENO`）用于定位。注意 `ERR` 在不同 shell 行为有差异，可移植脚本不要只依赖它；清理动作放 `EXIT` 更可靠。trap 登记要在资源申请之后、可能失败的操作之前。钩子函数里不要再抛致命错误，避免覆盖原始退出码；需要保留失败码时在钩子中读取并原样退出。子 shell 内的 trap 不影响父 shell，清理职责要在所属层级登记。trap 可同时挂多个信号：`trap cleanup EXIT TERM INT`，保证正常退出与被中断时都走清理；钩子函数里读取上一个退出码做记录，但最终要以原始码退出，避免清理动作把成功状态改成失败。清理幂等可重复执行，钩子被多次触发也不报错。需要保留现场调试时，钩子按环境变量决定跳过删除并打印路径。
+
+### mktemp 与 trap 清理
+
+临时文件用 `mktemp` 生成唯一名，配合 EXIT 钩子回收，避免固定名冲突与残留：
 
 ```bash
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-
-cleanup() {
-  [[ -n "${lockdir:-}" ]] && rmdir "$lockdir" 2>/dev/null || true
-}
-trap cleanup EXIT INT TERM
+TMP_DIR="$(mktemp -d -t myscript.XXXXXX)"
+TMP_FILE="$(mktemp -t myscript.XXXXXX.tmp)"
+trap 'rm -rf "$TMP_DIR" "$TMP_FILE"' EXIT
 ```
 
-**"临时文件不清理"** 会在 /tmp 里堆到磁盘满。
+`-d` 建目录，`XXXXXX` 由系统替换为随机串；权限由 umask 控制，敏感文件再收紧。清理只删自己创建的路径，`rm -rf` 后面必须是变量且变量已赋值，不能拼用户输入。调试需要保留现场时，提供环境变量跳过清理并打印路径。临时目录跨调用不共享，每次运行独立；不要把持久数据写进临时目录。若脚本被 `source` 引入，EXIT 钩子会随 shell 退出触发，库脚本应避免顶层清理动作。临时文件权限由 umask 控制，存凭据或敏感中间数据时创建后再收紧；随机文件名不可预测，避免同机其他用户抢占。不要把固定名临时文件放 /tmp 供多实例共用，竞态下互相覆盖；调试保留现场时把路径打印到日志，事后人工删除。
 
-### 三个"必须检查"的地方
+### shellcheck 常见告警的实际含义
 
-```bash
-# 1) 参数
-[[ $# -ge 1 ]] || { echo "usage: $0 <dir>" >&2; exit 2; }
+`shellcheck` 静态检查脚本常见问题，告警要落到实际风险：
 
-# 2) 依赖
-command -v rsync >/dev/null || { echo "rsync missing" >&2; exit 3; }
+| 告警 | 含义 | 实际风险 |
+| --- | --- | --- |
+| SC2086 | 变量未加引号 | 空格与通配符导致拆词、误匹配 |
+| SC2013 | 用行遍历命令输出 | 反斜杠、空格与空行被错误处理 |
+| SC2164 | `cd` 后未判断成败 | 目录不存在时在错误目录继续执行 |
+| SC2080 | 引用未定义变量 | 空值拼进命令，误操作 |
+| SC2006 | 用 `$( )` 替代反引号 | 可读性与嵌套转义问题 |
 
-# 3) 前置条件
-[[ -d "$src" ]] || { echo "src not found: $src" >&2; exit 4; }
-```
+告警不是都要机械消除，要结合脚本意图判断：加引号改变了分词预期时理解原意图，再决定写法。`shellcheck` 可在 CI 里作为门禁，新脚本合入前过一遍。常见高危类（未引号变量、未定义变量、cd 未判错）优先修。工具只查静态写法，运行时路径、权限与依赖问题仍需在目标环境验证。运行 `shellcheck script.sh` 输出编号与行号，可在 CI 门禁中忽略经确认的例外；可自动修复项用 diff 格式看建议补丁，人工核对后再应用。告警按风险分级处理：未引号变量、未定义变量、cd 未判错这类高危优先修，风格类提示按团队规范取舍，不机械消除每一条。子 shell 中执行失败不会向上中断外层脚本，需要隔离命令副作用时可用子 shell，但要求其结果影响主流程时不能依赖 set -e 自动报错。长时间脚本还应记录关键步骤开始与结束时间，失败时保留现场路径，便于事后复现而不是只留下一个笼统退出码。
 
-**"脚本第一步就校验"** 比"跑到一半失败"好得多。
+### 子 shell 与条件里的失效细节
 
-### 日志
+子 shell（`( )`）、命令替换（`$( )`）与管道右侧都会开启独立上下文，里面修改变量不回传父 shell，错误状态也按各自上下文传播。管道中变量赋值在子进程执行，父进程拿不到结果，这是"循环里计数最后是零"的典型原因。
 
-```bash
-log() { printf '%s [%s] %s\n' "$(date -Is)" "$1" "$2" >> "$LOG"; }
-log INFO "start backup"
-```
+条件上下文（`if cmd`、`cmd || true`、`! cmd`）里命令失败不触发 `-e` 终止；需要保留失败判断时，把命令结果显式取值判断退出码。函数被 `if myfunc` 调用时，函数内部失败不会让脚本退出，要在函数返回码上做处理。远程执行、`ssh` 远端命令的失败不会自动上抛到本地脚本，要显式检查远端退出码。编写脚本时画清哪些命令在子 shell、哪些在条件里，错误处理按层级落实，而不是全局假设 `-e` 兜底一切。
 
-**要点**：
+### 本章要点
 
-```
-① 带时间戳（否则无法排查）
-② 分级别（INFO/WARN/ERROR）
-③ 输出到文件 + 关键信息到 stderr
-```
-
-**"echo 到 stdout 然后 cron 发邮件"** 是原始做法（邮件会被淹没）。
-
-### 并发锁（cron 里最重要）
-
-```bash
-lockdir=/var/lock/backup.lock
-mkdir "$lockdir" 2>/dev/null || { echo "already running" >&2; exit 0; }
-trap 'rmdir "$lockdir"' EXIT
-```
-
-**"上一轮没跑完，下一轮又起"** 会造成数据错乱/资源争抢。
-
-**更稳的写法（flock）**：
-
-```bash
-exec 9>/var/lock/backup.lock
-flock -n 9 || { echo "locked" >&2; exit 0; }
-```
-
-**`-n`（non-blocking）** 拿不到锁立刻退出。
-
-### 五个"脚本在生产上翻车"的原因
-
-**① 没有 `set -e`**
-
-```
-mysqldump 失败 → 脚本继续 → 生成空备份文件 → 监控显示"成功"
-```
-
-**② 变量没引号**
-
-```bash
-rm -rf $DIR/      # DIR 为空 → rm -rf /
-```
-
-**必须**：
-
-```bash
-rm -rf "${DIR:?}/"    # DIR 为空则报错退出
-```
-
-**"`rm -rf $DIR` 是历史上最贵的 bug"**。
-
-**③ 文件名含空格/换行**
-
-```bash
-for f in $(ls); do    # 遇到空格就断
-```
-
-**正确**：
-
-```bash
-find . -type f -print0 | while IFS= read -r -d '' f; do
-```
-
-**④ 没考虑"部分失败"**
-
-```
-拷贝了 50% 的文件 → 脚本认为成功
-→ 用"校验和/数量比对"确认
-```
-
-**⑤ 环境差异**
-
-```
-cron 的 PATH 与交互 shell 不同
-→ 脚本里用绝对路径，或显式设置 PATH
-```
-
-**"手动跑正常，cron 跑失败"** 90% 是 PATH/环境变量。
-
-### 一个"能用"的模板
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-IFS=$'\n\t'
-
-LOG=/var/log/backup.log
-log() { printf '%s %-5s %s\n' "$(date -Is)" "$1" "$2" >> "$LOG"; }
-
-exec 9>/var/lock/backup.lock
-flock -n 9 || { log WARN "already running"; exit 0; }
-
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-
-src=${1:?usage: $0 <src>}
-[[ -d "$src" ]] || { log ERROR "no src: $src"; exit 1; }
-
-log INFO "start $src"
-rsync -a --delete "$src/" /backup/data/ || { log ERROR "rsync failed"; exit 1; }
-
-count=$(find /backup/data -type f | wc -l)
-log INFO "done, files=$count"
-```
-
-**这个模板覆盖了：锁、清理、校验、日志、错误退出**。
-
-### 用 shellcheck 兜底
-
-```bash
-shellcheck script.sh
-```
-
-**它最常抓到**：
-
-```
-① 未加引号的变量
-② 无效的 test 语法
-③ 数组用法错误
-```
-
-**"所有脚本进 CI 前跑一次 shellcheck"** 是低成本高收益。
-
-### 检查清单
-
-```
-□ 有 set -euo pipefail + IFS
-□ 有 trap 清理（tmp/锁）
-□ 校验参数、依赖、前置条件
-□ 日志带时间戳与级别
-□ 有并发锁（flock 优先）
-□ 变量都加引号
-□ 用 find -print0 处理文件名
-□ 有"结果校验"（数量/校验和）
-□ 用绝对路径（cron 场景）
-□ 跑过 shellcheck
-```
+- `-e` 终止非零退出但在条件、子 shell、`|| true` 中失效；`-u` 防未定义变量，可选参数用 `${var:-}` 给默认；`pipefail` 保证管道任一段失败即失败
+- EXIT 钩子兜底清理，ERR 钩子记录出错行号但可移植性有限，trap 在资源申请后登记，钩子内不覆盖原始退出码
+- mktemp 生成唯一临时目录/文件，EXIT 钩子只回收自身路径，敏感文件收紧权限，调试留跳过清理开关
+- shellcheck 告警对应未引号分词、行遍历、cd 未判错、未定义变量等实际风险，高危类优先修，结合意图判断不机械消除
+- 子 shell 与命令替换内变量不回传、错误按上下文传播；条件里的失败不触发 -e，远端命令失败要显式检查退出码

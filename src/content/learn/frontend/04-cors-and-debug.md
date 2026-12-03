@@ -11,15 +11,10 @@ minutes: 50
 
 ```
 请求其实发出去了，服务器也返回了 → 浏览器检查响应头里有没有 Access-Control-Allow-Origin
-没有 → 把响应丢掉，报 CORS error（控制台里显示的就是这个）
+没有 → 把响应丢掉，控制台报 CORS error
 ```
 
-**这解释了两个常见困惑**：
-
-```
-① Postman/curl 能通，浏览器不通 → 因为只有浏览器执行同源策略
-② 服务器日志里有请求，但前端报错 → 请求到达了，只是响应被浏览器拦下
-```
+这解释了两个常见困惑：Postman/curl 能通、浏览器不通，是因为只有浏览器执行同源策略；服务器日志里有请求但前端报错，说明请求到达了，只是响应被浏览器拦下。
 
 ### 同源的定义
 
@@ -28,46 +23,76 @@ minutes: 50
 http://a.com:80 与 https://a.com:443 不同源（协议、端口都不同）
 ```
 
-**跨域的四种解法**：
+跨域四种解法：
 
 | 方案 | 适用 | 代价 |
 | --- | --- | --- |
-| 服务端加 CORS 头 | 前后端都能改 | 需要正确处理凭据与预检 |
-| 开发代理（Vite `server.proxy`） | 仅本地开发 | 生产仍需服务端方案 |
+| 服务端加 CORS 头 | 前后端都能改 | 需正确处理凭据与预检 |
+| 开发代理（Vite proxy） | 仅本地开发 | 生产仍需服务端方案 |
 | 同域部署（后端反代前端） | 生产常用 | 需要网关配置 |
 | JSONP | 已过时 | 只支持 GET |
 
-### 预检请求何时触发
+### 预检报文逐行解读
+
+非简单请求先发到 `OPTIONS`，浏览器靠响应头判断能否继续：
 
 ```
-"简单请求"（GET/HEAD/POST + 少数 Content-Type）→ 直接发
-其余（PUT/DELETE、自定义头、application/json）→ 先发 OPTIONS 预检
+OPTIONS /users HTTP/1.1
+Origin: https://portal.demo.local
+Access-Control-Request-Method: POST
+Access-Control-Request-Headers: content-type,authorization
 ```
 
-**判据**：Network 里出现 `OPTIONS` 且 4xx → 服务端没处理预检，或者 `Access-Control-Allow-*` 不全。
+```
+HTTP/1.1 204
+Access-Control-Allow-Origin: https://portal.demo.local
+Access-Control-Allow-Methods: GET,POST,PUT,DELETE
+Access-Control-Allow-Headers: Content-Type,Authorization
+Access-Control-Max-Age: 7200
+Vary: Origin
+```
 
-### 带 Cookie 的三个条件
+判据：`Request-Method` 必须出现在 `Allow-Methods`；`Request-Headers` 必须出现在 `Allow-Headers`；来源必须被 `Allow-Origin` 接受。
+
+### 四种典型报错原文
+
+```
+① No 'Access-Control-Allow-Origin' header is present on the requested resource
+② Request header field authorization is not allowed by Access-Control-Allow-Headers
+③ Method POST is not allowed by Access-Control-Allow-Methods
+④ The value of the 'Access-Control-Allow-Origin' header must not be '*' when credentials mode is 'include'
+```
+
+判据：报错原文点名哪个头或方法不被允许，就先核对对应响应头，不笼统怀疑网络。
+
+### 凭据模式禁止通配
 
 ```
 ① 前端：fetch(url, { credentials: 'include' })
 ② 服务端：Access-Control-Allow-Credentials: true
-③ 服务端：Access-Control-Allow-Origin 必须是具体域名（不能是 *）
+③ 服务端：Allow-Origin 必须是具体域名，不能是 *
 ```
 
-**另外**：跨站 Cookie 还要 `SameSite=None; Secure`，且必须是 HTTPS。
+通配 `*` 与凭据模式浏览器直接拒绝；跨站 Cookie 还要 `SameSite=None; Secure` 且必须 HTTPS。
 
-### 代理为什么能"绕过"跨域
+### 代理为什么能绕开跨域
 
-```
-浏览器请求的是同源的 /api → 开发服务器把请求转发到后端
-浏览器只看"我请求的是同源地址"，转发发生在服务端，不涉及同源策略
-```
+浏览器请求同源的 `/api`，开发服务器转发到后端；浏览器只看请求的是同源地址，转发发生在服务端，不涉及同源策略。
+
+一套合格的 CORS 调试与一套不合格的，差别在分清拦截方、逐头对照、凭据条件齐：
+
+- 合格：判断是浏览器拦响应还是服务端拒请求，预检逐头对照，凭据三条件齐全，`Vary: Origin` 防缓存污染。
+- 不合格：curl 能通就怪浏览器，通配加凭据，错误响应没带头，OPTIONS 走进业务逻辑。
+
+**底线：CORS 是浏览器读响应受限；预检逐头对照；凭据模式 Origin 不用 *；错误响应也要带头；加 Vary: Origin。**
 
 ## 二、动手：Vite 代理 + 服务端 CORS
 
+1. Vite 开发代理：
+
 ```js
 // vite.config.js
-export default defineConfig({
+const cfg = defineConfig({
   server: {
     proxy: {
       '/api': {
@@ -78,60 +103,98 @@ export default defineConfig({
     },
   },
 });
+export default cfg;
 ```
 
+前端统一走相对路径，环境变量只决定是否加前缀：
+
 ```js
-// 前端：统一走相对路径，环境变量只决定"是否加前缀"
 const base = import.meta.env.VITE_API_BASE || '/api';
 fetch(`${base}/users`, { credentials: 'include' });
 ```
 
+2. 服务端最小 CORS 配置（Go 示例）：
+
 ```go
-// 服务端（Go 示例）：正确的最小 CORS
-w.Header().Set("Access-Control-Allow-Origin", "https://app.example.com")
+w.Header().Set("Access-Control-Allow-Origin", "https://portal.demo.local")
 w.Header().Set("Access-Control-Allow-Credentials", "true")
 w.Header().Set("Vary", "Origin")
 if r.Method == http.MethodOptions {
     w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE")
     w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Authorization")
-    w.Header().Set("Access-Control-Max-Age", "600")
+    w.Header().Set("Access-Control-Max-Age", "7200")
     w.WriteHeader(http.StatusNoContent)
     return
 }
 ```
 
-```bash
-curl -i -X OPTIONS http://127.0.0.1:8080/users -H 'Origin: https://app.example.com' -H 'Access-Control-Request-Method: POST'
+3. 用 curl 带 Origin 复现预检，与 DevTools Network 对照：
+
+```
+$ curl -i -X OPTIONS http://127.0.0.1:8080/users \
+  -H 'Origin: https://portal.demo.local' \
+  -H 'Access-Control-Request-Method: POST' \
+  -H 'Access-Control-Request-Headers: authorization'
+HTTP/1.1 204
+Access-Control-Allow-Origin: https://portal.demo.local
+Access-Control-Allow-Headers: Authorization
 ```
 
-**观察点**：`Vary: Origin` 必须有，否则 CDN 会把 A 站点的 CORS 头缓存给 B 站点；预检响应必须是 204/200 且无 body。
+预期：预检返回 204，方法与头都被允许；缺哪个头，对照上面四类报错原文定位。DevTools Network 里看 `OPTIONS` 的响应头与浏览器控制台 CORS 提示，二者一致即定位到服务端配置。
+
+**演练要求**：能分清是浏览器拦响应还是服务端拒请求；预检报文逐头对照；凭据三条件齐全；错误响应也带 CORS 头；加 `Vary: Origin`；curl 与 DevTools 结果能对上。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| `No 'Access-Control-Allow-Origin'` | 服务端未返回该头 | 响应头、是否命中 OPTIONS |
-| 预检 4xx | 未处理 OPTIONS | 路由/中间件顺序 |
-| Cookie 带不过去 | 缺 `credentials` 或 `Allow-Origin: *` | 三条件逐条核对 |
-| 代理生效但线上 404 | 生产未配反代 | 网关路由 |
+| 缺 Allow-Origin 报错 | 服务端未返回该头 | 响应头与是否命中 OPTIONS |
+| 预检 4xx | 未处理 OPTIONS 路由 | 路由与中间件顺序 |
+| authorization 头不被允许 | Allow-Headers 未含该头 | 预检 Allow-Headers 配置 |
+| POST 方法不被允许 | Allow-Methods 未含 POST | 预检 Allow-Methods 配置 |
+| Cookie 带不过去 | 缺 credentials 或 Origin 写成 * | 凭据三条件逐条核对 |
+| 偶发 CORS（部分用户） | CDN 缓存了错误 Vary | 是否带 Vary: Origin |
 | 请求 200 但前端拿不到数据 | 响应被浏览器拦截 | 控制台 CORS 提示 |
-| 偶发 CORS（部分用户） | CDN 缓存了错误 Vary | `Vary: Origin` |
+| 代理生效但线上 404 | 生产未配反代 | 网关路由与前缀 |
 
 ## 四、五个坑
 
-1. **`Allow-Origin: *` 又带 credentials**：浏览器直接拒绝，二者不可共存。
-2. **只在 `if` 分支里设置 CORS 头**：错误响应没有头，前端只能看到 CORS error 而非真实错误。
-3. **把预检当普通请求处理**：`OPTIONS` 走到业务逻辑，返回 401。
-4. **生产仍用开发代理地址**：`localhost` 打到自己机器。
-5. **`SameSite` 未设**：跨站请求 Cookie 直接不发。
+1. **Allow-Origin: * 又带 credentials**
+   现象：浏览器直接拒绝，报凭据模式不能用通配。
+   原因：通配来源与携带 Cookie 不可共存。
+   怎么避免：凭据模式下 Origin 回显具体白名单域名。
+
+2. **只在成功分支设 CORS 头**
+   现象：错误响应没有头，前端只看到 CORS error 而非真实错误。
+   原因：中间件没在所有响应上统一加头。
+   怎么避免：CORS 头在最外层中间件统一设置，错误路径也带上。
+
+3. **把预检当普通请求处理**
+   现象：OPTIONS 走进业务逻辑，返回 401。
+   原因：预检未被单独短路处理。
+   怎么避免：OPTIONS 在 CORS 中间件直接返回 204，不进业务。
+
+4. **生产仍用开发代理地址**
+   现象：请求打到 localhost 自己机器。
+   原因：环境变量未切换，生产缺反代。
+   怎么避免：生产走同域反代，环境变量按构建注入。
+
+5. **跨站 Cookie 没设 SameSite**
+   现象：凭据请求不带 Cookie。
+   原因：SameSite 默认策略拦截跨站 Cookie。
+   怎么避免：跨站设 `SameSite=None; Secure`，站点必须 HTTPS。
 
 ## 五、检查清单
 
 ```
-[ ] 前端统一用相对路径 + 环境变量前缀
+[ ] 前端统一相对路径 + 环境变量前缀
 [ ] 开发用代理，生产用反代同域
-[ ] 服务端 CORS 头在"所有响应"上都设置
-[ ] 预检单独处理，返回 204
-[ ] 带 Cookie 时三条件齐全 + HTTPS
-[ ] 加 `Vary: Origin` 防缓存污染
+[ ] 服务端 CORS 头在所有响应上设置
+[ ] 预检单独处理返回 204
+[ ] Allow-Methods/Headers 覆盖实际请求
+[ ] 带 Cookie 三条件齐全且走 HTTPS
+[ ] 凭据模式 Origin 为具体域名，不用 *
+[ ] 加 Vary: Origin 防缓存污染
+[ ] 报错原文能对应到具体缺失的头
+[ ] curl 与 DevTools Network 结果可对照
 ```

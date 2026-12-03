@@ -1,174 +1,83 @@
 ---
 title: 嵌套虚拟化：在虚拟机里跑 K8s 实验集群
-description: 三种宿主的开启方式（VMware/Hyper-V/KVM）、性能损耗的真实数字、网络怎么通、以及"开了嵌套但 VM 起不来"的四种原因。
+description: 嵌套模块开启与 sysfs 验证，CPU 透传必要性，性能代价量级，平台开关位置，起不来的排查层。
 date: 2024-02-06
 tags: [虚拟化,KVM,Kubernetes,实验]
 ---
 
-### 什么场景需要嵌套虚拟化
+### 起因：嵌套虚拟化开了参数仍起不来
+
+实验要在虚机内部再启动 KVM 节点（嵌套虚拟化），配置后二级虚机仍报无虚拟化支持；不清楚开关开在宿主模块、虚机 CPU 模型还是平台界面，也不了解性能代价。本篇讲开启与验证：kvm_intel nested 参数怎么开、怎么读 sysfs 确认，虚机 CPU 为何用 host 模型，性能代价量级，Proxmox 开关位置，以及开了嵌套仍起不来的常见原因。
+
+### kvm_intel nested 开启与验证
+
+Intel 平台嵌套由 `kvm_intel` 模块的 `nested` 参数控制。临时加载带参数模块，持久化写入 modprobe 配置：
 
 ```
-① 只有一台物理机，想在里面跑多节点 K8s（K8s 节点本身是 VM）
-② 云上服务器（本身就是 VM）里跑虚拟化
-③ 测试 PVE/ESXi 等虚拟化平台
+# 临时生效
+$ modprobe -r kvm_intel
+$ modprobe kvm_intel nested=1
+
+# 持久化
+$ echo "options kvm_intel nested=1" > /etc/modprobe.d/kvm-intel.conf
 ```
 
-**本质**：让"虚拟机"具有 VT-x/AMD-V 能力，从而能在里面再开虚拟机。
-
-### 三种宿主的开启
-
-**① VMware Workstation/ESXi**
+验证读取模块参数：
 
 ```
-虚拟机设置 → 处理器 → 勾选 "虚拟化 Intel VT-x/EPT 或 AMD-V/RVI"
-（VM 必须关机状态才能改）
+$ cat /sys/module/kvm_intel/parameters/nested
+Y
+$ systool -m kvm_intel -L | grep nested
 ```
 
-对应 VMX 配置：
+返回 `Y`（或 1）表示已开启；`N` 表示未生效。AMD 平台对应 `kvm_amd` 模块的 `nested` 参数。改模块参数后需重载模块或重启宿主，运行中的虚机不会自动获得嵌套能力。重载 kvm_intel 前要确认宿主上没有正在运行的依赖该模块的虚机，否则卸载会失败。BIOS 里 VT-x/AMD-V 是底层前提，模块开关只是在其上放开二级虚拟化；宿主 `/proc/cpuinfo` 先确认物理 CPU 支持虚拟化标志。AMD 平台对应 `kvm_amd` 模块的 `nested` 参数，sysfs 路径同理替换。持久化配置写入 modprobe.d 后，重启也能保留开启状态。宿主 CPU 与 BIOS 要先支持硬件虚拟化（VT-x/AMD-V），模块开关是在硬件支持之上再放开二级虚拟化。
+
+| 检查层 | 命令/位置 | 预期结果 |
+| --- | --- | --- |
+| 宿主模块 | cat /sys/module/kvm_intel/parameters/nested | 返回 Y |
+| 一级虚机标志 | grep vmx /proc/cpuinfo | 含 vmx（Intel）或 svm（AMD） |
+| 设备节点 | ls -l /dev/kvm | 设备存在且权限可用 |
+| 二级资源 | 内存与 CPU 配额 | 满足二级虚机最低要求 |
+
+验证在宿主层完成后，再进一级虚机确认 `/dev/kvm` 与虚拟化标志可用。
+
+### -cpu host 的必要性
+
+一级虚机要把宿主 CPU 的虚拟化相关标志透传出来，CPU 模型不能用裁剪过的默认型号。QEMU/KVM 下用 `-cpu host` 透传宿主 CPU 特性，二级虚机才能看到 VMX/ SVM 标志：
 
 ```
-vhv.enable = TRUE
+$ qemu-system-x86_64 -cpu host -enable-kvm ...
 ```
 
-**② Hyper-V**
+若虚机 CPU 模型是 `kvm64` 等裁剪型号，即使宿主开了 nested，一级虚机内也看不到嵌套标志，`/dev/kvm` 不可用。模型选择与迁移兼容性另文详述，嵌套场景下优先保证透传虚拟化标志。进一级虚机后核对 CPU flags 里是否含 vmx（Intel）或 svm（AMD），没有则回查 CPU 模型与模块参数。Proxmox 等平台在虚机 CPU 类型里选 host 或透传对应选项。除 vmx/svm 外，一级虚机还要暴露嵌套所需的其他 CPU 特性；只开 nested 模块但 CPU 模型裁剪，标志仍带不出来。host 透传牺牲跨代际迁移，嵌套实验场景优先保证标志透出。进一级虚机后除 /dev/kvm 外，确认 qemu/kvm 组件已安装，二级虚机启动才具备条件。
 
-```powershell
-# 宿主机（Hyper-V 主机本身）
-Set-VMProcessor -VMName node1 -ExposeVirtualizationExtensions $true
-# 嵌套 VM 要关闭动态内存（否则嵌套会失败）
-Set-VM -VMName node1 -DynamicMemory $false
-```
+### 嵌套性能代价量化
 
-**③ KVM/libvirt**
+嵌套不是零开销：二级虚机的 CPU 操作要经过两级虚拟化陷入与模拟，部分指令路径变长，内存与时钟访问也多一层。经验量级上，纯计算负载通常有几个百分点到十几个百分点的额外开销；IO 与密集上下文切换场景代价更明显，具体数值取决于负载与宿主机型号。
 
-```xml
-<cpu mode='host-passthrough' check='none'>
-  <feature policy='require' name='vmx'/>
-</cpu>
-```
+代价来源包括：二级 Guest 的特权指令陷入一级 L1，再由 L1 转交宿主；嵌套页表多一层地址翻译；时钟中断与调度跨两级传递。不要把嵌套性能指标和物理机直接对比，实验与开发场景够用，生产高性能负载不建议多层嵌套。压测对比时固定宿主负载、相同镜像，只改变嵌套层级，区分是嵌套开销还是宿主超分造成的下降。嵌套层数越深，开销叠加越明显，一般只做一级套一级。压测对比时固定宿主负载与相同镜像，只改变嵌套层级，区分嵌套开销与宿主超分造成的下降；记录纯计算、IO、上下文切换几类负载的分别表现，不要用单一跑分概括。开发实验、CI 里跑小体量集群通常可接受，生产数据库或高性能计算不建议放在嵌套层里。内存开销同样叠加：一级虚机要为二级虚机预留内存，总配额按层级相加规划，避免二级启动时分配不到内存。
 
-`host-passthrough` 是关键：`host-model` 经常不带 vmx/svm。
+### Proxmox 侧开关位置
 
-```bash
-# 验证
-egrep -c '(vmx|svm)' /proc/cpuinfo     # 宿主机
-# 嵌套 VM 内
-grep -o 'vmx\|svm' /proc/cpuinfo | head -1
-```
-
-**④ 云服务器**
-
-阿里云/腾讯云的"嵌套虚拟化"需要：
-
-- 实例规格支持（部分共享型不支持）。
-- 在控制台开启"嵌套虚拟化"选项（有的产品叫"启用虚拟化"）。
-- 部分云厂商完全不允许。
-
-### 性能损耗的真实数字
-
-| 层级 | 大致损耗 |
-| --- | --- |
-| 物理机 → 第一层 VM | 3–8% |
-| 第一层 → 第二层 VM（嵌套） | 再叠加 10–30% |
-
-**实际感受**：
+Proxmox 界面与配置文件两处相关：宿主机层面确认虚拟化支持，虚机层面设置 CPU 类型。虚机 CPU 选项里把类型设为 host（或透传），使标志透出；宿主机 `/etc/default/grub` 或模块配置里确保 nested 参数开启：
 
 ```
-3 个嵌套 K8s 节点（各 2C4G）在 8C32G 物理机上：
-- 单节点起得来，kubeadm init 可以完成
-- 同时跑 etcd + apiserver + kubelet + CNI，CPU 会有明显争抢
-- 复杂 CNI（Calico BGP）在嵌套里偶发不稳
+# 虚机配置 /etc/pve/qemu-server/<id>.conf
+cpu: host,flags=virtio
 ```
 
-**建议**：做"流程与配置"的学习用嵌套；做"性能与稳定性"实验用真机或云上多台。
+界面路径：虚机 → Hardware → Processors → CPU 类型选 host。重启虚机后生效；只改配置不重启，一级虚机内标志不变。集群迁移到其他宿主时，目标宿主同样要开 nested 并支持对应 CPU 特性，否则嵌套配置无法跟随生效。模板克隆出的虚机要单独核对 CPU 类型，避免模板默认裁剪型号。
 
-### 网络怎么通
+### 开了嵌套仍起不来的常见原因
 
-嵌套带来的网络层次：
+第一层：宿主硬件虚拟化未开（BIOS 里 VT-x/AMD-V 未启用），或模块参数未重载、sysfs 仍为 N。第二层：一级虚机 CPU 模型裁剪，没透传 vmx/svm 标志，虚机内 `/dev/kvm` 不存在。第三层：一级虚机本身内存或资源不足，二级虚机申请不到配额；或嵌套所需的内核模块在一级虚机内未加载。
 
-```
-物理网络 → 第一层 VM 的网卡 → 第二层 VM 的虚拟网桥
-```
+排查顺序：先宿主读 sysfs 确认 nested=Y，再进一级虚机查 CPU flags 与 `/dev/kvm`，最后核对二级虚机内存、CPU 配额与镜像。宿主机上 `virt-host-validate` 可辅助检查虚拟化环境。虚拟化平台（VMware/Hyper-V）的嵌套开关位置不同，KVM 体系按上述模块与 CPU 模型路径排查。常见误判是只在平台界面勾了选项，忽略模块重载或一级虚机重启。第四类原因：二级虚机分配的内存或 vCPU 超过一级虚机可用配额，启动报资源不足；第五类：一级虚机内核没加载 kvm 模块，或 /dev/kvm 权限不对。排查按宿主模块 → 一级标志与设备 → 二级资源三层顺序，每层留验证命令结果；平台侧开关改完必须重启虚机才生效。实验环境规划时给一级虚机留足内存与 vCPU，二级集群的节点数、磁盘与网络都要在一级配额内预算；嵌套性能低于物理机，适合功能验证与编排演练，不适合压测真实吞吐。回收实验环境后关闭嵌套开关与无用虚机，避免宿主资源长期占用。嵌套开启后宿主自身仍可正常使用 GPU 与其他设备，本场景与设备直通是两条独立路径；CPU 标志透出不代表外设能穿透到二级虚机。
 
-三种可行方案：
+### 本章要点
 
-**① 全 NAT（最简单）**
-
-```
-物理机 NAT 给第一层 VM（10.10.0.x）
-第一层 VM 内用 libvirt 默认 NAT（192.168.122.x）给第二层
-第二层能上网，但外部访问需要两级端口转发
-```
-
-缺点：K8s 的 NodePort/LoadBalancer 从外部访问很麻烦。
-
-**② 桥接到第一层的网卡（推荐）**
-
-```bash
-# 在第一层 VM 里
-ip link add br0 type bridge
-ip link set eth0 master br0
-ip addr add 10.10.0.11/24 dev br0    # 把 eth0 的 IP 移到 br0
-ip link set br0 up
-# 第二层 VM 的网卡桥到 br0 → 直接拿到 10.10.0.x
-```
-
-前提：第一层 VM 的网卡要允许混杂模式（VMware 里要设 `promiscuous`）。
-
-**③ 用 macvlan**
-
-```bash
-ip link add macv0 link eth0 type macvlan mode bridge
-```
-
-适合单机多 IP，但跨节点通信需要网络设备支持。
-
-### "开了嵌套但 VM 起不来"的四种原因
-
-| 现象 | 原因 |
-| --- | --- |
-| `VT-x is not available (vmx)` 报错 | 宿主没开嵌套；或第一层 VM 用 host-model CPU |
-| 起得来但极慢 | 动态内存/内存气球；CPU 过度超卖 |
-| 第二层 VM 网络不通 | 第一层没开混杂模式；网桥没起 |
-| 嵌套 VM 随机卡死 | 时间漂移 + 缺少 CPU 特性 |
-
-**最常见的**是第一种：配置了嵌套，但 VM 的 CPU 类型是 `host-model` 而不是 `host-passthrough`。
-
-### 一个可行的实验配置（8C32G 物理机）
-
-```
-第一层（VMware，4C16G，磁盘 NVMe 100G）
-  └─ 里面装 Ubuntu 22.04 + KVM
-       ├─ k8s-master   2C4G
-       ├─ k8s-worker1  2C4G
-       └─ k8s-worker2  2C4G
-```
-
-kubeadm 注意事项：
-
-```bash
-# 关闭 swap
-swapoff -a; sed -i '/swap/s/^/#/' /etc/fstab
-# 加载模块
-modprobe br_netfilter; modprobe overlay
-# sysctl
-cat >/etc/sysctl.d/k8s.conf <<EOF
-net.bridge.bridge-nf-call-iptables=1
-net.ipv4.ip_forward=1
-EOF
-sysctl --system
-```
-
-**CNI 选择**：嵌套环境首选 **Flannel（VXLAN）** 或 **Calico（IPIP 模式）**；BGP 模式在嵌套里容易因网络层次问题不稳。
-
-### 检查清单
-
-```
-□ 物理机 BIOS 开了 VT-x/AMD-V
-□ 第一层 VM 的 CPU 类型是 host-passthrough（不是 host-model）
-□ 第一层 VM 关闭动态内存（Hyper-V）
-□ 网卡允许混杂模式（桥接场景）
-□ 磁盘用 NVMe/SSD（etcd 对 IO 敏感）
-□ 理解性能叠加损耗，重负载实验别用嵌套
-□ CNI 选简单模式（VXLAN/IPIP，不用 BGP）
-```
+- Intel 改 kvm_intel nested=1、AMD 改 kvm_amd，持久化写 modprobe 配置，重载模块或重启后读 sysfs 确认为 Y
+- 一级虚机 CPU 用 host 透传模型，裁剪型号带不出 vmx/svm 标志；进虚机核对 flags 与 /dev/kvm
+- 嵌套有两级陷入、页表翻译与时钟开销，计算负载几个到十几个百分点，IO 场景更明显，生产高性能负载不建议多层嵌套
+- Proxmox 虚机 CPU 类型设 host 并重启生效，迁移目标宿主也要开 nested，克隆模板单独核对 CPU 类型
+- 起不来按宿主硬件与模块 → 一级虚机标志与 /dev/kvm → 二级虚机资源配额三层排查

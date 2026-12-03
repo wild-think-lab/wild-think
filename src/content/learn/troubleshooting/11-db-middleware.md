@@ -7,74 +7,160 @@ minutes: 50
 
 ## 一、先弄懂它是什么
 
-一条 SQL 慢，可能慢在四个完全不同的地方：
+类比餐厅排队：客人在门口等位（连接层），下单后后厨做菜慢（语句层），仓库缺货或搬运慢（存储层）。这一章把数据库与中间件的慢拆成连接层、语句层、存储层，每一层给命令与判据；应用侧线程栈与连接池在应用排错那一章，这里不展开。
 
-| 层 | 慢在哪 | 典型表现 |
-| --- | --- | --- |
-| 连接层 | 连接池耗尽、建连慢、网络 RTT | 应用报"获取连接超时"，DB 端 CPU 不高 |
-| 语句层 | 没走索引、锁等待、执行计划选错 | 单条 SQL 慢、`EXPLAIN` 显示全表扫 |
-| 存储层 | 磁盘 IO、redo/binlog 刷盘、主从延迟 | `iowait` 高、`show slave status` 的 Seconds_Behind |
-| 中间件层 | Redis 大 key/热 key、MQ 积压、ES 慢查询 | 单点 CPU 打满、队列长度持续上涨 |
-
-排障顺序应按"离应用最近"的方向走：应用侧指标（连接池、超时率）→ DB 侧活动会话 → 存储侧 IO → 复制/中间件。
-
-## 二、动手：每一层的入口命令
-
-```bash
-# 1) 连接层：连接池满没满、DB 侧连接数是否打顶
-ss -tn state established '( dport = :3306 )' | wc -l
-mysql -e "SHOW STATUS LIKE 'Threads_connected'; SHOW VARIABLES LIKE 'max_connections';"
-
-# 2) 语句层：当前在跑什么、谁在等锁
-mysql -e "SELECT id,user,time,state,LEFT(info,80) FROM information_schema.processlist ORDER BY time DESC LIMIT 10;"
-mysql -e "SELECT * FROM performance_schema.events_statements_current LIMIT 5;"   # 8.0+，看具体语句耗时
-mysql -e "SELECT * FROM performance_schema.data_locks LIMIT 10;"                # 8.0 锁视图；5.7 用 innodb_locks
-mysql -e "EXPLAIN SELECT ...;"                                                  # 确认是否走索引、估算行数是否离谱
-
-# 3) 存储层：IO 与刷盘
-iostat -x 1 5 | grep -E 'Device|nvme|sda'     # %util、await、r/s w/s
-vmstat 1 5                                    # wa 列持续高说明在等 IO
-
-# 4) 复制与中间件
-mysql -e "SHOW REPLICA STATUS\G" | grep -E 'Running|Seconds_Behind|Last_Error'   # 8.0.22+；老版本用 SHOW SLAVE STATUS
-redis-cli --bigkeys                            # 找大 key（会扫全库，业务低峰跑）
-redis-cli info commandstats | sort -t= -k2 -rn | head   # 找调用量最高的命令
+```
+连接层：连接是否被占满、等待建立连接
+语句层：单条 SQL 慢、锁等待、执行计划差
+存储层：磁盘 IO、持久化阻塞、副本同步延迟
+中间件：Kafka 积压、Redis 延迟与阻塞
 ```
 
-Redis 与消息队列的判断要点很集中：
+先判断慢在哪一层，再深入该层；不要一上来就调大连接池或加机器。
 
-- Redis：**单线程**，一个大 key 的 `DEL` 或 `HGETALL` 就能堵住整个实例。热 key 会把单分片 CPU 打满（`INFO` 看 `used_cpu_sys` 与 QPS 分布）。
-- MQ：**堆积先看消费者**（消费 TPS 是否下降、是否有死信、是否被流控），不要一上来就扩分区。
+### 连接层：连接池耗尽
+
+连接被慢查询、长事务占住不释放，新请求排队等待连接。判据：应用侧等待连接的线程多，数据库侧活跃连接数接近上限。
+
+### 语句层：慢查询与锁等待
+
+```
+慢查询：缺索引、回表、扫描行数过大
+锁等待：行锁/表锁被长事务持有，后续语句排队
+执行计划：type 为 ALL 是全表扫描，重点看 key、rows、Extra
+```
+
+### 存储层：IO 与持久化阻塞
+
+磁盘 IO 打满、刷盘阻塞、副本同步延迟都会让语句变慢；Redis 的 RDB/AOF 持久化在 fork 与写盘期间可能阻塞主线程。
+
+### Kafka 消费积压
+
+消费 TPS 低于生产 TPS，lag 持续上涨；先区分是单条处理慢、分区不足还是下游阻塞。Kafka 分区、副本与顺序在中间件深入那一章，这里只讲积压定位。
+
+### Redis 延迟与持久化阻塞
+
+```
+延迟高：大 key、热 key、慢命令、阻塞式操作
+持久化阻塞：fork RDB、AOF 重写期间主线程被卡住
+```
+
+一套合格的 DB/中间件排障与一套不合格的，差别在分层定位、命令取证、先证伪再深入：
+
+- 合格：先分层再深入，每层有命令输出，慢查询看执行计划，积压按消费 TPS 定位。
+- 不合格：上来就加连接池或加机器，锁等待与慢查询混为一谈，Redis 延迟不查持久化。
+
+**底线：先分层再深入；连接看占用，语句看执行计划与锁，存储看 IO；积压先看消费 TPS；阻塞先查持久化与大 key。**
+
+## 二、动手：逐层取证据
+
+1. 连接层：查看数据库当前连接与活跃会话：
+
+```
+$ mysql -uroot -e "SELECT id,user,host,time,state FROM information_schema.processlist;"
+Id   User    Host      Time  State
+101  app     10.0.2.15 180   Sleep
+102  app     10.0.2.15 42    Waiting for table metadata lock
+103  app     10.0.2.16 11    Sending data
+```
+
+预期：Sleep 长时间占用连接、State 处于锁等待的会话逐个标出；活跃连接接近 `max_connections` 即连接层瓶颈，先找占住连接的长事务。
+
+2. 语句层：看慢查询与锁等待，核对执行计划：
+
+```
+$ mysql -e "SHOW ENGINE INNODB STATUS\G" | grep -A5 "TRANSACTIONS"
+---TRANSACTION 128749, ACTIVE 38 sec
+mysql tables in use 1, locked 1
+LOCK WAIT 2 lock(s)
+```
+
+```
+$ mysql -e "EXPLAIN SELECT * FROM orders WHERE user_id=88;"
+id  select_type  type  key  rows  Extra
+1   SIMPLE       ALL   NULL  120000  Using where
+```
+
+预期：`type=ALL`、rows 十万级是全表扫描，缺索引；锁等待段能看到持锁事务与等待事务，先处理长事务再看语句。
+
+3. Redis：查延迟、大 key 与持久化阻塞：
+
+```
+$ redis-cli --latency -h 127.0.0.1 -p 6379
+min=1, max=12, avg=3.45 (1000 samples)
+
+$ redis-cli INFO persistence | grep -E "loading|rdb_bgsave_in_progress|aof_rewrite_in_progress"
+loading:0
+rdb_bgsave_in_progress:1
+aof_rewrite_in_progress:0
+```
+
+预期：延迟均值持续偏高先查慢命令与大 key；`bgsave`/`aof_rewrite` 进行中且主线程卡顿，是持久化阻塞信号；再用 `--bigkeys` 扫描大 key。
+
+4. Kafka：定位消费积压是消费慢还是分区不足：
+
+```
+$ kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group order-consumer | awk 'NR>1 {print $1,$5,$6}'
+orders 1600 1420
+orders 1600 1388
+orders 1600 1501
+```
+
+预期：各分区 LAG 对照消费 TPS；lag 持续上涨先看单条处理耗时与下游阻塞，分区不足再评估扩分区。
+
+**演练要求**：连接占用与会话状态核对过；慢查询有执行计划；锁等待定位到持锁事务；Redis 延迟与持久化状态查过；Kafka lag 按消费 TPS 判断；先分层再深入。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 应用报"获取连接超时"，DB CPU 低 | 连接池太小 / 有慢 SQL 占住连接不释放 | 连接池活跃数、processlist 里长事务 |
-| 单条查询突然从 5ms 变 500ms | 索引失效（数据量涨、统计信息过期、函数包了字段） | `EXPLAIN` 的 type 与 rows、是否有 `LIKE '%x%'` |
-| 大量 `lock wait timeout` | 长事务 / 批量更新未分批 / 隔离级别过高 | `data_locks` 里的等待链、慢事务的 SQL |
-| 写入变慢但读正常 | redo 刷盘瓶颈 / 磁盘写满 / 双写复制 | `iostat` 的 w_await、磁盘剩余空间 |
-| 从库数据落后且持续增长 | 大事务、单线程回放、从库 IO 不足 | `Seconds_Behind`、relay log 位置是否推进 |
-| Redis 某分片 CPU 100% | 热 key / 大 key / 慢命令（keys、hgetall） | `--bigkeys`、`commandstats`、客户端分布 |
-| 消息队列堆积 | 消费者挂了或变慢 | 消费 TPS、消费线程数、是否有死信队列 |
+| 新请求拿不到数据库连接 | 连接被长事务/慢查询占满 | PROCESSLIST 活跃连接与 Sleep 时长 |
+| 语句长时间卡在锁等待 | 长事务持有行锁/表锁 | INNODB STATUS 持锁与等待事务 |
+| 查询扫描行数巨大 | 缺索引或回表 | EXPLAIN 的 type、key、rows、Extra |
+| Redis 延迟周期性升高 | 持久化 fork/重写阻塞主线程 | INFO persistence 与 bgsave/aof 状态 |
+| Redis 偶发卡顿 | 大 key 或慢命令 | --bigkeys 与 SLOWLOG GET |
+| Kafka lag 持续上涨 | 消费 TPS 低于生产 TPS | 单条处理耗时、下游阻塞、分区数 |
+| 副本同步延迟大 | 存储 IO 或网络瓶颈 | 副本延迟指标与磁盘水位 |
+| 磁盘 IO 打满 | 日志/临时表/刷盘集中 | iostat 与 IO 等待占比 |
 
 ## 四、五个坑
 
-1. **只看平均耗时**：P99 才是用户感知。平均值被大量快请求稀释，慢的那 1% 永远看不见。
-2. **`EXPLAIN` 只看 type 不看 rows**：`ref` 也可能是 100 万行回表。要结合 `rows` 与 `filtered`。
-3. **在业务高峰跑 `redis-cli --bigkeys`**：全库 SCAN，会拖慢实例。低峰跑或改用 `--memkeys` 抽样。
-4. **靠加索引解决一切**：索引过多会拖慢写入、占内存。先确认慢在"扫描"还是"回表"还是"锁"。
-5. **忽略连接池与 DB 配置的匹配**：应用 20 个实例 × 每实例 50 连接 = 1000，`max_connections` 只有 500，打顶后全是超时。
+1. **连接慢就调大连接池**
+   现象：连接池调大后数据库更慢。
+   原因：瓶颈在慢查询与长事务，加连接只是排队更多请求。
+   怎么避免：先看占住连接的语句与事务，释放后再评估池大小。
+
+2. **锁等待与慢查询混为一谈**
+   现象：把等锁的语句当成 SQL 本身慢去优化索引。
+   原因：语句在排队等锁，并非执行计划差。
+   怎么避免：先看 State 与 INNODB STATUS，区分等锁与真慢。
+
+3. **Redis 卡顿只查网络**
+   现象：延迟高，怀疑网络，忽略持久化阻塞。
+   原因：fork RDB、AOF 重写会卡住主线程。
+   怎么避免：先看 INFO persistence 与慢日志，再查网络。
+
+4. **Kafka 积压就扩分区**
+   现象：扩分区后 lag 依旧。
+   原因：根因是单条处理慢或下游阻塞，不是并行度不足。
+   怎么避免：先看消费 TPS 与下游耗时，分区不足再扩。
+
+5. **不看执行计划就加索引**
+   现象：加了索引仍慢，或索引无效。
+   原因：没看 type/rows/Extra，可能是回表或函数包裹列。
+   怎么避免：先 EXPLAIN 定位扫描方式，再决定索引与改写。
 
 ## 五、检查清单
 
-```text
-[ ] 应用侧有连接池活跃数/等待数指标，并有超时率告警
-[ ] 慢查询日志开启（阈值按业务定，一般 100~500ms），每周复盘 Top 10
-[ ] 关键表的执行计划有基线，数据量增长后重新核对 rows
-[ ] 长事务监控：超过 N 秒的事务告警，批量操作分批提交
-[ ] 磁盘剩余空间与水位的告警早于"写不进去"
-[ ] 主从延迟有监控，且区分"瞬时抖动"与"持续落后"
-[ ] Redis 有 bigkey/热 key 巡检，禁用 keys/hgetall 类全量命令
-[ ] MQ 堆积告警看的是"消费延迟"，不只是队列长度
+```
+[ ] 先分连接/语句/存储/中间件层，再深入
+[ ] PROCESSLIST 标出长 Sleep 与锁等待会话
+[ ] 慢查询有 EXPLAIN，type/key/rows/Extra 已读
+[ ] 锁等待定位到持锁事务并优先处理
+[ ] Redis 延迟对照 INFO persistence 与慢日志
+[ ] 大 key 与热 key 已扫描
+[ ] Kafka lag 对照消费 TPS 与下游耗时
+[ ] 副本延迟与磁盘水位有监控
+[ ] 不盲目调大连接池或加机器
+[ ] 每层结论有命令输出作为依据
 ```

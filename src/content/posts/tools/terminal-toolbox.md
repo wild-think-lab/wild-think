@@ -1,147 +1,106 @@
 ---
 title: 我的终端工具箱：十来件真正每天在用的东西
-description: 不是"50 个神仙工具"清单，而是能说清"解决什么问题、替代了什么、什么时候不要用"的十来件。
+description: 终端效率箱：日常量启动耗时，常用查找预览工具的用法与替代，配置目录用软链管理，提示符与补全取舍。
 date: 2026-11-20
 tags: [工具,命令行,运维]
 ---
 
-工具清单的价值不在数量，在于**每件都能说清它替代了什么手工操作**。下面按使用频率排列，附一句"什么时候别用"。
+### 起因：开个终端要等两秒，配置还在三台机器上各改各的
 
-## 一、替代 ssh 与复制粘贴
+换新机后开终端总要停顿，加载一堆没在用的插件和主题；本地、服务器、工作本三处 shell 配置各改各的，别名路径常对不上。起初以为工具装得不够多，列了长串清单，实际每天高频用到的只有查找、跳转、预览。本篇不谈神仙工具清单：先量启动慢在哪，讲清 fzf/rg/bat/fd 替代了什么旧命令、何时不要用，dotfiles 用 stow 或软链统一管理，再谈提示符与补全取舍。去留标准是省下的时间是否超过安装维护成本。
 
-### tmux
+### 先量启动耗时，再决定优化哪里
 
-解决的问题：断线丢会话、一屏开多个窗口、长任务不随终端退出。
-
-```bash
-tmux new -s work          # 新建会话
-tmux attach -t work       # 重连
-# 前缀键 Ctrl-b：% 竖分屏，o 切窗格，d 脱离
-```
-
-**别用时**：只是跑一条 2 秒的命令，tmux 是负担。
-
-### ssh 配置化
-
-把常用主机写进 `~/.ssh/config`，消除重复参数：
-
-```sshconfig
-Host web1
-  HostName 10.0.0.11
-  User deploy
-  Port 22
-  IdentityFile ~/.ssh/id_ed25519
-  ServerAliveInterval 30
-  ServerAliveCountMax 3
-
-Host *
-  ControlMaster auto
-  ControlPath ~/.ssh/cm-%r@%h:%p
-  ControlPersist 10m
-```
-
-`ControlPersist` 复用连接后，连续 ssh/scp 几乎瞬时，这是最被低估的一项优化。
-
-## 二、替代"翻目录找东西"
-
-### fd（替代 find）
+终端变慢不要凭感觉删插件，先用命令量化 shell 启动花了多少时间，再按耗时定位加载项。交互式 shell 启动会读 rc 文件、加载插件、补全和主题，逐项计时才能找到大头。
 
 ```bash
-fd -e md -x wc -l          # 找 md 并统计行数
-fd -t f -H 'config' /etc   # 含隐藏文件
+# 量 zsh 交互式启动总耗时
+time zsh -i -c exit
+
+# 拆分：逐条统计 rc 文件加载耗时（zsh 可用 profile 打点）
+# 在 .zshrc 关键段前后加 time，或用 zshprof 生成各段耗时
+zsh -i -c 'exit'
 ```
 
-比 `find` 语法友好，默认忽略 `.gitignore` 内容。**别用时**：需要复杂表达式（`-perm`、`-newermt`）时，`find` 仍是唯一选择。
+`time` 输出的 real 时间是用户感知的启动耗时。如果 real 在亚秒级，通常不值得为启动速度折腾；超过一秒再往下拆。常见大头是：补全初始化、主题的 git 状态计算、网络相关插件启动时联网、历史搜索 hook。定位后把不常用的插件改成按需加载（进到对应命令时才 source），比整体换 shell 更直接。bash 的启动耗时用 `time bash -i -c exit` 同理测量；远程登录还要叠加网络与登录脚本（`/etc/profile`、`.bash_profile`）的时间，不能只算 rc。
 
-### ripgrep（rg，替代 grep -r）
+### 查找与跳转：fzf、rg、bat、fd 各自替代什么
+
+这几件工具解决的是旧命令慢或体验差的具体痛点，替代关系要讲清楚，避免重复安装功能重叠的东西。
 
 ```bash
-rg -n 'PasswordAuthentication' /etc/ssh
-rg -t py 'subprocess' --stats
-rg -l 'TODO' | head
+# rg 替代 grep：默认递归、忽略 .gitignore、更快、二进制文件自动跳过
+rg "keyword" src/
+rg -n "TODO|FIXME" --glob '!vendor/**'
+
+# fd 替代 find：默认忽略隐藏与 gitignore，语法更短
+fd -e md . docs/
+fd --hidden "config" /etc/
+
+# bat 替代 cat：带语法高亮、行号和 Git 修改标记
+bat src/main.go
+
+# fzf 通用模糊过滤：接历史、文件、进程、分支
+# 历史命令模糊搜
+history | fzf
+# 切换 git 分支
+git branch --all | fzf
 ```
 
-自动跳过二进制与 `.gitignore`，速度快一个量级。**别用时**：需要回溯压缩日志时用 `zgrep`。
+替代边界要明确：rg 不替代需要复杂正则兼容性的场景，它是 Rust 版 ripgrep，正则方言与 GNU grep 有细微差别；fd 不替代需要精确权限、深度或 `xargs` 组合的复杂 find 表达式，复杂查找仍用 find；bat 在脚本里做管道输出时高亮和行号是负担，脚本内仍用 cat；fzf 是过滤器而不是数据源，输入仍由其他命令提供。四者组合的典型工作流是 fd 找文件、fzf 选一个、bat 预览内容，比在传统命令间反复拼管道省事。
 
-### jq
+### dotfiles：用 stow 管理还是裸软链
+
+配置要在多台机器一致，核心问题是哪些文件纳入版本库、怎么链接到家目录。两种常见做法：GNU stow 按包目录管理符号链接，适合配置分模块、多台机器同步；裸软链适合文件少、结构简单的情况。
 
 ```bash
-curl -s api/status | jq '.data[] | {id, state}'
-kubectl get pod -o json | jq -r '.items[].metadata.name'
+# dotfiles 目录结构：按工具分目录，每个目录保持家目录相对路径
+# ~/dotfiles/zsh/.zshrc  ~/dotfiles/git/.gitconfig
+stow zsh git
+
+# 裸软链方式：文件少、目录简单时直接 ln -s
+ln -s ~/dotfiles/zsh/.zshrc ~/.zshrc
+ln -s ~/dotfiles/git/.gitconfig ~/.gitconfig
 ```
 
-**别用时**：只需看一两个字段时，`grep -o` 更省事。
+stow 的好处是卸载干净（`stow -D zsh` 解除链接），新增模块只需建目录再 stow；前提是目录布局要模拟家目录层级，否则链接会错位。裸软链直接可控，但文件多了以后要手动维护链接清单，换机器时容易漏链。两种方式都要注意：不要把含密钥、机器专属路径的文件提交进库；机器特定的覆盖项单独放本地不入库的文件，rc 里条件加载。备份与同步分开：配置入库走 Git，敏感凭据走密码管理器或独立加密目录。
 
-## 三、替代"凭感觉判断系统状态"
+切换机器时先拉取 dotfiles 再装工具，避免 rc 引用了还没安装的命令而报错；可在配置里对可选命令做存在判断，缺失时跳过对应别名与补全。配置变更提交前在本机验证一次，保证入库的是可用状态；多人共用一套 dotfiles 时，公共部分与个人覆盖分层存放，互不干扰。
 
-### htop / bottom
+### 提示符与补全：取信息密度，舍实时计算
 
-比我更爱用的是 `htop` 的树形视图（F5）与按 CPU 排序（P）。容器里 `top` 显示的 CPU% 是宿主机口径，`htop` 也是——**容器限额要看 cgroup，不是看 htop**。
-
-### iostat + iotop
+提示符（prompt）常被过度设计：显示一堆实时计算的字段，每次切目录都重算 git 状态、负载、时间，拖慢终端。取舍原则是：提示符只放当前上下文必需的信息（路径、git 分支、状态），重计算的字段放到需要时再查。
 
 ```bash
-iostat -x 1 3
-iotop -oPa
+# 轻量提示符示例：路径加分支，不做实时负载与网络检测
+PROMPT='%F{blue}%~ %F{yellow}$(git branch --show-current 2>/dev/null)%f '
+# 补全：按需加载，避免启动时初始化全部补全
+# zsh 常用 compinit 延迟初始化，插件补全进对应命令时再加载
 ```
 
-判断磁盘饱和看 `await` 与 `aqu-sz`，`%util` 在 NVMe 上不可靠。
+补全同样讲究按需：一次性加载所有命令的补全会拉长启动时间，而日常用到的补全屈指可数。优先用 shell 自带补全，缺失的命令再补第三方补全脚本；补全脚本也要看维护状态，失效的补全比没有补全更干扰。提示符主题能换，但要先量它对启动和每次重绘的开销，花哨的动画与状态堆砌在生产 SSH 场景里价值很低。
 
-### ss（替代 netstat）
+### 常见误配与不要过度堆砌
 
-```bash
-ss -lntp                      # 监听
-ss -tan state established     # 已建立
-ss -ti                        # TCP 内部状态（cwnd/rtt/retrans）
-```
+终端工具最常见的问题是把推荐清单照单全收，结果配置膨胀、启动变慢、出问题难排查。几类典型误配：别名与脚本命名冲突，覆盖了原命令行为；把开发机习惯的插件全搬到生产服务器，增加攻击面和维护成本；多套工具功能重叠仍同时启用；dotfiles 里混入机器特定路径，同步到别的机器后配置失效。
 
-`ss -ti` 是排查"慢但不丢"的利器，能看到拥塞窗口与重传计数。
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 开终端明显卡顿 | 补全/主题启动时重计算或联网 | `time zsh -i -c exit` 拆段计时 |
+| 某工具查不到文件 | 被 gitignore 或隐藏规则跳过 | fd/rg 加 `--hidden`、`-uu` 核对 |
+| 软链在新机器失效 | 目录布局或相对路径不对 | 检查 stow 目录层级与链接目标 |
+| 提示符每次切目录变慢 | prompt 里实时算 git/负载/网络 | 精简 prompt，重计算改为手动查 |
+| 别名行为和预期不符 | 覆盖了原命令 | `type <命令>` 看解析到哪个别名 |
 
-### nethogs / iftop
+判断一个工具去留的方法：先记录一周内实际调用次数，高频留下、低频移除；配置改动前可回退（版本库或备份），避免一边调试一边堆新插件。终端效率的目标是减少重复输入和查找，不是工具数量本身。
 
-```bash
-nethogs eth0     # 按进程看带宽
-iftop -i eth0    # 按连接看流量
-```
+环境差异也要考虑：本地是交互式开发机，配置可以丰富；生产服务器尽量精简 shell，减少登录加载面和被利用的攻击面。同一套 dotfiles 用条件判断区分机器角色，开发机加载补全与主题，服务器只保留必要别名与路径。远程 SSH 场景下，终端美化不影响服务端性能，但会增加登录往返与启动时间，生产上能简则简。工具升级后要回归基本用法，避免新版本改掉旧习惯而配置还没跟上。
 
-**别用时**：抓包分析用 `tcpdump`，这两个只回答"谁在用带宽"，不回答"为什么慢"。
+### 本章要点
 
-## 四、替代"手工对比与搬运"
-
-### rsync
-
-```bash
-rsync -avz --delete --dry-run src/ dst/     # 先 dry-run，永远
-rsync -avz --partial --progress big.iso host:/data/
-```
-
-`--delete` 是危险参数，永远先 `--dry-run` 看清单。
-
-### mtr（替代 ping + traceroute）
-
-```bash
-mtr -n -c 50 target
-```
-
-一次给出逐跳丢包率与延迟分布。**注意 ICMP 限速会造成"假丢包"**，判据是后续跳是否恢复正常。
-
-## 五、编辑器侧的两个配置
-
-```vim
-" ~/.vimrc 最小可用集
-set number relativenumber
-set expandtab shiftwidth=2 tabstop=2
-set ignorecase smartcase
-set undofile
-nnoremap <leader>w :w<CR>
-```
-
-`undofile` 让重启后还能撤销，这一条比装插件更有价值。
-
-## 六、我不用什么
-
-- **不用一堆美化 shell 框架**：提示符花哨会拖慢大仓库里的 `cd`，且排查别人机器时不存在。
-- **不用 alias 覆盖原生命令**（如把 `rm` 改成 `rm -i`）：换一台机器就失效，且容易误伤脚本。
-- **不用"一键优化脚本"**：它改的内核参数你不知道为什么改，出问题也无法回滚。
-
-> 一条判断标准：**能说清"它替代了我原来哪三步手工操作"的工具才值得装，其余的都会变成负担。**
+- 用 `time shell -i -c exit` 量启动耗时，按拆段计时定位补全、主题、联网插件等大头，再按需延迟加载。
+- rg 替代 grep、fd 替代 find、bat 替代 cat、fzf 做模糊过滤；脚本管道内仍用传统命令，复杂查找保留 find。
+- dotfiles 分模块用 stow 管理便于卸载同步，文件少用裸软链；敏感凭据与机器专属文件不入库。
+- 提示符只保留路径、分支等必需上下文，重计算字段手动查；补全按需加载，失效补全及时清掉。
+- 误配高发于别名覆盖原命令、开发插件搬上生产、功能重叠同时启用、dotfiles 混入特定路径。
+- 工具去留按一周实际调用次数判断，配置改动可回退，效率目标是减少重复输入而非堆砌工具。

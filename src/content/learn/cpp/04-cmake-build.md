@@ -7,145 +7,170 @@ minutes: 55
 
 ## 一、先弄懂它是什么
 
-**CMake 不直接编译代码，它生成"构建系统"（Makefile / Ninja / VS 工程）。**
+直接敲 `g++` 编译，文件少的时候还行；一旦多目录、多依赖、要在不同机器出包，命令行很快失控。CMake 用一份 `CMakeLists.txt` 描述工程，再生成对应平台的构建脚本（Makefile、Ninja 或 VS 工程）。这一章讲从最小工程到可发布项目的结构、target 上的依赖传播、构建类型与编译选项、安装打包，以及常见构建命令的坑。语言基础在前面章节，这里只讲构建组织。
+
+### 从五行到多目录结构
+
+最小工程只需指定版本、项目名、可执行目标与源文件。工程变大后按目录拆子目录，每个子目录放自己的 `CMakeLists.txt`，用 `add_subdirectory` 引入。公共代码抽成库目标，主程序链接该库，而不是把所有源文件堆进一个目标。
+
+### target 优于全局命令
+
+早期写法用全局 `include_directories`、`link_directories`，会作用到之后所有目标，依赖关系说不清。现代写法把编译选项、头文件路径、链接库都挂到具体 target 上（`target_include_directories`、`target_link_libraries`），依赖随目标传播，谁依赖谁一目了然。
+
+### PUBLIC / PRIVATE / INTERFACE 传播
 
 ```
-CMakeLists.txt → cmake 配置（生成 build 系统）→ 构建系统执行编译链接
+PRIVATE：只当前 target 自己用，不传给链接它的人
+PUBLIC：当前 target 用，且传给链接它的人
+INTERFACE：自己不用，只传给链接它的人
 ```
 
-**这解释了两件事**：
+判断标准：头文件里 include 了依赖，对外暴露就要 PUBLIC；只在实现文件里用，用 PRIVATE。标注错传播方向，下游编译时会找不到头文件。
 
-```
-① 为什么改 CMakeLists 要重新 cmake（配置阶段产物变了）
-② 为什么 build 目录不能提交（里面是生成物，且绑定了本机路径）
-```
+### 构建类型与编译选项
 
-### 现代 CMake 的核心思想：一切围绕 target
+`CMAKE_BUILD_TYPE` 区分 Debug 与 Release：Debug 带调试信息、不优化；Release 开优化、去调试信息。编译选项按 target 加，设置警告标准语言版本。跨平台时用 CMake 提供的抽象变量，不手写编译器专有参数。
 
-```
-target = 可执行 / 库，它自己带着"包含路径、编译选项、依赖"
-别的 target 只需 target_link_libraries(app PRIVATE mylib)
-```
+### install 与 CPack 出包
 
-| 旧写法（全局） | 现代写法（target） | 差别 |
-| --- | --- | --- |
-| `include_directories(include)` | `target_include_directories(mylib PUBLIC include)` | 全局污染 vs 精确传播 |
-| `add_definitions(-DFOO)` | `target_compile_definitions(mylib PUBLIC FOO)` | 同上 |
-| `link_libraries(foo)` | `target_link_libraries(app PRIVATE foo)` | 同上 |
+`install` 定义安装时可执行文件、头文件、库与配置文件放哪；CPack 依据安装规则生成压缩包或系统安装包。开发期先跑通 install 规则，再打包，避免发布时才发现文件没装全。
 
-**PUBLIC / PRIVATE / INTERFACE 是三种传播方式**：
+### 构建命令的常见坑
 
-```
-PRIVATE   只自己用，不传播给依赖者
-PUBLIC    自己用，也传播给依赖者
-INTERFACE 自己不用，只传播给依赖者（头文件库常用）
-```
+在源目录里直接生成构建产物会污染源码树；正确做法是建单独的 build 目录，在里面 `cmake ..` 配置、`cmake --build .` 编译。改了 CMakeLists 要重新配置；`-j` 控制并行编译，但并行下编译错误信息交错，定位问题时可先降并发。
 
-**判据**：别人编译时报"找不到某个头文件" → 你的库把私有包含路径写成了 PUBLIC/INTERFACE 但路径不对。
+这张表是本节字典：
 
-### Debug 与 Release 的真实差别
+| 词 | 一句话解释 |
+| --- | --- |
+| target | 可执行文件或库的构建目标 |
+| 依赖传播 | 头路径与链接库随链接关系传给下游 |
+| PRIVATE | 依赖仅当前目标使用 |
+| PUBLIC | 当前目标用并传给下游 |
+| INTERFACE | 只传给下游，自己不编译进去 |
+| Debug/Release | 调试信息与优化开关的构建类型 |
+| install | 定义安装时各文件的落点 |
+| CPack | 按安装规则生成发布包 |
 
-```
-Debug   -O0 -g          可调试、体积大、性能差
-Release -O3 -DNDEBUG    优化、去断言
-RelWithDebInfo -O2 -g   优化 + 保留符号（线上排障推荐）
-```
+合格工程与凑出来的，差别在依赖挂 target、传播方向标对、构建目录隔离、安装规则先跑通：
 
-```
-CMAKE_BUILD_TYPE 只在单配置生成器（Makefile/Ninja）有效
-多配置生成器（VS/Xcode）用 --config Debug 指定
-```
+- 合格：选项头路径链接库挂 target，PUBLIC/PRIVATE 按头文件暴露判断，build 目录隔离，install 先验证再打包。
+- 不合格：全局目录命令到处加，传播方向乱标，源目录里编译，发布时才发现文件没装。
 
-### 依赖管理
-
-```
-find_package(fmt REQUIRED)        # 系统/CONFIG 包
-FetchContent 或 CPM              # 源码拉取（小型项目方便）
-vcpkg / Conan                    # 跨平台包管理器
-```
-
-**判据**：CI 里"本机能编、CI 不能编" → 依赖声明不全或者依赖系统安装。
+**底线：依赖挂 target 不用全局；头文件暴露用 PUBLIC、实现自用 PRIVATE；构建类型分清调试与优化；产物放独立 build 目录；install 跑通再 CPack。**
 
 ## 二、动手：一份可用的 CMakeLists
 
-```
-project/
-├── CMakeLists.txt
-├── include/app/util.h
-├── src/util.cpp
-└── src/main.cpp
-```
+1. 最小可执行工程：
 
 ```cmake
 cmake_minimum_required(VERSION 3.16)
-project(wt_app LANGUAGES CXX)
+project(demo LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)   # 给 clangd 用
-
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
-endif()
-
-# 公共告警选项
-add_library(wt_warnings INTERFACE)
-target_compile_options(wt_warnings INTERFACE
-  $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic>)
-
-# 静态库
-add_library(wt_util STATIC src/util.cpp)
-target_include_directories(wt_util PUBLIC include)
-target_link_libraries(wt_util PRIVATE wt_warnings)
-
-# 可执行
-add_executable(wt_app src/main.cpp)
-target_link_libraries(wt_app PRIVATE wt_util)
-
-# 测试
-enable_testing()
-add_executable(wt_test tests/test_util.cpp)
-target_link_libraries(wt_test PRIVATE wt_util)
-add_test(NAME util_basic COMMAND wt_test)
+add_executable(demo main.cpp)
+target_compile_features(demo PRIVATE cxx_std_17)
 ```
 
-构建与验证：
+先确认版本、项目名、目标与语言标准；缺源文件或标准版本会在配置阶段报错。
+
+2. 建库目标并链接：
+
+```cmake
+add_library(utils utils.cpp utils.h)
+target_include_directories(utils PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE utils)
+```
+
+utils 头文件对外暴露，include 目录标 PUBLIC；app 只链接使用，标 PRIVATE。
+
+3. 标注传播方向：
+
+```cmake
+# utils.h 里 #include 了第三方头文件 → 该依赖 PUBLIC
+# 仅 utils.cpp 里用到 → 标 PRIVATE
+target_link_libraries(utils PUBLIC Threads::Threads)
+```
+
+下游链接 utils 时，PUBLIC 的依赖会跟着传下去；标成 PRIVATE 下游编译会缺头文件。
+
+4. 配置、编译与安装：
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-ctest --test-dir build --output-on-failure
-ldd build/wt_app | head
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j4
+cmake --install build --prefix ./out
+# 预期：独立 build 目录配置，并行编译，产物按 install 规则落到 out
 ```
 
-**观察点**：`CMAKE_EXPORT_COMPILE_COMMANDS=ON` 会生成 `build/compile_commands.json`，clangd/编辑器靠它跳转——**这是新人最容易漏的工程化细节**。
+改 CMakeLists 后重新配置；安装目录先本地验证文件齐全，再交给 CPack 打包。
+
+5. 加安装规则与打包：
+
+```cmake
+install(TARGETS app RUNTIME DESTINATION bin)
+install(FILES config/app.conf DESTINATION etc)
+```
+
+```bash
+cpack --config build/CPackConfig.cmake
+# 预期：按安装规则生成发布包；缺文件先回到 install 规则补全
+```
+
+打包前先 `--install` 跑一遍；包内缺可执行文件或配置，多半是 install 规则漏写。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| `CMake Error: could not find package` | 依赖未安装 / 未设 `CMAKE_PREFIX_PATH` | 依赖安装路径、`find_package` 名字 |
-| 改了 CMakeLists 没生效 | 未重新配置 | 删 `build/CMakeCache.txt` 重跑 cmake |
-| 链接报 undefined reference | target 之间缺 `target_link_libraries` | 依赖图 |
-| 头文件找不到 | 包含路径没标 PUBLIC | `target_include_directories` |
-| 本地能编 CI 不能 | 工具链/版本/依赖差异 | CI 镜像、`cmake --version` |
-| 二进制巨大 | Debug 构建 / 未 strip | `CMAKE_BUILD_TYPE`、`strip` |
+| 下游链接后找不到头文件 | 依赖标成 PRIVATE，没传给下游 | 头文件暴露的依赖改 PUBLIC |
+| 全局目录命令影响到无关目标 | 用了全局 include/link 目录 | 依赖改挂具体 target |
+| 源目录里混进编译产物 | 没隔离 build 目录 | 建独立 build 目录配置编译 |
+| 改了 CMakeLists 不生效 | 未重新配置 | 重新 cmake 配置后再 build |
+| Release 下仍带调试信息或未优化 | 构建类型未设对 | 核对 CMAKE_BUILD_TYPE 与编译选项 |
+| 编译错误信息交错难定位 | 并行编译输出混在一起 | 降并发重编，逐个看错误 |
+| 发布包里缺配置文件 | install 规则漏写 | 先本地 install 核对落点，再打包 |
+| 链接报未定义引用 | 库目标未链接或顺序缺失 | 检查 target_link_libraries 是否挂上对应库 |
 
 ## 四、五个坑
 
-1. **在 build 目录里跑 `cmake ..` 然后提交生成物**：路径绑定本机、冲突不断。
-2. **用一个全局 `include_directories` 解决所有问题**：依赖关系被抹平，改一处全崩。
-3. **把测试写在 `main.cpp` 里**：CI 无法单独跑、无法用 ctest 汇总。
-4. **不锁 C++ 标准**：换机器用 C++11 编译器，`std::optional` 直接编不过。
-5. **Release 里保留 `-DNDEBUG` 但代码依赖 `assert`**：线上断言全失效，检查逻辑消失。
+1. **依赖用全局命令到处加**
+   现象：无关目标也被加上头路径，依赖关系说不清。
+   原因：沿用全局 include/link_directories 写法。
+   怎么避免：头路径与链接库挂到具体 target，按目标管理依赖。
+
+2. **PUBLIC/PRIVATE 标反**
+   现象：下游编译缺头文件，或不该暴露的依赖泄露出去。
+   原因：没按头文件是否暴露判断传播方向。
+   怎么避免：头文件 include 的依赖 PUBLIC，实现文件自用 PRIVATE。
+
+3. **在源目录直接编译**
+   现象：源码树混入 .o 与构建产物，清理困难。
+   原因：没建独立 build 目录。
+   怎么避免：`-S . -B build` 隔离产物，源码树保持干净。
+
+4. **改完 CMakeLists 不重新配置**
+   现象：新增源文件或选项没生效。
+   原因：构建系统仍用上次配置。
+   怎么避免：改动描述文件后重新 cmake 配置，再 build。
+
+5. **打包前没验证 install**
+   现象：CPack 出的包缺文件。
+   原因：只看编译通过，没跑安装规则。
+   怎么避免：先 `--install` 本地核对落点与文件齐全，再打包。
 
 ## 五、检查清单
 
 ```
-[ ] 目录约定：include/ + src/ + tests/，构建目录独立
-[ ] 每个库/程序都是 target，路径与选项挂在 target 上
-[ ] 明确 CXX_STANDARD，开启告警选项
-[ ] 有 ctest 测试，CI 里跑
-[ ] 依赖声明完整（find_package / FetchContent），CI 可复现
-[ ] 生成 compile_commands.json 供编辑器与静态分析使用
+[ ] 看得懂最小 CMakeLists 的版本、项目、目标与源文件
+[ ] 会按目录拆子目录并用 add_subdirectory 组织工程
+[ ] 知道头路径与链接库应挂 target，不用全局目录命令
+[ ] 分得清 PRIVATE、PUBLIC、INTERFACE 的传播范围
+[ ] 会按头文件是否暴露判断依赖标注 PUBLIC 还是 PRIVATE
+[ ] 理解 Debug 与 Release 在调试信息和优化上的差别
+[ ] 会用独立 build 目录配置、并行编译
+[ ] 会写 install 规则并本地验证安装落点
+[ ] 知道 CPack 依据安装规则出包，缺文件先补 install
+[ ] 有练习目录，敢把一个单文件工程拆成主程序加库目标
 ```

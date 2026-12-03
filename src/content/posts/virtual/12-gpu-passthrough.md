@@ -1,163 +1,89 @@
 ---
 title: GPU 直通与虚拟化：vfio 到底在做什么
-description: 直通、SR-IOV、vGPU 三种方式的差别、最小可跑配置、以及五个"直通之后虚拟机起不来"的原因。
+description: 直通前提与 vfio 绑定，设备识别与日志判读，Proxmox 映射写法，整卡独占与多虚机取舍。
 date: 2026-06-27
 tags: [虚拟化,GPU,KVM]
 ---
 
-### 三种让虚拟机用上 GPU 的方式
+### 起因：虚拟机里调 GPU 训练报错，宿主显卡被占，直通配置反复起不来
 
-| 方式 | 原理 | 优点 | 缺点 |
-| --- | --- | --- | --- |
-| 直通（Passthrough） | 整块卡给一台 VM | 性能接近物理机 | 一台 VM 独占一张卡 |
-| SR-IOV（vGPU/MIG 类） | 硬件切分成多个 VF | 一卡多 VM | 需要卡支持、配置复杂 |
-| 软件 vGPU | 驱动层虚拟化 | 灵活 | 需授权（NVIDIA vGPU 许可） |
+实验室要把训练卡分给 KVM 虚机，起初在宿主装 nvidia 驱动，虚机识别不到 GPU；改直通后宿主又黑屏，重启几次才恢复。问题在三处：IOMMU 没在 BIOS 与内核参数打开，设备还绑旧驱动没解绑，Proxmox 映射写法不对。本篇按顺序讲前提、vfio-pci 绑定与日志判读、Proxmox 配置、宿主失显处理，以及 SR-IOV 与整卡取舍。
 
-**"一台 VM 独占一张卡"就够 → 直通最简单**。
+### 直通前提：IOMMU 打开与设备分组
 
-### 直通的最小配置（KVM/libvirt）
+GPU 直通的底层是 IOMMU 把设备隔离到独立地址空间，让虚拟机直接访问设备而不经过宿主驱动。前提分两层：主板 BIOS 开启 Intel VT-d 或 AMD-Vi；内核启动参数打开对应 IOMMU。改完 grub 参数要更新引导并重启，不是改配置就生效。
 
-**① 开启 IOMMU**
+分组检查容易被忽略：同一 IOMMU 组内的设备要么一起直通、要么都留在宿主，组内有网卡、USB 控制器混在一起时，单独直通显卡可能被组限制。查看分组归属要结合 `dmesg` 与 iommu 相关日志；没有 ACS 能力的主板，组划分由芯片组决定，必要时换槽位或接受整组直通。直通前先确认目标设备没有被宿主显示会话、采集服务或内核模块占用，绑定前释放干净，否则解绑会失败。
 
-```bash
-# Intel
-sed -i 's/GRUB_CMDLINE_LINUX="/GRUB_CMDLINE_LINUX="intel_iommu=on iommu=pt /' /etc/default/grub
-# AMD: amd_iommu=on
-grub2-mkconfig -o /boot/grub2/grub.cfg
-reboot
-```
+验证 IOMMU 是否生效：内核启动参数含 `intel_iommu=on` 或 `amd_iommu=on`，启动日志有 IOMMU 初始化记录。分组异常时设备会被归入含桥接器、USB 控制器的大组，只能整组直通或换插槽改分组；消费级主板多不开放 ACS 重映射，分组无法靠软件调整。
 
-验证：
+### vfio-pci 绑定：先认设备，再解绑旧驱动
 
-```bash
-dmesg | grep -i -E "DMAR|IOMMU enabled"
-```
-
-**② 绑定 vfio 驱动**
-
-```bash
-# 找设备
-lspci -nn | grep -i nvidia
-# 例：01:00.0 VGA [0300] / 01:00.1 Audio
-
-# 加入 vfio
-cat >> /etc/modprobe.d/vfio.conf <<EOF
-options vfio-pci ids=10de:1b80,10de:10f0
-softdep nvidia pre: vfio-pci
-EOF
-
-# 或者直接开机绑定（更可靠）
-echo "vfio-pci" > /etc/modules-load.d/vfio.conf
-dracut -f
-reboot
-```
-
-**③ 确认已绑定**
-
-```bash
-lspci -k -s 01:00.0
-# Kernel driver in use: vfio-pci
-```
-
-**④ 虚拟机配置**
-
-```xml
-<hostdev mode='subsystem' type='pci' managed='yes'>
-  <source>
-    <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
-  </source>
-</hostdev>
-```
-
-**注意**：
+直通设备要从原有驱动（nouveau 或 nvidia）解绑，再绑到 vfio-pci 这个通用驱动上。先用 `lspci -nnk` 拿到总线号、厂商与设备 ID、当前驱动：
 
 ```
-显卡的"音频功能"（function 0x1）通常要一起直通
-否则驱动可能装不上或报错
+$ lspci -nnk | grep -iA3 vga
+01:00.0 VGA compatible controller [0300]: NVIDIA Corporation GA102 [10de:2204]
+        Kernel driver in use: nouveau
+        Kernel modules: nouveau, nvidia
 ```
 
-### 五个"直通之后起不来"的原因
-
-**① IOMMU 没开 / 平台不支持**
+`01:00.0` 是总线地址，`10de:2204` 是 vendor:device。绑定时先写 driver_override 指向 vfio-pci，再从旧驱动解绑，最后绑定：
 
 ```
-dmesg 无 "DMAR" → 主板/BIOS 未开 VT-d
-→ 需要在 BIOS 里开启 VT-d / IOMMU
+$ echo "vfio-pci" > /sys/bus/pci/devices/0000:01:00.0/driver_override
+$ echo "0000:01:00.0" > /sys/bus/pci/drivers/nouveau/unbind
+$ echo "0000:01:00.0" > /sys/bus/pci/drivers/vfio-pci/bind
 ```
 
-**② 设备被宿主机驱动占用**
+绑定是否成功看内核日志：
 
 ```
-nvidia 驱动先加载 → vfio 抢不到
-→ 用 softdep 让 vfio-pci 先加载
+$ dmesg | grep -i vfio
+vfio-pci 0000:01:00.0: vfio-0: Binding to device 0000:01:00.0
+vfio-pci 0000:01:00.0: group 1: masked capability range
 ```
 
-**③ IOMMU 分组太大**
+日志里出现绑定成功、组号正常即生效；若仍显示 `Kernel driver in use: nouveau`，说明解绑或绑定顺序有误，回查 override 是否写入。设备 BAR 空间不足、固件不支持直通时，dmesg 会报相应告警，这类硬件问题靠改配置解决不了。重启后绑定状态可能复位，要把绑定规则写成持久化配置（udev 或内核模块选项），不要每次手动绑。
+
+持久化写法：把 vendor:device ID 写入 `/etc/modprobe.d/vfio.conf` 的模块选项，或用 udev 规则在设备出现时自动 override 并绑定；重启后先 `lspci -nnk` 复核驱动仍是 vfio-pci。设备内置音频函数被单独列出时，直通要把函数地址一并映射，或在客户机禁用音频，否则枚举不完整。
+
+### Proxmox 的 hostpci0 写法
+
+Proxmox 在虚拟机配置文件里用 `hostpci0` 把 PCI 设备映射给客户机。配置路径为 `/etc/pve/qemu-server/<vmid>.conf`，常见写法：
 
 ```
-一块卡与别的设备在同一 IOMMU group → 必须一起直通
-→ 换 PCIe 插槽 / 用 ACS override（有风险）
+# /etc/pve/qemu-server/100.conf
+hostpci0: 01:00.0,pcie=1,x-vga=1
 ```
 
-```bash
-for d in /sys/kernel/iommu_groups/*; do
-  echo "IOMMU Group ${d##*/}:"
-  for dev in $d/devices/*; do lspci -n -s $(basename $d/devices/*); done
-done
-```
+`01:00.0` 对应 lspci 总线号；`pcie=1` 按 PCIe 设备透传，核显或老设备用默认 PCI 表达；`x-vga=1` 表示该设备作为虚拟机主显卡。多卡依次写 `hostpci1`、`hostpci2`。配置改完启动虚拟机，客户机内再装对应驱动；直通过去的是硬件本身，宿主驱动不会带进来。设备总线号在重启换槽位后可能变化，配置要按新地址核对。映射时把音频函数一并带上或在客户机屏蔽，避免虚拟机有显卡无声音或设备枚举不全。
 
-**④ 宿主机没有 UEFI/OVMF**
+改完 hostpci0 后先启动虚机，在客户机内确认显卡被枚举；映射后设备缺失，回查总线地址是否写错、音频或 USB 函数是否漏映射。多卡直通时每张卡一条 hostpci 条目，总线号互不冲突；PCIe 与 PCI 表达按设备类型选，混用可能导致初始化失败。虚机迁移到其他宿主前，确认目标宿主有同型号设备并完成 vfio 绑定，直通配置无法跟随迁移。
 
-```
-老式 BIOS 直通显卡常失败
-→ 用 UEFI（OVMF）+ q35 机型
-```
+### 直通后宿主不能用：显示与连带设备
 
-**⑤ 虚拟机里装的是"消费级卡 + 服务器系统"**
+整卡直通最直接的副作用：这张卡独占给虚拟机，宿主不再能用它输出显示。如果宿主只有这一张显卡，直通后宿主黑屏、只能靠串口或另一块亮机卡接管远程。规划上要么给宿主保留一张核显或亮机卡，要么宿主纯无头运行、靠 SSH 与管理面板操作。
 
-```
-部分消费卡在虚拟化环境驱动拒绝加载
-→ 需要厂商特定方案（或换专业卡）
-```
+连带问题包括：GPU 自带的音频控制器、USB 控制器若在同一设备函数里，需要一并映射或在客户机屏蔽；独显的 Option ROM / 虚拟 BIOS 在某些机型上导致客户机初始化失败；功耗与复位异常时，虚拟机删除设备后硬件状态没清干净，下次直通报错。这类问题先在 dmesg 与 QEMU 日志里定位是哪个函数或 BAR 卡住，再决定补映射还是换直通方式。宿主远程管理不要依赖被直通的那张卡，否则虚拟机一停宿主就失联。
 
-### SR-IOV（一卡多 VM）
+### SR-IOV 与整卡直通：一张卡要不要分给多台 VM
 
-```bash
-# 开启 VF
-echo 4 > /sys/class/net/eth0/device/sriov_numvfs
+整卡直通把独占性与性能拉满，一张卡同时只能给一台虚拟机；需要多台共享一张物理卡时，再考虑 SR-IOV 或厂商 vGPU。三者取舍如下：
 
-# GPU 的 SR-IOV 需要卡与驱动都支持（如 A100/MIG、部分专业卡）
-nvidia-smi mig -cgi 1g.5gb -C    # MIG 切分
-```
+| 方式 | 共享能力 | 适用场景 |
+| --- | --- | --- |
+| 整卡直通 | 一卡一 VM，独占无共享 | 训练、推理满载、对性能敏感 |
+| SR-IOV VF | 一卡切多个 VF，功能受固件限制 | 支持 SR-IOV 的网卡或 GPU，多租户轻负载 |
+| 厂商 vGPU | 一卡多虚机，需授权与兼容型号 | 多桌面、轻推理，按授权切分显存 |
+| 多卡分工 | 部分直通、部分留宿主 | 一宿主带训练卡直通加亮机卡留守 |
 
-**MIG** 是 NVIDIA 的硬件切分方案（A100/H100）：
+SR-IOV 依赖物理设备本身支持，VF 数量与可用功能在固件层面限定；vGPU 需要厂商授权 license 和兼容卡型，普通消费级显卡通常不支持。决策顺序：先看一张卡是否必须独占，再看硬件有没有 SR-IOV 能力，最后评估 vGPU 授权成本；不要在不支持的卡上强行配多虚机直通。多共享场景还要核对显存切分粒度与各虚机性能底线，避免 VF 资源互相挤占。
 
-```
-一卡切 7 个实例 → 7 个容器/VM 各用一个
-```
+### 本章要点
 
-### 性能与注意
-
-```
-① 直通性能 ≈ 物理机（几乎无损耗）
-② 直通后宿主机看不到该卡（不能同时用）
-③ 热迁移不可用（有直通设备的 VM 通常不能迁移）
-④ 显卡显存不足时，多 VM 会互相影响（vGPU 场景）
-```
-
-**"要热迁移"就别直通**（这是架构级取舍）。
-
-### 检查清单
-
-```
-□ BIOS 开 VT-d/IOMMU
-□ 内核参数 intel_iommu=on / amd_iommu=on
-□ dmesg 确认 DMAR 与 IOMMU enabled
-□ 设备已绑定 vfio-pci
-□ 音频 function 一起直通
-□ IOMMU group 确认（必要时换插槽）
-□ 用 UEFI/OVMF + q35
-□ 宿主机驱动不抢占（softdep）
-□ 明确"不能热迁移"的代价
-□ 直通后做一次压力测试（跑训练/推理基准）
-```
+- 直通前提是 BIOS 开 VT-d/AMD-Vi、内核参数打开 IOMMU，并核对 IOMMU 组归属，混组设备要整组处理
+- 用 lspci -nnk 取总线号与驱动，先解绑旧驱动再绑 vfio-pci，绑定结果以 dmesg 为准，规则要持久化
+- Proxmox 用 hostpci0 映射 PCI 地址，pcie 与 x-vga 按设备类型选，客户机内重装驱动
+- 整卡独占后宿主失去该卡显示，无头运行或保留亮机卡，连带音频/USB 函数一并处理
+- 一卡一选整卡直通，多共享看 SR-IOV 硬件能力，vGPU 需授权与兼容型号

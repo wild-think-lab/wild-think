@@ -1,146 +1,104 @@
 ---
 title: 前端工程化：从一行 index.html 到能上线的构建
-description: 为什么前端需要构建工具、Vite 与 Webpack 的分工、依赖管理与产物分析，以及一个前后端分离项目的最小工程结构。
+description: 前端工程化：代码规范规则，提交前钩子，警告清零进 CI，产物与 sourcemap 策略，最小工程结构。
 date: 2021-10-19
 tags: [前端,工程化,构建,部署]
 ---
 
-### 为什么不能直接扔一个 HTML 上去
+### 起因：多人协作代码风格混乱，提交前没检查，CI 才暴露 lint 错误
 
-早期网站就是 `index.html + style.css + app.js`，FTP 上传就完事。现在不行，原因很具体：
+多人并行开发，提交代码缩进、引号、风格各异，等到 CI 才爆出大量 lint 错误，合入反复阻塞。复盘发现工程化基础缺位：lint 与格式化规则没统一，提交前没有自动检查，产物与 sourcemap 策略也没约定。工程化目标是把风格、检查、构建、发布固化成可重复流程，让人专注业务而不是争格式；这里聚焦单仓工程规范，不展开 monorepo。
 
-1. **模块化**：代码分成几十个文件，浏览器原生 ESM 加载 200 个请求太慢。
-2. **语法降级**：TypeScript、JSX、新语法浏览器不认，需要编译。
-3. **体积**：依赖包几百 MB，需要打包、摇树、压缩、分包。
-4. **资源**：图片、字体、CSS 需要哈希命名 + 缓存策略。
-5. **环境**：开发要热更新，生产要压缩与 sourcemap。
+### lint 与 format 规则怎么定
 
-构建工具就是替你把上面五件事自动化。
+lint（如 ESLint）查代码质量与潜在问题：未用变量、空判断、可疑比较、错误 API 用法；format（如 Prettier）管纯风格：缩进、引号、换行、尾逗号。两者职责分开，格式交给格式化工具，质量交给 lint，避免规则打架。规则选成熟基础配置起步（团队通用规范），少量按项目取舍，不每条都自定义讨论。
 
-### Vite 与 Webpack 的分工差异
-
-| 维度 | Vite | Webpack |
-| --- | --- | --- |
-| 开发启动 | 原生 ESM，秒级 | 先打包，几十秒起（大项目更久） |
-| 生产构建 | Rollup | Webpack |
-| 生态 | 新，插件少一些 | 极成熟，什么都能配 |
-| 配置复杂度 | 低 | 高 |
-| 适合 | 新项目、中小型 | 老项目、深度定制 |
-
-结论：**新项目直接 Vite**。老项目迁移成本高，不必为迁而迁。
-
-### 最小工程结构
-
-```
-web/
-├── index.html          # 唯一入口，Vite 从这里解析
-├── src/
-│   ├── main.ts
-│   ├── App.vue
-│   ├── api/http.ts
-│   └── styles/base.css
-├── public/             # 原样拷贝，不参与构建
-├── vite.config.ts
-└── package.json
-```
-
-```ts
-// vite.config.ts
-import { defineConfig } from 'vite'
-import vue from '@vitejs/plugin-vue'
-
-export default defineConfig({
-  base: '/app/',                     // 部署在子路径时必须设
-  build: {
-    outDir: 'dist',
-    sourcemap: false,                // 生产一般关掉，或用 hidden
-    chunkSizeWarningLimit: 800,
-    rollupOptions: {
-      output: {
-        manualChunks: {
-          vendor: ['vue', 'axios'],  // 把不变的依赖单独分包，命中缓存
-        },
-      },
-    },
-  },
-  server: {
-    proxy: {
-      '/api': { target: 'http://10.10.10.31:8080', changeOrigin: true },
-    },
-  },
-})
-```
-
-`base` 那行是最容易被忘的：部署到 `/app/` 却没设，页面白屏，控制台一堆 404。
-
-### 依赖管理与 lock 文件
-
-```bash
-npm ci            # CI 用这个，严格按 lock 安装，快且可复现
-npm install       # 本地加依赖用
-npm outdated      # 看哪些过时
-npm audit         # 查已知漏洞
-```
-
-原则：
-
-- `package-lock.json` **必须提交**。
-- 生产依赖与开发依赖分清（`-D` 装构建工具）。
-- 不要 `npm update` 一把梭，尤其大版本升级要单独验证。
-- 依赖越多，供应链风险越大——一个被投毒的小包能偷走你的环境变量。
-
-### 产物分析与优化
-
-```bash
-npm run build
-npx vite-bundle-visualizer     # 看哪个包最大
-```
-
-常见优化顺序（按收益排）：
-
-1. **分包**：把 vendor 拆出去，业务改动不影响缓存。
-2. **按需加载**：路由级 `import()`，首屏只加载当前页。
-3. **图片压缩与格式**：webp/avif 能省 50%+。
-4. **去掉没用的依赖**：一个 `moment` 换成 `dayjs` 能省 200KB。
-5. **压缩与 tree-shaking**：确保构建用生产模式。
-
-### 部署与后端对接
-
-```nginx
-server {
-  listen 80;
-  server_name app.example.com;
-  root /var/www/app/dist;
-  index index.html;
-
-  location / {
-    try_files $uri $uri/ /index.html;   # 前端路由必须加这行
-  }
-
-  location /api/ {
-    proxy_pass http://10.10.10.31:8080/;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-  }
-
-  location ~* \.(js|css|png|woff2)$ {
-    expires 30d;
-    add_header Cache-Control "public, immutable";
+```json
+// .eslintrc 基础配置示意
+{
+  "extends": ["eslint:recommended"],
+  "rules": {
+    "no-unused-vars": ["warn", { "args": "after-used" }],
+    "no-console": "warn"
   }
 }
 ```
 
-两个高频事故：
+规则变更要团队共识：新增严格规则先看存量代码能否消化，避免一刀切全红。格式化配置（缩进宽度、引号）固定下来，编辑器装对应插件保存即格式化，减少手工调整。lint 规则分错误与警告级别：错误阻断，警告允许后续清理；随代码演进逐步提高严格度，而不是上线前突击补规则。规则冲突时以格式化工具管风格、lint 管质量为原则收口，不在两条规则之间反复改配置。
 
-- **`try_files` 没加** → 刷新二级路由 404。
-- **静态资源没设缓存** → 每次访问都重新下载，首屏慢 2 秒。
+### 提交前钩子：husky 与 lint-staged
 
-### 一个真实的排查案例
+提交前自动检查把问题拦在本地，不推到远端再返工。husky 管理 Git 钩子，在 pre-commit 阶段触发检查；lint-staged 只对暂存区文件跑检查，避免每次提交全量扫描拖慢速度。
 
-"用户反馈白屏，本地正常"。排查顺序：
+```bash
+# 安装与初始化（示意）
+npm install husky lint-staged --save-dev
+npx husky install
 
-1. 打开 DevTools Network，看 `main.js` 是否 404 → `base` 配错。
-2. 看 Console 是否有 `Cannot read property of undefined` → 依赖版本或环境变量缺失。
-3. 看是否只有某个地区白屏 → CDN 缓存了旧版 `index.html`，与新的哈希资源不匹配。解法：`index.html` 不缓存（`Cache-Control: no-cache`），静态资源才长缓存。
+# .husky/pre-commit 内容
+npx lint-staged
+```
 
-前端工程化的价值不在"用了什么工具"，而在**把"能不能上线"变成一件确定的事**：构建通过、产物可分析、缓存策略明确、回滚只需换一个目录。
+```json
+// package.json 中 lint-staged 配置：暂存文件先格式化再检查
+"lint-staged": {
+  "*.{js,ts,vue}": ["eslint --fix", "prettier --write"],
+  "*.{css,scss,json,md}": ["prettier --write"]
+}
+```
+
+钩子流程：暂存文件自动格式化、修复可修复问题，剩余错误阻止提交。注意钩子可被 `--no-verify` 绕过，因此还要靠 CI 兜底。团队成员环境装齐钩子依赖，新成员初始化脚本自动启用 husky，避免有人本地漏跑检查。钩子检查速度要快，否则影响提交体验；重型检查放到 CI 阶段。
+
+### 进 CI 的检查卡点
+
+本地钩子之外，CI 流水线设置强制卡点：lint、类型检查、单元测试、构建全部通过才允许合入。把警告也纳入卡点（如 `--max-warnings=0`），避免警告长期堆积无人清理。
+
+```bash
+# CI 中执行：lint 不允许警告，类型检查，构建
+eslint . --max-warnings=0
+tsc --noEmit
+npm run build
+```
+
+CI 卡点与本地规则保持一致，避免本地能过、CI 报错。失败信息明确指向文件与问题，方便快速修复。合并保护规则要求 CI 全绿才能合入，主干代码不带着失败状态演进。产物构建在 CI 完成，本地不依赖各人环境差异出包。CI 阶段的检查项分层：快检查（lint、类型）随每次提交跑，慢检查（完整测试、构建）可按分支或合并请求触发，平衡反馈速度与流水线成本。
+
+### 构建产物与 sourcemap 策略
+
+构建产物是上线交付物，要关注体积、命名与可追溯性。打包产物加内容哈希文件名，配合长缓存；产物目录独立，不混入源码。sourcemap 记录压缩混淆后代码与源码的映射，用于线上报错定位；是否对外提供要权衡调试便利与源码暴露风险。
+
+| 工程化环节 | 工具或规则 | 落地要点 |
+| --- | --- | --- |
+| 代码质量检查 | ESLint | 未用变量、可疑比较、错误 API 用法，分级错误与警告 |
+| 风格格式化 | Prettier | 缩进、引号、换行统一，保存即格式化 |
+| 提交前钩子 | husky + lint-staged | 只检查暂存文件，自动修复后剩余错误阻断提交 |
+| CI 卡点 | eslint/tsc/build | 警告清零、类型通过、构建成功才允许合入 |
+| 产物映射 | sourcemap 策略 | 生产不公开 map，内部留存解析线上堆栈 |
+
+sourcemap 常见策略：开发环境生成便于调试；生产环境可生成 map 但不发布到公开静态目录，内部留存用于解析线上堆栈；严禁把未压缩源码或完整 map 暴露给公网。产物体积纳入监控：包过大查重复依赖、未用代码与资源体积，按需拆分懒加载。发布流程区分测试与生产产物，sourcemap 与构建版本对应，便于问题回溯。
+
+### 落地节奏与新人初始化
+
+工程化规则不要一次性把存量代码卡死，按节奏推进：先统一格式化与基础 lint，让提交本地可检查；再把卡点接进 CI，警告逐步清零；最后补产物、sourcemap 与发布策略。新成员初始化时自动启用钩子依赖，编辑器装好对应格式化插件，避免个人环境差异造成反复格式改动。
+
+```bash
+# 项目初始化脚本：安装依赖并启用 husky
+npm install
+npx husky install
+# 校验本地检查与 CI 规则一致
+eslint . --max-warnings=0
+```
+
+规则演进要团队共识：新增严格规则先看存量能否消化，分阶段清理警告，不一刀切全红。CI 检查分层，快检查随提交跑，慢检查按合并请求触发，平衡反馈速度与流水线成本。产物命名加内容哈希配合长缓存，sourcemap 生产不公开、内部留存解析堆栈；每次发布记录构建版本与产物清单，线上报错能回溯到对应代码版本。工程化沉淀成配置与脚本，新人按文档一次配齐，而不是各自摸索约定。
+
+工程化各环节分工要清晰：ESLint 管代码质量问题（未用变量、可疑比较、错误 API），Prettier 管纯格式（缩进、引号、换行），两者不互相越界；husky 挂提交前钩子，lint-staged 只检查暂存文件，自动修复后剩余错误阻断提交；CI 兜底跑 lint、类型检查、测试与构建，警告清零才允许合入。钩子可被 --no-verify 绕过，所以本地检查不能替代 CI 卡点。
+
+产物与映射策略上，打包产物加哈希文件名配合长缓存，产物目录独立不混源码；sourcemap 开发环境生成便于调试，生产环境可生成但不发布到公开静态目录，内部留存解析线上堆栈，严禁把未压缩源码或完整 map 暴露公网。包体积纳入监控，过大时排查重复依赖、未用代码与资源体积，按需拆分懒加载；测试与生产产物策略分开，构建版本与产物清单对应，保证线上问题可回溯。提交前钩子与 CI 卡点配合：本地拦低级问题，CI 兜底清零警告、类型与构建，规则演进分阶段消化存量，工程化配置沉淀成脚本供新人一次配齐。产物版本与 sourcemap 清单对应，线上报错可回溯到具体代码版本，工程化流程才算闭环。
+
+### 本章要点
+
+- ESLint 管质量问题，Prettier 管格式风格，职责分开；规则从成熟基础配置起步，团队共识后逐步加严
+- 编辑器保存即格式化，减少手工争论；规则分级错误与警告，随存量代码消化提高严格度
+- husky 挂 pre-commit，lint-staged 只检查暂存文件，自动修复后剩余错误阻断提交
+- 钩子可被绕过，CI 必须兜底；lint、类型检查、测试、构建全绿才允许合入，可用 --max-warnings=0 清警告
+- 产物加哈希文件名配长缓存；sourcemap 生产不公开，内部留存解析堆栈，避免源码暴露
+- 包体积纳入监控，重复依赖与未用代码按需拆分；测试与生产产物策略分开，版本可追溯

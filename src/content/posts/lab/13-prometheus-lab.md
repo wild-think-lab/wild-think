@@ -1,108 +1,118 @@
 ---
 title: 实验：Alertmanager 告警链路，从规则触发到收到通知
-description: 走通规则校验、Alertmanager 路由与 webhook 通知，amtool 造告警，分段定位触发到落地的链路。
+description: 告警链路实验：规则校验、for 与抑制规则、路由与 webhook，amtool 触发验证通知到人。
 date: 2024-11-18
 tags: [实验,Prometheus,告警]
 ---
 
-### 起因：CPU 飙满了，值班群里却一条通知都没有
+### 起因：规则触发了，却没人收到通知，链路哪段断了
 
-一次演练故意把节点 CPU 打高，Prometheus 界面上规则已经变红，通知渠道却安安静静。链路拆开看：规则触发、Alertmanager 接收、分组路由、webhook 发出，任何一环断掉都会表现为"没收到通知"。这个实验把整条链路搭一遍，并练会分段定位断在哪一环。
+配置了一条 Prometheus 告警规则，指标已越界，值班群却始终没收到通知。从规则触发到通知到人要经过好几段：规则计算、进入告警状态、发送给 Alertmanager、路由分组、抑制去重、最终经 webhook 或邮件送达。任何一段配置错误或中断，表现都是"没收到通知"。本篇按实验方式走通整条链路：先写规则并校验语法，理解 `for` 与保持窗口，再配路由与抑制，最后用工具主动触发验证通知是否到人。
 
-### 准备：规则目录与 Alertmanager 组件
+### 规则文件与 promtool check rules
 
-实验环境一台机器跑 Prometheus，同一台起 Alertmanager，另外准备一个本地 webhook 接收服务（可以是几行 Python 或 Node 的 HTTP 服务，打印收到的 JSON）。规则文件统一放在 `/etc/prometheus/rules/`，Prometheus 配置里通过 `rule_files` 引入。
-
-```text
-Prometheus 2.x 以上，Alertmanager 0.2x 以上
-规则目录：/etc/prometheus/rules/
-通知目标：127.0.0.1:9099 的本地 webhook
-端口：9090 Prometheus，9093 Alertmanager，9099 webhook
-```
-
-### 操作一：写告警规则并用 promtool 校验
-
-规则文件按组写，每条规则有 `alert` 名称、`expr` 表达式、`for` 持续时长和标签。`for` 表示指标满足条件持续多久才进入触发状态，避免瞬时抖动就报。
+告警规则写在 YAML 规则文件里，每组规则含 `alert` 名称、`expr` 表达式、`for` 时长与标签注解。改动规则后先用 `promtool check rules` 校验语法与表达式，避免带着配置错误重载。规则加载进 Prometheus 后，可在规则页面查看每条告警的当前状态：inactive、pending、firing。实验时先用一条易触发的表达式（如实例 up 或自定义测试指标），观察状态流转，再换成真实业务规则。
 
 ```yaml
+# rules/demo-alert.yml 片段
 groups:
-  - name: node-alerts
+  - name: demo
     rules:
-      - alert: HighCpuUsage
-        expr: 100 - (avg by(instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 80
-        for: 2m
+      - alert: InstanceDown
+        expr: up == 0
+        for: 1m
         labels:
-          severity: warning
+          severity: critical
         annotations:
-          summary: "CPU 使用率超过 80%"
-          instance: "{{ $labels.instance }}"
+          summary: "实例 {{ $labels.instance }} 已下线"
 ```
-
-保存后先做静态校验，再 reload Prometheus：
 
 ```bash
-promtool check rules /etc/prometheus/rules/node.yml
-curl -s -X POST http://127.0.0.1:9090/-/reload
+# 校验规则文件语法
+promtool check rules rules/demo-alert.yml
+
+# 重载 Prometheus 配置（按部署方式）
+# curl -X POST http://localhost:9090/-/reload
 ```
 
-怎么验证生效：`promtool` 退出码为 0 且列出规则名；Prometheus 规则页面能看到 `HighCpuUsage`。
+校验要点：表达式能被 prometheus 解析、标签注解字段完整、`for` 时长合理。规则页面状态一直 pending，检查 `for` 是否过长或表达式未持续满足；状态 firing 但 Alertmanager 无告警，查规则与 Alertmanager 的对接配置。
 
-### 操作二：Alertmanager 的 route 与 receiver
+实验阶段建议先造一条可控的测试指标或使用 `up == 0` 这类易触发表达式，观察状态从 inactive 到 pending 再到 firing 的完整流转，确认规则计算与 `for` 窗口符合预期，再替换成真实业务告警。规则文件改动后重新校验并重载，避免把语法错误带进生产。每条告警的标签（severity、服务、环境）要规范，后续 Alertmanager 路由与抑制都依赖这些标签匹配，标签缺失会导致告警落不到正确渠道。
 
-Alertmanager 配置分两部分：`route` 决定告警怎么分组、按标签路由到哪个 receiver；`receiver` 定义通知渠道。这里用 webhook 作为接收方，URL 指向本地服务。
+### for 与 keep_firing_for
+
+`for` 是告警持续满足表达式多久后才进入 firing，用于过滤瞬时抖动，避免短暂波动就发通知。`keep_firing_for` 是告警在表达式不再满足后仍保持 firing 的时间窗口，防止指标反复抖动导致通知频繁弹出与恢复。两者一个管"多久才报"，一个管"好了之后还报多久"。实验时观察：指标越界后先 pending，经过 `for` 变 firing；指标恢复后，在保持窗口内仍显示 firing，超时后转为 resolved。
 
 ```yaml
+# for 与保持窗口示例
+- alert: HighErrorRate
+  expr: rate(http_requests_total{status=~"5.."}[5m]) > 0.1
+  for: 2m
+  keep_firing_for: 5m
+  labels:
+    severity: warning
+```
+
+配置判断：抖动频繁的场景拉长 `for`，减少误报；需要快速响应的硬故障缩短 `for`。`keep_firing_for` 不宜过长，否则恢复通知延迟；也不宜为零，否则边界抖动反复通知。规则页面与 Alertmanager 告警列表对照查看状态时间，验证两个窗口是否按预期生效。
+
+### Alertmanager 路由与 inhibit_rules
+
+Alertmanager 接收告警后按路由树分发：`route` 按标签匹配分组、接收人（receiver）与分组等待时间；`inhibit_rules` 配置抑制关系，例如高级别告警存在时抑制同服务的低级别告警，避免通知轰炸。路由配置包含根路由、子路由匹配规则、分组标签与静默/抑制。告警经分组后合并发送，抑制规则按标签条件匹配生效。
+
+```yaml
+# alertmanager.yml 片段
 route:
-  receiver: webhook-default
+  receiver: default
   group_by: ['alertname', 'severity']
-  group_wait: 30s
-  group_interval: 5m
-  repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: oncall-webhook
 
-receivers:
-  - name: webhook-default
-    webhook_configs:
-      - url: 'http://127.0.0.1:9099/hook'
+inhibit_rules:
+  - source_matchers: [severity="critical"]
+    target_matchers: [severity="warning"]
+    equal: ['alertname']
 ```
 
-`group_wait` 是第一批告警到达后等待多久再发，用来合并同组告警；`group_interval` 是同组新告警的发送间隔；`repeat_interval` 是已发告警重复提醒的周期。配置改完加载，确认 Alertmanager 读到新配置。
+配置校验：`amtool check-config` 检查 Alertmanager 配置语法。路由判读：告警落到哪个 receiver，看标签是否匹配对应路由；通知重复或缺失，检查分组标签与匹配条件。抑制规则要限定 `equal` 标签范围，避免误压制需要送达的告警。
 
-### 操作三：手动造一条告警并验证通知落地
+### 用 amtool 或 curl 触发验证
 
-等真实指标触发要花时间，实验用 `amtool` 直接向 Alertmanager 塞一条告警，先验证后半段链路：
-
-```bash
-amtool alert add HighCpuUsage \
-  instance=192.168.56.10:9100 severity=warning \
-  summary="CPU 使用率超过 80%"
-```
-
-然后看 Alertmanager 里告警状态，再查本地 webhook 服务日志：
+链路验证不能只等真实故障，要主动触发。`amtool` 可查询 Alertmanager 当前告警、路由与 silences，也可手动添加测试告警；或直接用 curl 向 Alertmanager API 发送一条测试告警。触发后观察：告警是否进入、路由到哪个 receiver、是否被抑制、通知渠道是否收到。测试告警打完标签便于事后清理。
 
 ```bash
+# 查看 Alertmanager 当前告警
 amtool alerts
-curl -s http://127.0.0.1:9093/api/v2/alerts | head -c 500
+
+# 手动添加一条测试告警
+amtool add alert --alertname=TestNotify --severity=warning --annotation=summary="链路测试"
+
+# 或通过 API 发送测试告警
+# curl -X POST http://localhost:9093/api/v2/alerts -d @test-alert.json
 ```
 
-webhook 收到 POST 请求、body 里带告警标签和注解，说明 Alertmanager 到通知渠道这一段是通的。怎么验证生效：webhook 服务控制台打印出告警名与实例标签。
+验证要点：amtool 能看到告警，说明已到 Alertmanager；看不到，查 Prometheus 发送对接；看到但对应渠道没消息，查 receiver webhook/邮件配置与网络。测试告警及时静默或删除，避免污染通知。
 
-### 验证：延迟叠加与分段定位
+### 通知到人的链路确认
 
-端到端延迟由几段相加：规则侧 `for` 时长（条件持续多久触发）、Alertmanager `group_wait`（成组等待）、再加通知渠道自身耗时。调长 `for` 可以压抖动，但告警会变慢；调短 `group_wait` 合并效果变差。
+最终验收标准是值班人真的在约定渠道收到通知。链路各段分别确认：规则表达式可触发、`for` 后进入 firing、告警送达 Alertmanager、路由命中正确 receiver、抑制规则不误压、webhook/邮件/ IM 通道可达且消息内容完整。记录每段验证结果，形成告警链路检查清单。实验结束把测试规则与测试告警清理，保留真实规则与路由配置。
 
-| 链路环节 | 正常表现 | 断了怎么查 |
+| 链路段 | 验证方式 | 常见中断点 |
 | --- | --- | --- |
-| Prometheus 规则触发 | 规则页面出现处于 firing 的告警 | 先 `promtool` 校验表达式，再看指标是否真的满足 |
-| Alertmanager 接收 | `amtool alerts` 能看到告警 | 检查 Prometheus 的 Alertmanager 地址配置与 9093 连通性 |
-| 路由分组 | 告警按 `group_by` 落到对应 receiver | 核对标签是否匹配 route 的匹配规则 |
-| webhook 发出 | 接收服务收到 POST 与 JSON | 看 9099 服务日志、网络策略与 URL 拼写 |
+| 规则计算 | 规则页面看 pending/firing | 表达式不满足、for 过长 |
+| 送达 AM | amtool alerts 查看 | Prometheus 未对接 AM |
+| 路由分组 | amtool 看 receiver | 标签不匹配路由 |
+| 抑制去重 | 核对 inhibit 规则 | 条件过宽误压制 |
+| 通知到人 | 实际渠道收消息 | webhook 不通、权限/模板错 |
 
-分段验证的顺序就是从上到下：先确认规则 firing，再确认 AM 收到，再确认路由命中，最后确认 webhook 落地。哪一环缺了数据，问题就锁在那一环到上一环之间。
+后续在真实小故障时复核链路：告警从触发到收到通知的延迟、分组与抑制是否符合预期。告警配置改动后重新跑一遍触发验证，确保改动没有打断下游通知。监控 Alertmanager 自身送达失败与重试指标，发现通知积压及时介入。
 
 ### 本章要点
 
-- 告警规则写在 `rules/*.yml`，上线前用 `promtool check rules` 做静态校验
-- `for` 过滤瞬时抖动，`group_wait` 合并同组告警，两段时长叠加成端到端延迟
-- `route` 按标签分组并指向 `receiver`，webhook 地址和分组策略在配置里成对出现
-- 用 `amtool alert add` 手动造告警，可在不等真实指标的情况下验证后半段链路
-- 排障按规则触发、AM 接收、路由命中、通知落地分段查，缺数据的位置就是断点
+- 规则文件先过 `promtool check rules` 校验，规则页面观察 inactive/pending/firing 状态流转
+- `for` 控制持续多久才报，过滤抖动；`keep_firing_for` 控制恢复后保持 firing 的窗口，避免反复通知
+- Alertmanager 路由按标签分组分发到 receiver，`inhibit_rules` 按条件抑制低级别告警，用 `amtool check-config` 校验
+- 用 `amtool add` 或 curl API 主动触发测试告警，分段确认到达、路由、抑制与送达
+- 最终验收以值班人在约定渠道收到完整消息为准，测试告警事后清理
+- 改动后重跑触发验证，监控 AM 送达失败与重试，形成链路检查清单

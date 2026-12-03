@@ -1,171 +1,86 @@
 ---
 title: kubectl debug：Pod 起不来时怎么进去看
-description: 临时容器、节点级调试、网络命名空间共享，以及五个"debug 也进不去"的原因。
+description: 临时容器共享命名空间，copy-to 改配置，临时容器限制，exec 不可用时 crictl 兜底。
 date: 2026-03-03
 tags: [Kubernetes,排障,容器]
 ---
 
-### 三种调试目标
+### 起因：Pod 里主容器启动失败或缺工具，kubectl exec 进不去，又不能改原镜像重发
+
+线上 Pod 一直 CrashLoopBackOff，想进去看配置依赖，主容器连 shell 都没有；直接改镜像加工具再发版，周期长又影响其他环境。要在不改原 Pod 规格、不重发镜像前提下临时排障。本文讲 kubectl debug 路径：临时容器共享命名空间、复制 Pod 改配置、节点调试，以及临时容器限制与 exec 不可用兜底。
+
+### 临时容器：ephemeral container 与 --target
+
+`kubectl debug` 最常用的是给运行中的 Pod 挂一个临时容器（ephemeral container），用它自带的调试镜像进入，与目标主容器共享命名空间。`--target` 指定要进入的目标容器，使临时容器共享该容器的命名空间（进程、网络、文件系统视图）：
 
 ```
-① Pod 能起但应用有问题 → 临时容器进同一个 Pod
-② Pod 起不来（镜像/配置错）→ 复制一份改配置调试
-③ 节点本身有问题 → 节点级调试 Pod
+$ kubectl debug pod/myapp -it --image=busybox --target=myapp
+$ kubectl describe pod myapp | grep -A5 "Ephemeral Containers"
 ```
 
-**"容器里没有 bash/curl"** 是最常见的困境，临时容器正是为此设计的。
+不带 `--target` 时，临时容器只共享 Pod 级命名空间，看不到目标容器内的进程与文件系统；要进进程或根目录排障必须指定 target。临时容器不参与原 Pod 的重启策略，退出后不影响主容器；它适合主容器活着但缺工具、或要观察主容器网络与进程视图的场景。Pod 处于 CrashLoopBackOff、主容器已退出时，命名空间可能随主容器销毁，临时容器挂不上，这时要换复制 Pod 路径。临时容器镜像要能拉取，节点上没有对应镜像且无法联网时，启动会卡住。
 
-### ① 临时容器（ephemeral container）
+`--target` 共享的是目标容器的 PID 与网络命名空间，文件系统视图取决于容器运行时是否共享根目录；要看目标容器内的文件，进入后从 `/proc/<pid>/root` 路径访问。调试结束退出临时容器即可，主容器不被重启；临时容器状态可以用 `kubectl describe pod` 查看，异常时先确认镜像是否就绪、目标容器是否还在运行。排障命令与输出及时记录，临时容器一旦退出，里面的进程与临时改动不会保留。
 
-```bash
-kubectl debug -it pod/app-0 --image=nicolaka/netshoot --target=app
-```
+### 复制 Pod：--copy-to 改配置后起新实例
 
-**特点**：
+当原 Pod 起不来、主容器配置有问题，无法在原地挂临时容器时，`--copy-to` 复制一份 Pod 副本，允许修改命令、挂载、环境变量后启动调试：
 
 ```
-① 共享 Pod 的网络命名空间（能 curl localhost:8080）
-② 共享进程命名空间（能看目标进程）
-③ 不共享文件系统（各自独立）
+$ kubectl debug myapp --copy-to=myapp-debug --set-image=*=busybox
+$ kubectl debug myapp --copy-to=myapp-debug -- sh
 ```
 
-**"netshoot"** 里带 curl/dig/tcpdump/ss，是排障首选镜像。
+副本复制原 Pod 的大部分规格（标签、挂载、环境），但用新名字运行；原 Pod 不动。适合验证命令参数、挂载卷、环境变量是否有错，或换一个带 shell 的镜像看配置。要注意复制 Pod 不会自动连上原 Pod 的服务发现与副本身份，某些依赖自身 IP、Pod 名的逻辑在副本里行为不同；调试副本用完要及时删，避免残留占资源。`--copy-to` 复制的是 Pod 而非 Deployment，上层控制器不会自动重建调试副本，排障完手动清理。
 
-**查看共享的文件系统**（需要 volume 挂载）：
+复制 Pod 保留原 Pod 的环境变量、卷挂载与端口声明，但副本有独立 Pod 名与 IP；依赖集群 DNS 按原 Pod 名解析、或把自身 IP 写进注册信息的逻辑，在副本里行为可能不同。改命令入口、换镜像后启动失败，先看副本事件与日志定位是命令参数、挂载还是配置问题。副本不会回写原 Pod 的改动，验证出的正确配置要回写到 Deployment 模板再正式发布，调试副本本身不承担流量。
 
-```bash
-kubectl debug pod/app-0 --image=busybox -it \
-  --target=app \
-  -- sh -c "ls /proc/1/root/var/log"
-```
+### 节点级调试：--node 与节点镜像
 
-**`/proc/1/root`** 是目标容器根文件系统的入口。
-
-### ② 复制 Pod 改配置
-
-```bash
-kubectl debug pod/app-0 -it --copy-to=app-debug --container=app \
-  --image=busybox -- sh
-```
-
-**用途**：
+Pod 都不落地、怀疑节点问题时，`kubectl debug` 可以在节点上起一个调试容器，进入节点的命名空间排查容器运行时、网络与挂载：
 
 ```
-原 Pod 起不来（镜像拉不到/启动命令错）
-→ 复制一份，换镜像/改命令，看能不能起
+$ kubectl debug node/node-01 -it --image=busybox
+# 进入后节点根目录挂载在 /host
 ```
 
-**注意**：
+节点调试容器默认访问节点文件系统（通常挂在 `/host`），可查看节点日志、容器状态与网络配置。三类调试方式对比如下：
+
+| 调试方式 | 作用范围 | 限制 |
+| --- | --- | --- |
+| 临时容器 | 共享目标容器命名空间 | 不能加端口与资源，Pod 退出即失效 |
+| 复制 Pod | 独立副本，可改命令/镜像/挂载 | 副本身份与网络可能不同，需手动清理 |
+| 节点调试 | 节点级文件系统与命名空间 | 需要节点上能起容器，权限受节点策略限制 |
+| 换调试镜像 | 独立容器内排障 | 原镜像不含 shell 或排障工具时使用 |
+
+节点调试受 RBAC 与节点准入策略约束；若节点上容器运行时异常到连调试容器都起不来，就落到节点本地兜底路径。节点容器内看到的 `/host` 是挂载进来的节点根目录，修改节点配置要审慎，重启节点后非持久改动会丢失。
+
+### 临时容器的限制：端口、资源与持久化
+
+ephemeral container 有明确限制，排障前要清楚边界：不能为临时容器声明新的 Service 端口，不能像正常容器那样设置 resources 配额；不能改原 Pod 的 restartPolicy；临时容器没有独立持久卷，需要看原容器数据时靠共享命名空间视图。
+
+临时容器不会被控制器重新调度，Pod 删除或重建后调试容器随之消失；它不是长期运维载体，只用于当下排障。需要长期加工具时，应把调试工具纳入基础镜像或排障镜像，而不是依赖临时容器反复挂。临时容器的日志与状态保留时间有限，关键输出先拷出来再退出。资源限制缺失意味着调试镜像若跑高负载命令，可能影响节点上其他容器，命令要克制。
+
+临时容器不能修改原 Pod 的端口声明与资源配额，也不能挂载新的持久卷；要看目标容器数据时走共享命名空间的 `/proc/<pid>/root` 路径。临时容器不参与原 Pod 健康检查与重启策略，主容器探针失败时 Pod 仍按原策略重启，调试容器随之消失。调试镜像选精简但带必要工具的版本，受限网络下避免拉大镜像；工具缺失时可在节点预置排障镜像。
+
+### exec 不可用时的兜底：crictl 与节点本地
+
+当 `kubectl exec` 因 API Server 策略、容器状态或网络问题不可用时，登录到节点用容器运行时工具兜底。containerd 节点上用 `crictl` 列容器、进容器：
 
 ```
-copy 的 Pod 会占用资源、可能被调度到别的节点
-调试完要删
+$ crictl ps
+$ crictl exec -it <container-id> sh
+$ crictl logs <container-id>
 ```
 
-### ③ 节点级调试
+`crictl` 直连节点运行时，不经过 kube-apiserver，适合 API 链路异常时排查；但只能在对应节点上操作，且需要节点登录权限。节点上容器已停止时，`crictl` 看历史容器与日志；镜像层问题可结合运行时镜像列表核对。兜底路径拿到的是节点本地视图，看不到控制器层信息，问题定位后仍要回到集群侧核对。crictl 版本要与运行时匹配，命令字段以实际 runtime 为准；登录节点操作不影响集群控制面，但改节点状态要留回滚记录。
 
-```bash
-kubectl debug node/worker-1 -it --image=nicolaka/netshoot
-```
+用 crictl 前先确认节点运行时是 containerd 还是其他实现，不同运行时命令字段略有差异。节点本地拿不到控制器层的 Deployment、Service 信息，定位完仍要回集群侧核对配置。若节点本身不可达，兜底路径也受限，此时回到 API 层看 Pod 事件与节点状态，判断是节点故障还是容器故障。排障产生的临时容器与调试副本用完即删，避免残留占用资源或暴露调试入口。
 
-**特点**：
+### 本章要点
 
-```
-Pod 会挂载节点的 /host
-→ 能直接看 kubelet 日志、containerd 状态、节点网络
-```
-
-```bash
-# 进节点调试 Pod 后
-ls /host/var/log
-cat /host/var/log/syslog | tail -50
-crictl --runtime-endpoint unix:///host/run/containerd/containerd.sock ps -a
-```
-
-**"节点上 Pod 全挂"** → 这个方式最直接。
-
-### 常见调试动作
-
-```bash
-# 看 DNS
-nslookup kubernetes.default
-# 看服务能否解析
-curl -v http://app.default.svc.cluster.local:8080/healthz
-# 看目标端口
-nc -zv app 8080
-# 抓包（共享网络命名空间时）
-tcpdump -i any -nn port 8080
-```
-
-**"在临时容器里 curl 通"** → 说明网络没问题，问题在应用内部。
-
-### 五个"debug 也进不去"
-
-**① 节点禁止临时容器**
-
-```
-kubelet 的 --enable-debugging-handles 或准入策略阻止
-```
-
-**② Pod 的 securityContext 限制**
-
-```
-readOnlyRootFilesystem / 非 root / 无 capabilities
-→ 临时容器仍能进，但很多命令受限
-```
-
-**③ 节点资源不足**
-
-```
-临时容器调度不上 → Pending
-```
-
-**④ 用了 distroless + 没有 shell**
-
-```
-这就是"为什么需要临时容器"的原因（不要在业务镜像里塞 shell）
-```
-
-**⑤ 权限不足**
-
-```
-RBAC 没有 pods/ephemeralcontainers 权限
-```
-
-```bash
-kubectl auth can-i create pods/ephemeralcontainers -n app
-```
-
-### 三个"不推荐"的做法
-
-```
-✗ 给生产镜像加 bash/curl（增大攻击面）
-✗ 直接 kubectl exec 到业务容器跑一堆调试工具
-✗ 用 privileged 的 debug Pod 挂宿主机根目录（风险极高）
-```
-
-**"临时容器"** 比"往镜像里塞工具"安全得多。
-
-### 一个"排障顺序"结合
-
-```
-1) kubectl describe pod → Events（镜像/调度/探针）
-2) kubectl logs --previous → 崩溃前的日志
-3) kubectl debug 临时容器 → 网络/DNS/依赖连通
-4) kubectl debug node → 节点层（kubelet/运行时/磁盘）
-```
-
-**"先看 Events"** 能解决一半问题。
-
-### 检查清单
-
-```
-□ 会用 --target 共享网络/进程
-□ 会用 --copy-to 改配置调试
-□ 会用 node/ 做节点调试（挂 /host）
-□ 有 netshoot 类镜像可用
-□ RBAC 允许 ephemeralcontainers
-□ 业务镜像保持最小（不塞调试工具）
-□ 调试 Pod 用完即删
-□ 排障顺序：Events → 日志 → 网络 → 节点
-```
+- 临时容器用 --target 共享目标容器命名空间，不带 target 只能看 Pod 级视图，主容器退出时可能挂不上
+- 原 Pod 起不来时用 --copy-to 复制 Pod 改命令/镜像/挂载验证，副本身份与网络可能不同，用完手动删
+- 节点级调试用 --node 进节点命名空间，通过 /host 看节点文件系统，受 RBAC 与准入策略约束
+- 临时容器不能加端口与资源、无独立持久卷、不被重建，只用于当下排障，长期工具应进基础镜像
+- kubectl exec 不可用时登节点用 crictl 列容器、exec、看日志，直连运行时不经过 API Server

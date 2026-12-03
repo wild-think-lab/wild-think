@@ -1,87 +1,113 @@
 ---
 title: GitOps 的漂移检测：集群被手改之后怎么发现与收敛
-description: 漂移来源、argocd app diff 与 kubectl diff 的比对口径、OutOfSync 告警、selfHeal 与手动审批取舍、IgnoreDifferences 正确用法。
+description: ArgoCD：应用声明，同步策略与自愈，App of Apps 组织，diff 判读，以及集群漂移的发现与收敛。
 date: 2024-07-07
 tags: [Kubernetes,CI/CD,部署]
 ---
 
-### 起因：凌晨 kubectl scale 救了场，第二天没人回收
+### 起因：集群里被手工改了配置，Git 里却还是旧版本
 
-一次线上抖动，值班同事临时 `kubectl scale` 把副本从 3 调到 6，压过了高峰；第二天没人记得回收，副本一直停在 6。几周后做资源盘点才发现，集群里不少配置和 Git 仓库对不上：有的是手动 edit 改了限流参数，有的是 Webhook 注入了 sidecar。GitOps 不等于集群从此不会被手改，关键是漂移要能被发现、被归因、被收敛。
+有人应急直接在集群改了副本数或配置，Git 没同步，时间一长实际状态和声明脱节，下次部署覆盖手工改动，出问题说不清谁改的。GitOps 让集群对齐 Git 声明，ArgoCD 持续比对同步。本篇不展开 Helm 模板和发布流程，聚焦 ArgoCD：Application 怎么声明，sync 策略与 self-heal 怎么配，App of Apps 怎么组织，app diff 怎么判读，以及漂移怎么发现、该不该自动收敛。
 
-### 漂移从哪来：四类常见来源
+### Application：声明要同步什么
 
-| 漂移类型 | 典型来源 | 是否算人为改动 |
-| --- | --- | --- |
-| 手工编辑 | kubectl edit、kubectl scale、运维脚本直接 apply | 是，需要归因与回收 |
-| 弹性伸缩 | HPA 按负载调整副本数 | 否，属于控制器预期行为 |
-| 准入注入 | Mutating Webhook 注入 sidecar、环境变量、DNS 配置 | 部分，注入结果需声明或忽略 |
-| 集群侧自愈 | 控制器重建 Pod、节点驱逐调度 | 否，属于正常调度 |
+ArgoCD 用 Application 资源描述一个应用：源是哪个 Git 仓库路径、目标集群和命名空间、同步周期。Application 本身可以放在集群里，也可以用 Git 管理，体现声明式一致。
 
-排查漂移先区分"控制器自己改的"和"人改的"：HPA、Deployment 控制器的副本变化有事件记录；`kubectl edit` 的改动在资源 annotations 与审计日志里留痕。注意边界：HPA 自动调副本不算漂移，但 `kubectl edit hpa` 改指标或副本上限，就是人为改动；定时运维脚本、手工 apply 的临时清单，同样要纳入归因范围。
-
-### 比对手段：diff 与 OutOfSync 状态
-
-ArgoCD 在每次同步周期把 Git 期望状态和集群实际状态对比，不一致就标记 OutOfSync；命令行可以直接看差异内容：
-
-```bash
-argocd app get api-prod
-argocd app diff api-prod
-# 不依赖 ArgoCD 时，用 kubectl diff 对比清单与集群现状
-kubectl diff -f deploy/
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: order-service
+  namespace: argocd
+spec:
+  source:
+    repoURL: https://git.example.com/platform.git
+    path: overlays/prod
+    targetRevision: main
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: order
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
 ```
 
-`argocd app diff` 输出的是 live 与 desired 的字段级差异，适合判断改了什么；`kubectl diff` 在脱离 GitOps 工具链时做本地预演。同步周期、超时等参数以 ArgoCD 配置为准，不要凭印象写死。状态为 Unknown 先查仓库凭据和集群连通性，不要把连通问题当成配置漂移；Degraded 则是资源健康度问题，和配置漂移是两类信号。
+源路径可以是纯 YAML、Helm 或 Kustomize 目录；目标 server 指向哪个集群，namespace 决定部署位置。每个应用对应一组可部署资源，命名清晰便于按团队或环境拆分。Application 的目标版本（targetRevision）跟踪分支或标签，变更通过合并进 Git 触发，而不是直接推集群。
 
-### 告警：OutOfSync 要进告警链路
+### sync 策略与 self-heal：自动还是人工审批
 
-仅靠定时看面板发现漂移太晚。把 Application 的 OutOfSync、Degraded 状态接进告警，区分严重程度：参数类漂移先通知责任人确认；副本或副本数被手动抬高要尽快核实；长期处于 OutOfSync 又无人认领的应用，列入漂移治理清单。
-
-告警不要只报"不一致"，要带上应用名、差异字段和最近一次同步时间，否则责任人还要自己进系统翻一遍。告警分组按应用或团队路由，避免一条漂移带出十几个重复通知；长期不处理的告警要定期清理，防止告警疲劳。
-
-### 自动同步还是手动审批：按环境取舍
+同步策略决定发现差异后怎么处理。`automated` 开启自动同步，`prune` 清理仓库里已删除的资源，`selfHeal` 在集群被手改后自动回对齐 Git。自动收敛省事，但生产上要权衡：关键应用允许人工审批，避免错误声明被自动推到集群。
 
 ```yaml
 syncPolicy:
   automated:
-    prune: true
-    selfHeal: true
+    prune: true       # 仓库删除的资源，集群侧一并清理
+    selfHeal: true   # 检测到漂移自动恢复到 Git 声明
+    allowEmpty: false
+  syncOptions:
+    - CreateNamespace=true
 ```
 
-- `selfHeal: true`：集群被手改后自动纠回 Git 状态，适合 dev/staging 这类环境，也适合漂移来源明确、误改代价低的应用。
-- 生产环境更常见的做法是关闭自动自愈，保留手动审批：发现漂移后先确认改动原因，再决定是回收还是把变更补进 Git。
+selfHeal 适合配置稳定、声明可信的应用；变更频繁或需要人工把关的环境，关闭自动同步，保留 OutOfSync 告警后手工执行。prune 有删除风险，开启前确认仓库里的资源清单完整，避免把仍在用的资源清掉。同步选项控制命名空间创建、钩子执行等行为。策略按环境分级：测试环境自动收敛，生产环境审批后同步。
 
-自动自愈的前提是 Git 仓库本身受保护、变更都经过评审；否则错误清单会被自动同步反复推到生产。`prune: true` 会删除 Git 里没有的资源，开启前先观察一段时间，避免误删。生产环境若保留自动同步，至少要配同步通知和回滚预案。
+### App of Apps：用一个应用管理一组应用
 
-### 漂移治理流程：谁改的、为什么、怎么回收
+应用数量多了，逐个维护 Application 繁琐。App of Apps 模式用一个根 Application 指向存放各 Application 清单的目录，由它同步出所有子应用，新增业务只需在目录里加清单，根应用自动纳管。
 
-发现一条漂移，按三步处理：
-
-1. 归因：查审计日志、操作记录与提交历史，确认是谁、在什么场景下改的；临时救场的改动往往有对应的事故背景。归因前提是集群开了审计日志或云厂商操作记录，没留痕的漂移只能靠资源现状反推。
-2. 定性：判断改动是应该回收（手改遗留）、应该沉淀回 Git（临时方案变成了实际配置），还是需要通过正式变更补登记。
-3. 收敛：回收的改回 Git 状态；该沉淀的走 PR 更新清单；确属集群侧预期行为的，配置忽略规则，避免反复误报。
-
-治理要落到责任人与周期：每月或每季度跑一次漂移清单，长期 OutOfSync 的应用逐个销号；回收与沉淀的结果要回填到 Git，形成闭环记录。
-
-### IgnoreDifferences：该忽略什么，不该忽略什么
-
-注入类差异如果每次同步都报，但属于准入 Webhook 的预期行为，可以在 Application 上配置忽略：
-
-```yaml
-spec:
-  ignoreDifferences:
-  - group: apps
-    kind: Deployment
-    jsonPointers:
-    - /spec/template/spec/containers/0/env
+```text
+gitops/
+  root/          # 根 Application 指向此目录
+    app-order.yaml
+    app-payment.yaml
+    app-portal.yaml
 ```
 
-规则要写具体到字段和容器，不要整段忽略某个资源类型。常见被注入的字段包括 sidecar 容器、initContainer、环境变量和 DNS 配置；配置前先确认该字段确实只由 Webhook 管理，应用自己也会改的字段不能进忽略清单。忽略范围过宽，真正的参数漂移会被一并藏掉，事后很难发现。
+根应用只管理 Application 定义，子应用各自同步自己的工作负载。层级清晰后，按团队、环境、命名空间划分目录。注意层级依赖：根应用没起来，子应用不会被纳管；子应用故障不影响其他组。新增应用先在仓库加清单，观察根应用是否正确生成子 Application，再配置子应用的同步策略。App of Apps 让批量纳管和权限分级更自然，但也要避免一层套一层过深。
+
+### app diff：差异怎么判读
+
+`argocd app diff` 对比 Git 声明与集群实际状态，输出哪些字段不一致。判读时先分清差异来源：是预期内的待发布变更，还是集群被手改的漂移；差异字段是副本数、镜像标签，还是标签、注解这类辅助信息。
+
+```bash
+# 查看应用当前状态与同步结果
+argocd app get order-service
+
+# 对比 Git 声明与集群实际差异
+argocd app diff order-service
+```
+
+diff 输出按资源分组，标明字段在两侧的值。镜像标签差异对应待发布版本；副本数或配置被改且 Git 未记录，属于漂移。辅助字段（如自动注入的标签、边车）可能由控制器补充，这类预期差异可用 IgnoreDifferences 忽略，避免误报。确认是漂移后，决定回 Git 补记录还是回滚集群；不要在集群侧直接长期保留脱离声明的改动。
+
+### 漂移发现与收敛取舍
+
+漂移来源主要有三种：应急手工改集群、控制器或操作员写入了 Git 未声明的字段、部署工具绕过 Git 直接 apply。ArgoCD 定期比对把这些标为 OutOfSync，配合告警通知负责人。
+
+| 漂移情形 | 处理方式 | 收敛策略 |
+| --- | --- | --- |
+| 应急手工改副本/配置 | 先确认改动是否合理 | 合理则回写 Git，不合理则回滚集群 |
+| 控制器自动补充字段 | 属预期副作用 | 配置 IgnoreDifferences 忽略 |
+| 绕过 Git 直接发布 | 流程违规 | 回收直连权限，变更走仓库 |
+| 仓库声明错误 | 待发布差异 | 评审后正常同步 |
+
+收敛不是一律自动回滚：手工改动可能是临时应急，先评估是否应沉淀进 Git。长期脱离声明的集群状态是隐患，下次同步会被覆盖。建立流程约束：所有变更进 Git，集群直连权限收敛；漂移告警有人认领，定期回顾 OutOfSync 应用。IgnoreDifferences 只用于明确预期的自动字段，不能拿来掩盖未声明的手工改动。
+
+### 常见误配与落地边界
+
+GitOps 落地常见问题是把 ArgoCD 当普通部署工具，忽略声明一致和流程约束。下面几类误配要避开。
+
+常见误配要避开：生产全开 selfHeal 会让错误声明自动覆盖集群，应分级审批、关键应用人工同步；prune 误开会清掉未纳入清单的资源，开启前先核对清单完整度；直连集群权限不收会让漂移持续发生，变更走 Git 并限制手工 apply；忽略差异配得过宽会掩盖真实漂移，IgnoreDifferences 仅限预期字段；应用清单散乱会让纳管困难、权限不清，用 App of Apps 按环境和团队分目录组织。
+
+ArgoCD 解决的是"持续对齐声明"，不替代发布评审、配置基线和密钥管理；敏感配置用专门的密钥管理，不进普通仓库。落地时先梳理哪些应用纳入 GitOps，逐步迁移，每批确认 diff 可解释、同步可回滚。
+
+
+Application 声明里要写清仓库地址、路径、目标集群和目标命名空间，sync 策略决定自动还是手动同步；self-heal 开启后集群被手改会被自动回写，生产环境要分级审批，关键应用保留人工确认。app diff 同时展示声明与集群实况的差异，控制器自动补的默认字段属预期副作用，可用 IgnoreDifferences 限定忽略范围。App of Apps 用一个根应用纳管各子应用，按环境和团队分目录，权限边界更清楚；漂移告警要区分应急手工改动、自动补充字段和违规直连发布，分别走回写、忽略和回收流程。
 
 ### 本章要点
 
-- 漂移分人工改动、弹性伸缩、Webhook 注入、调度自愈四类，先归因再决定是否回收。
-- `argocd app diff` 和 `kubectl diff` 是字段级比对的主要手段，OutOfSync 要接入告警并带上应用与差异信息。
-- selfHeal 自动纠回适合低风险环境，生产通常先手动审批，确认原因再收敛。
-- 漂移治理走归因、定性、收敛三步，临时方案要么回收要么补进 Git，结果回填 Git 闭环。
-- IgnoreDifferences 只覆盖预期注入字段，粒度到 jsonPointer；整段忽略会掩盖真实漂移。
+- Application 声明源仓库路径、目标集群命名空间和版本，变更通过 Git 合并触发而非直推集群。
+- 自动同步、prune、selfHeal 按环境分级，生产关键应用保留人工审批，prune 开启前核对清单完整。
+- App of Apps 用根应用纳管子应用清单，按环境团队分目录，注意层级依赖与新增纳管流程。
+- app diff 先区分待发布变更与手工漂移，预期自动注入字段用 IgnoreDifferences 忽略。
+- 漂移先评估合理性再回写 Git 或回滚集群，收敛绕过 Git 的发布，回收直连权限。
+- GitOps 不替代评审、基线与密钥管理，先纳管可信应用，逐步迁移并保证 diff 可解释、可回滚。

@@ -7,132 +7,178 @@ minutes: 40
 
 ## 一、先弄懂它是什么
 
-以前自己后台挂程序像"自己盯着自行车"，人一走开就倒；systemd 像物业托管的设备间：开机自启、倒了扶起来、耗电有上限，所有进出登记在同一本台账上。
+脚本在自己终端里跑，关掉窗口就停；交付到服务器长期运行，要让系统在开机时拉起、崩溃后自动重启、日志统一收集。systemd 是大多数 Linux 的初始化与服务管理器，用 unit 文件描述一个服务。这一章讲 unit 关键项、启用与启动、日志进 journald、失败重启与退避；脚本错误处理在错误处理那一章。
 
-一句话定义：systemd 是 Linux 的初始化与服务管理器，用 unit 文件描述一个服务怎么启动、以谁的身份跑、崩了怎么重启；journal 是它统一收集的日志。边界：它不替你写业务脚本，也不解决脚本本身的逻辑错误。
+### unit 文件三段结构
 
-这张表是本节的字典，卡住时回来查一行就行。
+```
+[Unit]：描述信息与依赖，如描述、启动顺序
+[Service]：运行方式，启动命令、用户、环境、重启策略
+[Install]：开机启用对应的挂载点，如 WantedBy
+```
+
+一个服务一个 unit 文件，放系统目录或用户目录；改动后要让 systemd 重新加载配置。
+
+### `[Service]` 关键项
+
+```
+ExecStart：启动命令与参数，绝对路径
+Restart：退出后是否自动重启（always、on-failure）
+User：以哪个用户身份运行，不用 root 尽量降权
+Environment：传入环境变量，多行用 EnvironmentFile
+WorkingDirectory：工作目录
+ExecStop：停止命令，缺省按信号停止
+```
+
+启动命令必须用绝对路径；环境变量不继承登录终端，需要在 unit 里显式声明。
+
+### daemon-reload 与 enable --now
+
+改了 unit 文件先 `systemctl daemon-reload` 让 systemd 重新读取；`enable` 设置开机自启，`--now` 同时立即启动。只启动不 enable，重启后不会拉起；只 enable 不 reload，改的配置不生效。
+
+### 日志进 journald
+
+服务标准输出与错误默认进入 journald，用 `journalctl -u 服务名` 查看。脚本里输出到 stdout/stderr 即可被收集；需要结构化字段可在输出里带级别前缀。日志留存策略由 journald 配置控制。
+
+### 失败自动重启与退避
+
+`Restart=on-failure` 仅非零退出时重启；`RestartSec` 设置重启前等待秒数，避免崩溃后疯狂重启。`StartLimitBurst` 与 `StartLimitIntervalSec` 限制一段时间内重启次数，超过则停止。反复崩溃的服务要先修根因，不能靠无限重启硬撑。
+
+这张表是本节字典：
 
 | 词 | 一句话解释 |
 | --- | --- |
-| unit 文件 | 描述服务的配置文件，分 [Unit]/[Service]/[Install] 三段，后缀 .service |
-| [Unit] | 服务说明与依赖关系，如描述、在哪个目标之后启动 |
-| [Service] | 运行方式：启动命令、运行用户、重启策略、资源限制等 |
-| [Install] | 安装挂钩段，定义 enable 后挂到哪个 target（如 multi-user.target） |
-| User= | 服务进程以哪个系统用户身份运行，按最小权限原则选择 |
-| Restart= | 退出后的重启策略，如 on-failure；配合 RestartSec 避免抖动 |
-| journal | systemd 自带日志，由 journald 统一收集，可用 journalctl 按服务查询 |
-| 资源限制 | unit 里限制内存、文件数、权限等，防止单个服务拖垮整机 |
-| oneshot | 一次性任务类型，跑完即退，常用于定时或初始化脚本 |
+| unit | 描述服务、挂载等单元的配置文件 |
+| ExecStart | 服务启动命令，绝对路径 |
+| Restart | 退出后自动重启策略 |
+| User | 服务运行身份，建议降权 |
+| daemon-reload | 让 systemd 重新读取 unit 配置 |
+| enable | 设置开机自启 |
+| journald | systemd 日志收集与查询组件 |
+| 重启退避 | 崩溃后等待再重启，限制重启次数 |
+
+合格交付与凑出来的，差别在启动命令绝对路径、身份降权、环境显式声明、重启有退避、日志可查：
+
+- 合格：unit 三段齐全，ExecStart 绝对路径，User 降权，Environment 显式，Restart 配 Sec 与次数限制，journalctl 可查。
+- 不合格：启动命令相对路径，服务跑 root，环境靠登录终端，崩溃无限重启，日志找不到。
+
+**底线：unit 分 Unit/Service/Install 三段；ExecStart 用绝对路径；非必要不跑 root；环境变量显式声明；改完 daemon-reload；重启配退避与次数上限。**
 
 ## 二、动手：写出一个可被接管的服务
 
-**Step 1｜确认 systemd 环境**
+1. 编写 unit 文件：
 
-没有 systemd 时本节命令只能读懂、不能实操。
-
-```bash
-systemctl --version
-# 预期：打印 systemd 版本；提示 command not found 则当前环境可能不是 systemd 系统
-```
-
-**Step 2｜读懂一个最小 unit 文件**
-
-三段各司其职：[Unit] 管依赖，[Service] 管运行，[Install] 管开机挂载。
-
-```bash
-mkdir -p ~/lab/systemd && cd ~/lab/systemd
-cat > app-sync.service <<'EOF'
+```ini
 [Unit]
-Description=App data sync
-After=network-online.target
-Wants=network-online.target
+Description=Demo long-running service
+After=network.target
 
 [Service]
 Type=simple
-User=app
-WorkingDirectory=/opt/app
-ExecStart=/opt/app/bin/sync.sh
+User=ops
+WorkingDirectory=/opt/demo
+ExecStart=/usr/bin/python3 /opt/demo/app.py
+Environment=APP_ENV=prod
 Restart=on-failure
-RestartSec=5s
-MemoryMax=512M
+RestartSec=5
+StartLimitBurst=3
+StartLimitIntervalSec=60
 
 [Install]
 WantedBy=multi-user.target
-EOF
-# 预期：文件三段齐全，段名与位置没有串段
 ```
 
-段名拼错或位置串段，先按三段顺序核对；`User=` 指定的用户必须真实存在且能读脚本。
+启动命令用绝对路径；User 降权运行；RestartSec 给 5 秒退避，60 秒内最多重启 3 次。
 
-**Step 3｜写一个可被接管的脚本骨架**
-
-日志走 stderr，交给 journal 收集，不自己散写文件。
-
-```bash
-cat > sync.sh <<'EOF'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-printf '%s sync started\n' "$(date '+%F %T')" >&2
-exec sleep 30
-EOF
-chmod +x sync.sh
-# 预期：脚本可执行，被启动后在后台保持运行
-```
-
-**Step 4｜安装、查看状态与日志**
-
-实际部署需 root：复制 unit 后先 reload 再启动；改完 unit 不 reload，systemd 仍用旧配置。
+2. 重载配置并启用启动：
 
 ```bash
 systemctl daemon-reload
-systemctl enable --now app-sync
-systemctl --no-pager status app-sync
-journalctl -u app-sync -f
-# 预期：status 显示 active (running)；journalctl 跟随打印该服务日志
+systemctl enable --now demo.service
+# 预期：重新读取配置，设置开机自启并立即启动服务
 ```
 
-status 失败先看 `journalctl -u app-sync` 里的退出原因；日志找不到时，确认脚本输出留在 stdout/stderr 而不是自己写文件。
+改 unit 后必须先 daemon-reload；enable --now 一步完成自启与启动。
 
-**Step 5｜故意弄坏：用不存在的用户启动**
+3. 查看状态：
 
 ```bash
-# 把 unit 里 User= 改成 nobody-bad，再 reload 并 restart
-systemctl daemon-reload
-systemctl restart app-sync
-journalctl -u app-sync -n 20 --no-pager
-# 预期：日志里出现 no such user 一类报错，服务起不来
+systemctl status demo.service
+# 预期：显示运行状态、最近日志与主进程 PID；失败会列出退出码
 ```
+
+状态为 failed 时看退出码与日志，判断是启动报错还是运行中崩溃。
+
+4. 查看服务日志：
+
+```bash
+journalctl -u demo.service --since today
+journalctl -u demo.service -p err
+# 预期：按时间与级别过滤服务日志；脚本 stdout/stderr 都在这里
+```
+
+服务输出不另找文件，默认进 journald；按时间与级别缩小范围。
+
+5. 验证重启策略：
+
+```bash
+systemctl restart demo.service
+# 预期：手动重启正常；故意让进程非零退出，观察是否按 on-failure 与退避重启
+```
+
+反复崩溃达到次数上限后服务停止，这时要回头修根因，而不是继续调大重启次数。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| status 显示 failed，日志看不懂 | 脚本退出码非 0 或启动路径错 | `journalctl -u <服务> -n 50` 读最后报错行 |
-| 改了 unit 不生效 | 没跑 daemon-reload，systemd 仍用旧版本 | 重新 `systemctl daemon-reload` 再 restart |
-| 服务起不来：permission denied | User= 指定用户无权读脚本或写目录 | `ls -l` 核对脚本与目录属主、权限 |
-| 进程反复重启、间隔很短 | 没设 RestartSec，失败后立刻拉起形成抖动 | unit 加 `RestartSec=5s`，先修脚本本身 |
-| 服务被 OOM 杀死 | MemoryMax 设太小，或脚本内存泄漏 | journal 里找 Out of memory，调上限或查内存占用 |
-| 日志找不到 | 脚本自己写文件，没走 stdout/stderr 进 journal | 确认输出留在 1/2，用 `journalctl -u` 查询 |
-| 开机不自启 | unit 没 enable，或 WantedBy 写错 | `systemctl is-enabled <服务>`，检查 [Install] 段 |
+| 服务起不来报命令找不到 | ExecStart 用了相对路径 | 改成解释器与脚本的绝对路径 |
+| 服务缺环境变量 | 环境未在 unit 声明，不继承登录终端 | 在 Environment 或 EnvironmentFile 补变量 |
+| 重启后服务未拉起 | 只启动没 enable | enable 设置开机自启 |
+| 改了配置不生效 | 未 daemon-reload | 改 unit 后执行 daemon-reload |
+| 崩溃后疯狂重启 | 没配重启退避与次数限制 | 加 RestartSec 与 StartLimit 限制 |
+| 日志在 journald 查不到 | 输出未走 stdout/stderr | 核对服务输出方向，不要写私有文件 |
+| 服务以 root 运行风险高 | 未配 User 降权 | 按最小权限设 User，必要时配目录授权 |
+| 反复崩溃被自动重启掩盖 | 靠重启硬撑未修根因 | 看退出码与日志，先修程序问题 |
 
 ## 四、五个坑
 
-1. **继续用 nohup 挂后台**：nohup 只管脱离终端，没有状态查询、没有崩溃重启、日志散落各处；进程退出后没人拉起。生产服务应交 systemd 接管，由 Restart 策略兜底。
-2. **unit 三段混写**：[Unit] 写依赖、[Service] 写运行、[Install] 写安装挂钩，段名或位置错了，systemd 解析报错或行为不符合预期。先按三段对号入座。
-3. **用 root 跑业务脚本**：图省事把 User= 留空，服务以 root 身份运行，脚本一旦被攻破权限全开。按最小权限建专用用户，只读目录用 ProtectSystem，只放开必要写路径。
-4. **不设资源上限**：单个服务内存或句柄失控会拖垮整机。在 [Service] 配 MemoryMax、Nice 等限制，故障时只影响自己。
-5. **交付只丢一个脚本**：对方手动复制、手动 systemctl，容易漏 daemon-reload、漏建用户、漏配置文件。交付必须带 unit、配置样例、安装/卸载脚本和 README。
+1. **ExecStart 写相对路径**
+   现象：服务启动报命令找不到。
+   原因：systemd 环境不继承登录终端的 PATH。
+   怎么避免：启动命令与脚本都写绝对路径。
+
+2. **环境变量靠终端会话继承**
+   现象：手动跑正常，systemd 启动缺变量。
+   原因：服务环境独立，不读登录 shell 配置。
+   怎么避免：在 unit 的 Environment 或 EnvironmentFile 显式声明。
+
+3. **改完 unit 不重载**
+   现象：配置改了行为没变。
+   原因：systemd 仍用旧配置。
+   怎么避免：每次改 unit 后执行 daemon-reload。
+
+4. **崩溃无限重启不配退避**
+   现象：服务崩溃后高速反复拉起，加重负载。
+   原因：缺 RestartSec 与重启次数限制。
+   怎么避免：配 on-failure、RestartSec 与 StartLimit，超限停止。
+
+5. **服务长期跑 root**
+   现象：进程权限过大，被利用后影响面广。
+   原因：unit 未设 User。
+   怎么避免：按最小权限设普通 User，仅给所需目录与端口授权。
 
 ## 五、检查清单
 
-```text
-[ ] 我能说出 [Unit]/[Service]/[Install] 三段各自管什么
-[ ] 我知道 User= 应使用最小权限的专用用户，而不是 root
-[ ] 我能写出 Restart=on-failure 与 RestartSec=5s 的配合
-[ ] 我会用 journalctl -u <服务> 查日志、用 -f 跟随
-[ ] 我在 unit 里配了内存等资源上限
-[ ] 交付物含 unit、配置样例、安装脚本、卸载脚本与 README
-[ ] 我验证过：kill 进程后服务自动重启，重启机器后能自启
-[ ] 我在 ~/lab/systemd 里写过最小 unit 和脚本骨架
+```
+[ ] 认得 unit 的 Unit、Service、Install 三段职责
+[ ] 会写 ExecStart 并用绝对路径
+[ ] 知道用 User 降权运行，不默认 root
+[ ] 会用 Environment 或 EnvironmentFile 传变量
+[ ] 理解 daemon-reload 与 enable --now 的区别
+[ ] 会用 systemctl status 查看状态与退出码
+[ ] 会用 journalctl -u、--since、-p err 查服务日志
+[ ] 理解 Restart=on-failure 与 always 的差别
+[ ] 会配 RestartSec 退避与 StartLimit 重启次数上限
+[ ] 有练习目录，敢写一个 unit 并验证自启、重启与日志收集
 ```

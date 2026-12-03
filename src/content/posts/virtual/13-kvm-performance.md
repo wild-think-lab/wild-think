@@ -1,182 +1,77 @@
 ---
 title: KVM 性能调优：虚拟机为什么"比物理机慢一截"
-description: CPU 绑核、内存大页、磁盘缓存模式、网络 virtio 与 SR-IOV，以及五个"调了没效果"的原因。
+description: CPU 模型取舍，磁盘缓存与 IO 线程，大页 NUMA 绑核，domstats 与 perf kvm 取证。
 date: 2026-11-20
 tags: [虚拟化,KVM,性能]
 ---
 
-### 先分清四种开销
+### 起因：虚拟机跑同样的压测，吞吐比物理机低一截，却看不出瓶颈在 CPU、内存还是磁盘
 
-```
-① CPU：上下文切换 / 调度延迟 / 缓存污染
-② 内存：EPT 页表遍历 / 大页缺失 / 交换
-③ 磁盘：缓存模式 / IO 栈深 / 队列
-④ 网络：virtio 软中断 / 中断 CPU
-```
+一台 KVM 虚机跑数据库压测，主频看着正常，吞吐却只有物理机七成，响应抖动明显。复盘没先下结论，而是分层核对：CPU 模型指令集、磁盘缓存与 IO 线程、大页与 NUMA 亲和，再用统计工具取证。本篇讲 KVM 常见性能项与判读方法，直通另文；聚焦同机虚拟化下 CPU、磁盘、内存与调度层的调优定位。
 
-**"哪里慢"要先测**（用 fio / iperf / sysbench 分别测）。
+### CPU 模型：host-passthrough 与自定义型号
 
-### CPU：绑核与拓扑
+虚拟机 CPU 模型决定客户机能看到哪些指令集与特性。`host-passthrough` 直接把宿主 CPU 型号与特性透传给客户机，指令集匹配度高、迁移性差（只能迁到同型号宿主）；自定义型号（如 kvm64、普通 host 型号）特性裁剪过，跨宿主迁移兼容好，但可能丢掉部分指令集导致性能或算法适配下降。
 
-```xml
-<vcpu placement="static">8</vcpu>
-<cputune>
-  <vcpupin vcpu="0" cpuset="4"/>
-  ...
-</cputune>
-<cpu mode="host-passthrough"/>
-```
+选型原则：单机固定部署、追求指令集一致，用 passthrough；需要热迁移、多宿主集群，用兼容型号并核对关键指令集是否保留。配置在虚机 XML 里的 `<cpu>` 段，改完需重启虚机生效。性能问题先看客户机识别到的 CPU 型号与频率，确认没有被降到兼容老型号；压测对比时两机 CPU 模型、主频、核数口径要一致，否则数字不可比。passthrough 在不同代际宿主上迁移会失败，迁移能力要提前验证，不要等线上迁移时才发现型号不兼容。
 
-**要点**：
-
-```
-① host-passthrough：暴露宿主机真实 CPU 特性（性能最好）
-② 绑核（pin）：避免 vCPU 在物理核之间漂移
-③ vCPU 数 ≤ 物理核（同一 NUMA 内）
-```
-
-**"vCPU 比物理核多"** → 超卖导致"看起来 CPU 没满但就是慢"（steal time）。
-
-检查 steal：
-
-```bash
-top        # 看 %st
-```
-
-**"st（steal）高"** = 宿主机没给足 CPU 时间。
-
-### 内存：大页
+CPU 段配置写在虚机 XML 里，两种典型 mode：
 
 ```xml
-<memoryBacking>
-  <hugepages/>
-</memoryBacking>
+<!-- /etc/libvirt/qemu/vmdemo.xml -->
+<cpu mode='host-passthrough' check='none'/>
+<!-- 兼容迁移场景改用自定义型号 -->
+<cpu mode='custom' match='exact'>
+  <model fallback='allow'>Westmere</model>
+</cpu>
 ```
 
-宿主机预留：
+改完 XML 需定义并重启虚机生效；进客户机后用 CPU 信息核对实际暴露的型号与 flags，确认目标指令集（如 AES、AVX）是否保留。
 
-```bash
-echo 1024 > /proc/sys/vm/nr_hugepages   # 2M × 1024 = 2GB
-grep Huge /proc/meminfo
-```
+### 磁盘缓存模式与 IO 线程
 
-**效果**：
+虚拟磁盘的缓存模式影响写入路径与崩溃一致性，常见模式取舍如下：
 
-```
-减少 EPT/TLB miss → 数据库类负载提升明显（10–20%）
-```
+| 缓存模式 | 一致性与性能 | 适用场景 |
+| --- | --- | --- |
+| none (write-through) | 写穿透宿主机，一致性好，延迟偏高 | 数据库、对崩溃安全敏感 |
+| writeback | 经宿主机缓存回写，吞吐高，掉电风险 | 可重建的缓存、临时数据 |
+| 直连物理盘/直通 | 绕过虚拟化层，性能接近裸盘 | 高性能存储类虚机 |
+| 普通镜像格式 | 依赖宿主缓存与格式开销 | 测试镜像、临时虚拟盘 |
 
-**"大页没预留"** → 虚拟机启动失败（"not enough hugepages"）。
+IO 线程把磁盘 IO 从 vCPU 分离到独立线程，降低 IO 对客户机 CPU 的抢占；高 IO 负载虚机应开启并绑到独立线程。缓存模式选错是"写很快但怕掉电"的典型来源：writeback 下宿主异常断电，客户机数据可能不一致。数据库类负载优先 none 或直通，业务缓存类才用 writeback。磁盘队列与队列深度也要核对，虚机盘 IO 卡在排队时，单看 CPU 利用率会误判成计算瓶颈。
 
-### 磁盘：缓存模式
+IO 线程把块设备 IO 从 vCPU 剥离到独立线程处理队列，降低 IO 等待对客户机 vCPU 的抢占；开启后为高 IO 磁盘分配独立 iothread，可绑定宿主指定 CPU。磁盘队列深度、IO 调度器在宿主与客户机两层都要核对，队列过浅压不住并发，过深则延迟堆积。磁盘格式上 raw 接近裸盘性能，qcow2 支持快照与稀疏占用但有转换开销，生产数据盘优先评估 raw 或直通。
 
-```
-none     ：绕过宿主 page cache（推荐，配合后端存储缓存/电池）
-writeback：宿主缓存，性能最好但掉电有风险
-writethrough：写直达，最安全最慢
-unsafe ：忽略 flush（测试用）
-```
+### 大页与 NUMA 绑核
 
-**实践**：
+内存侧两个常见性能项：大页（hugepages）减少 TLB miss，降低内存访问开销；NUMA 亲和把虚机 vCPU 与内存绑定在同一 NUMA 节点，避免跨节点访问。虚机分配大页内存后，宿主要预留对应数量大页，留不够会启动失败或回退普通页。NUMA 拓扑先看宿主各节点 CPU 与内存分布，把虚机尽量放在单一节点内；多节点跨访时延迟明显上升。
 
-```
-① 本地 SSD + none + 虚拟机内文件系统 journal
-② 后端有电池/持久缓存的 RAID → writeback 也可以
-③ 不要用 "unsafe" 跑生产
-```
+绑核用任务或 cgroup 把 vCPU 钉到物理核，避免调度在核间迁移带来缓存冷热切换。大页数量、NUMA 分布、绑核结果都要在配置落定后复核，而不是配完就默认生效。内存超限触发 swap 是虚机变慢的常见原因：压测先看客户机内存是否接近上限、有没有换出，再谈大页收益。NUMA 不平衡时，一个节点内存吃满、另一节点空闲也会跨节点借内存，要按节点核对占用。
 
-**IO 线程与队列**：
+宿主 NUMA 拓扑先看节点划分，虚机 vCPU 与内存尽量落在同一节点，跨节点走互联总线，延迟与带宽都受影响。绑核通过 numatune 或 cgroup cpuset 实现，绑定后核对任务实际落点，避免配置写了没生效。大页数量在 `/proc/meminfo` 的 HugePages 字段核对，虚机申请超过预留会启动失败或回退普通页，回退前后性能差异要单独压测确认，不能默认大页一定更快。
 
-```xml
-<driver name="qemu" type="raw" cache="none" io="native" discard="unmap"/>
-<iothreads>2</iothreads>
-```
+### 取证：domstats、top 与 perf kvm 定位
 
-**"`discard=unmap`"** 支持 TRIM（SSD 场景必要）。
-
-### 网络：virtio 起步，重负载上 SR-IOV
-
-```xml
-<interface type="bridge">
-  <model type="virtio"/>
-  <driver queues="4"/>
-</interface>
-```
-
-**关键**：
+性能定位先取分层统计，再下钻。`virsh domstats` 看虚机整体状态：CPU 时间、内存、磁盘与网络统计；`top`/`pidstat` 在宿主看各虚机进程占用；进入客户机看自身负载。虚拟机特有的开销可借助 `perf kvm` 采集 guest 侧事件，判断是虚拟化陷入、IO 等待还是客户机内部计算占满。
 
 ```
-① virtio + 多队列（queues = vCPU 数）
-② 中断绑核（避免所有网卡中断打到 CPU0）
-③ 极高吞吐 → SR-IOV（直通物理网卡 VF）
+$ virsh domstats --state vmdemo
+$ virsh domstats vmdemo | grep -E 'cpu_time|balloon|rd_bytes|wr_bytes'
 ```
 
-**"网络只有 1/10 带宽"** → 单队列 + 单 CPU 软中断打满。
+判读顺序：先确认宿主整体是否有余量（CPU、内存、IO 不挤兑），再看虚机内部瓶颈方向。客户机内 CPU 低但宿主上 vCPU 占高，多为虚拟化陷入或 IO 等待；反之客户机内计算占满是业务本身问题。取证要留一段时间样本，单次截图容易被瞬时尖峰误导。perf 采集需要权限与内核支持，先确认工具可用再抓事件；拿不准指标含义时，先把趋势与前后对比记下来，不急着改配置。`perf kvm` 可采集 guest 侧事件，先 record 记录再 report 查看，采集时长要短；对比宿主 top 与客户机 top，客户机 CPU 低而宿主 vCPU 线程占高，优先查陷入与 IO，两边都高再看客户机内部热点。
 
-### 五个"调了没效果"
+### 常见误配与调优边界
 
-**① 调错了层**
+第一类误配是超分过度：vCPU 数超过物理核数，多个虚机互相抢核，调度抖动放大；计算密集负载超分要保守。第二类是磁盘图省事用 writeback 跑数据库，掉电后才发现不一致。第三类是内存只看总量不看大页与 NUMA，配置了大页但宿主没预留，或跨 NUMA 节点分配。第四类是把直通、大页、绑核当万能开关，不先取证就堆配置，结果改了一堆还是原来的瓶颈。
 
-```
-宿主调了磁盘参数，但瓶颈在"虚拟机内文件系统"或"应用"
-```
+调优边界要清楚：虚拟化本身有固定开销，不可能完全等同物理机；目标是把可消除的浪费（等待、跨访、不当缓存）压掉，而不是追求和物理机跑分一样。调优前先留基线：同样负载下记录 CPU 利用率、吞吐、延迟与内存占用，每次改动对比基线，避免把业务流量波动当成调优效果。排查先区分宿主侧争抢与客户机内部问题：宿主各虚机都慢，先查宿主资源与超分；只有单台虚机慢，再进客户机看内部负载。每次只改一项配置，压测对比前后指标，保留基线数据；多改动同时上，出问题无法归因。虚机配置变更记录在案，包括 CPU 模型、缓存模式、大页与绑核，便于回滚与跨环境对照。
 
-**② NUMA 跨节点**
+### 本章要点
 
-```
-vCPU 与内存不在同一 NUMA → 跨节点访存（延迟翻倍）
-```
-
-```xml
-<numatune><memnode cellid="0" mode="strict" nodeset="0"/></numatune>
-```
-
-**③ 宿主超卖**
-
-```
-一台宿主机塞 40 个 vCPU 给 8 核 → 全部变慢
-```
-
-**④ 快照/备份在跑**
-
-```
-快照链导致写放大 → IO 抖动
-```
-
-**⑤ 用了 qcow2 + 无预分配**
-
-```
-写时分配 → 首次写慢、碎片多
-→ 预分配（qemu-img create -f qcow2 -o preallocation=full）
-或直接用 raw + LVM
-```
-
-### 一套基准测试
-
-```bash
-# CPU
-sysbench cpu --threads=8 run
-# 内存带宽
-sysbench memory --memory-block-size=1M --memory-total-size=10G run
-# 磁盘 4K 随机读
-fio --name=r --rw=randread --bs=4k --iodepth=32 --size=1G --direct=1 --numjobs=4
-# 网络
-iperf3 -c <host> -P 4
-```
-
-**"和物理机对比跑一遍"** 才知道差多少、差在哪。
-
-### 检查清单
-
-```
-□ host-passthrough CPU 模式
-□ vCPU 绑核 + 同 NUMA
-□ 大页（数据库类负载）
-□ 磁盘 cache=none + io=native（本地 SSD）
-□ 支持 TRIM（discard=unmap）
-□ virtio 多队列 + 中断绑核
-□ 高吞吐考虑 SR-IOV
-□ 监控 steal time
-□ 避免超卖
-□ 有与物理机的基准对比
-```
+- CPU 选 passthrough 求指令集一致但迁移受限，自定义型号兼容好，迁移集群核对关键指令集保留
+- 磁盘缓存按一致性选：数据库用 none/直通，可重建缓存才用 writeback，高 IO 负载开启独立 IO 线程
+- 大页要在宿主预留，NUMA 尽量单节点分配，vCPU 绑核避免跨核迁移，先排除内存换出再谈大页收益
+- 取证顺序：宿主余量 → 虚机整体 domstats → 客户机内部，再用 perf kvm 区分陷入、IO 等待与内部计算
+- 不要过度超分，每次只改一项配置并留基线对比，记录 CPU 模型、缓存、大页与绑核便于回滚

@@ -7,135 +7,197 @@ minutes: 45
 
 ## 一、先弄懂它是什么
 
-C 只有三样"组织数据"的东西：**数组（同类型连续）、结构体（不同类型打包）、指针（指向它们）**。字符串不是类型，是"以 `\0` 结尾的 char 数组"这个约定。
+**C 不帮你做边界检查，类型与内存布局都由你自己负责。** 这一章讲数组传参退化成指针、字符串以 `\0` 结尾、结构体对齐与 `offsetof`，以及指针与数组的常见混淆；编译与调试流程在 C 入门那一章，这里不展开。
 
-### 数组与指针的"退化"
+```
+数组   连续内存，长度在定义时确定，sizeof 得整块大小
+指针   存一个地址，sizeof 得机器字长，不关心指向内容的长度
+字符串 字符数组 + 末尾 '\0'，处理时按终止符判断结束
+结构体 字段按对齐规则排列，字段之间可能有填充
+```
+
+这解释了三件事：把数组传给函数后，函数内 `sizeof` 拿不到原数组长度；`strlen` 遇到没有 `\0` 的数组会越界；结构体大小不等于各字段宽度之和。
+
+### 数组退化与 sizeof
 
 ```c
-int a[5];
-int *p = a;        // a 在表达式中退化为 &a[0]
-sizeof(a)          // 20（数组整体）
-sizeof(p)          // 8（指针大小）
+int a[10] = {0};
+sizeof(a);            // 40（10 * sizeof(int)）
+
+void f(int p[]) {
+    sizeof(p);        // 8（指针，64 位机器），不是 40
+}
 ```
 
-**为什么函数里 `sizeof` 失效**：
+数组作为函数参数时退化成指向首元素的指针，长度信息丢失；需要长度就显式再传一个 `size_t len`。
+
+### 字符串边界
+
+```
+strcpy  不检查目标容量，溢出即栈破坏
+strncpy 不一定补 '\0'，目标剩余空间要显式写终止符
+snprintf 按给定长度写，超出截断并返回应写长度
+```
 
 ```c
-void f(int arr[]) { sizeof(arr); }   // 8，形参是指针
+char buf[8];
+strncpy(buf, src, sizeof(buf) - 1);
+buf[sizeof(buf) - 1] = '\0';   // 必须补终止符
 ```
 
-**判据**："函数里 `sizeof` 得到 8" → 数组退化了，长度必须单独传参或用宏/结构体携带。
+判据：缓冲区长度减一留给终止符；`snprintf` 的返回值大于等于容量时，说明发生了截断。
 
-### 二维数组的内存布局（这是很多人画错的图）
+### 结构体对齐与 offsetof
+
+编译器按字段对齐规则排列字段，保证每个字段落在其自然对齐边界上，未填满处插入填充字节：
 
 ```c
-int m[3][4];      // 连续的 12 个 int，不是"3 个指针"
+struct S {
+    char  c;    // 偏移 0
+    int   n;    // 偏移 4（前面填充 3 字节）
+    char  d;    // 偏移 8
+};              // 整体大小对齐到最大成员：12
 ```
 
-```
-m[0][0..3] m[1][0..3] m[2][0..3]   ← 一整块 48 字节
-```
+`offsetof(struct, field)` 取字段在结构体内的偏移；字段按宽度从大到小排列可减少填充。判据：结构体大小比字段宽度之和大，差额就是填充。
 
-**所以 `m[i][j]` 等价于 `*(*(m + i) + j)`**，行优先（row-major）决定了遍历顺序：**先循环行再循环列，缓存友好；反过来跳 48 字节一次，命中率差**。
-
-### 字符串的三个铁律
+### 指针与数组的混淆
 
 ```
-① 末尾必须有 '\0'，否则 strlen 会一直读到内存里某个 0
-② "abc" 占 4 字节（3 字符 + 1 终止符），不是 3
-③ 字面量在只读段，不能改：char *s = "abc"; s[0]='x';  → 崩
+a[i]      等价于 *(a + i)，按元素步长移动
+指针 + 1  移动一个元素宽度，不是加 1 字节
+数组名取地址 &a 得到整个数组的指针，步长是整个数组
 ```
 
-安全写法：
+一维数组与首元素指针在大多数表达式里可互换；二维数组是"数组的数组"，不能退化成二级指针传给需要 `int **` 的函数。
+
+一套合格的 C 数据理解与一套不合格的，差别在退化、边界、对齐三件事能对上实际布局：
+
+- 合格：传参带长度，字符串留终止符，结构体对齐有数，指针步长按元素宽度。
+- 不合格：函数内 sizeof 取长度，strcpy 不看容量，结构体大小想当然，二维数组当二级指针传。
+
+**底线：数组长度显式传；缓冲区留终止符；结构体大小看对齐；指针运算按元素步长；编译开 -Wall -Wextra。**
+
+## 二、动手：用编译器看退化、告警与对齐
+
+1. 写一段覆盖数组退化、字符串截断与结构体对齐的示例：
 
 ```c
-char buf[16];
-snprintf(buf, sizeof buf, "%s-%d", name, id);   // 一定带长度
-```
-
-### 结构体：sizeof 为什么比字段之和大
-
-```c
-struct S { char a; int b; char c; };
-sizeof(struct S)   // 12，不是 6
-```
-
-```
-a 占 1，填充 3，b 占 4，c 占 1，填充 3  → 对齐到 4 的整数倍
-```
-
-**规则**：每个字段的地址必须是它自身大小的整数倍；结构体总大小是其最大对齐值的整数倍。
-
-**这解释了两件事**：
-
-```
-① 网络/文件格式的结构体必须 __attribute__((packed))，否则多出填充字节
-② 字段按大小从大到小排列，能省掉填充（12 → 8）
-```
-
-### 常见结构体陷阱
-
-```c
-struct Node { int v; struct Node next; };   // 错：不能包含自身类型
-struct Node { int v; struct Node *next; };  // 对：指针可以
-
-typedef struct { int x, y; } Point;         // 匿名结构体 + typedef
-Point p = { .y = 2, .x = 1 };               // 指定初始化器，顺序无关
-```
-
-## 二、动手：验证退化、对齐与字符串
-
-```c
-// shapes.c
+// shape.c
 #include <stdio.h>
+#include <string.h>
 #include <stddef.h>
 
-struct A { char a; int b; char c; };
-struct B { int b; char a; char c; };   // 字段重排
+static int arr_size(int p[]) { return (int)sizeof(p); }
 
-int sum(int arr[], int n) { int s = 0; for (int i = 0; i < n; i++) s += arr[i]; return s; }
+struct S {
+    char c;
+    int  n;
+    char d;
+};
 
 int main(void) {
-    int a[5] = {1,2,3,4,5};
-    printf("sizeof a=%zu, sizeof &a[0]=%zu\n", sizeof a, sizeof &a[0]);
-    printf("A=%zu B=%zu\n", sizeof(struct A), sizeof(struct B));
-    printf("offsetof A.b=%zu\n", offsetof(struct A, b));
-    printf("sum=%d\n", sum(a, 5));
+    int a[10] = {0};
+    printf("sizeof array = %zu\n", sizeof(a));
+    printf("sizeof param = %d\n", arr_size(a));
 
-    char s[] = "hello";        // 6 字节，含 '\0'
-    printf("strlen=%zu sizeof=%zu\n", (size_t)5, sizeof s);
+    char buf[8];
+    int need = snprintf(buf, sizeof(buf), "hello world");
+    printf("need=%d buf=%s\n", need, buf);
+
+    printf("size=%zu off.c=%zu off.n=%zu off.d=%zu\n",
+           sizeof(struct S),
+           offsetof(struct S, c),
+           offsetof(struct S, n),
+           offsetof(struct S, d));
     return 0;
 }
 ```
 
-**预期**：`sizeof a=20`、`sizeof &a[0]=8`、`A=12 B=8`——对齐与重排的差别直接可见。
+2. 用严格告警编译，对照输出：
+
+```
+$ gcc -Wall -Wextra -o shape shape.c
+$ ./shape
+sizeof array = 40
+sizeof param = 8
+need=12 buf=hello w
+size=12 off.c=0 off.n=4 off.d=8
+```
+
+预期：`sizeof array=40`，函数参数里 `sizeof param=8`（指针）；`snprintf` 返回 12 表示需要 12 字节，buf 被截断为 7 字符；结构体 12 字节，`n` 偏移 4，前面有 3 字节填充。
+
+3. 故意写一个越界拷贝，观察编译告警：
+
+```c
+// warn.c
+#include <string.h>
+void f(char *dst, const char *src) {
+    strcpy(dst, src);
+}
+```
+
+```
+$ gcc -Wall -Wextra -c warn.c
+warn.c: In function 'f':
+warn.c:3:5: warning: 'strcpy' does not check buffer lengths
+```
+
+预期：编译器或静态检查提示 `strcpy` 无边界检查；替换为 `strncpy`/`snprintf` 并显式补终止符。
+
+**演练要求**：函数传参带长度；缓冲区留终止符；snprintf 截断看返回值；结构体对齐用 offsetof 核对；指针步长按元素宽度；编译全程开 -Wall -Wextra。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 函数里长度算错 | 数组退化成指针 | 传 `n`，或用 `sizeof(a)/sizeof(a[0])` 在调用处 |
-| 读到的字符串比预期长 | 缺少 `\0` | `strncpy` 后手动补 `buf[n-1]=0` |
-| 二进制文件解析错位 | 结构体填充字节 | `packed` 或按字段逐字节解析 |
-| 二维数组遍历慢 | 列优先访问 | 交换内层循环顺序 |
-| 修改字符串字面量崩 | 只读段 | 用 `char s[] = "..."` 而非 `char *s` |
-| `sizeof` 结构体与手算不符 | 对齐规则 | `offsetof`、`-Wpadded` |
+| 函数内 sizeof 得到很小的值 | 数组已退化为指针 | 是否另传了长度参数 |
+| 字符串输出乱码或越界 | 缺少 '\0' 终止符 | 目标缓冲是否显式补终止符 |
+| snprintf 后内容被截断 | 目标容量不足 | 返回值与容量对比 |
+| 结构体大小大于字段宽度之和 | 对齐填充 | offsetof 各字段偏移 |
+| 二维数组传给 int** 报错 | 数组与二级指针不兼容 | 函数签名与数组层级 |
+| 指针加减后地址跳度过大 | 按字节误算而非元素步长 | 指针类型与 sizeof(元素) |
+| strcpy 告警或运行时崩溃 | 目标容量不足 | 源串长度与目标缓冲大小 |
+| 未初始化结构体被打印 | 填充字节不确定 | 是否逐字段初始化 |
 
 ## 四、五个坑
 
-1. **把 `char *` 当可变字符串**：字面量区改不了。
-2. **`strncpy` 不补终止符**：源串过长时目标没有 `\0`。
-3. **结构体直接 `memcmp` 比较**：填充字节内容不确定，比较结果随机。
-4. **网络报文用带填充的结构体**：对方按紧凑格式解析，字段全错位。
-5. **二维数组当 `int**` 传参**：类型不兼容，`m[i]` 解引用出垃圾。
+1. **函数内用 sizeof 取数组长度**
+   现象：函数里 `sizeof(p)` 只有 8，按它遍历越界。
+   原因：数组传参退化成指针，长度信息丢失。
+   怎么避免：长度作为 `size_t` 参数显式传入。
+
+2. **strncpy 后忘记补 '\0'**
+   现象：长串拷贝后字符串带随机尾部字符。
+   原因：源串不填满目标时 strncpy 不补终止符。
+   怎么避免：目标末尾强制写 `'\0'`，优先用 snprintf。
+
+3. **结构体大小按字段宽度之和想当然**
+   现象：按紧凑布局分配内存，访问字段偏移错位。
+   原因：对齐填充未计入。
+   怎么避免：用 offsetof 核对偏移，字段按宽度排序减少填充。
+
+4. **把二维数组当二级指针传**
+   现象：编译报错或运行时访问错乱。
+   原因：二维数组内存连续，与 int** 的间接寻址结构不同。
+   怎么避免：函数参数写明第一维或用指向数组的指针。
+
+5. **指针运算按字节加减**
+   现象：地址移动一个字节而非一个元素，访问错位。
+   原因：忽略指针类型决定步长。
+   怎么避免：指针 + n 按元素宽度移动，需要字节级用 char* 并显式乘 sizeof。
 
 ## 五、检查清单
 
 ```
-[ ] 数组传参必带长度，且写明单位是"元素数"
-[ ] 所有字符串操作带边界（snprintf / memcpy + 显式长度）
-[ ] 与外部格式交互的结构体显式 packed 或逐字节序列化
-[ ] 用 offsetof 验证对齐假设，不靠心算
-[ ] 遍历多维数组按行优先
-[ ] 结构体字段按大小降序排列以减少填充
+[ ] 数组传参同时传入长度
+[ ] 缓冲区长度减一留给 '\0'
+[ ] 字符串操作优先 snprintf/strncpy 并补终止符
+[ ] snprintf 截断时检查返回值
+[ ] 结构体大小用 offsetof 核对偏移与填充
+[ ] 字段按宽度排序以减少填充
+[ ] 指针运算按元素步长理解
+[ ] 二维数组与二级指针不混传
+[ ] 编译全程开启 -Wall -Wextra
+[ ] 未初始化内存不直接读取或打印
 ```

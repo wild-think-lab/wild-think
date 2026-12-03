@@ -1,156 +1,94 @@
 ---
 title: Kubernetes 集群升级：版本顺序、风险点与回退边界
-description: 版本偏斜规则与升级顺序、kubeadm 升级的实际步骤、API 变更导致的兼容问题、以及"升了之后不能降"的现实约束。
+description: 控制面到节点再到组件升级顺序，kubeadm 操作，API 弃用检查，节点排水、回退边界与 etcd 备份退路。
 date: 2023-04-18
 tags: [Kubernetes,迁移,运维]
 ---
 
-### 三条硬规则
+### 起因：集群版本偏旧要升级，怕升坏又不知道退路
 
-1. **不能跨小版本升级**：1.28 → 1.31 必须走 1.29 → 1.30 → 1.31。
-2. **版本偏斜（skew）**：kubelet 可比 apiserver 旧 2 个小版本，**但不能新**。
-3. **不支持降级**：官方明确"升级不可逆"。想回退只能恢复 etcd 备份并重建。
+Kubernetes 集群跑了一段时间，版本落后多个小版本，需升到受支持版本，但担心控制面异常、API 弃用导致业务报错，也不清楚出问题能否回退。集群升级有固定顺序与风险边界：先控制面后节点再附加组件，升级前查弃用 API，升级中排水节点，真正退路是升级前的 etcd 备份。本篇梳理版本偏斜规则、kubeadm 步骤、弃用检查、节点排水与回退边界，明确哪些能回退、哪些不能。
 
-### 升级顺序
+### 升级顺序：控制面、节点、附加组件
 
-```
-① 控制面（先升第一个，验证，再升其余）
-② kubelet / kube-proxy（逐节点）
-③ 工作负载（按需，通常由应用团队）
-④ 附加组件（CNI、CoreDNS、Ingress、CSI）
-⑤ 集群内 Operator 与 CRD
-```
+集群升级遵循固定顺序：先升级控制面（kubeadm、kubelet、kubectl 与控制面组件），确认稳定后再逐节点升级工作节点，最后升级网络、存储、Ingress、CSI 等附加组件。控制面是集群大脑，先升并验证可用性；工作节点分批排空升级，保持业务副本冗余；附加组件跟随节点，避免网络存储与新版本不兼容。版本偏斜有支持范围：控制面与节点、各组件之间的版本差不能超过官方允许的跨度，不能跨大版本直接跳。
 
-顺序错了会出问题：先升 kubelet 而 apiserver 还是旧版本，可能因为新特性不被识别而报错。
+| 阶段 | 操作 | 风险点 |
+| --- | --- | --- |
+| 控制面 | 升级 kubeadm、控制面组件、kubelet | API 变更、控制面不可用 |
+| 工作节点 | 分批 drain 后升级 kubelet | 业务副本短时迁移 |
+| 附加组件 | 网络、存储、Ingress、CSI | 与新版本兼容性 |
+| 版本偏斜 | 控制面/节点/组件版本差 | 超支持范围不被保障 |
 
-### 升级前必做的四件事
+顺序不能颠倒：先升节点会与旧控制面版本差过大；附加组件未适配新版会造成网络或存储故障。升级前确认当前版本与目标版本之间的偏斜规则，跨度太大时分批逐小版本升级，而不是一次跳多版。每个阶段升级后验证集群状态与业务副本，再进入下一阶段。
+
+控制面升级逐节点处理：先升级第一个控制面，确认 API 可用、组件 Pod 正常，再处理其余控制面节点。多控制面集群避免同时升级，保留一个可用平面。工作节点分批 drain，每批升级后确认副本重新调度、业务无中断，再继续下一批。附加组件如 CNI、CSI、Ingress、CoreDNS 按其兼容矩阵升级，网络存储异常会直接影响业务连通。
+
+升级窗口选业务低峰，提前通知相关团队。升级前导出当前清单与配置，记录各组件版本。每个阶段留命令输出与状态截图，便于事后核对。若某阶段验证不通过，暂停后续升级，先排查当前问题，不带着故障进入下一阶段。
+
+### kubeadm 升级 plan 与 apply
+
+kubeadm 集群升级先 `kubeadm upgrade plan` 查看可升级版本与组件变更，确认目标版本与风险后再 `kubeadm upgrade apply` 执行控制面升级。plan 输出列出控制面组件、kubelet 等将被更新的版本；apply 过程更新控制面静态 Pod 与配置。控制面升级完成后，逐节点升级 kubelet 与 kubeadm 软件包，重启 kubelet。
 
 ```bash
-# ① etcd 备份（最重要，没有它就没有退路）
-ETCDCTL_API=3 etcdctl snapshot save /backup/etcd-$(date +%F).db \
-  --endpoints=https://127.0.0.1:2379 \
-  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
-  --cert=/etc/kubernetes/pki/etcd/server.crt \
-  --key=/etc/kubernetes/pki/etcd/server.key
-
-# ② 检查可升级版本
+# 查看升级计划与目标版本
 kubeadm upgrade plan
 
-# ③ 检查已弃用 API
-kubectl get --raw /metrics | grep apiserver_requested_deprecated_apis
-
-# ④ 检查组件兼容性
-kubectl -n kube-system get deploy --show-labels
-```
-
-**弃用 API 是升级最大的坑**：1.25 移除了 PSP、1.26 移除部分 autoscaling/v2beta2、1.29 移除 flowcontrol v1beta。升级后这些对象会直接失效。
-
-提前检测：
-
-```bash
-# 用 kubent / pluto 扫集群里的弃用资源
-kubent
-```
-
-### kubeadm 升级步骤（单控制面）
-
-```bash
-# ① 升级 kubeadm
-apt-get update && apt-get install -y kubeadm=1.29.0-1.1
-kubeadm version
-
-# ② 升级控制面组件
+# 应用控制面升级（示例目标版本）
 kubeadm upgrade apply v1.29.0
-# 交互确认后，会升级 apiserver/controller-manager/scheduler/etcd
 
-# ③ 升级 kubelet 与 kubectl
-apt-get install -y kubelet=1.29.0-1.1 kubectl=1.29.0-1.1
-systemctl daemon-reload && systemctl restart kubelet
-
-# ④ 解除节点不可调度（如果是单节点集群）
-kubectl uncordon <node>
+# 节点上升级 kubelet 软件包并重启
+# apt-mark unhold kubelet && apt-get install -y kubelet=1.29.0
+# systemctl restart kubelet
 ```
 
-多控制面时，其余节点用：
+升级前先把 kubeadm、kubelet 软件包做好版本锁定与仓库准备，避免升级时装到意外版本。控制面节点逐个处理，观察组件 Pod 与 API 可用性。节点升级前排水（drain）驱逐业务 Pod，升级完 uncordon 重新调度。每步保留命令输出与版本记录，便于事后核对升级过程。
+
+### API 弃用项检查
+
+版本升级常伴随 API 废弃：旧版本的资源 API 在新版被移除或替换，清单若仍用弃用版本，升级后创建或更新会报错。升级前用 `kubectl api-resources` 查看当前可用 API 版本，配合 pluto 等工具扫描集群里用到的弃用 API。检查覆盖 Deployment、Service、Ingress、RBAC 等清单，把弃用字段与版本替换为新 API 写法。
 
 ```bash
-kubeadm upgrade node
+# 查看可用 API 资源与版本
+kubectl api-resources -o wide
+
+# 用 pluto 扫描已弃用 API（示例）
+# pluto detect-helm --target-versions k8s=v1.29.0
+# pluto detect-files -d ./manifests
 ```
 
-### 工作节点升级（逐台进行）
+弃用检查要在升级前完成：集群内运行的资源、Git 里的清单、CI 模板都要扫到。升级后再发现 API 报错，业务已经受影响。扫描出的弃用项逐个替换并在测试环境验证。除 API 版本外，核对 admission、kubelet 配置、镜像仓库等是否兼容目标版本，避免控制面起来但业务组件不工作。
+
+API 弃用常伴随字段结构调整：旧版本字段在新 API 中改名、合并或移除，只换版本号不改清单会导致解析失败。检查范围覆盖 Deployment、StatefulSet、Ingress、RBAC、CRD 等各类资源。工具扫描出结果后，按资源类型逐项改造，在测试集群应用清单确认无报错。升级前再跑一次扫描，确保没有遗漏的弃用写法进入生产。
+
+除资源清单外， admission webhook、kubelet 配置参数、存储驱动与网络插件也要核对兼容矩阵。新版本移除的旧特性会影响既有部署，提前在测试环境验证业务镜像与组件兼容性，避免控制面正常但工作负载起不来。
+
+### 节点排水与回退边界
+
+升级工作节点先 `kubectl drain` 驱逐该节点上的 Pod，保证业务副本在其他节点运行；升级完成后 `kubectl uncordon` 恢复可调度。排水前确认业务有足够副本与冗余，单节点排空不会导致服务中断。回退边界要认清：控制面与节点升级到新版本后，Kubernetes 不支持简单降级回退，软件包与数据结构升级后难以完整还原。
 
 ```bash
-# ① 驱逐（尊重 PDB）
+# 排空节点（忽略无副本控制器的 Pod）
 kubectl drain <node> --ignore-daemonsets --delete-emptydir-data
 
-# ② 升 kubeadm + kubelet
-apt-get install -y kubeadm=1.29.0-1.1 kubelet=1.29.0-1.1
-kubeadm upgrade node
-systemctl restart kubelet
-
-# ③ 恢复调度
+# 升级完成后恢复调度
 kubectl uncordon <node>
+
+# 升级前备份 etcd（唯一可靠退路）
+# etcdctl snapshot save /backup/etcd-pre-upgrade.db
 ```
 
-`drain` 的注意事项：
+真正的退路是升级前的 etcd 快照：升级出严重问题时，可基于快照在控制面恢复到升级前状态，但这属于整体回滚，要提前演练并确认快照可用。不要假设升级后能像软件降级一样直接退回旧版。升级窗口选业务低峰，保留备份快照与集群配置清单，回滚方案在事前明确，而不是故障时临时判断。
 
-- `--ignore-daemonsets` 必须加（DaemonSet 的 Pod 无法驱逐）。
-- `--delete-emptydir-data` 会删除 emptyDir 数据，有状态服务要确认。
-- 有 PDB 的服务会阻止一次性驱逐太多，**没 PDB 的服务会被一次清空**。
+回滚边界要认清：kubelet、控制面组件升级后，数据结构与 API 可能已变化，单纯把软件包换回旧版不一定能正常启动。节点级问题可通过重新调度、重建节点缓解；集群级严重故障才考虑 etcd 快照整体恢复，且会丢失快照之后的变更。升级前验证快照可恢复，比故障时才发现备份不可用可靠得多。
 
-### 常见故障
+升级后观察期核对：API 兼容性、业务副本状态、网络存储连通、组件日志无报错。记录实际版本与遗留事项。超出偏斜范围的集群不能直接升，需逐版本过渡；附加组件先查兼容矩阵再动控制面。整个升级过程以 etcd 备份为底线，事前明确什么情况回滚、由谁决策、怎么执行。
 
-| 现象 | 原因 | 处理 |
-| --- | --- | --- |
-| `kubeadm upgrade apply` 卡住 | etcd 健康检查失败 / 组件不健康 | 先 `kubectl get cs`（老版本）/ 查 `kubeadm upgrade plan` |
-| 升级后 Calico 不工作 | CNI 版本与新内核/新 API 不兼容 | 升级 CNI 到匹配版本 |
-| Pod 全部 Pending | kubelet 未连上 / CNI 未就绪 | `journalctl -u kubelet` |
-| 某些对象报 "no matches for kind" | CRD 版本不匹配 | 先升级 Operator/CRD |
-| 证书报错 | 升级过程证书未轮换 | `kubeadm certs check-expiration` |
+### 本章要点
 
-### 证书这件事
-
-kubeadm 的证书默认 1 年。升级会**自动续期控制面证书**，但**不续期 kubelet 客户端证书**（那由 kubelet 自己轮换）。
-
-```bash
-kubeadm certs check-expiration
-kubeadm certs renew all      # 手动全量续期
-```
-
-忘记这件事的后果：一年后集群突然全部不可用（apiserver 证书过期）。
-
-### 升级策略建议
-
-| 集群 | 策略 |
-| --- | --- |
-| 生产 | 先升测试集群 → 灰度一个节点池 → 全量。版本落后不超过 1 个小版本 |
-| 小团队 | 每季度升一次，跟住社区节奏，避免积压 |
-| 托管 K8s | 控制面由厂商升级，重点管 kubelet 版本与工作负载兼容性 |
-
-**不要长期停留在老版本**：积压 3 个版本后，升级会变成"一次跨三个版本的大手术"，风险指数级上升。
-
-### 回退的现实
-
-```
-升级失败 → 恢复 etcd 快照 → 重装旧版本组件 → 重启
-```
-
-这条路径可行，但：
-
-- 升级后**新写入的数据会丢失**（快照之后的所有变更）。
-- 耗时通常 1–3 小时。
-- 需要提前演练。
-
-所以真正的策略是**先在非生产环境完整演练一遍升级**，而不是指望回退。
-
-### 升级检查清单
-
-```
-□ etcd 快照已备份并验证可恢复
-□ kubeadm upgrade plan 无报错
-□ 弃用 API 已扫清（kubent 无输出）
-□ CNI / CoreDNS / Ingress / CSI 版本匹配
-□ 所有关键服务有 PDB
-□ 逐节点 drain 的顺序已排好
-□ 升级窗口与回滚决策点已明确（如"卡住 30 分钟就回退"）
-```
+- 升级顺序：控制面 → 工作节点 → 附加组件，顺序颠倒会造成版本差过大或兼容性故障
+- 版本偏斜受官方支持范围约束，跨度过大时分批逐小版本升级，每阶段验证后再继续
+- `kubeadm upgrade plan` 看变更与目标版本，`apply` 升控制面，节点升级 kubelet 并重启
+- 升级前用 api-resources 与 pluto 扫描弃用 API，清单、运行资源与 CI 模板都要替换
+- 节点升级先 drain 驱逐 Pod、确认副本冗余，完成后 uncordon 恢复调度
+- 升级后不支持简单降级，唯一可靠退路是升级前的 etcd 快照；备份与回滚方案事前备好并演练

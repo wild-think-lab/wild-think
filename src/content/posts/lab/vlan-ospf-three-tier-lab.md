@@ -1,140 +1,116 @@
 ---
 title: 实验：三层交换机上做 VLAN 间路由 + OSPF 互通
-description: 从零搭一个"两台三层交换机 + 两端接入 VLAN"的实验，含完整配置、验证命令、以及四个必踩的坑。
+description: 三层网络实验：VLAN 与 trunk，OSPF 多区域，邻接核对，连通验证与三类故障注入，配置可复现。
 date: 2026-07-21
 tags: [实验,路由交换,认证]
 ---
 
-目标：两台接入交换机各带一个 VLAN，通过三层交换机互联，两个 VLAN 之间能互通，并且路径由 OSPF 动态学习而不是静态路由。
+### 起因：原理背得熟，一配 VLAN 和 OSPF 就不通
 
-## 一、拓扑与地址规划
+VLAN 怎么隔离、OSPF 怎么选路概念能讲出来，但搭实验配完 trunk 不通、邻居起不来、跨 VLAN 互访失败，又说不清卡在哪层。做实验的价值是把配置、核对命令和故障现象串起来。本篇不展开协议原理，也不做单点邻接排障，而是搭整套三层实验：两台三层交换机加两端接入 VLAN，配 VLAN 与 trunk，跑 OSPF 多区域，命令核对邻接和路由，验证端到端连通，再注入三类典型故障观察现象。
 
-```
-PC1(192.168.10.10) ── SW1(VLAN10) ── L3-A(Vlanif10 192.168.10.1)
-                                      │
-                              (10.0.0.0/30 互联)
-                                      │
-                              L3-B(Vlanif20 192.168.20.1)
-                                      │
-                     SW2(VLAN20) ── PC2(192.168.20.10)
-```
+### 实验拓扑与 VLAN、trunk 基础配置
 
-| 设备 | 接口 | 地址/配置 |
-| --- | --- | --- |
-| L3-A | Vlanif10 | 192.168.10.1/24 |
-| L3-A | Vlanif100 | 10.0.0.1/30（互联） |
-| L3-B | Vlanif20 | 192.168.20.1/24 |
-| L3-B | Vlanif100 | 10.0.0.2/30 |
-
-## 二、二层准备（SW1 / SW2）
+拓扑两台三层交换机互联，各自下联接入 VLAN；交换机之间互联链路设为 trunk，放行需要互通的 VLAN；各 VLAN 配三层网关，实现 VLAN 间路由。先规划 VLAN 编号、网段和交换机端口角色，避免边配边改。
 
 ```text
-# SW1
-vlan batch 10
-interface GigabitEthernet0/0/1
- port link-type access
- port default vlan 10
-interface GigabitEthernet0/0/2
- port link-type trunk
- port trunk allow-pass vlan 10
+拓扑：
+SW1 -- trunk 互联 -- SW2
+SW1 下联 VLAN 10，SW2 下联 VLAN 20
+VLAN10 网段 10.0.10.0/24，VLAN20 网段 10.0.20.0/24
 ```
 
 ```text
-# SW2
-vlan batch 20
-interface GigabitEthernet0/0/1
- port link-type access
- port default vlan 20
-interface GigabitEthernet0/0/2
- port link-type trunk
- port trunk allow-pass vlan 20
+# 华为风格：创建 VLAN，接入端口划 VLAN，互联口设 trunk
+vlan 10
+vlan 20
+# 下联接入口：port link-type access，port default vlan 10
+# 互联口：port link-type trunk，port trunk allow-pass vlan 10 20
 ```
 
-关键点：trunk 上**必须显式放行对应 VLAN**。华为默认只放行 VLAN 1，漏了这一步的现象是"PC 起不来、ARP 学不到"。
+接入端口承载单个 VLAN，trunk 端口带标签透传多个 VLAN。配置后先核对端口类型和放行列表，确认互联链路两侧放行的 VLAN 一致。三层网关配在 SVI（VLAN 接口）上，IP 同网段规划。VLAN 间能否路由，先看本交换机 SVI 是否 up、下联终端网关是否指向对应 SVI 地址。
 
-## 三、三层与 OSPF（L3-A / L3-B）
+### OSPF 多区域配置
+
+互联链路和 SVI 宣告进 OSPF，按区域划分：核心互联放区域 0，接入网段可放普通区域。区域 0 是骨干，其他区域必须与骨干相连；路由器进程、Router ID、宣告网段和区域要一致才能建立邻接。
 
 ```text
-# L3-A
-vlan batch 10 100
-interface GigabitEthernet0/0/1
- port link-type trunk
- port trunk allow-pass vlan 10
-interface GigabitEthernet0/0/2
- port link-type access
- port default vlan 100
-
-interface Vlanif10
- ip address 192.168.10.1 24
-interface Vlanif100
- ip address 10.0.0.1 30
-
+# 华为风格：启动 OSPF，设置 Router ID，宣告网段进区域
 ospf 1 router-id 1.1.1.1
  area 0
-  network 10.0.0.0 0.0.0.3
-  network 192.168.10.0 0.0.0.255
+  network 10.0.10.0 0.0.0.255
+  network 10.0.12.0 0.0.0.255
 ```
+
+Cisco 对应写法是 `router ospf 1`、`router-id`，再用 `network 网段 反掩码 area 0` 宣告。
+
+OSPF 宣告用反掩码（ wildcard mask），写错掩码会导致网段没进进程。Router ID 建议手工指定稳定地址，避免选举抖动。区域规划上，非骨干区域不要脱离 area 0 直连。配置前确认两端 OSPF 进程号虽可不匹配，但区域号、Hello/Dead 时间、认证和子网掩码要一致，否则邻居起不来。
+
+### 邻接与路由核对命令
+
+配完不要只看配置，用命令核对邻居状态和学到的路由。邻居达到 Full 状态才说明邻接建立完成；路由表能看到对端网段，说明选路生效。
 
 ```text
-# L3-B
-vlan batch 20 100
-interface GigabitEthernet0/0/1
- port link-type trunk
- port trunk allow-pass vlan 20
-interface GigabitEthernet0/0/2
- port link-type access
- port default vlan 100
+# 华为：查看 OSPF 邻居与路由
+display ospf peer brief
+display ip routing-table protocol ospf
 
-interface Vlanif20
- ip address 192.168.20.1 24
-interface Vlanif100
- ip address 10.0.0.2 30
-
-ospf 1 router-id 2.2.2.2
- area 0
-  network 10.0.0.0 0.0.0.3
-  network 192.168.20.0 0.0.0.255
+# Cisco 对应：
+show ip ospf neighbor
+show ip route ospf
 ```
 
-**注意**：`network` 用的是反掩码。`0.0.0.3` 对应 /30，`0.0.0.255` 对应 /24。写成正掩码是最常见的配置错误。
+邻居状态停在 Init、2-Way、ExStart 或 Loading，对应不同问题阶段：Init 表示还没收到对方 Hello；区域号、认证、掩码或时间不匹配常见于邻居卡住。路由表没有 OSPF 条目，先查邻居是否 Full、网段是否正确宣告。核对 SVI 和互联口 IP 是否同子网，接口是否 up。把邻居状态、路由条目和接口状态三张表对照看，能快速定位是邻接问题还是宣告问题。
 
-## 四、验证五步
+### 端到端连通性验证
 
-```bash
-# 1) 邻接关系
-display ospf peer brief          # 期望 Full
+从一端终端 ping 对端 VLAN 地址，验证跨交换机、跨 VLAN 全程连通。ping 通只代表三层可达，再用 traceroute 看路径是否按预期走 OSPF 选路。
 
-# 2) 路由表里有对方的业务网段
-display ip routing-table protocol ospf | include 192.168
-# 期望：192.168.20.0/24  OSPF  10.0.0.2 ...
-
-# 3) 端到端连通
-ping -a 192.168.10.10 192.168.20.10    # 从 PC1 视角（部分设备支持 -a 指定源）
-
-# 4) 路径确认
-tracert 192.168.20.10                  # 应看到两跳
-
-# 5) 反向也通（单向通是最容易漏的）
-# 在 PC2 上 ping 192.168.10.10
+```text
+# 终端或交换机上验证连通与路径
+ping 10.0.20.1
+tracert 10.0.20.1
 ```
 
-## 五、四个必踩的坑
+验证分两段：先同 VLAN 内互通，再跨 VLAN，最后跨交换机；哪一段不通就回到对应层查。ping 不通先看目的网关是否可达、路由是否回程对称。OSPF 选路结果看路由表优先级和度量，双链路时关注是否走预期路径。实验记录每步验证结果，便于故障注入前后对比。
 
-1. **trunk 未放行 VLAN**：现象是同 VLAN 内 PC 之间都不通。判据 `display port vlan` 看 trunk 的实际允许列表。
-2. **Vlanif 状态 Down**：VLAN 里没有 Up 的成员口时，Vlanif 会 Down（除非配置 `undo shutdown` 且存在 Up 口）。`display ip interface brief` 能看到 `DOWN`。
-3. **OSPF 宣告了错误的网段**：宣告 `192.168.10.0 0.0.0.255` 而接口是 /24 没问题，但若接口是 /25 却宣告 /24，会把不属于自己的网段一起通告，形成黑洞路由。
-4. **PC 网关配错**：VLAN 10 的 PC 网关必须是 `192.168.10.1`；写成互联地址 `10.0.0.1` 时同 VLAN 可通、跨 VLAN 不通。
+### 三类故障注入与现象
 
-## 六、加练：把实验变成可交付的报告
+在已通的实验上故意制造三类典型故障，观察对应现象和核对命令，加深对配置依赖的理解。
 
-记录这三张表，才算完成一次"实验"而不是"点了几下命令"：
+| 注入故障 | 现象 | 核对方向 |
+| --- | --- | --- |
+| trunk 漏放 VLAN | 对应 VLAN 跨交换机不通 | 两端 trunk 放行列表是否一致 |
+| OSPF 区域号不一致 | 邻居卡在非 Full | display ospf peer 看状态与区域 |
+| 下联端口划错 VLAN | 终端拿不到同网段网关 | 端口 link-type 与 default vlan |
+| 链路协议未启 | 端口 Up 但无邻接 | 接口是否关闭 STP 阻塞或链路层异常 |
 
-| 表 | 内容 |
-| --- | --- |
-| 地址表 | 设备/接口/VLAN/IP/掩码 |
-| 邻接表 | OSPF 邻居、状态、Router ID |
-| 路由表 | 目的网段、下一跳、出接口、开销 |
+每注入一类，先复现现象，再用对应命令定位，最后恢复配置重新验证连通。故障恢复后重跑 ping 和 traceroute，确认回到全通状态。实验中还可观察：接口 shutdown 后邻居消失、路由撤回；认证配置两端不一致邻居不建立。记录每类故障的特征命令输出，形成自己的排障对照。
 
-再补一段"故障注入"记录：把 L3-B 的 `Vlanif100` 关掉，观察路由撤销时间（默认 Dead 40s），恢复后重新收敛——这条能证明 OSPF 计时器真的生效。
+### 实验复盘与可复现要点
 
-> 一句话：**三层互通的验证顺序永远是 二层 → 接口状态 → 路由表 → 端到端 → 反向。跳过任何一步，都会把问题猜错层。**
+一套实验能复现，关键是配置和核对步骤成文。把拓扑、网段、VLAN、端口角色、OSPF 区域规划记下来，命令按设备风格归档；换人按文档能重新搭通。复现时先核对基础配置（端口、VLAN、IP），再启路由协议，最后验证连通，不要一上来调 OSPF 参数。
+
+```text
+# 实验交付清单：
+# 拓扑与地址规划、端口角色、各设备配置、邻居与路由核对输出、故障注入记录
+```
+
+实验环境与生产注意事项不同：实验端口和网段可随意规划，生产要按现网地址表和冗余设计。做完实验总结哪些配置必须两端一致（trunk 放行、区域、认证、掩码），哪些是本地配置（VLAN、SVI）。把排查顺序固化：物理与接口 → VLAN 与 trunk → 三层连通 → 路由协议 → 端到端验证。
+
+
+实验先画清拓扑：两台三层交换机之间跑 trunk，各自下联接入 VLAN，终端网关落在三层设备上。配置 VLAN 后在互联链路放行对应 VLAN，两端放行列表要一致，漏放或多放都会导致跨交换机不通；下联端口按接入模式划入指定 VLAN。OSPF 把互联网段宣告进区域，两台设备邻接起 Full 后，再核对路由表是否学到对端网段。
+
+连通性验证从同 VLAN 到跨 VLAN 逐层 ping，先通同端口再通跨设备，最后测跨 VLAN 互访；每层不通都回到对应配置核对。故障注入按层进行：trunk 漏放 VLAN 表现为对应 VLAN 跨交换机不通；区域号不一致会让邻居卡在非 Full；下联端口划错 VLAN 终端拿不到同网段网关；链路协议异常则端口虽 Up 却没有邻接。每改一处先看邻接和路由状态，再验证终端，避免一次改多处无法归因。
+
+
+实验结束后把每步配置、核对命令和观察结果记录下来，作为复盘材料；故障注入时一次只改一个变量，恢复后再注入下一个，确保现象和改动能对应。跨设备配置要双向核对，单侧配置正确不代表链路两端一致，邻接和路由状态才是最终判据。
+
+### 本章要点
+
+- 先规划 VLAN、网段和端口角色，接入口划 access，互联口配 trunk 并放行互通 VLAN，SVI 作三层网关。
+- OSPF 手工指定 Router ID，网段按反掩码宣告进对应区域，非骨干区域须连 area 0。
+- 用邻居表确认达到 Full，用路由表确认学到对端网段，接口状态、邻居、路由三张表对照排查。
+- 连通性按同 VLAN、跨 VLAN、跨交换机分段验证，traceroute 核对选路路径。
+- 三类典型故障：trunk 漏放、区域号不一致、端口划错 VLAN，各有对应现象与核对命令。
+- 实验文档化保证可复现，排查顺序从接口到 VLAN 到三层到路由协议，两端一致项单独总结。

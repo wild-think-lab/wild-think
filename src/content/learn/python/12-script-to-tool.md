@@ -7,156 +7,214 @@ minutes: 35
 
 ## 一、先弄懂它是什么
 
-想象便条和工具箱的区别：便条只有自己看得懂，写完就扔；工具箱贴了标签、带说明书，别人拿到也能按步骤用。**一次性脚本**就是便条，**工具化**就是把它整理成别人能复跑、出错能查的样子。
+一次性脚本自己跑顺手，交付给别人时要能看懂参数、给出明确报错、装好就能用。把脚本变成工具，核心是参数规范、入口可装、日志与退出码有约定、说明可读。这一章讲 `argparse` 子命令、`pyproject.toml` 的入口点、`pipx`/`uv tool install` 分发、日志与退出码约定，以及 README 与 `--help` 的可读性。语言基础与模块拆分在对应章节。
 
-一句话定义：工具化是把"自己临时跑一下"的脚本整理成"参数可配、日志可查、返回码有含义"的形态。它不要求一上来就打包发布，先做到目录清晰、不写死路径就算起步。
+### 从脚本到工具的差别
 
-这张表是本节的字典，卡住时回来查一行就行。
+脚本习惯把路径、参数写死在文件里；工具要把可变项暴露成命令行参数，给默认值与帮助说明。别人不看源码就能通过 `--help` 知道用法；错误时退出码与信息可读，而不是抛一串堆栈。可重复、可安装、可解释，是工具化的三个目标。
+
+### argparse 子命令
+
+```
+ArgumentParser：主解析器，定义全局参数
+add_subparsers：带子命令，各子命令有独立参数
+parse_args：解析后按子命令分发到对应函数
+```
+
+一个工具做多件事时用子命令分组，如统计、导出、清理。每个子命令写自己的参数、帮助描述与处理函数；主程序解析后按子命令调度。参数类型、必填项、校验在解析层完成。
+
+### 入口点与 pyproject
+
+```
+[project.scripts]：声明命令名到模块函数的映射
+安装后系统 PATH 里出现对应命令，直接调用
+```
+
+在 `pyproject.toml` 的 `[project.scripts]` 里写命令名与入口函数（如 `mytool = mypkg.cli:main`），打包安装后生成可执行命令。入口函数接收参数、返回退出码。这样别人不用记 Python 模块路径，直接敲命令即可。
+
+### 分发：pipx 与 uv tool install
+
+```
+pipx install：为工具建隔离环境，暴露全局命令
+uv tool install：同类隔离分发，速度更快
+```
+
+工具类应用适合隔离环境安装，避免依赖污染全局 Python；库才装到项目虚拟环境。分发前确认入口点声明正确、依赖清单完整，别人一条命令装好即用。
+
+### 日志与退出码约定
+
+```
+退出码 0：成功
+非零：失败，按类型区分参数错、运行错、未找到等
+日志：分级输出，关键步骤与错误带上下文
+```
+
+工具不要把异常堆栈直接抛给最终用户；捕获后输出可读错误并返回非零退出码，便于脚本调用方判断成败。日志区分普通信息与错误，安静模式可减少输出。
+
+### README 与 --help 可读性
+
+`--help` 是命令行里的说明书：每个参数写清含义、默认值、示例；README 给出安装、快速开始、常见用法与退出码说明。帮助文案简洁具体，示例能直接复制运行；参数命名一致，避免同义参数并存。
+
+这张表是本节字典：
 
 | 词 | 一句话解释 |
 | --- | --- |
-| 日志分析 | 从文本日志里按行统计关键字段，如状态码次数、来源地址分布 |
-| 批量处理 | 用循环对一组文件做同样操作，如统一改名、批量替换内容 |
-| 命令行参数 | 运行脚本时在后面传入的输入，由 argparse 解析成可读取的选项 |
-| 返回码 | 程序结束时回给系统的整数，0 表示成功，非 0 表示各类失败 |
-| 日志分级 | 按重要程度区分 INFO、WARNING、ERROR，方便事后筛出问题行 |
-| dry-run | 演练模式：只打印将要做的改动，不真正执行，用于核对清单 |
-| 配置 | 脚本里可调整的取值，优先级通常是默认值、配置文件、环境变量、命令行参数 |
+| argparse | 命令行参数解析库 |
+| 子命令 | 一个工具下分组的独立操作 |
+| 入口点 | 安装后生成命令的模块函数映射 |
+| pyproject.toml | 项目元数据与依赖配置文件 |
+| pipx | 隔离环境安装命令行工具 |
+| 退出码 | 标识成功与失败类型的状态码 |
+| --help | 命令行内的参数说明 |
+| README | 安装用法与示例的项目说明 |
 
-首次出现的说法先就地讲清：**返回码**会被定时任务和调度器读取，失败却返回 0 就会被当成成功；**dry-run** 是批量改动前必走的一道保险。
+合格工具与一次性脚本的差别在参数外露、入口可装、依赖隔离、退出码可读、说明齐全：
+
+- 合格：argparse 分子命令带帮助，入口点声明命令，pipx/uv 隔离安装，错误可读加非零退出码，README 与 --help 给示例。
+- 不合格：参数写死在源码，无入口点靠手跑模块，依赖装全局，出错抛堆栈，没有帮助说明。
+
+**底线：可变项用 argparse 子命令外露；入口点声明命令可安装；工具隔离分发；退出码分级、错误可读；--help 与 README 给可复制示例。**
 
 ## 二、动手：写日志统计脚本，再做一个批量改名工具
 
-**Step 1｜准备练习目录与样本日志**
-
-先建目录、造一份小样本日志，后面的脚本都在这个目录里跑，路径问题先排除掉。
-
-```bash
-mkdir -p ~/lab/tool/logs && cd ~/lab/tool
-cat > logs/sample.log <<'EOF'
-127.0.0.1 GET /home 200
-127.0.0.1 GET /login 404
-127.0.0.1 POST /submit 500
-EOF
-# 预期：logs/sample.log 有三行访问记录
-```
-
-若文件没生成，先 `pwd` 确认当前目录，再检查 `logs` 目录是否建好。
-
-**Step 2｜写日志统计脚本**
-
-按行切分日志，统计每个状态码出现几次；参数从命令行传入，缺参数时给出用法提示并返回参数错误码。
+1. 定义子命令与参数：
 
 ```python
-# count_status.py
-import sys
-from pathlib import Path
-
-
-def main(argv):
-    if len(argv) < 2:
-        print("usage: count_status.py LOGFILE", file=sys.stderr)
-        return 2
-    counts = {}
-    for line in Path(argv[1]).read_text(encoding="utf-8").splitlines():
-        parts = line.split()
-        if len(parts) >= 3:
-            code = parts[-1]
-            counts[code] = counts.get(code, 0) + 1
-    for code, n in sorted(counts.items()):
-        print(code, n)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv))
-```
-
-```bash
-python3 count_status.py logs/sample.log
-# 预期：200 1 / 404 1 / 500 1，各占一行
-```
-
-若返回 2 并打印 usage，说明没传日志路径；若抛 `FileNotFoundError`，先核对传入的文件路径相对当前目录是否正确。
-
-**Step 3｜加 argparse 与 dry-run，做批量改名**
-
-批量改动先支持演练模式：打印将要改名的清单，核对无误再去掉开关真正执行。
-
-```python
-# rename.py
 import argparse
+
+def main():
+    parser = argparse.ArgumentParser(prog="mytool", description="日志统计与批量改名")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_stat = sub.add_parser("stats", help="统计日志错误数")
+    p_stat.add_argument("file", help="日志文件路径")
+
+    p_rename = sub.add_parser("rename", help="批量改名")
+    p_rename.add_argument("dir", help="目标目录")
+    p_rename.add_argument("--dry-run", action="store_true", help="只打印不执行")
+
+    args = parser.parse_args()
+    if args.command == "stats":
+        return stats(args.file)
+    return rename(args.dir, args.dry_run)
+```
+
+子命令各带参数与帮助；`dest` 记录选中的命令再分发。
+
+2. 退出码与错误处理：
+
+```python
 import sys
-from pathlib import Path
 
-
-def main(argv=None):
-    p = argparse.ArgumentParser(description="批量给文件加前缀")
-    p.add_argument("dir")
-    p.add_argument("--prefix", default="bak_")
-    p.add_argument("--dry-run", action="store_true")
-    a = p.parse_args(argv)
-    for f in Path(a.dir).iterdir():
-        if f.is_file():
-            target = f.with_name(a.prefix + f.name)
-            if a.dry_run:
-                print("would rename", f.name, "->", target.name)
-            else:
-                f.rename(target)
-    return 0
-
+def stats(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            count = sum(1 for line in f if "error" in line)
+        print(f"errors={count}")
+        return 0
+    except FileNotFoundError:
+        print(f"找不到文件: {path}", file=sys.stderr)
+        return 2
 
 if __name__ == "__main__":
     sys.exit(main())
 ```
 
-```bash
-python3 rename.py logs --dry-run
-# 预期：只打印将要改名的文件，原文件不动
+成功返回 0，文件不存在返回 2；错误信息走标准错误，`sys.exit` 把退出码交给调用方。
+
+3. 声明入口点：
+
+```toml
+[project]
+name = "mytool"
+version = "0.1.0"
+
+[project.scripts]
+mytool = "mypkg.cli:main"
 ```
 
-若 dry-run 清单和预期不符，先核对目录里实际有哪些文件；正式执行前务必先跑一遍演练。
+安装后 PATH 出现 `mytool`，`main` 作为命令入口返回退出码。
 
-**Step 4｜看清返回码的含义**
-
-不同失败用不同返回码区分：0 成功，2 参数错误，大于 2 留给业务错误，调度器才能据此判断成败。
+4. 隔离安装与验证帮助：
 
 ```bash
-python3 count_status.py
-echo $?
-# 预期：缺参数时退出码为 2；正常运行退出码为 0
+pipx install .
+mytool --help
+mytool stats app.log
+# 预期：隔离环境装好命令；--help 列出子命令与参数；stats 输出错误数
 ```
 
-若程序报错后退出码仍是 0，说明异常没接住或 `sys.exit` 写死了 0，调度器会把失败当成成功。
+```bash
+uv tool install .
+# 预期：同样隔离安装，适合追求安装速度的场景
+```
+
+5. 写 README 快速开始：
+
+```text
+### 安装
+pipx install .
+
+### 统计日志错误
+mytool stats app.log
+
+### 批量改名（先彩排）
+mytool rename ./files --dry-run
+```
+
+README 给可复制命令；`--dry-run` 先打印改动再实际执行。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 脚本在我电脑能跑、换机器找不到文件 | 路径写死成自己机器的绝对路径 | 脚本里搜硬编码绝对路径，改用命令行参数或 Path |
-| 跑完没有任何痕迹可查 | 全用 print，出错后没有日志留存 | 关键步骤走 logging，分级输出到 stderr |
-| 批量操作直接把文件改坏 | 没先 dry-run 就执行改名或覆盖 | 先带 --dry-run 跑一遍确认清单，再正式执行 |
-| 退出码永远是 0 | 出错也没返回非 0，调度器以为成功 | 按 0 成功、2 参数错、大于 2 业务错设置返回码 |
-| 新环境 import 失败 | 依赖没写进清单，只在本机装过 | 在虚拟环境里 pip freeze 导出 requirements.txt |
-| 必须先手工建目录或先跑另一个脚本 | 存在隐式前置步骤，说明文档没写 | 把前置步骤写进 README，或在脚本里自动建目录 |
+| 别人不知道怎么用 | 参数未外露、无帮助说明 | 补 argparse 参数描述与 --help 示例 |
+| 安装后找不到命令 | 未声明入口点 | 检查 [project.scripts] 命令与函数映射 |
+| 工具依赖污染全局环境 | 未用隔离方式安装 | 用 pipx 或 uv tool install 隔离安装 |
+| 调用方无法判断成败 | 未规范退出码 | 成功 0、失败非零，按类型区分 |
+| 用户看到一堆堆栈 | 异常未捕获转换为可读错误 | 捕获异常输出可读信息并返回非零 |
+| 子命令参数混乱 | 未用子命令分组 | 按操作拆分子命令，各写参数与帮助 |
+| 帮助文案看不懂 | 参数描述缺含义与示例 | 补默认值、用途与可复制示例 |
+| 改名等操作误改文件 | 缺 dry-run 彩排 | 提供 dry-run 先打印改动范围 |
 
 ## 四、五个坑
 
-1. **路径硬编码**：把日志目录写成自己机器的绝对路径，换台机器目录不存在，脚本第一步就崩。输入路径一律由命令行参数传入，内部用 Path 拼接。
-2. **全靠 print 当日志**：print 不分级，关窗口就没痕迹；后台跑的时候分不清哪句是正常输出、哪句是报错。关键信息用 logging，日志走 stderr，给管道的数据输出走 stdout。
-3. **批量操作不先演练**：改名、删文件、覆盖这类操作直接正式执行，清单看错就无法撤回。先支持 `--dry-run`，打印将要做的改动，核对无误再去掉开关执行。
-4. **失败也返回 0**：程序抛异常没接住，或 `sys.exit(0)` 写死，定时任务看到 0 就当成成功，实际早已出错。参数错返回 2，业务错返回大于 2 的码。
-5. **脚本依赖私有环境变量**：靠自己 shell 里 export 的变量取值，换终端就丢。配置按"默认值 < 配置文件 < 环境变量 < 命令行参数"的优先级读取，敏感值不写进代码。
+1. **参数写死在源码里**
+   现象：换个文件或目录就要改代码。
+   原因：可变项未暴露成命令行参数。
+   怎么避免：用 argparse 把路径、开关等做成参数，给默认值与帮助。
+
+2. **只给源码不给入口点**
+   现象：别人要记模块路径和 Python 命令才能跑。
+   原因：未在 pyproject 声明 scripts 入口点。
+   怎么避免：配置 [project.scripts] 映射命令到 main，安装后直接敲命令。
+
+3. **工具依赖装进全局环境**
+   现象：与其他 Python 环境依赖冲突。
+   原因：工具用普通 pip 安装到全局。
+   怎么避免：命令行工具用 pipx 或 uv tool install 隔离环境分发。
+
+4. **出错直接抛堆栈给用户**
+   现象：最终用户面对难懂的异常栈。
+   原因：未捕获并转换错误信息。
+   怎么避免：捕获异常输出可读错误到标准错误，返回非零退出码。
+
+5. **README 与 --help 缺示例**
+   现象：参数看不懂用法，要翻源码。
+   原因：帮助描述和示例不全。
+   怎么避免：每个参数写清含义默认值，README 给可复制的快速开始命令。
 
 ## 五、检查清单
 
-```text
-[ ] 能把日志文件路径作为命令行参数传入，缺参数时给出用法提示
-[ ] 能写出按行切分、统计状态码次数的脚本并核对结果
-[ ] 批量改名支持 --dry-run，先打印清单再正式执行
-[ ] 知道返回码 0 成功、2 参数错、大于 2 业务错的约定
-[ ] 关键步骤用 logging 分级输出，日志走 stderr
-[ ] 脚本里没有硬编码的本机绝对路径
-[ ] 依赖能导出到 requirements.txt，新环境可按清单安装
-[ ] 有自己的练习目录（如 ~/lab/tool），敢批量改名后再改回来
+```
+[ ] 说得出脚本与工具在可重复、可安装、可解释上的差别
+[ ] 会用 argparse 定义主解析器与全局参数
+[ ] 会用 add_subparsers 做子命令分组与分发
+[ ] 知道在 pyproject.toml 声明 [project.scripts] 入口点
+[ ] 了解 pipx 与 uv tool install 的隔离分发方式
+[ ] 会用退出码区分成功与不同类型失败
+[ ] 能把异常捕获为可读错误并写到标准错误
+[ ] 会写 --help 参数描述与默认值
+[ ] 知道危险操作提供 dry-run 彩排开关
+[ ] 有练习目录，敢把一个脚本加上子命令、入口点与说明文档
 ```

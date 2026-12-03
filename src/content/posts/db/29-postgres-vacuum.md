@@ -1,164 +1,98 @@
 ---
 title: PostgreSQL 的 vacuum 与膨胀：为什么表越用越大
-description: MVCC 与死元组、autovacuum 调参、膨胀检测 SQL，以及五个"vacuum full 把库锁死"的原因。
+description: 死元组来源、统计视图字段判读、自动回收三个关键参数、物理重写的锁代价，以及事务回卷告警的紧急处理方向。
 date: 2025-08-09
 tags: [数据库,PostgreSQL,运维]
 ---
 
-### 为什么 PG 会"越用越大"
+### 起因：表越删越大，查询却越来越慢
 
-```
-UPDATE = 插入新版本 + 标记旧版本为死元组
-DELETE = 只标记，不物理删除
-→ 死元组占空间，直到 vacuum 回收
-```
+一张业务表定期删除历史数据，磁盘占用不降反升，索引膨胀，查询扫描的页越来越多。想直接跑全表整理，又担心长时间锁表影响业务。PostgreSQL 用 MVCC 保留多版本，旧版本不会随删除立即消失，需要 vacuum 回收；回收跟不上更新删除速度，表和索引就持续膨胀。这篇讲死元组来源、统计视图判读、自动回收关键参数、物理重写锁代价与回卷告警；索引结构与执行计划另文展开。
 
-**"update 多的表"** 膨胀最严重（不是数据变多了，是死元组堆着）。
+### MVCC 与死元组从哪来
 
-### 看死元组与膨胀
+理解膨胀先理解 MVCC。更新一行时，PostgreSQL 不就地覆盖，而是写一个新版本，旧版本标记为对当前事务不可见；删除同理，旧行先标记删除而不是立刻物理抹掉。这样并发读写互不阻塞，但旧版本占据的空间需要后续 vacuum 识别并标记可复用。
+
+死元组就是这些更新删除留下的旧版本行。短时间大量更新、删除、批量改字段，会快速积累死元组。vacuum 做两件事：标记死元组所占页可复用，并更新统计信息供优化器使用；普通 VACUUM 不把空间还给操作系统，只是让表内空间可再次写入，所以表文件大小不一定立刻缩小，但内部不再无限增长。
+
+死元组堆积的直接后果是表与索引膨胀：扫描要读更多页，索引条目变多，缓存命中率下降，查询变慢。更新越频繁的表越容易膨胀，静态字典表几乎不积累死元组。判断膨胀程度不能只看表文件大小，要结合死元组数量、页数与实际有效行数。
+
+### 统计视图：n_dead_tup 等字段怎么读
+
+`pg_stat_user_tables` 是判断 vacuum 压力的主视图，记录每张用户表的更新删除计数与死元组估算：
 
 ```sql
 SELECT relname, n_live_tup, n_dead_tup,
-       round(n_dead_tup::numeric / greatest(n_live_tup,1) * 100, 2) AS dead_pct,
-       last_autovacuum, last_vacuum
+       n_tup_upd, n_tup_del, last_autovacuum, last_vacuum
 FROM pg_stat_user_tables
-ORDER BY n_dead_tup DESC LIMIT 10;
+ORDER BY n_dead_tup DESC;
 ```
 
-**判据**：
+`n_dead_tup` 是估算的死元组数量，`n_live_tup` 是估算有效行数，两者比例高说明死版本占比大。`n_tup_upd`、`n_tup_del` 反映更新删除频率，高频更新表即使当前死元组不多，也要关注回收节奏。`last_autovacuum`、`last_vacuum` 显示上次自动与手动回收时间，长期没回收的表是重点对象。
 
-```
-dead_pct > 20% 且表较大 → 需要关注
-last_autovacuum 很久以前 → autovacuum 没跟上
-```
+死元组估算基于统计信息，大批量更新后可能滞后；结合表大小、索引大小与实际行数判断膨胀，不要只凭一个字段下结论。再看 autovacuum 是否在跑、耗时多久：回收太慢追不上产生速度，死元组就持续堆积。索引膨胀单独看，普通 vacuum 回收表空间时索引也需相应整理，索引过大要评估重建。
 
-**估算膨胀**：
+### autovacuum：三个关键参数
 
-```sql
-SELECT schemaname, relname,
-       pg_size_pretty(pg_total_relation_size(relid)) AS total,
-       pg_size_pretty(pg_relation_size(relid)) AS heap
-FROM pg_stat_user_tables
-ORDER BY pg_total_relation_size(relid) DESC LIMIT 10;
-```
+自动回收由 autovacuum 后台进程负责，按表的死元组比例与阈值决定何时触发。三个关键参数控制触发门槛与回收力度：
 
-### autovacuum 调参
-
-```conf
+```ini
 autovacuum = on
-autovacuum_max_workers = 6
-autovacuum_naptime = 20s
-autovacuum_vacuum_scale_factor = 0.05     # 默认 0.2 太保守
-autovacuum_vacuum_threshold = 100
-autovacuum_vacuum_cost_limit = 2000       # 默认 200 太慢
-autovacuum_vacuum_cost_delay = 2ms
+autovacuum_vacuum_threshold = 50
+autovacuum_vacuum_scale_factor = 0.2
+autovacuum_vacuum_cost_limit = 200
 ```
 
-**核心**：
+`vacuum_threshold` 是固定死元组基数，`scale_factor` 是按有效行数计算的比例，触发阈值为两者之和；有效行数越大，按比例算出的触发线越高。小表死元组超过固定基数就触发，大表要到一定比例才触发，因此超大表可能迟迟不回收。`cost_limit` 限制 vacuum 单位时间消耗的 IO 预算，过低回收太慢，过高会抢业务 IO。
 
-```
-scale_factor 0.2 → 表有 20% 死元组才触发（大表永远等不到）
-→ 大表要单表设置（表级 reloptions）
-```
+除全局参数外，单表可设置存储参数覆盖，高频大表单独调小触发比例、调大回收预算。autovacuum 被禁用、维护窗口被误关，是膨胀积累的常见原因；确认进程在运行、日志里没有反复被中断。回收频率要和写入速度匹配：更新极频繁的表降低触发阈值，让 vacuum 持续小批量回收，而不是攒到大量死元组再一次性慢回收。
+
+autovacuum 按表逐个触发，多张大表同时到达阈值会争抢 IO 与工作进程。监控当前正在回收的表与耗时，回收排队过长时调整并发进程数与单表预算。被长时间事务锁住的表，vacuum 无法清理对应死元组，排查时先看是否有未提交事务阻塞回收。
+
+### VACUUM 与 VACUUM FULL：锁代价差别
+
+普通 `VACUUM` 与 `VACUUM FULL` 差别很大，选错会在生产造成长时间锁表。
 
 ```sql
-ALTER TABLE big_t SET (autovacuum_vacuum_scale_factor = 0.02,
-                       autovacuum_vacuum_cost_limit = 5000);
+VACUUM (VERBOSE, ANALYZE) big_table;      -- 在线回收，不排它锁
+VACUUM FULL big_table;                    -- 重写整表，持排他锁
+REINDEX INDEX CONCURRENTLY idx_name;      -- 在线重建索引
 ```
 
-### 手工 VACUUM 与 VACUUM FULL
+普通 `VACUUM` 回收可复用空间、更新统计，不阻塞正常读写，适合日常维护。`VACUUM FULL` 物理重写整表、把空间还给操作系统，期间持有排他锁，表完全不可读写；大表执行时间长，锁等待会把业务请求堆积。生产膨胀优先用普通 vacuum 配合索引重建，`VACUUM FULL` 只在低峰、有维护窗口且表确实需要物理收缩时使用，并提前评估锁表时长。
+
+索引膨胀用 `REINDEX CONCURRENTLY` 在线重建，避免普通重建锁表。批量删除历史数据后及时 vacuum，不要等表严重膨胀再补救。收缩顺序是先确认死元组来源，再用在线方式回收与重建，最后才考虑物理重写；直接上 FULL 是把小问题变成长时间锁表。
+
+### 事务 ID 回卷：wraparound 告警怎么读
+
+PostgreSQL 事务 ID 是有限计数器，用完需要回卷。vacuum 还要负责推进事务 ID 可见性边界，防止数据库进入不能再分配新事务的保护性关闭状态。日志与监控里的 wraparound 告警，是离强制关闭还有多少事务 ID 的预警。
 
 ```sql
-VACUUM (VERBOSE) t;          -- 只回收空间给"未来复用"，不缩文件
-VACUUM FULL t;               -- 重写表，真正缩小文件（锁表！）
+SELECT relname, age(relfrozenxid) AS xid_age, reltuples
+FROM pg_class
+ORDER BY xid_age DESC;
 ```
 
-**关键差别**：
+`age(relfrozenxid)` 越大，表离回卷越近；超阈值会触发强制 autovacuum，数据库可能拒绝新写。告警出现时先看哪些表事务年龄最大，优先 vacuum 这些表；长事务与复制槽会阻止旧事务 ID 被回收，是年龄降不下来的常见根因。定位并结束长期空闲事务、清理卡住的复制槽，vacuum 才能推进冻结边界。
 
-```
-VACUUM      ：并发友好，但"文件不缩"
-VACUUM FULL ：缩文件，但"AccessExclusiveLock"（全表不可读写）
-```
+回卷是比普通膨胀更紧急的问题，接近保护性关闭阈值时优先处理，而不是按日常优化排队。日常监控把表事务年龄、autovacuum 滞后与死元组比例纳入告警，避免等到 wraparound 预警才介入。
 
-**"用 VACUUM FULL 解决磁盘满"** 是常见但危险的做法。
+### 膨胀判断表
 
-### 五个"vacuum full 把库锁死"
+| 观察到的信号 | 问题环节 | 先核对的方向 |
+| --- | --- | --- |
+| n_dead_tup 占比高、last_autovacuum 很久 | 自动回收滞后 | 看触发阈值与 autovacuum 是否运行 |
+| 高频更新表持续变大 | 死元组积累 | 对照更新删除频率与回收节奏 |
+| 表文件大但有效行数少 | 表膨胀 | 普通 vacuum 回收空间，必要时低峰 FULL |
+| 索引体积过大扫描变慢 | 索引膨胀 | REINDEX CONCURRENTLY 在线重建 |
+| 执行 VACUUM FULL 后业务阻塞 | 排他锁代价 | 改用在线 vacuum 与并发重建 |
+| 表事务年龄接近回卷阈值 | wraparound 风险 | 优先 vacuum 高龄表，查长事务与复制槽 |
 
-**① 大表 VACUUM FULL 耗时数小时**
+### 本章要点
 
-```
-期间表完全不可用 → 业务超时
-```
-
-**替代**：`pg_repack`（在线重写，只短暂锁）
-
-```bash
-pg_repack -d db -t big_t
-```
-
-**② 磁盘空间不够**
-
-```
-VACUUM FULL 需要"原表 + 新表"两份空间
-→ 空间不足时直接失败
-```
-
-**③ 复制槽/长事务阻止回收**
-
-```sql
-SELECT * FROM pg_replication_slots WHERE active = false;
-SELECT pid, now() - xact_start AS dur, query FROM pg_stat_activity
-WHERE xact_start IS NOT NULL ORDER BY dur DESC LIMIT 5;
-```
-
-**"有个长事务开着"** → 死元组永远回收不了。
-
-**④ 没有监控 autovacuum 进度**
-
-```sql
-SELECT relname, phase, heap_blks_total, heap_blks_scanned
-FROM pg_stat_progress_vacuum;
-```
-
-**⑤ 误以为"VACUUM 能解决所有膨胀"**
-
-```
-索引膨胀要 REINDEX
-表膨胀要 vacuum（或 repack）
-```
-
-### 索引膨胀
-
-```sql
-REINDEX INDEX CONCURRENTLY idx_name;    -- 11+ 支持并发
-```
-
-**"索引比表还大"** → 单独 REINDEX。
-
-### 三个"能提前发现"的信号
-
-```
-① n_dead_tup 持续增长（autovacuum 没跟上）
-② 表大小增长远快于行数增长（膨胀）
-③ 事务 ID 年龄逼近 20 亿（wraparound 风险）
-```
-
-```sql
-SELECT datname, age(datfrozenxid) FROM pg_database ORDER BY 2 DESC;
-```
-
-**"xid 年龄 > 10 亿"** 必须立即处理（否则库变只读）。
-
-### 检查清单
-
-```
-□ 监控死元组比例
-□ autovacuum scale_factor 对大表下调
-□ autovacuum cost_limit 提高（跟得上写入）
-□ 没有长事务/失效复制槽
-□ 用 pg_repack 替代 VACUUM FULL（大表）
-□ 索引膨胀单独 REINDEX CONCURRENTLY
-□ 监控 xid 年龄（< 10 亿）
-□ 磁盘有"重写空间"余量
-□ 有膨胀趋势看板
-```
+- MVCC 更新删除保留旧版本，死元组靠 vacuum 回收，不回收则表与索引膨胀
+- pg_stat_user_tables 看死元组、有效行、更新删除频率与上次回收时间
+- 触发阈值由固定基数加比例因子决定，高频大表可单表覆盖参数调小阈值
+- 普通 vacuum 在线回收不阻塞，VACUUM FULL 持排他锁，生产优先在线方式
+- 索引膨胀用并发重建，批量删数据后及时 vacuum
+- 事务年龄与回卷纳入告警，长事务、复制槽会卡住冻结边界，需先清理

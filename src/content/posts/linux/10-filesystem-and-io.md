@@ -1,171 +1,98 @@
 ---
 title: 文件系统与 IO 调度：ext4、XFS、Btrfs 怎么选
-description: 四种文件系统的差异、IO 调度器的适配、挂载参数的性能与安全取舍、以及"删了文件空间不释放"的 FS 侧原因。
+description: 文件系统：ext4 与 xfs 取舍，inode 耗尽排查，挂载参数与稀疏文件，fsck 边界与空间不释放原因。
 date: 2023-01-31
 tags: [Linux,磁盘,性能,存储]
 ---
 
-### 三种主流文件系统的定位
+### 起因：磁盘空间没满却写不进文件，排查发现是 inode 耗尽
 
-| | ext4 | XFS | Btrfs |
-| --- | --- | --- | --- |
-| 定位 | 通用、稳 | 大文件、高并发 | 快照、校验、灵活卷 |
-| 最大文件 | 16TB | 8EB | 16EB |
-| 在线扩容 | 支持 | 支持 | 支持 |
-| 在线缩容 | 支持 | **不支持** | 支持 |
-| 快照 | 无 | 无（靠 LVM/存储） | 原生 |
-| 数据校验 | 元数据 | 元数据 | 数据 + 元数据 |
-| 适合 | 通用服务器、小文件多 | 数据库、大文件、日志 | 需要快照/校验的场景 |
+一台服务器磁盘剩余空间充足，程序却报"No space left on device"，新建小文件失败；`df` 看容量够，`df -i` 才发现 inode 已用满。复盘发现选型、inode 规划与挂载参数都没结合业务：海量小文件场景配额不足，ext4 与 xfs 适用差异没分清，稀疏文件概念也模糊。这里聚焦格式选择、inode 与空间、元信息查看、预分配和一致性检查边界，区别于 IO 性能诊断。
 
-判断：
+### ext4 与 XFS 的取舍
 
-- **数据库（MySQL/PG）** → XFS（并发写更好，删除/预分配行为更合适）。
-- **通用 Web/文件服务器** → ext4（稳、工具链成熟）。
-- **需要快照/回滚（容器、桌面、备份）** → Btrfs 或 ZFS。
+ext4 是通用传统文件系统，稳定、工具链成熟，小文件与常规场景表现可靠；XFS 擅长大文件、高并发和大容量，扩展性好，但缩小空间（shrink）不支持。CentOS/RHEL 新版默认 XFS，Debian/Ubuntu 常用 ext4。选型按业务数据形态：数据库、大日志、大文件存储偏 XFS；通用系统盘、小文件混合场景 ext4 稳妥。
 
-**XFS 不能缩容**是最容易踩的坑：分区给太大之后想缩小，只能备份 + 重建。
-
-### IO 调度器
-
-```bash
-cat /sys/block/sda/queue/scheduler
-# [mq-deadline] kyber bfq none
-```
-
-| 调度器 | 适用 |
-| --- | --- |
-| `none`（noop） | SSD/NVMe，或上层已有队列（如 RAID 卡） |
-| `mq-deadline` | 通用，保证延迟上限 |
-| `bfq` | 桌面/低延迟交互 |
-| `kyber` | 低延迟 NVMe |
-
-```bash
-# 临时切换
-echo none > /sys/block/nvme0n1/queue/scheduler
-# 永久（udev 规则）
-echo 'ACTION=="add|change", KERNEL=="nvme*", ATTR{queue/scheduler}="none"' \
-  > /etc/udev/rules.d/60-io-scheduler.rules
-```
-
-原则：**NVMe 用 none，机械盘用 mq-deadline，虚拟机看上层**。
-
-### 挂载参数
-
-```fstab
-# ext4 数据库
-/dev/sdb1 /data ext4 defaults,noatime,nodiratime,data=ordered 0 2
-
-# XFS 大文件
-/dev/sdc1 /logs xfs defaults,noatime,largeio,inode64 0 0
-```
-
-关键参数：
-
-| 参数 | 作用 | 风险 |
+| 维度 | ext4 | XFS |
 | --- | --- | --- |
-| `noatime` | 不记录访问时间，减少写 | 少数依赖 atime 的工具受影响 |
-| `data=writeback` | ext4 数据不回写顺序 | 崩溃可能丢数据，慎用 |
-| `barrier=0` | 关闭写屏障 | **掉电可能损坏**，只在有 UPS + 电池缓存时用 |
-| `discard` | 实时 TRIM | 部分 SSD 上会造成延迟抖动 |
-| `nofail` | 挂载失败不阻止启动 | 需要自己监控是否真挂上 |
+| 典型定位 | 通用稳定、工具成熟 | 大文件、高并发、大容量 |
+| 空间调整 | 可扩容，也支持缩小 | 只能扩容，不能缩小 |
+| 小文件表现 | 成熟可靠 | 良好 |
+| 适用场景 | 系统盘、混合小文件 | 数据库、大日志、存储池 |
 
-`nofail` 很重要：**没有它的 fstab 里一个坏的 NFS/磁盘，会让机器起不来**。
+文件系统创建时还要考虑块大小、inode 预留和目录索引；格式一旦确定，迁移成本高，选型前评估未来数据增长。Btrfs 支持快照与校验，但生产稳定性与运维经验因场景而异，不作为默认选择。挂载后用系统默认参数起步，确有性能或一致性需求再调整。块大小影响小文件浪费与大文件寻址：大块对小文件占空间，小块对大文件效率低，按主要文件形态定；选型时把文件数量增长和容量增长都纳入评估。
 
-### TRIM 的正确姿势
+### inode 耗尽与空间耗尽
 
-```bash
-# 推荐：定期 fstrim，而不是实时 discard
-systemctl enable --now fstrim.timer
-fstrim -av
-```
-
-实时 `discard` 的问题：删除大文件时会产生大量 TRIM 命令，造成 IO 抖动。
-
-### "删了文件空间不释放"的三种 FS 侧原因
-
-1. **进程持有已删除文件的 fd**（最常见，与 FS 无关）。
-2. **ext4 的延迟分配**：数据还在 journal/页缓存里，`sync` 后才释放。
-3. **Btrfs/ZFS 的快照**：快照还引用着旧数据块。
+inode 存文件元信息（权限、大小、块位置），每个文件占用一个 inode；磁盘空间充足但 inode 用尽时，同样无法新建文件。`df -h` 看数据块容量，`df -i` 看 inode 使用率；海量小文件（缓存、会话、日志碎片）最容易耗尽 inode。
 
 ```bash
-# ① 查持有者
-lsof +L1
-# ② 强制落盘
-sync
-# ③ Btrfs 查快照
-btrfs subvolume list /
-btrfs filesystem usage /
+# 分别查看空间与 inode 使用率
+df -h
+df -i
+
+# 统计某目录下文件数量，定位小文件堆积
+find /var -type f | wc -l
 ```
 
-### 扩容与缩容
+inode 耗尽的处理：清理无用小文件释放 inode；若文件系统 inode 配额在创建时定死，ext4 可调，XFS 随容量增长。预防上区分业务：小文件多的场景规划足够 inode，定期清理临时文件与历史碎片。注意"空间满"和"inode 满"报错文字相同，必须两个指标都查，不能只看 `df -h`。目录项数量也是隐性消耗：一个目录下文件过多会拖慢查找，小文件存储要按业务分目录层级，而不是全部堆在一个目录里。
 
-**ext4**：
+### 元信息与挂载参数
+
+`tune2fs -l` 查看 ext4 文件系统超级块信息：块大小、inode 数量、默认挂载参数、最后检查时间等；XFS 用 `xfs_info` 查看。挂载参数影响性能与一致性，常见有 `noatime`（不更新访问时间，减少写）、`nodiratime`、`errors=remount-ro`、数据模式等。
 
 ```bash
-# 扩容（先扩分区再扩 FS）
-growpart /dev/sda 2
-resize2fs /dev/sda2
+# 查看 ext4 超级块与参数
+tune2fs -l /dev/sda1
 
-# 缩容（必须先 umount）
-umount /data
-e2fsck -f /dev/sda2
-resize2fs /dev/sda2 50G
+# 查看 XFS 文件系统信息
+xfs_info /data
+
+# 当前挂载参数
+mount | grep /data
 ```
 
-**XFS**：
+`noatime` 适用于不依赖访问时间的场景，减少每次读带来的 atime 写入；挂载参数写进 `/etc/fstab` 持久化，改动后核对开机自动挂载与顺序。查看参数时区分文件系统默认值与手动覆盖项，避免把未生效的调整当作已配置。文件系统元信息异常（如块组、inode 计数）要结合一致性检查判断，不盲目改参数。fstab 条目写错可能导致开机挂载失败，改动后先用 `mount -a` 验证，再依赖重启生效。
+
+### 预分配、稀疏文件与 fsck 边界
+
+`fallocate` 给文件预分配空间，避免写入时动态扩盘产生碎片；`truncate` 或稀疏文件只记录逻辑大小，未写入的空洞不占实际磁盘块，`du`（实际占用）与 `ls -l`（逻辑大小）数值差异很大。稀疏文件适合镜像、日志这类大块稀疏写入，注意复制时要保留稀疏属性，否则空洞被写成实占空间。
 
 ```bash
-xfs_growfs /data          # 只能扩，不能缩
+# 预分配一个 1G 文件
+fallocate -l 1G /data/prefix.bin
+
+# 对比逻辑大小与实际占用
+ls -l /data/sparse.bin
+du -h /data/sparse.bin
 ```
 
-**LVM 上的通用做法**：
+fsck 是文件系统一致性检查，在卸载或只读挂载下运行；在线运行 fsck 可能损坏文件系统。现代文件系统靠日志（journal）在异常掉电后自动恢复，fsck 只在怀疑元数据损坏、挂载报错时离线执行。XFS 一致性检查工具为 `xfs_repair`，同样要求离线。磁盘有硬件故障征兆（坏道、SMART 告警）时先备份再修复，不要直接在坏盘上长时间跑检查。修复工具会重放日志并修正不一致项，过程中发现的坏块要结合 SMART 与硬件保修判断，不能只靠文件系统修复掩盖磁盘老化。
+
+### 典型故障与排查顺序
+
+文件系统层故障表现集中在写不进、删不掉、挂载不上三类。写不进先分空间满还是 inode 满，`df -h` 与 `df -i` 一起看；删不掉常是目录项占用、文件被进程持有或配额限制；挂载不上先查设备路径、fstab 条目与文件系统一致性。排查时不先动修复工具，先确认磁盘硬件健康与备份状态。
 
 ```bash
-lvextend -L +20G /dev/vg0/data
-xfs_growfs /data            # 或 resize2fs
+# 定位占用空间与文件数量的目录
+du -h --max-depth=1 /var
+find /var -type f | wc -l
+
+# 查看被进程持有的已删除文件
+lsof | grep deleted
 ```
 
-### 文件系统损坏的处理
+常见误配：文件系统块大小与文件形态不匹配导致空间浪费；小文件全堆一个目录拖慢检索；稀疏文件复制后空洞被写实，占满磁盘；日志分区没规划inode，海量临时碎片耗尽配额；挂载参数写进 fstab 后没验证重启生效。修复前备份关键数据，fsck 与 xfs_repair 离线运行；发现坏块、SMART 告警先换盘恢复，不在故障盘上反复跑检查。文件系统调整（扩容、改参数）记录变更窗口与回滚方案，避免影响在线业务。
 
-```bash
-# 先看是不是真的坏了
-dmesg | grep -i 'ext4\|xfs\|I/O error'
+选型与规划阶段还要结合文件数量与容量增长：海量小文件优先关注 inode 预留与目录层级，大文件顺序读写关注块大小与磁盘条带；ext4 在小文件与通用场景成熟稳妥，XFS 在大容量与高并发下扩展性更好。磁盘空间、inode、目录项三者是不同维度，写不进文件时要分别核查，不能只看剩余容量。日志与临时文件要设轮转清理，避免长期堆积耗尽配额；文件系统一致性修复只在离线、备份齐备的前提下执行，硬件故障盘先恢复数据再谈修复。
 
-# ext4 修复（必须卸载）
-umount /data
-fsck -y /dev/sda2
+常用命令按层核对：df -h 看数据块容量，df -i 看 inode 使用率；tune2fs -l 查 ext4 超级块，xfs_info 查 XFS 元信息；fallocate 做实占预分配，稀疏文件逻辑大小与实际占用差异要靠 du 与 ls -l 对照。挂载参数如 noatime 写入 fstab 后要 mount -a 验证；fsck 与 xfs_repair 必须离线运行，在线检查有损坏风险。文件系统格式迁移成本高，选型前把容量、文件数量和增长趋势一并评估，避免上线后才发现配额不足。
 
-# XFS 修复
-xfs_repair /dev/sdc1
-```
+### 本章要点
 
-**修复前必须备份**：`fsck` 与 `xfs_repair` 都可能"修"掉数据。
-
-### 监控指标
-
-```bash
-# 文件系统使用率（含 inode）
-df -h; df -i
-# IO 延迟与队列
-iostat -x 1 5
-# 挂载是否还在（NFS 常用）
-mountpoint -q /mnt/nfs || echo "NFS not mounted"
-```
-
-关键阈值：
-
-| 指标 | 告警线 |
-| --- | --- |
-| 空间使用率 | 85% |
-| inode 使用率 | 80% |
-| `await` | > 50ms（机械）/ > 10ms（SSD） |
-| `%util` | 持续 > 90% |
-
-### 选型速记
-
-```
-数据库 → XFS
-通用服务器/小文件 → ext4
-要快照/校验/容器存储 → Btrfs 或 ZFS
-超大规模/分布式 → Ceph（底层仍是 XFS/ext4）
-```
+- ext4 通用稳定、可缩容；XFS 善长大文件高并发、只能扩容；按数据形态与未来增长选型
+- 空间满与 inode 满报错相同，必须同时看 `df -h` 与 `df -i`；海量小文件先规划 inode 并定期清理
+- `tune2fs -l`（ext4）、`xfs_info`（XFS）查元信息与挂载参数；`noatime` 减少访问时间写，参数写入 fstab 持久化
+- `fallocate` 实占预分配，稀疏文件逻辑大小与实际占用不同；复制保留稀疏属性，避免空洞写实
+- fsck/xfs_repair 离线运行，在线检查有损坏风险；日志文件系统掉电后先自动恢复，怀疑损坏再离线修
+- 硬件故障盘先备份再修复；文件系统格式迁移成本高，选型前评估容量与文件数量增长

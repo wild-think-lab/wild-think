@@ -10,17 +10,12 @@ minutes: 55
 **Spark 的核心是"把计算表达成 DAG，能省的落盘全省，但要 shuffle 的地方省不掉"。**
 
 ```
-窄依赖：父分区 → 子分区 一对一（map/filter/union）→ 可在同一 stage 流水线执行
-宽依赖：父分区 → 子分区 多对多（groupBy/join/repartition）→ 必须 shuffle
+窄依赖：父分区 → 子分区一对一（map/filter/union）→ 同一 stage 流水线
+宽依赖：父分区 → 子分区多对多（groupBy/join/repartition）→ 必须 shuffle
 DAG 被宽依赖切成 stage，stage 之间才落盘
 ```
 
-**这解释了两件事**：
-
-```
-① 为什么 filter 后再 groupBy 会快很多：shuffle 的数据量变小了
-② 为什么"加一个 repartition 反而更慢"：多了一次全量 shuffle
-```
+这解释了两件事：filter 后再 groupBy 快很多，是因为 shuffle 数据量变小；加一个 repartition 反而更慢，是因为多了一次全量 shuffle。
 
 ### shuffle 的真实开销
 
@@ -29,117 +24,163 @@ map 端写出：按 key 分区 → 排序 → 落盘（spill）
 reduce 端拉取：网络传输 + 归并排序 + 聚合
 ```
 
-开销 = 磁盘写 + 网络传 + 排序 CPU，**三者都随数据量线性增长**。
+开销 = 磁盘写 + 网络传 + 排序 CPU，三者都随数据量线性增长。
 
 ### 数据倾斜是什么
 
 ```
-某个 key 的数据量远大于其它 key → 对应的一个 task 要处理绝大部分数据
-其它 task 几十秒结束，它跑几小时，整个 stage 就卡在 99%
+某个 key 数据量远大于其它 key → 对应一个 task 处理绝大部分数据
+其它 task 几十秒结束，它跑几小时，整个 stage 卡在 99%
 ```
 
-**判据**：Spark UI 的 Stage 详情里，**Max 与 Median 的输入大小差一个数量级以上** → 倾斜。
+### 从 Spark UI 定位倾斜 key
 
-### 四种解法
+```
+Stage 详情看各 task 的 Duration、Shuffle Read/Write 大小
+Max 与 Median 输入大小差一个数量级以上 → 倾斜
+点进倾斜 task，看其处理的 key 分布与来源分区
+```
 
-| 解法 | 做法 | 适用 |
-| --- | --- | --- |
-| 过滤热点 | 业务上空值/异常 key 直接丢弃 | 空 key 倾斜（最常见） |
-| 加盐打散 | key 后拼随机后缀，聚合后再二次聚合 | 单一大 key（如热门商品） |
-| 广播小表 | `broadcast(smallDf)` 让小表不进 shuffle | join 中一侧很小 |
-| 提高并行度 | `repartition` / `spark.sql.shuffle.partitions` | 分区数过少导致的整体慢 |
+判据：先确认是单 key 倾斜还是分区数过少导致整体慢；两者解法不同。
 
-**加盐的逻辑必须"两次聚合"**，否则打散后的结果不完整：
+### 三种解法对比
+
+| 解法 | 做法 | 适用 | 局限 |
+| --- | --- | --- | --- |
+| 加盐打散 | key 拼随机后缀，两次聚合分摊热点 | 单一大 key（热门商品） | 需二次聚合，代码复杂 |
+| 广播 join | `broadcast(smallDf)` 小表不进 shuffle | join 一侧很小 | 小表装得下 driver 内存 |
+| 两阶段聚合 | 先局部聚合再全局聚合 | 热点 key 聚合类作业 | 不解决 join 倾斜 |
+
+过滤热点：业务上空值/异常 key 直接丢弃，是最常见的空 key 倾斜处理。
+
+加盐必须两次聚合，否则结果不完整：
 
 ```python
-# 第一次：加随机前缀后局部聚合
 salted = df.withColumn('salt', F.floor(F.rand() * 10))
 partial = salted.groupBy('key', 'salt').agg(F.sum('v').alias('v'))
-
-# 第二次：去掉盐，再聚合
 final = partial.groupBy('key').agg(F.sum('v').alias('v'))
 ```
 
-### 分区数怎么定
+### adaptive 能不能自动救
 
 ```
-经验：分区数据量 100~200MB / 分区；分区数 ≈ 总数据量 / 150MB
-太少 → 单任务过重、OOM、倾斜放大
-太多 → 小任务调度开销、小文件
+spark.sql.adaptive.enabled：动态调整并行度、合并小分区
+adaptive.skewJoin.enabled：识别倾斜 join 并拆分倾斜分区
 ```
 
-**判据**：`spark.sql.shuffle.partitions` 默认 200，数据只有几 GB 时会导致大量空任务。
+自适应能缓解部分分区不均，但救不了业务上的极端热点 key，也替代不了加盐与广播；开启后仍要看 UI 确认倾斜是否消除。
 
-### 缓存与持久化
+### 分区数与缓存
 
-```
-cache()/persist() → 只在"被多次使用"的中间结果上才有价值
-MEMORY_ONLY 内存不够会丢分区重算；MEMORY_AND_DISK 更稳
-用完 unpersist()，否则占内存
-```
+分区数据量经验 100~200MB/分区；太少单任务过重 OOM，太多小任务调度开销加小文件。缓存只在中间结果被多次复用时才有价值，用完 `unpersist`。
+
+一套合格的倾斜排查与一套不合格的，差别在 UI 定位到 key、解法对症、自适应不迷信：
+
+- 合格：从 task 时长与 shuffle 量定位倾斜 key，按热点/小表/分区数选解法，开自适应后仍核对指标。
+- 不合格：卡 99% 就加内存或 repartition，空 key 不处理，join 不广播，以为 adaptive 自动解决一切。
+
+**底线：先从 UI 定位倾斜 key；热点加盐两阶段、小表广播、分区过少调并行；自适应只缓解不替代；改完核对 task 分布。**
 
 ## 二、动手：制造倾斜并修掉它
 
+1. 造倾斜数据并直接聚合，观察 UI 分布：
+
 ```python
 # skew.py
-from pyspark.sql import SparkSession, functions as F
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
 
 spark = (SparkSession.builder
          .master('local[8]')
          .config('spark.sql.shuffle.partitions', '8')
          .getOrCreate())
 
-# 造数据：99% 的行 key 都是 hot
 n = 2_000_000
 df = spark.range(n).withColumn(
-    'key', F.when(F.col('id') % 100 == 0, F.lit('hot')).otherwise(F.concat(F.lit('k'), (F.col('id') % 1000).cast('string'))
-)
+    'key', F.when(F.col('id') % 100 == 0, F.lit('hot'))
+            .otherwise(F.concat(F.lit('k'), (F.col('id') % 1000).cast('string'))))
 df.cache()
 
-# 直接聚合：观察倾斜
 agg = df.groupBy('key').count()
 agg.orderBy(F.desc('count')).show(5)
+```
 
-# 加盐两阶段
+```
+$ spark-submit --master local[8] skew.py
++-----+------+
+|  key| count|
+|  hot| 20000|
+|  k1 |  1999|
+```
+
+2. 打开 Spark UI（`http://localhost:4040`）看 Stage 的 task 分布：倾斜 task 的 Shuffle Read 与 Duration 远高于中位数；记下最大与中位输入大小比值。
+
+3. 加盐两阶段打散热点：
+
+```python
 salted = df.withColumn('salt', (F.col('id') % 16).cast('string'))
 p1 = salted.groupBy('key', 'salt').count()
 p2 = p1.groupBy('key').agg(F.sum('count').alias('count'))
 p2.orderBy(F.desc('count')).show(5)
 ```
 
-```bash
-spark-submit --master local[8] skew.py
-# 打开 http://localhost:4040 看 Stage 的 task 输入分布
-```
+预期：热点被 16 个分片分摊，最大 task 耗时降到原来约 1/16（二次聚合有上限）；再看 UI，Max/Median 输入大小回到同一量级。
 
-**观察点**：第一次聚合时某个 task 的 Shuffle Read 远大于其它；加盐后 16 个任务分摊热点，最大任务耗时降到原来的约 1/16（有上限，因为还要二次聚合）。
+4. 验证倾斜消除的指标：各 task Duration 与 Shuffle Read 接近、无长尾 task、stage 不再卡 99%；join 场景用 `explain()` 确认走了 BroadcastHashJoin。
+
+**演练要求**：UI 能从 task 时长与 shuffle 量定位倾斜 key；三种解法按场景选；自适应参数开过但仍人工核对；改完 Max/Median 回到同量级；分区数按数据量估；中间结果复用才缓存。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
 | Stage 卡 99% | 数据倾斜 | 各 task 输入大小 Max/Median |
-| 作业 OOM | 单分区过大 / 缓存过多 | 分区数、executor 内存分布 |
+| 作业 OOM | 单分区过大或缓存过多 | 分区数与 executor 内存分布 |
 | shuffle 数据量巨大 | 宽依赖前未裁剪 | filter/select 位置 |
-| 大量小文件 | 分区数过多 | 输出前 `coalesce` |
-| 任务很碎、总耗时长 | 分区数过多（调度开销） | 分区数与数据量比 |
-| join 极慢 | 小表未广播 | `explain()` 看是否 BroadcastHashJoin |
+| join 极慢 | 小表未广播 | explain 是否 BroadcastHashJoin |
+| 大量小文件 | 分区数过多 | 输出前 coalesce |
+| 任务很碎总耗时长 | 分区数过多调度开销 | 分区数与数据量比 |
+| 自适应开了仍有长尾 | 极端热点 key 未打散 | 倾斜 key 分布与加盐方案 |
+| 空 key 集中一个分区 | null 落到同一分区 | groupBy 前过滤空 key |
 
 ## 四、五个坑
 
-1. **无脑 `repartition(1000)`**：多一次全量 shuffle，可能更慢。
-2. **对空 key 聚合**：null 全落到一个分区，典型倾斜。
-3. **缓存了大表却只用一次**：白占内存还拖慢 GC。
-4. **`collect()` 拉全量数据到 driver**：driver OOM 的头号原因。
-5. **调大 executor 内存解决一切**：倾斜不解决，只是延后 OOM。
+1. **无脑 repartition(1000)**
+   现象：多一次全量 shuffle，作业反而更慢。
+   原因：分区数盲目调大，没看数据量。
+   怎么避免：按 100~200MB/分区估算，先确认是分区过少还是单 key 倾斜。
+
+2. **对空 key 聚合**
+   现象：null 全落到一个分区，典型倾斜。
+   原因：未过滤空值就 groupBy。
+   怎么避免：聚合前过滤或替换空 key，单独统计空值。
+
+3. **缓存大表却只用一次**
+   现象：白占内存还拖慢 GC。
+   原因：persist 用在单次使用的中间结果。
+   怎么避免：只缓存复用结果，用完 unpersist。
+
+4. **collect 拉全量到 driver**
+   现象：driver OOM。
+   原因：大结果集被拉到单机。
+   怎么避免：需要全量先聚合/采样，结果写外部存储。
+
+5. **调大 executor 内存解决一切**
+   现象：倾斜不解决，只是延后 OOM。
+   原因：把内存当倾斜解法。
+   怎么避免：先从 UI 定位倾斜 key，加盐/广播/调并行，内存按剩余需求配。
 
 ## 五、检查清单
 
 ```
-[ ] `explain()` 确认 join 走了广播（小表）
+[ ] explain 确认小表 join 走广播
 [ ] 宽依赖前先 filter/select 收窄
-[ ] 分区数按 100~200MB/分区 估算
-[ ] 空 key / 热点 key 单独处理
+[ ] 分区数按 100~200MB/分区估算
+[ ] 空 key 与热点 key 单独处理
+[ ] 热点 key 用加盐两阶段聚合
+[ ] 自适应参数开启后仍人工核对 task 分布
 [ ] 中间结果只在复用时缓存，用完释放
 [ ] 输出前合并小文件
+[ ] 改完 Max/Median 输入回到同一量级
+[ ] 不把大结果集 collect 到 driver
 ```

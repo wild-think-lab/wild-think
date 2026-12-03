@@ -1,168 +1,103 @@
 ---
 title: MySQL 在线 DDL：几亿行的表怎么改字段不锁死业务
-description: 三种 DDL 算法、INPLACE 与 COPY 的差别、gh-ost/pt-osc 的取舍、加索引与改类型的实际代价、以及变更窗口怎么定。
+description: 在线 DDL 算法适用矩阵，pt-osc 与 gh-ost 取舍，元数据锁观察，低峰限速与回滚预案。
 date: 2022-09-21
 tags: [MySQL,数据库,运维,索引]
 ---
 
-### 三种 DDL 算法
+### 起因：几亿行的表直接 ALTER，锁到业务报错
+
+大表在线改字段、加索引，直接跑 ALTER 可能长时间持锁阻塞读写，业务接口批量报错；表越大重建拷贝代价越高，离线窗口也不好找。在线 DDL 的目标是不明显中断业务地完成结构变更：减少锁表时间、控制对主库负载冲击、留好回退手段。这篇讲 INPLACE/INSTANT/COPY 算法适用矩阵，pt-osc 与 gh-ost 取舍，怎么看元数据锁，低峰限速与回滚预案；先判断变更能否走原生在线算法，不行再用第三方工具。
+
+### 三种算法：INSTANT、INPLACE、COPY
+
+MySQL 在线 DDL 按算法分三类，适用范围不同。`INSTANT` 只改元数据，不重建表，几乎瞬间完成，适合少量元数据级变更。`INPLACE` 在原地执行，部分操作允许 DML 并发，但内部可能重建表，耗时随行数增长。`COPY` 把表拷贝到新结构再切换，期间锁表最严重，是尽量避免的老路径。
 
 ```sql
-ALTER TABLE orders ADD COLUMN note VARCHAR(64), ALGORITHM=INPLACE, LOCK=NONE;
+-- 显式指定算法，观察是否被接受
+ALTER TABLE orders ADD INDEX idx_user (user_id), ALGORITHM=INPLACE, LOCK=NONE;
 ```
 
-| 算法 | 行为 | 是否阻塞读写 |
-| --- | --- | --- |
-| `INSTANT` | 只改元数据（部分操作支持） | 不阻塞 |
-| `INPLACE` | 原地重建/修改，边改边接受 DML | 多数不阻塞 |
-| `COPY` | 建新表 + 拷数据 + 替换 | **全程阻塞写** |
+`LOCK=NONE` 尽量保留并发读写；若变更不支持并发，数据库会报错而不是悄悄锁表，便于提前判断。不是所有变更都能 INPLACE：改列类型、重排部分操作可能需要重建或走 COPY。具体哪种变更支持哪种算法，按 MySQL 版本对照官方能力矩阵；版本不同支持范围有差异，不能凭经验假设。加二级索引多数可 INPLACE，改数据类型往往代价更高。
 
-判断能否用 INSTANT / INPLACE：
+执行前先在测试环境用同结构表试跑，确认算法被接受、预估耗时与锁级别。INPLACE 虽允许并发 DML，重建表期间仍会占用 IO 与 CPU，大表上对主库负载有冲击。INSTANT 在新版本支持的变更类型逐步扩大，先确认当前版本是否覆盖目标变更；不支持就退回 INPLACE 或工具路径。DDL 语句里显式写算法与锁级别，让数据库按预期执行，避免默认回落到 COPY。变更前核对表大小、现有索引与写入量，据此判断是走原生还是上第三方工具。
 
-```sql
--- 加列（末尾）通常支持 INSTANT（8.0.12+）
-ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INSTANT;
-```
+### pt-online-schema-change 与 gh-ost 取舍
 
-MySQL 8.0.29+ 支持"任意位置加列（INSTANT）"，但仍有限制（不能超过 64 次 INSTANT 操作等）。
-
-### 各操作的代价
-
-| 操作 | 算法 | 代价 |
-| --- | --- | --- |
-| 加索引 | INPLACE | 扫描全表建索引，期间占用 IO |
-| 加普通列（末尾） | INSTANT | 秒级 |
-| 改列类型（int→bigint） | COPY | 全表重建，锁写 |
-| 改字符集 | COPY | 全表重建，最贵 |
-| 加外键 | INPLACE（需 `foreign_key_checks=0` 或表为空） | 有锁风险 |
-| 删除列 | INPLACE（8.0） | 元数据 + 重建 |
-
-**"加索引"并不便宜**：1 亿行表加一个索引，通常要几十分钟，期间 IO 明显升高，可能拖慢线上查询。
-
-### 大表变更的三种方案
-
-**① 原生 INPLACE（首选）**
-
-```sql
-SET SESSION lock_wait_timeout = 5;
-ALTER TABLE orders ADD INDEX idx_created (created_at), ALGORITHM=INPLACE, LOCK=NONE;
-```
-
-`lock_wait_timeout=5` 很关键：如果拿不到元数据锁（有长事务占用），5 秒后放弃，而不是无限等。
-
-**② pt-online-schema-change（Percona）**
+原生在线算法满足不了时，用第三方工具在线变更。`pt-online-schema-change`（pt-osc）通过触发器把原表增量变更同步到影子表，完成后切换；`gh-ost` 不依赖触发器，通过 binlog 解析增量，把变更带到新表。
 
 ```bash
-pt-online-schema-change \
-  --alter "ADD COLUMN note VARCHAR(64)" \
-  D=app,t=orders \
-  --max-load="Threads_running=30" \
-  --critical-load="Threads_running=50" \
-  --chunk-size=1000 \
-  --execute
+# pt-osc：建影子表、触发器同步、最后改名（示例参数按实际调整）
+pt-online-schema-change --alter "ADD COLUMN remark VARCHAR(100)" \
+  D=app,t=orders --host=db-host --execute
+
+# gh-ost：读 binlog 同步，无触发器
+gh-ost --host=db-host --database=app --table=orders \
+  --alter="ADD COLUMN remark VARCHAR(100)" --execute
 ```
 
-原理：建新表 → 建触发器同步增量 → 分块拷数据 → 原子 rename。
+两者取舍：pt-osc 依赖触发器，触发器在高写入表上增加额外开销；gh-ost 去掉触发器但依赖 binlog 格式与解析。gh-ost 对主库压力相对可控，可控制节奏与暂停；pt-osc 部署成熟但触发器是写入负担。工具都会拷贝全表数据，耗时与表行数、IO 能力相关；切换是原子改名，业务侧感知短暂。选工具前在预发环境试跑，确认变更类型与版本兼容。
 
-代价：
+工具在原表旁建影子表，先全量拷存量再追增量，期间业务照常读写原表。增量同步机制决定两者对写入的影响：触发器随每次写入额外动作，binlog 解析则把同步压力放到解析侧。gh-ost 可在负载高时暂停拷贝、负载回落再继续，节奏控制更细。工具本身有版本与权限要求，执行账号需要对原表、影子表与相关日志有权限。无论哪种工具，切换前都要校验影子表数据与结构，确认一致后再改名，避免切到残缺表。
 
-- 触发器带来额外开销（写入放大）。
-- 需要双倍磁盘空间。
-- 有外键的表要额外处理（`--alter-foreign-keys-method`）。
+### 看元数据锁：SHOW PROCESSLIST
 
-**③ gh-ost（GitHub）**
-
-```bash
-gh-ost \
-  --host=127.0.0.1 --database=app --table=orders \
-  --alter="ADD COLUMN note VARCHAR(64)" \
-  --max-load=Threads_running=30 \
-  --critical-load=Threads_running=50 \
-  --allow-on-master \
-  --execute
-```
-
-原理：读 binlog 同步增量（不用触发器），可在从库上"演练"，有暂停/恢复按钮。
-
-对比：
-
-| | pt-osc | gh-ost |
-| --- | --- | --- |
-| 增量同步 | 触发器 | binlog |
-| 写入开销 | 较高 | 低 |
-| 可暂停 | 否 | 是 |
-| 依赖 | Perl | Go 二进制 |
-| 外键支持 | 有处理 | 弱 |
-
-**推荐 gh-ost**：对主库写入影响更小，能暂停，能在从库验证。
-
-### 变更窗口与风险评估
-
-```
-风险 = 表大小 × 操作代价 × 业务敏感度
-```
-
-| 表大小 | 建议 |
-| --- | --- |
-| < 100 万行 | 原生 INPLACE 直接在低峰期做 |
-| 100 万–5000 万 | INPLACE（加索引）或 gh-ost，低峰期 |
-| > 5000 万 | gh-ost，且分多次（先加列、再建索引） |
-| > 1 亿 | 考虑归档/分表，而不是"硬改" |
-
-三个必查：
+DDL 等待元数据锁（MDL）是常见卡点：变更被前面未提交事务或长查询挡住，排队等待时又挡住新的读写。执行 DDL 前后用 `SHOW PROCESSLIST` 与锁视图观察会话状态。
 
 ```sql
--- 表大小与行数
-SELECT table_rows, round(data_length/1024/1024) AS data_mb,
-       round(index_length/1024/1024) AS idx_mb
-FROM information_schema.tables
-WHERE table_schema='app' AND table_name='orders';
-
--- 是否有长事务（会阻塞 DDL 拿元数据锁）
-SELECT trx_id, trx_started, trx_query
-FROM information_schema.innodb_trx
-ORDER BY trx_started;
+-- 查看当前会话状态，找等待元数据锁的 DDL 与阻塞源
+SHOW PROCESSLIST;
+-- 查看 InnoDB 事务与锁等待（版本支持的视图）
+SELECT * FROM information_schema.INNODB_TRX;
 ```
 
-### 双写与回滚
+DDL 会话状态显示 Waiting for table metadata lock，说明被其他会话持有锁阻塞。先找持有锁的长事务或未提交会话，确认能否结束；不要在有长事务时硬跑 DDL。阻塞源未清，DDL 排队越久，后面新请求堆得越多。变更前确认没有未提交的长事务、备份或统计查询在跑。锁等待观察持续时间，超过预期就取消变更，清掉阻塞源再重试。
 
-大表变更一旦开始，中途失败会留下临时表与触发器（pt-osc）。回滚方式：
+MDL 阻塞常被误判成 DDL 本身慢：真正卡住的是排队等锁，而不是结构变更执行。长事务开启后即使只查不改，也会持有表的元数据锁，挡住后续 DDL。视图、统计信息任务、遗留连接都可能成为持有方。排查时按事务开始时间与会话来源定位，区分是业务会话还是工具脚本。清理阻塞源要评估会话影响，不能随意结束线上事务；必要时在低峰处理。DDL 重试前先确认锁已释放，避免再次排队堆积。
 
-- **gh-ost**：`--panic` 停止，直接删除 `_gho` 表即可。
-- **pt-osc**：需要 drop 触发器与新表，确认原表未被 rename。
+### 低峰执行与限速参数
 
-变更前必须演练一次：
+大表变更放在业务低峰，先评估表大小、写入量与预计耗时，避开高峰与批处理窗口。工具提供限速参数，按主库负载调整：chunk 大小、拷贝间隔、线程数，避免全表拷贝把 IO 和 CPU 打满。
 
-```bash
-# 在预发环境用同样的表结构与数据量跑一遍
+```text
+限速思路：
+  chunk 行数与休眠间隔控制批量拷贝节奏
+  负载高时自动暂停或放慢，保护主库
+  监控主库复制延迟，延迟过大暂停同步
 ```
 
-### 一个真实的时间估算
+限速不是越慢越好：太慢拉长变更窗口，太快冲击线上。按主库 IO、CPU 与从库延迟动态调整。变更过程中监控复制延迟、主库负载与业务慢查询；延迟累积到阈值先暂停。大表分批变更比一次性硬跑稳妥，必要时分段或在维护窗口内完成。变更前备份相关表，确认恢复手段可用。
 
-订单表 2 亿行，加一个索引：
+### 回滚预案
 
-```
-gh-ost：约 90 分钟（chunk 1000，限流 Threads_running=30）
-原生 INPLACE：约 45 分钟，但 IO 峰值更高
-```
+结构变更回滚不同于数据回滚：加索引通常可直接删索引回退；改列类型、加列这类变更，回退要评估数据是否兼容，不能简单反向 ALTER。变更前写清回退步骤：能否直接反向操作、数据是否会丢失、是否需要备份恢复。
 
-估算公式（粗略）：
-
-```
-时间 ≈ 表大小(GB) × 每 GB 处理时间
-每 GB 处理时间：SSD 约 1–3 分钟，机械盘 5–10 分钟
+```text
+回退准备：
+  变更前确认备份可用，记录原表结构定义
+  加索引：回退 = DROP INDEX，代价小
+  改类型/加列：评估反向变更兼容性，必要时靠备份恢复
+  切换失败：影子表保留，未完成变更不强制切换
 ```
 
-**留 2 倍余量**，并准备好"中途放弃"的判断点。
+第三方工具切换前影子表保留，中途出问题可放弃切换、回原表。变更后观察业务读写与慢查询，确认新结构生效且无异常。回滚预案在变更前写好，不在故障时临时想。记录变更时间、工具、参数与结果，下次同类变更可参考耗时与负载表现。
 
-### 变更清单
+### 变更类型与算法判断表
 
-```
-□ 确认操作能否用 INSTANT / INPLACE（先 EXPLAIN 或小表试）
-□ 表大小、索引大小、长事务已检查
-□ 设置 lock_wait_timeout，避免无限等
-□ 大表走 gh-ost，并配 max-load/critical-load 限流
-□ 变更期间盯 IO、复制延迟、慢查询
-□ 有明确的放弃条件（如复制延迟 > 30s 就暂停）
-□ 变更后验证：结构（SHOW CREATE TABLE）、数据量、业务功能
-```
+| 变更类型 | 优先算法/工具 | 注意点 |
+| --- | --- | --- |
+| 加二级索引 | INPLACE | 多数可并发，关注拷贝期间负载 |
+| 改列元数据（INSTANT 支持范围） | INSTANT | 只改字典，确认版本支持 |
+| 改列类型/重建表 | INPLACE 评估，必要时第三方工具 | 重建代价高，先看版本能力矩阵 |
+| 大表复杂变更 | pt-osc / gh-ost | 评估触发器或 binlog 依赖，限速跑 |
+| 被 MDL 阻塞 | 先清长事务再执行 | 不硬排队，避免新请求堆积 |
+| 回退 | 按变更类型定方案 | 反向 ALTER 前确认数据兼容性 |
+
+### 本章要点
+
+- DDL 算法分 INSTANT（改元数据）、INPLACE（原地可并发）、COPY（拷贝锁表，尽量避免），按版本对照能力矩阵
+- 显式 `ALGORITHM` 与 `LOCK=NONE`，不支持并发时数据库报错，提前判断而不是悄悄锁表
+- pt-osc 靠触发器同步，gh-ost 靠 binlog 解析；高写入表 gh-ost 触发器负担小，选前预发试跑
+- DDL 卡 MDL 先查长事务与未提交会话，清掉阻塞源再执行；变更前确认无长事务与备份查询
+- 低峰执行，chunk 与间隔限速，监控主库负载与复制延迟；备份先行
+- 回滚按变更类型定：删索引易回退，改类型需评估兼容性；影子表保留，预案变更前写好

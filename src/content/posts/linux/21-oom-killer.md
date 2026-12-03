@@ -1,157 +1,100 @@
 ---
 title: OOM Killer：谁杀了我的进程
-description: 为什么会被杀、怎么找出"谁吃了内存"、cgroup 与内核两套机制，以及五个"内存看着够却 OOM"的原因。
+description: 顺着判定链读内核被杀记录，看懂进程评分、容器内存上限与事件计数，区分泄漏与突发，解释一百三十七退出码由来。
 date: 2025-09-12
 tags: [Linux,性能,排障]
 ---
 
-### 先确认"是谁杀的"
+### 起因：进程消失退出码 137，主机内存却还很充裕
 
-```bash
-dmesg -T | grep -iE "out of memory|killed process"
-journalctl -k | grep -i "oom"
-```
+服务进程突然消失，退出码 137，登录主机内存却还充裕，分不清是被 OOM 杀了还是自己崩溃。容器里尤其常见：主机没爆，单个容器先触达内存上限被杀。要定位谁被杀、为什么被杀、是泄漏还是突发，需顺着判定链读日志、看评分与 cgroup 计数。这篇讲内核日志怎么读、进程评分与调整项的作用、容器上限与事件计数，以及怎么区分泄漏与突发、137 怎么来的。
 
-**典型输出**：
+### OOM 判定链：从申请内存到被杀
 
-```
-Out of memory: Killed process 12345 (java) total-vm:8GB, anon-rss:7.9GB
-```
+内核在内存分配无法满足时触发 OOM 流程：先尝试回收页缓存与可回收内存，仍不足则进入 OOM killer，按评分挑选一个进程发送 SIGKILL 终止，释放其内存给幸存者。主机级 OOM 看整机内存；容器场景更多是 cgroup 级 OOM：容器触达自己的内存上限，主机其他进程不受影响。
 
-**"Killed process"** 后面的 PID/进程名就是答案。
+判定顺序是先回收再杀进程，因此看到进程被杀时，往往内存压力已经持续了一段时间。定位时先确认是主机级还是 cgroup 级：主机级看整机内存与 dmesg，cgroup 级看对应容器或服务的 memory 限制。两者处理方向不同：主机级要加内存或降负载，cgroup 级要调限制或修进程占用。
 
-### 内核 OOM 与 cgroup OOM 的区别
+回收阶段内核先释放页缓存、回收不活跃的 slab 与可丢弃缓存，这些回收不会直接杀进程；只有回收后仍无法满足分配，才进入杀进程流程。因此页缓存占用高不等于 OOM 风险高，匿名内存持续增长才是需要警惕的信号。交换分区的存在也会改变表现：开启 swap 时压力先落到换入换出，延迟上升后才可能 OOM。
 
-```
-内核 OOM Killer：整机内存不足 → 按 oom_score 杀进程
-cgroup OOM     ：某个 cgroup 超限 → 只杀该组内进程
-```
+### 读日志与评分：谁被杀、谁最可能被杀
 
-**容器里"进程莫名被杀"** → 大概率是 cgroup 限制（`memory.max`）。
-
-```bash
-cat /sys/fs/cgroup/memory.max         # cgroup v2
-cat /sys/fs/cgroup/memory.events
-# 看 oom 与 oom_kill 计数
-```
-
-### 怎么找"谁吃了内存"
-
-```bash
-free -m
-ps aux --sort=-rss | head -10
-smem -rks                              # 更准确（含共享内存）
-cat /proc/meminfo | head -20
-```
-
-**"free 显示可用很多但 OOM"** 要看这几项：
+内核 OOM 记录写在环形日志里，用 dmesg 按时间过滤：
 
 ```
-Cached/Buffers：可回收，不算"真占用"
-Slab          ：内核对象（可能泄漏）
-Shmem/Tmpfs   ：共享内存/临时文件（占内存且不可回收）
+$ dmesg -T | grep -i "killed process"
+[Mon Sep 12 10:21:33 2025] oom-kill: constraint=memory, cgroup=/system.slice/app.service
+[Mon Sep 12 10:21:33 2025] Out of memory: Killed process 8820 (java) total-vm:2468000kB, anon-rss:1820000kB
 ```
 
-```bash
-cat /proc/meminfo | grep -E "Slab|SReclaimable|Shmem|Dirty"
-```
+记录里几个关键字段：被杀进程 PID 与命令名、`total-vm` 虚拟内存大小、`anon-rss` 匿名驻留内存（实际占用的堆与栈，是判断内存大户的主要依据）。`constraint` 说明触发原因是内存还是其他限制；带 cgroup 路径的记录指向容器或服务级上限。
 
-### 五个"内存看着够却 OOM"
+读到记录后对照被杀时刻的监控：内存曲线是持续上涨还是尖峰，同期有没有发布、批量任务或流量突增。只看一条 dmesg 记录无法判断根因，需要结合占用趋势与上下文。日志可能被后续记录覆盖，排查时尽早导出 dmesg 留存。
 
-**① 容器有 limit，但宿主机很空**
+除了看被杀记录，内核还给每个进程算一个 `oom_score`，分数越高越可能在 OOM 时被选中。评分综合内存占用、运行时长、优先级等因素，占用越大分数越高。
 
 ```
-容器 memory limit 512Mi，应用用了 600Mi → cgroup OOM
+$ cat /proc/8820/oom_score
+732
+$ cat /proc/8820/oom_score_adj
+0
 ```
 
-**② 页缓存被计入 cgroup**
+`oom_score_adj` 是人工调整项，范围 -1000 到 1000：调到 -1000 尽量避免被杀，调到正数更容易被选中。关键进程可以调低 adj 保护，非关键批处理进程调高让它在压力时优先牺牲。调整评分只是改变被杀顺序，不解决内存不足本身；不该靠把关键进程 adj 拉满来掩盖容量问题。
+
+### cgroup v2：memory.max 与 memory.events
+
+容器与 systemd 服务用 cgroup 限制内存。v2 下 `memory.max` 是该组内存上限，`memory.events` 累计各类内存事件计数：
 
 ```
-cgroup v1 下 page cache 也算 → 文件读多就"超限"
-（v2 有 memory.low/protection 可缓解）
+$ cat /sys/fs/cgroup/app/memory.max
+2147483648
+$ cat /sys/fs/cgroup/app/memory.events
+low 0
+high 12
+max 3
+oom 3
+oom_kill 2
 ```
 
-**③ 内存碎片/大页**
+`max` 表示触达上限的次数，`oom` 与 `oom_kill` 表示 OOM 与实际杀进程次数；`high` 是软上限触发回收的次数。计数增长说明该组反复撞内存墙。对比 `memory.max` 与进程实际 anon-rss，判断是限制设得过小，还是进程占用真的失控。cgroup 内多个进程共享同一上限，OOM 时杀的是组内评分最高者，不一定是最先出问题的那个。
 
-```
-需要连续大块内存 → 有总量但没有连续块
-→ 看 /proc/buddyinfo
-```
+v1 cgroup 的内存统计接口与 v2 不同，容器运行时与编排版本决定使用哪一套；排查时先确认节点内核与 cgroup 版本，再读对应接口。容器看到的内存上限是 cgroup 限制，不是宿主机物理内存，进程内读取的整机内存信息可能误导判断。限制设置要留余量：常驻占用加上运行时峰值低于上限，避免正常波动就撞墙。
 
-**④ overcommit 设置**
+### 内存泄漏还是突发
 
-```
-vm.overcommit_memory=2（严格）→ 申请就失败
-=0（启发式）→ 可能"先给后杀"
-```
+区分两类内存问题，处理方式完全不同：
 
-**⑤ swap 关闭 + 内存峰值**
+- 内存泄漏：占用随时间单调上涨，重启后回落，运行越久占用越高，空闲与缓存回收都压不下去。典型是对象未释放、连接未关闭、缓存只增不清。
+- 突发占用：平时占用平稳，流量尖峰、批量加载或大请求时短时冲高，过后回落。典型是缓存膨胀、一次性加载大集合、并发峰值叠加。
 
-```
-峰值超过物理内存 → 直接 OOM（无缓冲）
-```
+看内存曲线形态判断：泄漏看长期趋势与重启前后对比，突发看峰值时刻与触发事件。泄漏要查堆分配与未释放对象，突发要限制单次加载大小、加缓存上限与并发控制。两者都可能触发 OOM，但只加内存不解决泄漏，只调上限不削突发也会反复撞墙。
 
-### oom_score 怎么算
+排查泄漏结合运行时工具：抓堆转储看占用最大的对象类型与引用链，对比多次转储找持续增长的分配；注意区分堆内内存、堆外直接内存与线程栈，Java 等运行时的堆外占用不在堆统计内。突发问题回看峰值时刻的请求量、批量任务与缓存写入，确认是哪类输入推高了瞬时占用。
 
-```
-oom_score 高 → 更容易被杀
-调整：/proc/<pid>/oom_score_adj（-1000 到 1000）
-```
+### 退出码 137 怎么来的
 
-**给关键进程"降低被杀概率"**：
+进程被 SIGKILL 终止时，退出码为 128 加信号编号：SIGKILL 编号 9，所以退出码是 137。137 只说明进程被强杀，不等于一定是 OOM：手动 kill、节点驱逐、cgroup 限制都可能产生 137。
 
-```bash
-echo -500 > /proc/$(pidof sshd)/oom_score_adj
-```
+判断 137 是否为 OOM，回到 dmesg 与 memory.events：有 oom-kill 记录或 oom_kill 计数增长才是内存被杀；没有记录则查是否被调度驱逐、手动终止或健康检查杀死。容器编排里退出码 137 常见于触达容器内存限制，先看容器 memory limit 与实际占用，再决定调限制还是修程序。
 
-**"数据库被杀"** → 应该给它更低的 adj（或独立 cgroup）。
+编排平台还可能因节点内存压力主动驱逐 Pod，这类退出不一定在本容器日志里体现，要结合节点事件与驱逐记录判断。进程自身 panic、段错误通常产生对应退出码或崩溃转储，与 137 的强杀特征不同。定位时把退出码、内核日志、cgroup 计数、节点事件四类信息对齐到同一时间点，再下结论。
 
-### 排查一个真实场景
+### 现象判断表
 
-**现象**：Java 服务每天凌晨被杀。
+| 现象 | 判断 | 下一步 |
+| --- | --- | --- |
+| 进程被杀，dmesg 有 oom-kill | 触达内存上限被 OOM 选中 | 看 anon-rss 与对应 cgroup 限制 |
+| memory.events 的 oom_kill 增长 | cgroup 内反复 OOM | 查 memory.max 与组内各进程占用 |
+| 内存单调上涨不回落 | 倾向内存泄漏 | 查堆分配、未释放对象与缓存清理 |
+| 短时冲高后回落但仍被杀 | 突发流量或缓存膨胀 | 看峰值时刻与突发来源，加上限与限流 |
+| 容器退出码 137 | 被 SIGKILL，需区分原因 | 核对 dmesg、memory.events 与驱逐记录 |
 
-```
-1) dmesg 看到 Killed process java, anon-rss 7.9GB
-2) free -m 显示 total 8GB → 确实不够
-3) 看 Java 堆配置：-Xmx6g，但堆外（DirectBuffer/元空间）又占 2GB
-4) 结论：JVM 总内存 = 堆 + 堆外 + 线程栈 > 8GB
-5) 方案：限堆 4g + 限 DirectBuffer + 容器 limit 6Gi
-```
+### 本章要点
 
-**"只看 -Xmx 是不够的"** —— 堆外内存经常是溢出元凶。
-
-### 五个"防 OOM"的实际手段
-
-```
-① 容器设 memory limit（并留出余量）
-② JVM 用 MaxRAMPercentage + 限 DirectBuffer
-③ 关键进程调 oom_score_adj
-④ 开 swap（小量，兜底）
-⑤ 监控 RSS 趋势（提前发现泄漏）
-```
-
-**"RSS 缓慢上涨"** = 泄漏（用趋势图能提前两周发现）。
-
-### 检查清单（cgroup v2）
-
-```bash
-cat /sys/fs/cgroup/memory.current
-cat /sys/fs/cgroup/memory.max
-cat /sys/fs/cgroup/memory.events      # oom / oom_kill
-cat /sys/fs/cgroup/memory.stat | head
-```
-
-### 检查清单
-
-```
-□ 会看 dmesg 里的 Killed process
-□ 分清内核 OOM 与 cgroup OOM
-□ 会查 Slab/Shmem（不可回收部分）
-□ 容器 limit 与应用实际内存匹配
-□ JVM 限堆 + 限堆外
-□ 关键进程 oom_score_adj 调整
-□ 有 RSS 趋势监控
-□ 有 swap 兜底（视场景）
-□ 有"内存碎片"排查手段（buddyinfo）
-□ OOM 事件有告警
-```
+- OOM 先回收再杀进程，先分清主机级还是 cgroup 级，处理方向不同
+- dmesg 记录看 PID、命令名与 anon-rss，结合被杀时刻的内存趋势判断
+- oom_score 决定被杀顺序，oom_score_adj 人工调整优先级，不能替代容量治理
+- cgroup v2 看 memory.max 上限与 memory.events 计数，组内杀评分最高者
+- 泄漏看长期单调上涨，突发看尖峰回落，两类问题手段不同
+- 137 等于 128+9 表示被强杀，是否 OOM 要凭日志与事件计数确认

@@ -1,149 +1,119 @@
 ---
 title: GitHub Actions 实战：一条能用的 CI 流水线
-description: 从零写一份工作流：缓存依赖、跑测试、构建镜像、推仓库，以及私有仓与自托管的取舍。
+description: 工作流结构与触发、最小权限、缓存命中失效、多版本矩阵与并发取消，私有 runner 注意事项与本地复跑方法。
 date: 2021-12-18
 tags: [DevOps,CI/CD,Git,部署]
 ---
 
-### CI 的最小定义
+### 起因：流水线要么跑太慢，要么权限给太大没人敢收
 
-每次提交后自动做三件事：**装依赖 → 跑测试 → 产出制品**。人工点一次不算 CI，自动触发才算。
+CI 搭起来后常见两个极端：依赖每次全量下载，流水线跑十几分钟；为了省事给工作流默认大权限，token 能写仓库能发包，出了漏洞难追溯。一条能用的流水线，要在速度、安全与可复现之间取平衡。这篇讲 workflow 的结构与触发条件、permissions 最小权限怎么配、缓存怎么命中与失效、matrix 与并发取消怎么用，私有 runner 有哪些坑，以及本地用 act 复跑；部署与镜像推送的细节另文展开。
 
-### 一份完整的工作流
+### workflow 结构与触发条件
 
-`.github/workflows/ci.yml`：
+一个工作流文件由触发条件、作业、步骤三层组成：`on` 定义什么时候跑，`jobs` 定义并行或串行的作业，每个作业下的 `steps` 是具体执行步骤。先理清哪些事件需要跑 CI：推送到主干、提 Pull Request、打标签、定时检查，各自触发的作业可以不同。
 
 ```yaml
 name: ci
-
 on:
   push:
     branches: [main]
   pull_request:
-
 jobs:
   build:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
-      - name: 安装依赖
-        run: npm ci
-
-      - name: 类型检查
-        run: npm run typecheck
-
-      - name: 单元测试
-        run: npm test -- --coverage
-
-      - name: 构建
-        run: npm run build
-
-      - name: 上传制品
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist
-          path: dist/
-          retention-days: 7
-```
-
-要点：
-
-- `npm ci` 而不是 `npm install`：严格按 lock 文件装，构建可复现。
-- 每一步一个 `name`，失败时一眼看出卡在哪。
-- 制品上传保留 7 天，方便回滚与排查。
-
-### 构建并推送镜像
-
-```yaml
-  image:
-    needs: build
-    runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
     permissions:
       contents: read
-      packages: write
     steps:
       - uses: actions/checkout@v4
-
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository }}:latest
-            ghcr.io/${{ github.repository }}:${{ github.sha }}
+      - run: npm ci
+      - run: npm test
 ```
 
-**同时打 `latest` 和 `sha` 两个 tag**，回滚时用 sha 精确定位，比 latest 可靠。
+触发条件避免过宽：标签推送、定时任务与 PR 跑同一套全量步骤会浪费额度。PR 触发要区分来自分叉仓库的外部贡献，这类场景默认限制可访问的密钥。作业之间需要传产物时用 artifact 上传下载，不在作业间依赖文件系统残留。
 
-### 密钥与权限
+作业可声明依赖先后，需要前一作业产物时用 artifact 传递；并行作业之间不共享文件系统。触发事件里区分 push、pull_request、schedule 与手动触发，不同事件绑定不同作业，避免定时任务跑全量构建。工作流文件名与触发分支写清，新增流程时确认默认分支路径一致。
+
+工作流版本随代码一起管理，YAML 变更走评审；上线新流程前在分支上验证触发与权限。CI 失败要能快速定位是代码问题、依赖问题还是环境问题，作业步骤输出关键日志。产物上传下载记录版本与来源，部署时能追溯到对应提交与运行记录。
+
+### permissions 最小权限
+
+工作流默认可能携带较宽的仓库权限，按作业实际需要显式收窄。读代码、跑测试的作业只给 `contents: read`；需要发版、写仓库或推送镜像的作业，再单独授予对应权限，并限制在指定步骤使用。
 
 ```yaml
-env:
-  API_URL: ${{ vars.API_URL }}          # 非敏感配置
-  TOKEN: ${{ secrets.DEPLOY_TOKEN }}    # 敏感值
+    permissions:
+      contents: read
+      pull-requests: write
 ```
 
-三条铁律：
+权限按作业级别声明，不要在全局给大权限再靠步骤自觉。第三方 Action 引用固定版本 commit 而不是浮动标签，避免被上游篡改后拿到过宽 token。密钥只传给真正需要的作业，日志里不打印令牌。定期回看历史工作流，删掉不再使用的权限与密钥。
 
-1. 密钥只放 Secrets，**不要写进 yml**。
-2. `permissions` 显式声明最小权限，默认的写权限太大。
-3. Fork 来的 PR 默认拿不到 Secrets——这是保护，别想办法绕过。
+密钥按环境与作业隔离，部署密钥只在发布作业取用；外部分叉的 PR 默认不授予仓库密钥。令牌有效期尽量短，用完即失效。审计历史工作流时一并检查残留的 secrets 引用与过期权限，避免长期挂着过大 token。
 
-### 缓存：把 3 分钟建到 40 秒
+### 缓存命中与失效
+
+依赖下载是 CI 耗时大头，缓存把已下载的依赖存到 runner 本地，下次直接复用。缓存 key 要随依赖锁文件变化，锁文件更新后自动失效重建：
 
 ```yaml
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/pip
-            ~/.npm
-          key: ${{ runner.os }}-deps-${{ hashFiles('**/lock*') }}
+    - uses: actions/cache@v4
+      with:
+        path: ~/.npm
+        key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
+        restore-keys: [ ${{ runner.os }}-node- ]
 ```
 
-`key` 里带 lock 文件的哈希：依赖变了缓存自动失效，没变就命中。
+`key` 精确匹配锁文件哈希，命中则直接复用；`restore-keys` 在精确未命中时按前缀回退到相近缓存。缓存没命中先查 hashFiles 路径是否覆盖锁文件、依赖目录是否与缓存路径一致。缓存只存可重新下载的依赖，不存构建产物；缓存损坏或污染时按 key 清除重建。缓存命中与否在作业日志里有记录，作为提速效果的依据。
 
-### 私有仓与自托管 runner
+多语言项目分别缓存对应依赖目录，缓存 key 区分操作系统与包管理器版本。缓存只在同类型 runner 间复用，跨操作系统或跨包管理器版本命中不到属正常。缓存恢复失败不应阻断构建，退回全量安装即可，避免缓存问题导致流水线整体不可用。
 
-私有仓 Actions 有分钟数限额；如果构建需要访问内网资源（数据库、内部镜像仓库），用自托管 runner：
+### matrix 与并发取消
 
-```bash
-# 在自有机器上
-./config.sh --url https://github.com/组织/仓库 --token <一次性token>
-sudo ./svc.sh install && sudo ./svc.sh start
-```
+matrix 让同一套步骤在多个版本或环境上并行跑，例如多语言版本、多操作系统：
 
 ```yaml
-runs-on: [self-hosted, linux, build]
+    strategy:
+      matrix:
+        node: [18, 20, 22]
+    concurrency:
+      group: ci-${{ github.ref }}
+      cancel-in-progress: true
 ```
 
-代价是：这台机器要自己维护、自己打补丁、自己保证干净——**自托管 runner 等于多了一台生产服务器**。
+matrix 任一组合失败都算作业失败，版本清单按实际支持范围选，不盲目加版本。`concurrency` 按分支或 PR 分组，新推送到来时取消同组还在跑的旧任务，避免旧提交的排队任务占用额度；主干分支是否自动取消要谨慎，通常只对特性分支启用。并发组粒度太粗会互相取消，太细又起不到排队作用。
 
-### 部署这一步要不要放进 Actions
+matrix 可配合 fail-fast 控制：一个组合失败是否立即取消其余组合。版本清单里标注各版本支持状态，下线版本及时移出矩阵。并发取消只对未完成任务生效，已跑完的历史记录保留可追溯，不影响结果归档。
 
-| 做法 | 优点 | 风险 |
+### 私有 runner 与本地复跑
+
+自托管 runner 承接需要内网访问、特殊硬件或大缓存的作业。坑主要在状态与标签：runner 离线、标签不匹配会导致任务一直排队；共享 runner 上残留的依赖与进程会污染下一次构建。runner 按作业标签分配，定期清理工作目录，敏感作业用隔离 runner。
+
+本地用 act 在机器上复跑工作流，提前发现语法与步骤问题，不必每次推到远端验证：
+
+```
+$ act pull_request -W .github/workflows/ci.yml
+```
+
+act 模拟 GitHub 环境，但与线上 runner 在操作系统、预装软件、缓存与密钥上存在差异，本地通过不代表线上必然通过。涉及私有网络、特定密钥与平台专属服务的步骤，仍需在 runner 上验证。本地复跑主要排查脚本逻辑与 YAML 结构，环境一致性问题回到线上日志确认。
+
+私有 runner 按标签与作业匹配，节点池预留足够容量避免排队；runner 注册后定期更新版本，清理历史工作目录。共享 runner 上残留的依赖与进程会污染下一次构建，敏感作业用隔离 runner。act 本地缺的服务、网络与密钥需手动提供，复跑前对照线上作业环境补齐。
+
+runner 空闲与排队指标纳入监控，容量不足时及时扩节点池；自托管 runner 与公共 runner 按作业隔离，避免敏感构建混跑。runner 掉线后自动回收注册信息，防止离线节点长期占用标签导致任务误调度。
+
+### 常见问题判断表
+
+| 现象 | 可能原因 | 先查什么 |
 | --- | --- | --- |
-| Actions 直接 ssh 部署 | 简单 | 密钥权限大，日志暴露风险 |
-| Actions 只构建镜像，部署由 CD 工具做 | 职责清晰 | 多一套系统 |
-| Actions 触发 webhook，由部署系统拉取 | 安全 | 需要内网可达的接口 |
-
-小项目最实际：**构建镜像 + 触发部署 webhook**，把"能改生产"的权限留在内网。
+| 缓存一直没命中 | key 未随锁文件变化 | hashFiles 路径、缓存目录与 restore-keys |
+| 同分支旧运行被取消 | concurrency 配置生效 | 并发组粒度与 cancel-in-progress 设置 |
+| 私有 runner 任务排队 | runner 离线或标签不匹配 | runner 在线状态与作业 labels |
+| 作业报权限不足 | permissions 过窄或 token 受限 | 作业所需权限与密钥授予范围 |
+| 本地与线上结果不一致 | act 环境与 runner 有差异 | 缓存、密钥、操作系统与预装依赖 |
 
 ### 本章要点
 
-- CI = 每次提交自动装依赖、跑测试、出制品。
-- 用 `npm ci`、显式 `permissions`、双 tag（latest + sha）。
-- 密钥只放 Secrets，缓存 key 带 lock 哈希。
-- 自托管 runner 是生产力也是运维负担，别轻易上。
+- workflow 分触发、作业、步骤三层，触发条件按事件区分，避免全量步骤跑在所有事件上
+- permissions 按作业最小授予，第三方 Action 固定版本，密钥不进日志
+- 缓存 key 绑定锁文件哈希，restore-keys 前缀回退，只缓存可重下载的依赖
+- matrix 多版本并行，concurrency 按分组取消旧任务，主干慎用自动取消
+- 私有 runner 注意标签匹配、目录清理与隔离，任务排队先查在线状态
+- act 本地复跑排查脚本与语法，环境差异与平台专属步骤回到线上验证

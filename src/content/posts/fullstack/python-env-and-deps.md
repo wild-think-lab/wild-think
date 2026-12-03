@@ -1,135 +1,103 @@
 ---
 title: Python 环境与依赖：从"我这能跑"到"谁都能跑"
-description: 三个 venv、两个 Python 版本、一份没锁版本的 requirements.txt，是 Python 项目最常见的现场。把解释器、环境、依赖锁三层分开管，问题会少一半。
+description: 项目声明与锁定文件分工，包管理器保证依赖可复现，wheel 与编译依赖处理，本地与 CI 环境一致检查清单。
 date: 2026-11-20
 tags: [Python,工程化,后端]
 ---
 
-"在我机器上是好的"这句话，在 Python 项目里有非常具体的成因：解释器版本不同、虚拟环境混用、依赖没锁。三层各有解法，混在一起治就会反复。
+### 起因：我这能跑，换台机器就装不上
 
-## 一、三层结构
+项目在本机装好能跑，换台环境或 CI 上却报依赖冲突、编译失败；requirements 只写大致版本，每次解析出的传递依赖都不一样；有人在全局环境装包，互相污染。本篇聚焦 Python 环境与依赖管理：声明与锁定文件分工、包管理器的可复现性、wheel 与编译依赖、CI 与本地一致检查清单。
 
-```text
-解释器版本     pyenv / uv python install / 系统包管理器
-    ↓
-项目环境       venv / virtualenv（每个项目一个，绝不共用）
-    ↓
-依赖锁         pyproject.toml + lock 文件（uv.lock / poetry.lock / requirements.txt@hash）
-```
+### pyproject.toml 与 lock 文件
 
-只要有一层失控，另两层做得再好也会塌。
-
-## 二、虚拟环境：别用 `python -m venv` 之外的偏方
-
-```bash
-# 标准做法
-python3.12 -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-python -m pip install -U pip
-
-# 更快的选择（Rust 实现，装包快一个数量级）
-uv venv --python 3.12 .venv
-uv pip install -r requirements.txt
-```
-
-判断"当前到底在哪个环境"：
-
-```bash
-which python          # Linux/macOS
-where python          # Windows
-python -c "import sys; print(sys.prefix, sys.version)"
-python -m site        # 看 site-packages 路径，最可靠
-```
-
-找不到 `pip install` 装到哪了，跑 `python -m site` 比 `pip -V` 准，因为后者可能被 alias 或 shell 包装过。
-
-三个反模式：
-
-1. `sudo pip install` —— 装进系统解释器，迟早和发行版包管理器打架；
-2. 全局 `PYTHONPATH` —— 让"哪个版本生效"变成玄学；
-3. 把 `.venv` 提交进仓库 —— 换平台即失效，且体积巨大。
-
-## 三、依赖锁定：从"能装"到"装出一样的东西"
+现代 Python 项目用 `pyproject.toml` 声明项目元数据与直接依赖：名称、版本、requires-python 与顶层依赖列表，直接依赖只写项目真正需要的包和宽松版本约束。传递依赖（依赖的依赖）不应手工罗列，交给解析器处理。
 
 ```toml
-# pyproject.toml（PEP 621）
 [project]
-name = "demo"
-requires-python = ">=3.11,<3.13"
+name = "wildlab"
+requires-python = ">=3.11"
 dependencies = [
-  "fastapi>=0.110,<0.120",
-  "sqlalchemy[asyncio]>=2.0",
+  "requests>=2.31,<3",
+  "pydantic>=2.5",
 ]
-
-[project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.4", "mypy>=1.9"]
 ```
+
+lock 文件锁定完整依赖树的精确版本（含传递依赖）与哈希，保证每次安装解析出同一套版本。`pyproject.toml` 表达意图，lock 文件固化结果；两者都纳入版本控制，安装时按 lock 还原。没有 lock，宽松约束在不同时间解析出不同版本，行为漂移；lock 定期更新并在升级后测试，而不是永远冻结旧版本。
+
+版本约束语义要清楚：下限保证可用特性，上限避免跨大版本不兼容；依赖分组区分运行、开发、测试工具，安装生产环境时不带开发依赖。Python 版本在 requires-python 与 CI 矩阵中对齐。
+
+声明文件里不要把传递依赖写成直接依赖：直接依赖只列项目代码真正 import 的包，下层库由解析器按约束带入；手工罗列传递依赖会让升级与冲突排查变复杂。依赖分组用可选环境或独立 extra 区分，测试、lint、类型检查工具单独一组，生产镜像只安装运行组。lock 文件与声明一起提交，他人克隆后按 lock 还原，而不是各自重新解析；新增、升级依赖后重新生成 lock 并跑测试，再把 lock 变更一并提交。
+
+### pip-compile / uv 的可复现性
+
+可复现安装的核心是锁定并校验。`pip-compile` 从声明文件生成带精确版本的 lock/requirements，传递依赖一并固定；`uv` 用高速解析器管理依赖与虚拟环境，同样生成 lock 并支持按 lock 同步安装。两种方式都要在干净环境里按 lock 安装，而不是临时 `pip install` 随手补包。
 
 ```bash
-uv lock                       # 生成 uv.lock，含完整依赖树与哈希
-uv sync                       # 按 lock 精确安装
-uv sync --extra dev           # 装开发依赖
+# pip-compile：生成锁定的 requirements
+pip-compile pyproject.toml -o requirements.lock.txt
+pip-sync requirements.lock.txt
+
+# uv：解析锁定并同步当前环境
+uv lock
+uv sync --frozen
 ```
 
-不要用 `pip freeze > requirements.txt` 作为唯一锁：它只记录**当前平台**能装的包，且不带哈希，跨平台重建时会拿到不同的间接依赖。
+`--frozen`/`--locked` 要求 lock 与声明一致，不一致即报错，避免 CI 上悄悄重新解析。升级依赖时先更新 lock、跑测试，再提交；新增直接依赖后重新生成 lock。环境本身也隔离：每项目独立虚拟环境，不往全局 site-packages 装业务包。
 
-要兼容旧流程时，让 lock 生成带哈希的 requirements：
+依赖解析冲突时从约束上限与传递依赖入手，不在 lock 文件里手工改版本。安装过程记录解析结果，便于复现问题。开发工具（lint、测试、类型检查）与运行依赖分通道管理，生产镜像只装运行依赖。
 
-```bash
-uv export --format requirements-txt --hash > requirements.txt
-pip install --require-hashes -r requirements.txt
+### wheel 与编译依赖
+
+Python 包分发有 wheel（预编译二进制包）与 sdist（源码包）。优先安装有 wheel 的包，避免在目标机器现场编译；需要编译的包依赖编译工具链（C 编译器、开发头文件）与底层库，CI 与本机都要具备对应条件，否则同一份源码在不同机器上结果不同。
+
+```text
+wheel：预编译产物，安装快、不依赖本机工具链
+sdist：源码分发，可能需要编译工具与系统库
 ```
 
-## 四、依赖冲突的定位方法
+平台相关的二进制包按操作系统、Python 版本与架构区分；跨平台安装时核对 wheel 标签是否匹配。包含 C 扩展的库在打包镜像里预留编译依赖，构建完成后可移除编译工具以缩小镜像。锁文件记录包版本与哈希，安装时校验完整性，防止供应链替换。
 
-```bash
-# 谁依赖了谁、为什么装这个版本
-uv tree                              # 依赖树
-uv pip show requests                 # 单个包来源
-pip check                            # 已装环境的冲突检查
+版本与平台不匹配会表现为找不到 wheel 而回退源码编译，继而缺头文件报错。排查这类失败先看是哪个包、缺哪个系统依赖，而不是反复重装 pip。本地复现 CI 编译问题时，使用相同基础镜像与 Python 版本。
+
+wheel 按 Python 版本、操作系统与 CPU 架构标记标签，跨平台（如本地 macOS、Linux 服务器）安装时可能各自取到不同产物；纯 Python 包通常跨平台通用，带 C 扩展的包要确认目标平台有对应 wheel。构建镜像时把编译工具链放在构建阶段，产物安装到运行阶段后移除编译器与头文件，既保证可编译又缩小运行镜像。锁文件记录每个包的版本与校验哈希，安装时校验完整性；私有源与镜像源的包哈希也要纳入锁定，避免解析到不一致产物。
+
+### CI 与本地一致的检查清单
+
+保证本地与 CI 行为一致，逐项核对：Python 版本与小版本一致、依赖按同一 lock 安装、虚拟环境隔离、系统级编译依赖齐备、包管理器版本一致。CI 从 lock 还原环境，不重新解析宽松约束；本地也用 lock 同步，保持与 CI 同一套依赖。
+
+```text
+一致性检查：
+- Python 版本（含小版本）本地与 CI 一致
+- 依赖按 lock 安装，CI 用 --frozen/--locked
+- 独立虚拟环境，不污染全局
+- 编译所需系统依赖在镜像中齐备
+- 包管理器（pip/uv）版本对齐
+- 生产安装不含开发与测试依赖
+- 新增依赖后重新生成 lock 并跑测试
 ```
 
-典型报错 `Cannot install X and Y because these package versions have conflicting dependencies` 时，按顺序做：
+提交前在干净环境按 lock 装一遍跑测试；Lock 文件与 pyproject 一起提交，他人克隆后直接可还原。CI 缓存依赖时以 lock 哈希为键，lock 不变复用缓存，lock 更新重新解析。环境差异问题（本机有系统库、CI 没有）通过镜像固化解决，而不是在 CI 里临时补装。不同操作系统本地开发时，锁定的纯 Python 依赖可通用，带扩展的包按平台分别锁定产物。
 
-1. `uv tree` 找出共同的上游依赖；
-2. 放宽上游的版本约束而不是直接 `--no-deps` 硬装；
-3. 确实需要两个版本时，用 `uv pip install --target ./vendor` 隔离，或拆服务。
+### 常见误配
 
-`--no-deps` 不解决冲突，只是把冲突推迟到运行时 `ImportError`。
+常见问题：requirements 只写顶层包、不锁传递依赖；全局环境混装导致版本互相覆盖；lock 不提交或被手工改版本；生产镜像装进开发工具与测试依赖；wheel 缺失却没准备编译工具，跨平台编译失败；Python 版本本地与 CI 不一致。
 
-## 五、C 扩展与平台差异
+另一个误区是把可复现理解成永不升级：依赖需要定期打补丁更新，只是更新过程要走 lock 重新解析与测试，变更可控。版本约束过宽让解析结果漂移，过严又难以合并安全更新。依赖分组与锁定结合，既保证环境一致，又保留有序升级路径。
 
-`psycopg2`、`lxml`、`numpy` 这类包在不同平台表现不同，原因通常是缺编译依赖或轮子版本不匹配。
+| 环节 | 做法 | 常见偏差 |
+| --- | --- | --- |
+| 声明依赖 | pyproject.toml 写直接依赖与约束 | 手工罗列传递依赖 |
+| 锁定版本 | lock 文件固化完整依赖树与哈希 | 无 lock，每次解析漂移 |
+| 安装还原 | pip-sync / uv sync --frozen | CI 临时重新解析 |
+| 包格式 | 优先 wheel，编译依赖齐备 | 缺工具链导致跨平台失败 |
+| 环境隔离 | 每项目独立虚拟环境 | 污染全局 site-packages |
+| 本地/CI | 版本、lock、系统依赖对齐 | 本机有库而 CI 缺失 |
 
-- 优先用 `manylinux` 轮子：`pip install --only-binary=:all: <pkg>`，装不上说明该平台无轮子；
-- 需要编译时，构建环境要有 `gcc`、`python3-dev`、`libpq-dev` 等（Debian 系）；
-- macOS Apple Silicon 与 x86 的 wheel 不同，CI 要用对应架构的 runner。
+### 本章要点
 
-容器化的正确姿势：
-
-```dockerfile
-FROM python:3.12-slim AS base
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-WORKDIR /app
-
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
-
-COPY . .
-CMD ["uv", "run", "python", "-m", "app"]
-```
-
-`--frozen` 保证**不使用**任何重新解析，只用 lock；`--no-dev` 避免把测试依赖带进镜像。
-
-## 六、面试与协作里最常问的一句
-
-"你怎么保证别人装出来的环境和你一样？"标准回答三段：
-
-1. **解释器**用 `requires-python` + CI 矩阵锁住版本范围；
-2. **环境**用 venv/uv 隔离，容器里不用 venv（镜像本身就是隔离）；
-3. **依赖**用 lock 文件 + `--frozen` 安装，CI 与生产使用同一份 lock。
-
-再加一句加分项：**定期跑 `uv lock --upgrade` 并做回归**，否则锁文件会变成"三年不敢动的化石"。
-
-> 一句经验：**环境问题的根因永远是"某个环节没被版本化"**。找到那一层（解释器 / 环境 / 依赖）并把它写进文件，问题就不会再来第二次。
+- `pyproject.toml` 声明直接依赖与宽松约束，lock 文件锁定完整依赖树精确版本与哈希，两者都入库，安装按 lock 还原。
+- `pip-compile`/`uv` 生成并同步 lock，CI 用 frozen/locked 模式不重解析；项目用独立虚拟环境，不装全局。
+- 优先 wheel，需编译的包在镜像中备好工具链与系统库，核对平台标签，锁文件校验包哈希。
+- 本地与 CI 对齐 Python 版本、lock、包管理器与系统依赖，干净环境按 lock 复现，生产不含开发依赖。
+- 可复现不是永不升级，定期经 lock 解析与测试有序更新；约束宽窄平衡，避免漂移也避免补丁停滞。

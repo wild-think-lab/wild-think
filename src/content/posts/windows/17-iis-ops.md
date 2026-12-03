@@ -1,172 +1,79 @@
 ---
 title: IIS 运维：503 与"应用程序池莫名回收"
-description: 五个最常见故障（503/500/池回收/端口冲突/权限）、日志位置与排查顺序。
+description: 站点绑定配置，应用池回收与位宽开关，命令行与 PowerShell 视图，日志字段，500 三层定位顺序。
 date: 2026-08-10
 tags: [Windows,运维,日志]
 ---
 
-### 日志在哪
+### 起因：站点返回 500，应用池莫名回收，日志里看不出是程序、配置还是模块的问题
+
+一台 Windows 服务器站点间歇 500，应用池过会儿就回收重启，访问日志只记状态码，没指出哪层出错。值班先怀疑代码，排查顺序不清，反复改配置仍没定位。本篇讲 IIS 运维要点：站点与绑定、应用池回收与位宽开关、命令行与 PowerShell 视图判读、日志目录字段，以及 500 按应用池→事件日志→模块三层定位顺序。
+
+### 站点与绑定配置
+
+站点由站点名、物理路径与绑定构成；绑定决定协议（http/https）、主机名、端口与证书。一个站点可有多条绑定，不同主机名或端口指向同一站点。绑定冲突是常见问题：两个站点占用同一 IP:端口:主机名组合，后启动的站点无法绑定，访问落到默认站点或报错。
+
+查看与修改绑定用命令行工具或 PowerShell：
 
 ```
-IIS 访问日志：C:\inetpub\logs\LogFiles\W3SVC1\
-HTTPERR     ：C:\Windows\System32\LogFiles\HTTPERR\
-事件查看器  ：Windows Logs → Application（W3SVC / WAS 来源）
-应用日志    ：应用自己的 log（.NET 常见在 inetpub 或 App_Data）
+> %windir%\system32\inetsrv\appcmd list site
+SITE "default" (id:1, http/*:80:)
+SITE "shop" (id:2, http/*:80:shop.example.com)
+
+> Get-Website -Name shop | Select-Object Name, State, PhysicalPath, Bindings
 ```
 
-**"HTTPERR 里的 503"** 能看到"因为什么被拒"（如 `QueueFull`、`Timer_ConnectionIdle`）。
+判读绑定时核对协议、端口、主机名与证书是否匹配访问请求；HTTPS 站点要绑对应证书，证书过期或 SNI 配置不符会导致握手失败。物理路径权限要给应用池标识读取权限，路径不存在或权限不足表现为 500 或 401/403。新增站点先确认端口与主机名不与现有绑定冲突，再启用站点。站点停止、启动状态在 `State` 列直接可见。多域名共用同一端口时靠主机名区分绑定，HTTPS 绑定还要选对应证书并开启 SNI；证书过期、证书与域名不匹配会在握手阶段失败，浏览器先报证书告警。HTTP 到 HTTPS 的跳转通常用 URL 重写模块实现，绑定本身只负责监听协议与端口。新增站点前核对绑定唯一，避免两个站点抢同一组合导致后启动者无法绑定。未匹配到任何站点的请求落到默认站点，默认站点配置不当会把非预期域名也接进来；站点停止后绑定仍在监听配置里，但池与应用状态决定请求能否被处理。应用池的 .NET 运行时版本、托管管道模式要与应用匹配，版本不符在启动阶段就报错；批量迁移站点时逐个核对池标识与物理路径权限，避免只改站点不改池配置。
 
-### ① 503 Service Unavailable
+### 应用池回收与 32 位开关
 
-```
-原因排序：
-① 应用程序池停止（崩溃/回收/手动）
-② 队列满（请求量超过池处理能力）
-③ 应用启动失败（配置错误/依赖缺失）
-④ 站点绑定/端口冲突
-```
+应用池（AppPool）隔离站点运行身份与运行时版本。回收触发条件包括固定时间、虚拟内存/内存阈值、空闲超时、请求队列长度；配置不当的内存阈值会让池子频繁回收，表现为站点间歇不可用、首请求变慢。
 
-**排查**：
-
-```powershell
-Get-WebAppPoolState -Name "MyPool"
-Get-WebSiteState
-Get-WebBinding
-# 事件日志
-Get-EventLog -LogName Application -Source WAS -Newest 20
-```
-
-**"池显示 Started 但 503"**：
+位宽开关决定池以 32 位还是 64 位进程运行：应用依赖 32 位原生组件时必须设为 32 位，设错会导致组件加载失败；纯托管应用通常用 64 位。查看池配置：
 
 ```
-可能是"快速失败保护"（Rapid-Fail Protection）把池停了
-→ 事件日志有 "Rapid Fail Protection triggered"
+> appcmd list apppool
+APPPOOL "shoppool" (MgdVersion:v4.0, State:Started, PipelineMode:Integrated)
+
+> appcmd list apppool /shoppool /config
 ```
 
-### ② 500 Internal Server Error
+回收策略核对：空闲超时过短会让闲置池定期下线，请求来时冷启动；内存阈值低于应用实际占用会被反复回收。进程崩溃、未处理异常也会触发池重启，这类要结合事件日志看崩溃原因。应用池标识对站点物理路径、数据库与网络资源的访问权限单独配置，换池标识后权限要同步。位宽与运行时版本在创建池时选定，迁移应用时核对这两项是否与依赖一致。池回收记录可在事件日志与池设置里查看触发原因：定时回收、内存阈值、空闲超时或崩溃重启，不同原因对应不同处置。应用池标识（内置账户或自定义域账号）决定对物理路径、网络资源与数据库的访问权限，换标识后要同步授权。托管管道模式（集成/经典）影响模块请求流程，老应用迁移时核对管道模式是否匹配。
+
+### appcmd 与 Get-Website 输出判读
+
+两套管理视图互为补充：`appcmd` 是 IIS 自带命令行，配置与对象查询直接；`Get-Website`/`Get-IISAppPool` 是 PowerShell 模块，便于脚本化批量处理。判读时先看状态（Started/Stopped），再看物理路径、绑定与应用池归属。
 
 ```
-① 代码异常（最直接，看应用日志）
-② .NET 配置错误（web.config 语法）
-③ 权限（连接数据库失败）
-④ 模块/处理程序缺失（IIS 功能未安装）
+> Get-IISAppPool | Select-Object Name, State, ManagedRuntimeVersion, Enable32BitAppOnWin64
+> appcmd list vdir /shop/
 ```
 
-**打开详细错误**：
+站点挂在哪个池、池处于什么状态，是 503 类故障的第一判断：池停止或被禁用时站点返回 503。视图里站点名与池名对应关系要记清，一个池可挂多个站点，池回收影响其下所有站点。命令行输出字段以本机 IIS 版本为准，不同版本属性名略有差异；批量核对时用 PowerShell 导出表格比对，避免逐台手工看。
 
-```xml
-<configuration>
-  <system.webServer>
-    <httpErrors errorMode="Detailed" existingResponse="PassThrough"/>
-  </system.webServer>
-  <system.web>
-    <customErrors mode="Off"/>
-  </system.web>
-</configuration>
-```
+### 日志目录与字段
 
-**"生产别开 Detailed"** → 改完记得恢复（否则泄露堆栈）。
+IIS 访问日志默认在 `%SystemDrive%\inetpub\logs\LogFiles\W3SVC<站点ID>`，按日期生成文件。日志字段记录日期、时间、客户端 IP、方法、URI、状态码、耗时等；状态码区分 2xx 成功、3xx 重定向、4xx 客户端、5xx 服务端。
 
-### ③ 应用程序池莫名回收
+排错先按时间与 URI 过滤出失败请求：状态码 500 定位具体请求路径与耗时，401/403 指向权限，404 指向路径，503 指向池不可用。日志只记录请求层结果，不包含程序内部异常堆栈；需要错误细节要结合事件日志与应用自身日志。字段顺序在日志定义里配置，分析前先确认字段映射，不要按固定列位置猜。日志体积按站点流量轮转，磁盘空间不足会影响日志写入与站点运行，要规划日志留存与清理。日志字段可在站点日志定义里增减，默认含日期、时间、客户端 IP、方法、URI、协议状态、字节数与耗时；失败请求跟踪可记录更细的处理链路，比访问日志定位更深，但有性能开销，按需开启。日志目录按站点 ID 分开，留存周期与磁盘空间一并规划。
 
-```
-① 默认 1740 分钟定时回收
-② 虚拟内存/私有内存超阈值回收
-③ 配置变更（web.config 改动 → 池重启）
-④ 依赖的二进制更新（bin 目录改动）
-⑤ 崩溃（w3wp.exe 异常退出）
-```
+### 500 错误三层定位
 
-**检查**：
+500 定位按从外到内三层推进，避免一开始就改代码：
 
-```powershell
-Get-EventLog -LogName Application -Source WAS -Newest 30 |
-  Where-Object {$_.Message -match "recycle|shutdown"}
-```
+| 层级 | 先查位置 | 判断依据 |
+| --- | --- | --- |
+| 应用池 | 池状态、回收记录、位宽/运行时 | 池停止、频繁回收、崩溃重启 |
+| 事件日志 | Windows 事件查看器应用日志 | 程序崩溃、模块加载失败、异常堆栈 |
+| 请求模块 | IIS 模块与处理程序映射 | 某模块报错、托管管道异常、权限拒绝 |
+| 访问日志 | W3SVC 日志文件 | 状态码与耗时先分流到对应层级 |
 
-**"配置了内存阈值"**：
+第一层看池是否存活、是否刚被回收、位宽与运行时是否匹配；第二层进事件查看器找应用池崩溃与异常记录，拿到故障模块名与堆栈；第三层核对站点模块、处理程序映射与托管管道，确认请求是否在某个模块处失败。三层都排除后再看应用代码与配置。常见细分状态可先缩小范围：托管进程启动失败、进程退出失败、配置数据无效各有对应子状态；应用池被禁用或停止返回 503，区别于应用内部 500。模块层报错常见于请求过滤、认证、反向代理模块配置不符，核对处理程序映射与托管管道模式。定位时保留失败请求时间、URI、池状态与事件日志条目，便于复现对照；不要在没分清层级前反复重启池或改代码。
 
-```xml
-<recycling>
-  <periodicRestart memory="2000000" privateMemory="1500000"/>
-</recycling>
-```
+### 本章要点
 
-**"想彻底避免回收"** → 关定时回收需谨慎（内存泄漏会累积）。
-
-**"30 分钟就重启一次"** → 通常是内存阈值太低或真有泄漏。
-
-### ④ 端口冲突
-
-```powershell
-netstat -ano | findstr :80
-Get-Process -Id <pid>
-```
-
-**"IIS 起不来，80 被占"**：
-
-```
-① 其他 IIS 站点（主机头冲突）
-② 第三方程序（如某些客户端/服务）
-③ 系统保留端口（Hyper-V 动态端口范围占用）
-```
-
-```powershell
-netsh int ipv4 show excludedportrange protocol=tcp
-```
-
-**"Hyper-V 占用 80/443"** 是 Windows 上很隐蔽的一类问题。
-
-### ⑤ 权限问题
-
-```
-现象：本地能跑，IIS 上 500/401
-原因：应用池标识（ApplicationPoolIdentity）无权限
-```
-
-```powershell
-# 查池标识
-Get-ItemProperty IIS:\AppPools\MyPool | Select processModel
-# 给目录权限
-icacls "C:\sites\app" /grant "IIS AppPool\MyPool:(OI)(CI)M"
-```
-
-**"用了 NetworkService/自定义账号"** → 权限与凭据都要单独确认。
-
-### 一个"排查顺序"
-
-```
-1) 事件日志（WAS/W3SVC）→ 池是否被停/回收
-2) 池状态 + 站点状态
-3) 应用日志（500 的具体异常）
-4) netstat（端口）
-5) 权限（池标识对目录/DB）
-```
-
-**"先看事件日志"** 能解决大部分。
-
-### 常用命令（PowerShell）
-
-```powershell
-Import-Module WebAdministration
-Get-Website
-Get-WebAppPoolState -Name *
-Restart-WebAppPool -Name "MyPool"
-Start-Website -Name "Default Web Site"
-Get-WebConfigurationProperty -Filter /system.applicationHost/sites -Name Collection
-```
-
-### 检查清单
-
-```
-□ 知道访问日志/HTTPERR/事件日志位置
-□ 会看池状态与回收原因
-□ 快速失败保护已了解
-□ 内存阈值配置合理
-□ 端口冲突排查（含 Hyper-V 保留）
-□ 池标识权限正确
-□ 有"池回收"监控
-□ 有应用日志接入
-□ 生产不长期开 Detailed 错误
-□ 有备份（配置 + 站点）
-```
+- 站点绑定核对协议、端口、主机名与证书，同 IP:端口:主机名冲突会导致绑定失败，物理路径权限随池标识配置
+- 应用池回收看空闲超时、内存阈值与崩溃重启；32/64 位开关与运行时版本必须和应用依赖一致，换池标识要同步权限
+- appcmd 与 PowerShell 视图先看状态、归属池与绑定，池停止对应 503，一个池影响其下全部站点
+- 访问日志在 W3SVC 目录按日期生成，状态码分流定位，但不含程序堆栈，错误细节要结合事件日志
+- 500 按应用池→事件日志→请求模块三层推进，保留时间、URI 与崩溃条目，分层排除后再动代码

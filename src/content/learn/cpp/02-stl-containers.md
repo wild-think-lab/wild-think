@@ -7,135 +7,169 @@ minutes: 55
 
 ## 一、先弄懂它是什么
 
-**STL 容器就是"用不同数据结构实现的一组箱子"，选择依据是访问模式，不是"听说哪个快"。**
+写 C++ 处理一批数据，第一步不是选算法，而是选对容器。不同容器在内存布局上差别很大：有的连续存放、有的节点串联，这决定了随机访问快慢、插入删除成本，以及什么操作会让迭代器失效。这一章讲序列容器、关联容器的结构与失效规则，以及怎么按访问模式选容器；RAII 与类的资源纪律在智能指针那一章。
 
-| 容器 | 底层结构 | 查找 | 插入/删除 | 内存 | 典型场景 |
-| --- | --- | --- | --- | --- | --- |
-| `vector` | 连续数组 | 下标 O(1)，查找 O(n) | 尾部均摊 O(1)，中间 O(n) | 紧凑、缓存友好 | 顺序遍历、栈、批量数据 |
-| `deque` | 分段连续 | 下标 O(1)（两段间接） | 头尾 O(1) | 稍大 | 双端队列 |
-| `list` | 双向链表 | O(n) | 已知位置 O(1) | 每节点两次指针 | 频繁中间插入 |
-| `map` | 红黑树 | O(log n) | O(log n) | 每节点有颜色/指针 | 需要有序遍历、范围查询 |
-| `unordered_map` | 哈希表 | 均摊 O(1)，最坏 O(n) | 均摊 O(1) | 桶 + 链/开地址 | 纯查表、无顺序要求 |
-| `set` / `unordered_set` | 同上，仅键 | 同上 | 同上 | 同上 | 去重、存在性判断 |
+### vector、list、deque 的内存布局
 
-**判据**：
+`vector` 元素连续存放，尾部追加快，随机访问 O(1)；但中间插入删除要移动后面元素，扩容时整块搬到新内存。`list` 双向链表，每个元素一个节点，插入删除 O(1)，但不支持随机访问，遍历要顺着节点走，缓存不友好。`deque` 分段连续，头尾两端增删都快，随机访问介于两者之间，实现比 vector 复杂。
 
-```
-要"按 key 有序遍历 / 找区间" → map / set
-要"纯查表、不在乎顺序"       → unordered_map / unordered_set
-数据量小（< 100）            → vector 线性扫往往比 map 更快（缓存友好）
-```
+### 迭代器失效规则
 
-### vector 的三个关键事实
+vector 扩容（capacity 不足重新分配）后，所有迭代器、指针、引用都失效；未扩容时尾部插入，尾部之后的迭代器失效。list 插入删除只失效被删节点的迭代器，其余节点不受影响。往容器里插删之后，继续用旧迭代器是未定义行为，必须重新取。
 
-```
-① 容量 capacity ≥ 大小 size；扩容通常 1.5~2 倍，重新分配 + 搬移全部元素
-② 扩容后所有迭代器、指针、引用全部失效 → 这是最经典的踩坑
-③ reserve(n) 预留容量，避免多次搬移；shrink_to_fit 只是请求，不保证
-```
+### map 与 unordered_map 的取舍
 
-```cpp
-std::vector<int> v;
-v.reserve(1000);
-for (int i = 0; i < 1000; ++i) v.push_back(i);   // 不再扩容，无搬移
-```
+`map` 底层红黑树，按键有序，查找 O(log n)，遍历结果按序；`unordered_map` 哈希表，平均查找 O(1)，但无序，哈希冲突多了会退化。需要按序遍历或范围查找选 map；只按键取值、追求平均速度选 unordered_map。哈希表在恶意构造同哈希数据时性能退化，这是它要担心的攻击面。
 
-### map 与 unordered_map 的本质差别
+### reserve 与容量增长
 
-```
-map：红黑树，有序，O(log n)，节点分散在堆上（缓存不友好）
-unordered_map：桶数组 + 链/开地址，无序，均摊 O(1)，最坏退化 O(n)（哈希碰撞）
-```
+vector 不 reserve 时，多次追加会反复扩容、整块搬迁，每次搬迁都拷贝现有元素。已知元素数量时先 `reserve(n)` 一次性预留容量，避免多次重分配。`size` 是现有元素数，`capacity` 是已分配能放的元素数，两者不等；`shrink_to_fit` 可请求回收多余容量。
 
-**哈希攻击**：构造大量同哈希键，把 O(1) 打成 O(n)，这是真实存在的拒绝服务面。所以不可信输入做 key 时要有防护（限长、加盐哈希）。
+### 容器选择判据
 
-### 迭代器失效规则（必须记）
+按主要操作选：尾部批量追加加随机访问用 vector；频繁中间插入删除用 list；头尾都要增删用 deque；按键有序存取用 map；按键快速取值用 unordered_map。不要默认全部用 vector，也不要为偶尔一次插入就上链表。
 
-```
-vector：插入/删除导致扩容或位置变化 → 之后所有迭代器失效
-deque：中间插入删除 → 全部失效；两端插入 → 迭代器失效但引用可能仍有效
-list/map/set：只有被删除元素的迭代器失效，其它仍有效
-```
+这张表是本节字典：
 
-**正确删除写法**：
+| 词 | 一句话解释 |
+| --- | --- |
+| 连续存储 | 元素在内存相邻排列，缓存友好随机访问快 |
+| 迭代器失效 | 容器变动后旧迭代器不再有效，继续用是未定义行为 |
+| 扩容 | vector 容量不足时整块搬到更大内存 |
+| reserve | 提前预留容量，避免反复重分配 |
+| 红黑树 | map 底层结构，按键有序，查找对数级 |
+| 哈希表 | unordered_map 底层结构，平均查找常数级 |
+| 缓存友好 | 连续内存访问快，链表跳节点慢 |
 
-```cpp
-for (auto it = v.begin(); it != v.end(); ) {
-    if (*it % 2 == 0) it = v.erase(it);   // erase 返回下一个有效迭代器
-    else ++it;
-}
-```
+合格选型与凑出来的，差别在按访问模式选容器、清楚失效规则、预留容量、理解哈希退化：
 
-### 算法与容器的配合
+- 合格：频繁访问用 vector，中间增删用 list，有序用 map，已知数量先 reserve，失效后重新取迭代器。
+- 不合格：全用 vector 硬塞中间插入，扩容后还用旧引用，无序需求也上 map，从不预留容量。
 
-```cpp
-#include <algorithm>
-std::sort(v.begin(), v.end());                     // 随机访问容器才能用
-std::find(v.begin(), v.end(), 42);                 // 线性
-std::lower_bound(v.begin(), v.end(), 42);          // 需已排序，O(log n)
-std::accumulate(v.begin(), v.end(), 0);            // <numeric>
-```
+**底线：连续访问选 vector，两端增删选 deque，中间增删选 list；有序 map、快速取值 unordered_map；扩容使 vector 迭代器全失效；已知数量先 reserve。**
 
 ## 二、动手：看见扩容、失效与性能差
 
+1. 观察 vector 容量增长：
+
 ```cpp
-// containers.cpp
 #include <vector>
-#include <map>
-#include <unordered_map>
 #include <iostream>
-#include <chrono>
 
 int main() {
     std::vector<int> v;
-    std::cout << "cap0=" << v.capacity() << " size0=" << v.size() << "\n";
-    for (int i = 0; i < 20; ++i) {
+    v.reserve(4);
+    for (int i = 0; i < 6; ++i) {
         v.push_back(i);
-        std::cout << i << ": cap=" << v.capacity() << " size=" << v.size() << "\n";
+        std::cout << "size=" << v.size() << " cap=" << v.capacity() << "\n";
     }
-
-    auto t1 = std::chrono::steady_clock::now();
-    std::map<int,int> m; for (int i=0;i<200000;i++) m[i]=i;
-    auto t2 = std::chrono::steady_clock::now();
-    std::unordered_map<int,int> um; for (int i=0;i<200000;i++) um[i]=i;
-    auto t3 = std::chrono::steady_clock::now();
-    std::cout << "map insert ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(t2-t1).count()
-              << " unordered ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(t3-t2).count() << "\n";
 }
+// 预期：reserve 后容量先为 4，超出后再翻倍扩容；未 reserve 时搬迁次数更多
 ```
 
-```bash
-g++ -std=c++17 -O2 -Wall -o containers containers.cpp && ./containers
+比较加不加 reserve 的扩容次数；capacity 与 size 的差值就是空闲预留空间。
+
+2. 看清扩容导致引用失效：
+
+```cpp
+std::vector<int> v{1, 2, 3};
+int& ref = v[0];
+v.push_back(10);
+// 扩容后 ref 可能已失效，不能再通过 ref 读写
 ```
 
-**观察点**：capacity 在 1→2→4→8→16→32 跳变（说明扩容是倍增而非逐个）；`map` 插入明显慢于 `unordered_map`（树 vs 哈希 + 缓存局部性）。
+扩容搬迁后旧引用指向已释放内存；需要长期持有元素，先确认不会扩容，或扩容后重新取地址。
+
+3. 对比有序 map 与哈希表：
+
+```cpp
+#include <map>
+#include <unordered_map>
+
+std::map<int, std::string> ordered;
+std::unordered_map<int, std::string> hash;
+ordered[3] = "c"; ordered[1] = "a"; ordered[2] = "b";
+// 遍历 map 得到 1、2、3 有序；unordered_map 遍历顺序不保证按键排序
+```
+
+需要按序输出或范围查找用 map；纯按键取值用 unordered_map。
+
+4. 列表面前的插入删除：
+
+```cpp
+#include <list>
+std::list<int> lst{1, 2, 3};
+auto it = std::next(lst.begin());
+lst.insert(it, 9);
+// list 插入只动相关节点，其他迭代器仍有效；不支持用下标随机访问
+```
+
+list 不能写 `lst[2]`；需要按下标取元素就不该用 list。
+
+5. 按场景选容器对照：
+
+```text
+尾部追加加随机访问：vector，必要时 reserve
+头尾都要增删：deque
+频繁中间插入删除：list
+按键有序遍历：map
+按键快速查找：unordered_map
+# 预期：把主要操作对应到容器类型，再核对失效与容量规则
+```
+
+主要操作变了，选型也要跟着变；先想清楚数据怎么被访问，再定容器。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 循环里 `push_back` 后崩溃 | 扩容导致迭代器/引用失效 | 迭代器失效规则、改用下标 |
-| 内存占用是数据的 2 倍 | 扩容后容量未回落 | `capacity()`、`shrink_to_fit` |
-| `unordered_map` 偶发变慢 | 哈希碰撞/负载因子过高 | `load_factor()`、`reserve` |
-| 遍历 map 顺序与插入顺序不同 | map 按 key 排序，非插入序 | 需要插入序用 `vector<pair>` |
-| 删除元素后遍历出错 | erase 后旧迭代器失效 | 用 `it = erase(it)` 写法 |
-| 大量小数据用 map 反而慢 | 节点分配与缓存不友好 | 换 `vector` + 二分 |
+| vector 扩容后程序崩溃或读到脏值 | 旧引用指针迭代器已失效 | 扩容后重新取地址，不长期持有尾部元素引用 |
+| 中间插入大量元素后 vector 很慢 | 连续存储需移动后续元素 | 评估改 list 或 deque，减少移动成本 |
+| list 按下标访问编译或运行错误 | 链表不支持随机访问 | 需要随机访问改用 vector，list 只顺序遍历 |
+| 遍历 unordered_map 顺序乱 | 哈希表本身无序 | 需要有序遍历改用 map |
+| 元素多了哈希表明显变慢 | 哈希冲突多或负载因子过高 | 检查哈希函数与数据分布，必要时换结构 |
+| vector 反复扩容拷贝开销大 | 未预留容量 | 已知数量先 reserve 一次性分配 |
+| 插入后继续用旧迭代器出错 | 失效规则未遵守 | 插删后重新获取迭代器 |
+| size 与 capacity 对不上 | capacity 含预留空闲空间 | 理解差值是预留，shrink_to_fit 可请求回收 |
 
 ## 四、五个坑
 
-1. **在范围 for 里增删元素**：`for (auto& x : v) v.push_back(...)` 直接 UB。
-2. **保存 vector 元素的指针/引用不放**：扩容后全部悬垂。
-3. **`operator[]` 不做越界检查**：用 `at()` 学习期，用 `[]` 但自己保证。
-4. **`unordered_map` 用字符串 key 不 reserve**：反复 rehash，性能抖。
-5. **把 `map` 当有序数组用还频繁遍历**：树遍历的缓存开销很大。
+1. **扩容后继续用旧引用**
+   现象：push_back 后通过保存的引用读到脏值或崩溃。
+   原因：vector 扩容整块搬迁，旧引用指向已释放内存。
+   怎么避免：扩容后重新取元素地址，需要稳定引用先确认容量足够。
+
+2. **中间频繁插入还硬用 vector**
+   现象：插入操作把后续元素整体搬来搬去，耗时随长度增长。
+   原因：连续存储中间插入要移动后面全部元素。
+   怎么避免：频繁中间增删选 list 或 deque，vector 留给尾部追加与随机访问。
+
+3. **把 list 当数组下标访问**
+   现象：试图用 `lst[i]` 取元素，编译不通过或性能极差。
+   原因：链表不支持随机访问。
+   怎么避免：需要下标随机访问就用 vector，list 只顺序遍历与节点增删。
+
+4. **需要有序却用 unordered_map**
+   现象：遍历时键序乱，范围查找写不出来。
+   原因：哈希表无序，不保证按键排列。
+   怎么避免：有序遍历与范围查找用 map，纯按键取值才用哈希表。
+
+5. **从不 reserve 导致反复搬迁**
+   现象：装大量元素时频繁拷贝，启动变慢。
+   原因：容量不足就扩容整块搬家。
+   怎么避免：已知元素规模先 reserve，把多次重分配压成一次。
 
 ## 五、检查清单
 
 ```
-[ ] 按访问模式选容器，写下选择理由
-[ ] 已知规模先用 reserve 预留容量
-[ ] 删除一律用"erase 返回值"续迭代
-[ ] 不长期保存 vector 元素地址
-[ ] 不可信 key 有长度/哈希防护
-[ ] 热点路径用 benchmark 验证，不靠直觉
+[ ] 说得出 vector、list、deque 在内存布局与访问方式上的差别
+[ ] 理解 vector 扩容会使全部旧迭代器引用失效
+[ ] 知道 list 插入删除只失效被删节点，其余迭代器有效
+[ ] 分得清 map 红黑树有序与 unordered_map 哈希表平均快速的取舍
+[ ] 理解哈希表冲突退化的风险与适用边界
+[ ] 会用 reserve 提前预留容量，看懂 size 与 capacity 差别
+[ ] 能按尾部追加、中间增删、有序遍历、按键取值选容器
+[ ] 知道插删容器后要重新获取迭代器
+[ ] 不会用下标方式访问 list
+[ ] 有练习目录，敢分别给 vector 加与不加 reserve 对照扩容次数
 ```

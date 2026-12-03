@@ -1,97 +1,103 @@
 ---
 title: OSPF 邻居建立不起来的排查清单：从 Down 到 Full 卡在哪一步
-description: OSPF 邻居卡在 Init、Exstart、或者是永远 Down，对应的是完全不同的七类原因。按状态定位，比逐个参数撞运气快得多。
+description: 按邻居状态机定位卡在哪一阶段，核对定时器、区域、网络类型、MTU 与认证不匹配项，附命令输出判读与下一步方向。
 date: 2026-06-22
 tags: [网络,路由交换,排障]
 ---
 
-`display ospf peer` / `show ip ospf neighbor` 里那个状态字段，是 OSPF 排障最重要的线索。先记状态语义，再对照原因。
+### 起因：两台直连路由器，邻居一直起不来
 
-## 一、状态机与含义
+两台路由器直连、能互 ping，但 OSPF 邻居一直停在 Down 或卡在中间状态，学不到对端路由。邻居建立要经过一组状态协商，不同阶段卡住对应不同参数不匹配，逐个翻配置撞运气效率很低。这篇按状态机讲各阶段含义，定时器、区域与网络类型、MTU、认证不匹配分别怎么核对，以及各状态下一步查什么；选路策略与 BGP 另文展开。
 
-| 状态 | 含义 | 说明 |
+### 邻居状态机：Down 到 Full 各阶段
+
+OSPF 邻居从发现到交换链路状态经历多个状态，卡在哪个状态就说明协商进行到哪一步：
+
+- Down：还没收到对端 Hello，或邻居刚被清除。
+- Init：收到对端 Hello，但对端邻居列表里还没看到自己，单向通信。
+- 2-Way：双向收到 Hello，邻居关系发现完成；广播网络接下来进入 DR/BDR 选举。
+- EXSTART：协商主从关系与初始 DBD 序列号。
+- EXCHANGE：交换数据库描述报文。
+- FULL：链路状态数据库同步完成，可以正常交换路由。
+
+`show ip ospf neighbor` 输出里 State 字段同时显示邻居状态与角色（DR/BDR/DROTHER）：
+
+```
+Router# show ip ospf neighbor
+Neighbor ID     Pri State           Dead Time Address         Interface
+10.0.0.2        1   FULL/BDR        00:00:32  10.0.12.2       GigabitEthernet0/0
+10.0.0.3        1   EXSTART/DR     00:00:37  10.0.12.3       GigabitEthernet0/0
+```
+
+先看邻居停在哪个状态，再按对应环节排查，而不是一上来核对全部参数。Dead Time 持续倒数说明 Hello 双向在收；Dead Time 不更新或直接归零，回到链路与 Hello 接收环节。
+
+邻居 ID 是路由器的标识，通常取最大接口地址或手动配置；两端邻居 ID 不能冲突。Pri 参与广播网络 DR/BDR 选举，优先级为 0 的设备不参与选举。状态长时间停在 2-Way，先确认是否处于 DR 选举阶段，再看两端是否在同一广播域。
+
+邻居建立的前提是三层直连可达、协议报文能互通。先 ping 通对端接口地址，再看 OSPF；二层不通时协议状态无从谈起。接口子网掩码与地址归属核对无误后，再进入协议参数对比。点到点链路无需选举 DR，广播网络才会出现 DR/BDR 角色。
+
+### Hello/Dead 定时器、区域与网络类型
+
+邻居要建立，两端 Hello 间隔与 Dead 间隔必须一致，区域号必须一致，接口网络类型要兼容。任一不匹配，Hello 被忽略，邻居停在 Init 或 Down。
+
+```
+Router# show ip ospf interface GigabitEthernet0/0
+  Timer intervals: Hello 10, Dead 40, Wait 40, Retransmit 5
+  Network Type BROADCAST, Cost: 10
+  Area 0, MTU 1500
+```
+
+广播网络默认 Hello 10 秒、Dead 40 秒；点到多点等其他网络类型默认值不同。两端定时器被手动改成不同值时，Hello 收到也不认可。区域号不一致属于参数不匹配，邻居无法形成；网络类型不匹配会影响 DR 选举与邻居行为，例如一端广播、一端点到点。核对接口所属区域、网络类型与定时器，确认两端一致后再看后续阶段。
+
+区域类型也要匹配：末梢区域、完全末梢区域对路由与 LSA 类型有约束，两端区域类型不一致会导致学习不到对应路由。Stub 区域内不能存在骨干连接与特定类型 LSA，规划区域时先确认两端属于同一区域策略。接口封装子接口时，子接口的区域与网络类型要单独核对，不能只看物理接口配置。
+
+### MTU 不一致卡在 EXSTART/EXCHANGE
+
+邻居过了 2-Way 却卡在 EXSTART 或 EXCHANGE，最常见原因是接口 MTU 不一致。协商 DBD 报文时双方交换接口 MTU，对不上就无法确定主从与初始序列，状态反复重置。
+
+排查时对比两端接口 MTU：直连链路两端 MTU 应一致，中间链路封装或子接口改动容易造成一端 1500、一端更小。确认 MTU 匹配后观察状态是否推进到 FULL。部分设备可关闭 MTU 检查作为临时绕过，但根治仍应统一链路 MTU，避免大包被分片或丢弃。
+
+EXSTART 阶段还会协商主从关系：Router ID 较大的一方为主，负责初始化 DBD 序列号。若主从协商反复来回，除 MTU 外也检查接口是否能正常交换 DBD 报文。状态在 EXSTART 与 INIT 之间反复跳，记录每次停留状态，对照两端接口配置逐项排除。
+
+### 认证与其他常见拒绝
+
+认证不匹配也会导致邻居无法建立：一端配了认证、另一端没配，或密钥类型、密钥串不一致，Hello 报文被丢弃。核对两端认证方式、密钥与密码，认证密码在配置里注意区分大小写与空格。
+
+其他常见原因：接口被 OSPF 静默（passive）不发 Hello；访问控制列表拦截了 OSPF 组播地址与协议；子接口或 VLAN 封装不匹配导致二层不通；Router ID 冲突。链路层本身不通时，先确认接口 up、地址同网段、二层可达，再谈路由协议参数。
+
+认证分明文与摘要两类，两端认证类型、密钥编号与密钥串必须同时匹配；只一端配置认证，Hello 会被对端拒绝。Router ID 冲突时邻居关系不稳定，检查两台设备是否配了相同标识。被动接口用于连接终端的接入端口，不应出现在路由器互联链路上。
+
+OSPF 报文以组播发送，普通 ACL 放行单播业务不代表放行了协议组播地址；排查时确认互联链路的访问控制没有拦截 OSPF 协议号与组播报文。链路两端接口都要加入对应区域，一端只在物理口、另一端在子接口发布 OSPF，邻居同样起不来。
+
+### 命令核对与下一步
+
+排查顺序按状态推进：先看邻居状态与 Dead Time，再查接口定时器、区域、网络类型，卡 EXSTART 重点查 MTU，认证报错查密钥，最后确认 LSA 是否正常传播。
+
+```
+Router# show ip ospf interface GigabitEthernet0/0
+Router# show ip ospf neighbor detail
+```
+
+邻居达到 FULL 后仍学不到路由，问题已不在邻居建立环节：查 LSA 是否生成与泛洪、区域间是否做了路由过滤、Cost 与路径选择是否符合预期。邻居反复在两个状态间切换，记录每次卡住的状态变化，对照两端配置找差异，比持续观察界面更有效。
+
+必要时在互联链路抓 Hello 与 DBD 报文，核对报文里的定时器、区域、认证与 MTU 字段，与两端配置逐项对照。抓包能直接看到被忽略的原因，比在设备配置里逐项猜更快。排查结论记录到对应链路文档，同类问题下次直接核对已知差异点。
+
+记录两端 show 输出并排对照，定时器、区域、网络类型、MTU、认证逐项打勾。同类链路配置复用模板，新链路上线前走核对清单，减少手工配置遗漏。邻居稳定 Full 后观察一段时间，确认状态不反复重置，再判断该链路协商完成。
+
+### 状态判断表
+
+| 邻居状态 | 卡住原因 | 下一步排查 |
 | --- | --- | --- |
-| Down | 未收到任何 Hello | 链路、接口、ACL、多播问题 |
-| Init | 收到 Hello 但对方未把我列进邻居列表 | **单向可见**，典型是单向不通或多播被丢 |
-| Exstart | 开始协商主从与初始序列号 | 卡这里 → MTU 不一致 |
-| Exchange | 交换 LSDB 摘要 | 很少卡住，卡住多为链路质量 |
-| Loading | 请求缺失的 LSA | 大量 LSA 缺失 / 邻居反复重启 |
-| Full | 完全同步 | 正常 |
+| Down / Init | 收不到 Hello 或单向通信 | 查链路连通、区域、定时器与 ACL |
+| 2-Way | 已发现邻居，等待 DR 选举 | 广播网确认 DR/BDR 选举是否完成 |
+| EXSTART/EXCHANGE | MTU 不一致或 DBD 协商失败 | 核对两端接口 MTU 与 DBD 报文 |
+| Full 前反复重置 | 认证失败或区域不匹配 | 核对认证密钥、区域号与网络类型 |
+| 邻居 FULL 但无路由 | LSA 未传播或被过滤 | 查 LSA 泛洪与区域间路由过滤 |
 
-## 二、按状态排原因
+### 本章要点
 
-### 卡在 Down
-
-1. **接口没跑 OSPF**：`network` 宣告未覆盖该接口地址，或接口处于 `passive`。
-2. **物理/二层不通**：`display interface` 看 UP/DOWN、CRC 错包；VLAN 未放行。
-3. **ACL 拦了 224.0.0.5 / 224.0.0.6**：OSPF 靠多播，安全组策略常误伤。
-4. **Router ID 冲突**：两台设备 RID 相同，会互相认为对方是自己。
-5. **区域号不一致**：Hello 包里 area ID 不同直接丢弃。
-
-```bash
-# 快速自检（华为/思科命令并列，环境不同自行取用）
-display ospf interface Vlanif10        # 看 area、DR/BDR、timer
-show ip ospf interface vlan10
-display ospf error                     # 错误计数，最有价值
-show ip ospf statistics errors
-```
-
-`ospf error` 里如果 `hello` 相关计数在涨，说明对方 Hello 到了但被我方拒收——问题在参数不匹配，而不是不通。
-
-### 卡在 Init
-
-单向可见。对方能收到我的 Hello，我的 Hello 到不了对方，或对方丢弃了。
-
-- 检查是否为**单向链路**（光纤一芯断、交换机单向 VLAN 放行）。
-- 检查对方接口是否配置了 `ospf authentication` 而我没配（认证失败会表现为收不到有效 Hello）。
-- 检查 MTU 与二层封装是否有截断。
-
-验证方式：两侧同时抓包。
-
-```bash
-# Linux 侧用 tcpdump 观察双向是否都有 Hello
-sudo tcpdump -i eth0 -c 20 'ip proto 89'
-```
-
-### 卡在 Exstart
-
-**MTU 不一致**是头号原因。OSPF 在 OSPFv2 中用 MTU 字段协商，一侧 MTU 小就直接不回应（除非配置了 `ignore-mtu`）。
-
-- 检查 `display interface` 的 MTU，隧道/VRF/PPPoE 场景最常见。
-- 临时绕过（仅测试用）：`ospf mtu-ignore`，生产环境应统一 MTU。
-
-## 三、参数不一致清单（逐项核对）
-
-| 参数 | 必须一致？ | 不一致现象 |
-| --- | --- | --- |
-| Area ID | 必须 | Down |
-| Hello / Dead 间隔 | 必须 | Down（且每 10s 反复） |
-| 认证类型与密钥 | 必须 | Down / Init |
-| MTU | OSPFv2 必须 | Exstart |
-| 网络类型（broadcast/p2p） | 建议一致 | 邻居关系异常、DR 选举异常 |
-| Router ID | 必须唯一 | 反复重置 |
-| 区域类型（标准/Stub/OSPFv3 等） | 必须 | Down 或 LSA 异常 |
-
-## 四、DR/BDR 相关的"假故障"
-
-广播型网络上，非 DR 与 DROther 之间只到 `2-Way`，这是**正常状态**，不是故障。判断依据：
-
-- `2-Way` 只在 DROther↔DROther 之间出现；
-- DR/BDR 与所有邻居都应是 Full；
-- DR 选举结果看 `display ospf peer` 的 DR/BDR 字段与接口优先级。
-
-如果希望点对点链路上不选举，改网络类型：
-
-```
-interface GigabitEthernet0/1
- ospf network-type p2p
-```
-
-## 五、验证到收敛
-
-1. `display ospf peer brief` 全 Full。
-2. `display ospf lsdb` 两侧数据库应一致（同区域内）。
-3. `display ip routing-table` 能看到对方宣告的网段，且 `display ospf routing` 里的 cost 符合预期。
-4. 断链测试：`shutdown` 对端接口，确认路由在 Dead 计时器（默认 40s）内消失，恢复后在 Hello 周期内重建——这是验证计时器配置是否生效的唯一可靠方式。
-
-> 一句经验：**OSPF 90% 的"建不起来"是 Down/Init 阶段的三件事——多播被 ACL 拦、area 或认证不匹配、单向链路。Exstart 卡死基本可以直接怀疑 MTU。**
+- 按邻居状态机定位卡住阶段，不同状态对应不同环节，不逐个参数撞运气
+- Hello/Dead 定时器、区域号、网络类型两端必须一致，否则 Hello 被忽略
+- 卡 EXSTART/EXCHANGE 优先查 MTU 不一致，统一链路 MTU 而非长期关闭检查
+- 认证方式与密钥两端匹配，同时排查 passive 接口、ACL 与二层连通
+- 达到 FULL 后无路由，问题转到 LSA 泛洪与路由过滤，不再是邻居建立问题
+- 用 show neighbor 与 show interface 输出对照两端配置，记录状态变化找差异

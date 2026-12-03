@@ -1,196 +1,102 @@
 ---
 title: 用 Makefile 把一套操作收成一条命令
-description: 为什么用 Make 而不是一堆 shell 脚本、PHONY 与依赖、多环境参数、Tab 的坑、以及"Make 不适合做什么"。
+description: 讲清伪目标与依赖、变量赋值、shell 调用和并行执行，把构建测试部署收成目标，并划清 Make 与脚本的分界。
 date: 2024-02-22
 tags: [构建,自动化,工具]
 ---
 
-### 为什么还要用 Make
+### 起因：一套发布命令记不住，每次都要翻聊天记录找参数
 
-```
-现状：README 里 12 条命令，新人按顺序敲，漏一步就报错
-Make：make up / make test / make clean，一条命令一个动作
-```
+项目里构建、测试、部署分散在多条命令里，参数和顺序靠记忆，新人接手要问老员工，命令拼错或漏步骤还会出问题。把这套操作收成少数命令，输入简单目标就能跑完整流程，是 Makefile 最直接的用途。本篇讲伪目标与依赖、变量赋值、shell 调用和并行执行，怎么把 build、test、deploy 收成目标，以及 Makefile 与脚本各自适合的场景，重点是组织可复用的命令入口。
 
-**Make 的价值不是"编译"，是"把动作命名并记下来"**。
+### 伪目标与目标依赖
 
-**与替代方案对比**：
-
-| 方案 | 优点 | 缺点 |
-| --- | --- | --- |
-| README | 简单 | 容易过期、没人维护 |
-| shell 脚本集合 | 灵活 | 名字散乱、不知道有哪些 |
-| Make | 有清单、有依赖、极通用 | 语法老、Tab 敏感 |
-| Taskfile/just | 语法现代 | 需额外安装 |
-
-**结论：Make 是最不需要额外安装的"任务清单"**。
-
-### 一个可用的模板
+Make 的核心是目标、依赖和命令：构建产物依赖源文件，源文件没变就不重复构建；不对应真实文件的习惯动作，例如测试、清理、部署，声明为伪目标，避免与同名文件冲突。依赖链上，目标依赖的前置目标先执行，命令顺序由依赖关系决定，而不是靠手写串行。
 
 ```makefile
-.DEFAULT_GOAL := help
-SHELL := /bin/bash
-.ONESHELL:
+.PHONY: build test deploy clean
 
-APP     ?= app
-ENV     ?= dev
-VERSION ?= $(shell git rev-parse --short HEAD)
+build:
+	go build -o bin/app ./cmd/app
 
-.PHONY: help build test lint up down logs clean
-
-help: ## 显示可用命令
-	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
-	  | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
-
-build: ## 构建镜像
-	docker build -t $(APP):$(VERSION) .
-
-test: ## 跑测试
-	go test ./... -race -cover
-
-lint: ## 静态检查
-	golangci-lint run
-
-up: ## 启动本地环境
-	docker compose up -d
-
-down: ## 停止本地环境
-	docker compose down --remove-orphans
-
-logs: ## 跟踪日志
-	docker compose logs -f --tail=100
-
-clean: ## 清理产物
-	rm -rf dist/ tmp/
+test:
+	go test ./...
 ```
 
-**用法**：
+注意命令行必须用 Tab 缩进，用空格会报格式错误，这是 Makefile 最常见的入门坑。目标命名保持动词统一，clean 清理产物，build 出可执行文件，test 跑测试，deploy 依赖 build 完成后再部署。
 
-```bash
-make           # 默认执行 help（列出所有命令）
-make build
-make ENV=prod up
-```
+文件依赖写准确：产物文件列在目标位置，源文件和头文件作为依赖，Make 才能判断是否需要重新生成。动作类目标不产生同名文件，必须进 `.PHONY`，否则目录里恰好有个叫 clean 的文件，目标会被认为是最新而跳过。依赖关系表达先后顺序时，把前置目标写在依赖列表里，比在命令里手写一串调用更清晰，也便于并行调度。
 
-**`help` 目标用 `##` 注释自动生成列表**——这是最实用的一个技巧，让 Makefile 自己变成文档。
+### 变量与赋值
 
-### 四个语法要点
-
-**① 必须用 Tab**
-
-```
-❌ 空格缩进 → "missing separator" 报错
-✅ Tab 缩进
-```
-
-**在编辑器里显示 Tab**（VS Code）：
-
-```json
-"[makefile]": { "editor.insertSpaces": false, "editor.tabSize": 4 }
-```
-
-**② `.PHONY` 声明"不是文件"**
+变量用来集中放路径、镜像名、环境标识和开关，避免命令里硬编码多处。`?=` 表示变量未设置时才赋默认值，命令行或环境里给的值优先；`=` 递归展开，`:=` 立即展开。把可覆盖的参数做成变量，部署环境、版本号、寄存器地址都从变量读，同一套 Makefile 支持不同环境。
 
 ```makefile
-.PHONY: build test clean
-```
-
-**不声明的后果**：如果目录里恰好有个叫 `test` 的文件，`make test` 会认为"已是最新"而不执行。
-
-**③ `.ONESHELL` 让多行在同一 shell 里跑**
-
-```makefile
-.ONESHELL:
-deploy:
-	cd /srv/app
-	git pull
-	npm ci
-```
-
-**不加 `.ONESHELL`** 时每行是独立的 shell，`cd` 不保持（这是最常见的坑）。
-
-**④ 变量与默认值**
-
-```makefile
-APP ?= app        # 可以被 make APP=xxx 覆盖，也可被环境变量覆盖
-VERSION := $(shell git rev-parse --short HEAD)
-```
-
-`?=` 可覆盖，`:=` 立即展开，`=` 延迟展开。
-
-### 依赖与增量
-
-```makefile
-dist/app: $(shell find . -name '*.go')
-	go build -o dist/app ./cmd/app
-
-dist/app.tar.gz: dist/app
-	tar czf $@ -C dist app
-```
-
-**这就是"真正的 Make"**：目标依赖文件，文件比目标新才重建。
-
-**但注意**：对"跑测试""部署"这类动作，依赖文件时间是没意义的，必须 `.PHONY`。
-
-### 多环境参数
-
-```makefile
+APP ?= app
 ENV ?= dev
+BUILD_DIR := bin
 
-ifeq ($(ENV),prod)
-  COMPOSE_FILE := docker-compose.prod.yml
-  REPLICAS := 4
-else
-  COMPOSE_FILE := docker-compose.yml
-  REPLICAS := 1
-endif
-
-up:
-	docker compose -f $(COMPOSE_FILE) up -d --scale app=$(REPLICAS)
+build:
+	go build -o $(BUILD_DIR)/$(APP) ./cmd/app
 ```
 
-**用法**：`make ENV=prod up`
+变量命名分组管理：路径一组、构建参数一组、部署参数一组。引用变量时用括号包住，避免与命令文字混淆；跨平台路径差异在变量层处理，命令正文保持简洁。立即展开适合确定的路径和常量，递归展开适合引用其他变量的表达式，选择时看变量是否需要在使用时再求值。默认值通过 `?=` 留给外部覆盖，命令行 `make build ENV=prod` 能临时替换而不改文件。
 
-**更好的做法**：参数从一个 `.env` 文件读，Make 只做动作。
+### shell 调用与并行执行
 
-### 串行执行与 `-j`
+`$(shell ...)` 在 Make 解析时取外部命令结果，例如读版本号、当前提交哈希；结果作为变量值参与规则。并行 `-j` 让相互独立的目标同时跑，但有依赖顺序的目标不能并行，共享同一输出目录或资源的步骤也要避免并发冲突。
 
-```bash
-make -j4 test    # 并行跑 4 个任务
+```makefile
+VERSION := $(shell git describe --tags --always)
+
+deploy: build
+	@echo "deploy $(APP) version $(VERSION) to $(ENV)"
 ```
 
-**危险**：并行执行互相依赖的任务会出乱子。**默认别用 `-j`**，除非你明确设计过。
+`@` 前缀让命令本身不回显，只显示输出；排查问题时可以临时去掉。`$(shell)` 只适合取一次就稳定的值，不要在里面放耗时或有副作用的操作；并行目标先确认彼此无依赖、不抢同一文件，再开 `-j`。`$(shell)` 的结果在解析阶段取得，命令运行时环境变量变化不会重新读取；需要运行时动态值，放在目标命令里用普通 shell 取。并行构建注意产物目录隔离，否则多个目标同时写同一文件会产生竞争。
 
-### 常见报错
+### 把 build、test、deploy 收成三个目标
 
-| 报错 | 原因 |
-| --- | --- |
-| `missing separator` | 用了空格缩进 |
-| `*** No rule to make target` | 目标名拼错 / 依赖文件不存在 |
-| `recipe commences before first target` | 命令出现在第一个目标之前 |
-| `Nothing to be done for 'x'` | 有同名文件且不是 PHONY |
-| `cd: command not found`? 不，是 `cd` 不生效 | 没 `.ONESHELL` |
+把常用流程收口：`test` 跑单元测试和检查，`build` 依赖产物清理后编译，`deploy` 依赖 build 通过后执行部署。组合目标串起流程，例如一次提交前检查的目标先 test 再 build。每个目标的命令做一件清晰的事，失败即停，错误信息能直接看懂。
 
-### Make 不适合做什么
+```makefile
+.PHONY: all test build deploy
 
-```
-❌ 复杂控制流（if/for/函数）→ 写 shell 脚本，Make 里调用
-❌ 长时间运行的服务 → systemd
-❌ 依赖管理（装包）→ 用包管理器
-❌ 跨平台的复杂逻辑 → 用 Go/Node 脚本
+all: test build
+
+deploy: build
+	# 部署步骤在此，示例为占位命令
+	@echo "release $(APP) $(VERSION)"
 ```
 
-**规则：Make 只做"命名 + 依赖 + 调用脚本"**，逻辑放脚本里。
+入口目标保持少量稳定，复杂中间步骤藏在依赖目标里，使用者只记 `make test`、`make build`、`make deploy`。参数变化通过变量传入，例如 `make deploy ENV=prod`，不在目标名里堆环境变体。目标命令失败时 Make 立即中止，不要在命令里忽略错误码；需要容错的步骤显式处理并给出提示。部署目标区分本地构建和远端发布，必要时拆成 package 和 deploy 两个中间目标，便于单独调用。
 
-### 检查清单
+### Makefile 与脚本的分界
 
-```
-□ 有 help 目标（自动列出命令）
-□ 用 Tab 缩进（编辑器已配置）
-□ 所有动作目标都是 .PHONY
-□ 多行逻辑用 .ONESHELL 或写成脚本
-□ 关键参数用 `?=`（可覆盖）
-□ VERSION 从 git 取（不用手工维护）
-□ 不用 Make 写复杂控制流
-□ 各命令有 `##` 注释（help 能读）
-```
+Make 擅长表达目标依赖、增量构建和命令入口；脚本擅长顺序流程、条件分支、循环和复杂数据处理。简单的多命令收口用 Make 目标，流程里大量判断、解析文本、调用多个工具编排时，写成脚本再由 Make 目标调用更清楚。不要把 Make 写成强行带 if 和循环的伪脚本，也不要为了几个固定命令单独维护一份脚本。
+
+| 需求 | 更合适的选择 | 原因与边界 |
+| --- | --- | --- |
+| 构建产物依赖源文件 | Make 规则 | 增量判断，只对真实产物写依赖 |
+| 固定顺序命令收口 | Make 目标 | 入口清晰，动作目标标伪目标 |
+| 条件分支循环编排 | 脚本 | 流程自然，Make 目标调用脚本 |
+| 跨工具复杂数据处理 | 脚本 | 文本处理强，不塞进 Make 规则 |
+
+分界原则：让 Make 负责"做什么、先做谁"，脚本负责"具体怎么做"。项目里已有脚本的流程，Make 只做入口封装，不重复实现一遍。判断时看流程是否需要文件增量判断：需要才用 Make 规则，纯动作串接用目标或脚本都可。脚本语言选择按团队熟悉度，Make 不强行替代运行时逻辑。
+
+### 维护与常见问题
+
+常见问题包括命令缩进用空格、变量未定义导致命令拼错、目标名与文件同名不标伪目标、依赖写反导致顺序错乱。改动后先在干净环境跑一遍全流程，确认增量和清理都正常。Makefile 本身提交进版本库，变量默认值写进文件，敏感配置走环境变量不入库。文档里列出常用目标和可覆盖变量，让使用者不用翻源码就能上手。
+
+新增目标时先判断它属于构建产物还是动作：前者写文件依赖，后者标伪目标。变量集中定义在文件头部，不在命令行里散落重复字符串。遇到跨平台差异，把平台相关命令放进变量或脚本，Make 目标保持统一。定期回看 Makefile，把过深的规则嵌套拆成中间目标，把复杂判断下沉到脚本，保持入口层简单可读。新增工具链时先看能否复用已有目标和变量，避免每个环境各写一套重复命令。
+
+团队协作时 Makefile 作为统一入口，环境差异通过变量和脚本吸收，新人按文档里的目标名操作即可，不必记底层命令。示例目标和变量写进仓库说明，常见报错如 Tab 缩进、变量未定义、目标与文件同名也一并提示。CI 调用同一套 Make 目标，保证本地和流水线执行的是同一组命令，避免两边流程漂移。新增命令入口前先看能否复用已有变量和中间目标，保持 Makefile 简洁可读，避免目标数量膨胀。
+
+### 本章要点
+
+- 目标依赖描述先后与增量构建，动作类目标用伪目标声明，命令行用 Tab 缩进
+- 变量集中管理路径参数，`?=` 保留命令行和环境覆盖，路径差异在变量层处理
+- `$(shell)` 取稳定外部值，并行只用于无依赖不抢资源的目标，`@` 控制回显
+- test、build、deploy 三个入口目标收口流程，组合目标串联检查，参数走变量传入
+- Make 管依赖与入口，脚本管分支循环与数据处理，已有脚本由 Make 调用封装
+- 提交 Makefile 进版本库，敏感配置走环境变量，文档列出常用目标和可覆盖变量

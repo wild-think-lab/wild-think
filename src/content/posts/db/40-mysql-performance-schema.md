@@ -1,67 +1,94 @@
 ---
 title: performance_schema：MySQL 里比慢日志更细的一层
-description: 按 digest 聚合语句、按等待事件汇总 IO 与锁等待，给出全量分布，与慢日志的样本视角互补。
+description: 按 digest 聚合语句总耗时 Top，用 sys 库视图与锁等待表定位阻塞，说明开销量级与按需开启方式。
 date: 2025-11-14
 tags: [MySQL,数据库,性能,排障]
 ---
 
-### 起因：慢日志只抓到几条样本，却说不出哪类语句占了大头
+### 起因：慢日志只抓到零星几条，整体谁吃资源说不清
 
-慢日志按阈值记录超过时长的语句，低于阈值的快查询一律不进日志。线上想知道"到底哪类 SQL 执行最多、时间花在哪、卡在 IO 还是锁"，单靠慢日志给不出全量分布。performance_schema（简称 p_s）在数据库内部采集语句、等待、锁、IO 的运行时数据，按 digest 和事件名汇总成摘要表，覆盖所有语句而不只是超阈值样本。这篇只讲 p_s 的查询口径与开关，慢日志到执行计划的定位链路另见站内慢查询定位一文，不重复展开。
+数据库偶发变慢，慢日志按阈值只记录少数长查询，一些单次不慢但调用极频繁的语句没被捕获，整体资源分布看不完整。慢日志是样本视角，超阈值才落盘；要回答哪类语句累计耗时最多、谁在等锁，需要更细一层统计 performance_schema。它按 digest 聚合全部语句，记录等待事件与锁等待，即便单条没到阈值，高频调用的累计成本也能暴露。
 
-### 语句摘要：按 digest 聚合看高频语句
+### 开销与按需开启
 
-`events_statements_summary_by_digest` 是最常用的语句汇总表，按查询 digest 归并同类 SQL，列出执行次数、总耗时、平均耗时、扫描行数等指标。排序看总耗时还是看次数，决定先抓哪类语句：
+performance_schema 采集有一定内存和 CPU 开销，默认开启部分埋点，不同消费者和 instrument 的成本不同。生产环境不建议无差别全开：先确认当前开启项，按排查方向启用对应事件，定位完再收回过重的采集。内存随监控项数量增长，长期全开要评估实例承受能力。
+
+```
+# 查看 performance_schema 是否开启及当前埋点规模
+show variables like 'performance_schema';
+select count(*) from performance_schema.setup_instruments where enabled='YES';
+```
+
+开启或调整埋点后，相关计数器从调整时点开始累计，历史分布需要一段时间观察；不要在刚开启几秒就对 Top 排名下结论。不同 MySQL 版本默认开启项和表结构有差异，引用表名前以当前版本元数据为准，避免脚本在升级后取不到字段。
+
+### 按 digest 聚合：总耗时 Top 语句
+
+events_statements_summary_by_digest 把相同结构的语句归为一个 digest，聚合执行次数、总耗时、平均耗时、扫描行数等。按总耗时排序找累计成本最高的语句，比按单条最慢更能反映真实负载：高频小语句也可能占据大头。
 
 ```sql
-SELECT digest, digest_text, count_star,
-       avg_timer_wait, sum_timer_wait, rows_examined
+-- 按总等待耗时取 Top 语句，看 digest、次数、平均耗时与扫描行数
+SELECT digest, exec_count, sum_timer_wait/1e12 AS total_sec,
+       avg_timer_wait/1e9 AS avg_ms, rows_examined
 FROM performance_schema.events_statements_summary_by_digest
 ORDER BY sum_timer_wait DESC
 LIMIT 10;
 ```
 
-`digest_text` 是归一化后的语句模板，参数被抹平。除执行次数和耗时外，摘要表还带扫描行数、临时表、排序等指标，用来区分是全表扫描还是索引扫描带来的开销；digest 文本过长时只保留模板片段，定位具体语句要结合语句事件表或慢日志。表级访问情况可以用 `sys.schema_table_statistics` 视图看每张表的读写字节、索引使用与行访问量。怎么验证生效：先跑几条同类 SQL，再查摘要表，对应 digest 的 count_star 应随执行次数增长；视图有数据返回说明采集开关已打开。
+解读时区分两类问题：执行次数极高导致总耗时高，优先看能否减少调用、加缓存或合并请求；单次耗时长导致平均高，再看索引、扫描行数与执行计划。digest 文本是模板，具体参数值要结合业务日志还原。扫描行数远大于返回行数通常提示索引利用不足或范围过宽，可作为下一步 EXPLAIN 的线索。
 
-### 等待事件：IO、锁与其他阻塞在哪一层
+### sys 库常用视图
 
-语句慢不一定慢在执行本身，可能在等 IO、等行锁、等元数据锁。`events_waits_summary_global_by_event_name` 按等待事件名汇总等待次数与等待时长，从事件名前缀判断阻塞类别：`wait/io/` 是 IO 等待，`wait/lock/` 是锁等待，其余按事件名归类。
+MySQL 自带 sys 库把 performance_schema 的原始表封装成易读视图，命名多为 statement_*、io_*、lock_*。常用的语句层面视图按耗时、全表扫描、等待汇总，输出列已经换算成可读单位，不必手工换算定时器单位。
 
 ```sql
-SELECT event_name, count_star, sum_timer_wait, avg_timer_wait
-FROM performance_schema.events_waits_summary_global_by_event_name
-ORDER BY sum_timer_wait DESC
+-- sys 视图：按语句总耗时排序的汇总
+SELECT * FROM sys.statement_analysis
+ORDER BY total_latency DESC
 LIMIT 10;
 ```
 
-事件名前缀按类别划分：`wait/io/` 落盘与 IO 等待，`wait/lock/` 行锁、表锁与元数据锁等待，`wait/synch/` 是互斥与条件变量类同步等待。定位到某一类等待后，再回到语句摘要和会话现场核对具体 SQL，不要停在事件名层面就下结论。怎么验证生效：制造一次全表扫描或锁等待后，对应事件类别的 sum_timer_wait 明显靠前；长期为空的事件类别说明相关 consumer 未开启。
+熟悉原始表后再用 sys 视图提效；视图掩盖了部分底层字段，需要深挖等待事件时回到 performance_schema 原始表。视图输出可直接作为周会或巡检材料，但结论仍要结合实例负载和业务场景判断，避免把一次性高峰当成常态问题。
 
-### 开关、采集范围与内存开销
+### 锁等待表定位阻塞
 
-p_s 默认在 MySQL 8.0 开启，由 `performance_schema=ON` 控制。采集项通过 `setup_consumers` 和 `setup_instruments` 分层开关，不需要的类别可以关掉以降开销；排障前先确认目标摘要表对应的 consumer 是启用状态，否则表内为空不是数据库没活动，而是没采集。
+会话卡住不一定是 SQL 慢，可能在等行锁或元数据锁。锁等待相关表记录当前阻塞链：谁持有锁、谁在等待、等了多久。结合线程 ID 回查会话当前语句和来源，判断是长事务持锁、批量更新阻塞，还是 DDL 与 DML 冲突。
 
-```sql
-SELECT name, enabled FROM performance_schema.setup_consumers
-WHERE name LIKE 'events_statements%';
-```
-
-开销要按官方口径看：p_s 会占用一部分内存用于采集缓冲，具体大小随开启的 instrument 数量变化；生产环境不要为了"彻底干净"把所有 instrument 打开，也不要因为怕开销直接关掉 p_s，保留默认采集加必要的等待事件即可。consumer 分层开启：语句摘要类对应 statements 相关 consumer，等待事件类对应 waits 相关 consumer；排查某类问题前先确认对应开关，关掉的类别不会产生数据。用完专项采集后可以把非必要 instrument 复位，避免长期累积开销。
-
-### 与慢日志的分工：样本与分布互补
-
-慢日志给超阈值的语句样本，便于拿单条 SQL 去看执行计划；p_s 给全量语句的汇总分布，便于判断哪类语句、哪类等待占大头。两者配合：先在 p_s 摘要里找到耗时或次数靠前的 digest，再从慢日志或会话现场抓对应语句的执行计划。只看慢日志容易漏掉高频小查询，只看 p_s 摘要缺少单条语句的现场细节。
-
-| 观测目标 | 先用的表或视图 | 不要先做的事 |
+| 观察方向 | 对应表/视图 | 关注点 |
 | --- | --- | --- |
-| 哪类 SQL 总耗时靠前 | events_statements_summary_by_digest | 直接逐条加索引再看效果 |
-| 哪张表访问最重 | sys.schema_table_statistics | 先怀疑网络或应用服务器 |
-| 慢在 IO 还是锁 | events_waits_summary_global_by_event_name | 不区分等待类型就调内存参数 |
-| 表内无数据 | 核对 setup_consumers 开关 | 断定业务没有产生查询 |
+| 语句累计耗时 Top | summary_by_digest、statement_analysis | 高频还是单次慢，扫描行数是否异常 |
+| 语句内部阶段 | events_statements_* | 耗时落在解析、执行还是排序 |
+| 行锁等待 | data_lock_waits / 锁等待表 | 持有方与等待方、锁类型与时长 |
+| IO 等待 | file 事件汇总 | 等待落盘还是内存命中 |
+| 会话阻塞链 | 线程与等待事件关联 | 长事务、DDL 与 DML 冲突 |
+
+### 采集口径与结论边界
+
+performance_schema 反映采集期内的聚合分布，重置计数器后历史归零；不同实例开启项不同，对比时先对齐配置。它能定位哪类语句、哪类等待占资源，但执行计划、索引是否有效还要结合 EXPLAIN 和真实数据量判断。排查完按需关闭过重埋点，把常态开销控制在可接受范围。
+
+采样周期内若有批处理或维护任务混入，Top 排名会被抬高，取数时注明时间窗，必要时分业务时段和夜间批次分别看。发现可疑 digest 后，到对应慢日志或业务日志找具体 SQL 与参数，再在预发复现验证，不要仅凭聚合排名直接改索引或上线优化。
+
+
+performance_schema 埋点分 instrument 和 consumer，不同开启项的内存与 CPU 成本不同。生产环境默认保留基础采集，按排查方向临时开启等待事件或语句明细，定位后收回过重项。开启后计数器从当时开始累计，需要观察一段完整业务周期再排名；实例升级后表结构和默认项可能变化，引用表名字段先核对当前版本。
+
+digest 把相同结构的语句归并，参数值被模板替换，因此 Top 排名反映语句类型而非单次请求。按总耗时排序找累计成本最高的语句：执行次数高的看能否减少调用、加缓存或合并；单次慢的看索引、扫描行数和执行计划。扫描行数远大于返回行数是索引利用不足的线索，再结合 EXPLAIN 和真实数据量判断。
+
+sys 库视图把原始表换算成易读列，语句分析、IO 等待、锁等待都有对应封装，适合快速巡检；需要看底层等待事件和原始计时单位时回到 performance_schema 原始表。视图结论要结合时间窗和业务时段，批处理任务混入时 Top 会被抬高，可分业务时段与夜间批次分别统计。
+
+锁等待排查沿阻塞链展开：等待方在等哪把锁，持有方是哪个会话、在执行什么语句、事务持续多久。结合线程 ID 回查来源应用和 SQL，判断长事务持锁、批量更新还是 DDL 与 DML 冲突。定位到可疑 digest 后，到慢日志或业务日志找具体 SQL 和参数，在预发复现验证，再决定加索引、改事务粒度或调整执行顺序。
+
+
+performance_schema 与慢日志是互补视角：慢日志抓超过阈值的样本语句，performance_schema 给全量聚合分布，能暴露高频小语句的累计成本。巡检时先用 digest 汇总找 Top，再用慢日志和业务日志还原具体 SQL，两层结合定位，不单靠其中一层下结论。
+
+定期巡检关注语句 Top、全表扫描、锁等待和 IO 等待分布，重置计数器前记录当期基线。发现可疑语句先在预发复现，核对执行计划和数据量，再决定索引、事务粒度或调用方式调整。排查结束按需关闭过重埋点，把常态采集开销控制在实例可承受范围内。
+
+
+等待事件能区分 CPU、IO、锁和内存瓶颈方向，配合语句汇总定位资源消耗点。采集内存占用随开启项增长，按需启用明细埋点；实例资源紧张时优先保留语句 digest 汇总，等待类事件按需临时开启。排查结论仍要回到执行计划和真实数据量，工具只负责缩小范围。
 
 ### 本章要点
 
-- p_s 按 digest 聚合全量语句统计，慢日志只记超阈值样本，前者给分布，后者给样本
-- 等待事件摘要按 IO、锁等类别归类阻塞，先定位等待层，再回头核对具体 SQL
-- 采集由 setup_consumers 与 setup_instruments 控制，摘要表为空先查开关，不要先下结论
-- p_s 有内存开销，按需开启 instrument，既不默认全量打开，也不为省内存整体关闭
-- 定位路径是 p_s 摘要找大头，再用慢日志或现场抓单条计划，两层视角互补
+- performance_schema 是比慢日志更细的全量聚合层，能暴露高频但未达阈值的语句成本
+- 采集有开销，按排查方向按需开启埋点，定位后收回过重项，计数器从开启时点累计
+- summary_by_digest 按总耗时排 Top，区分高频调用与单次慢两类优化方向
+- sys 库视图把原始表封装成可读单位，深挖等待时再回到原始表
+- 锁等待表看阻塞链，结合线程 ID 还原持锁方与等待方，识别长事务和 DDL 冲突
+- 工具定位到语句与等待方向，索引与计划仍需 EXPLAIN 结合数据量判断

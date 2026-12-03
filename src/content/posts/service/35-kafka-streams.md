@@ -1,129 +1,94 @@
 ---
 title: Kafka Streams：不用集群也能算流
-description: 它与 Flink 的定位差异、KTable 与全局状态、changelog 与容错、五个"用它算错了"的原因。
+description: 拓扑算子、状态存储与 changelog、恰好一次代价、再平衡与分区数规划，附命令核对分区与消费积压进度。
 date: 2026-07-31
 tags: [消息队列,大数据,Kafka]
 ---
 
-### 定位差异
+### 起因：实时聚合要搭一套流计算集群，成本太高
+
+要对消息流做实时聚合、关联与过滤，单独搭一套流计算集群成本高；Kafka Streams 把流处理逻辑写成普通应用，复用现有 Kafka 集群，不用额外部署计算集群。这篇讲 Kafka Streams 的拓扑与算子、状态存储与 changelog、恰好一次语义的代价、再平衡与分区数规划，并用 topics 与 consumer-groups 命令核对分区与消费进度；集群侧运维与消息可靠性另文展开。
+
+### 拓扑与算子
+
+Kafka Streams 应用的处理流程定义为一张拓扑：从输入主题读流，经过过滤、映射、聚合、关联等算子，写出到输出主题。算子分无状态与有状态两类：过滤、转换不依赖历史数据；分组、聚合、连接需要保存状态。
 
 ```
-Flink：独立集群、强（事件时间/大规模状态/复杂窗口）
-Kafka Streams：库，跑在你的应用里，无独立集群
+KStream<String, Order> orders = builder.stream("order-events");
+orders.filter(o -> o.amount() > 0)
+      .groupBy((k, o) -> o.city())
+      .count()
+      .toStream()
+      .to("order-count-by-city");
 ```
 
-**"只有一个消费场景"** → Kafka Streams 更轻（部署就是部署应用）。
+拓扑设计先确定输入主题、每个算子的职责与输出主题；有状态算子把同 key 的记录路由到同一分区，保证聚合结果正确。拓扑改动会改变分区与状态归属，上线时按版本兼容策略处理，避免新旧拓扑并行时状态对不上。应用实例横向扩容时，任务按分区分配，吞吐随分区数与实例数增长。
 
-### 三个抽象
+算子组合决定数据流转路径：KStream 处理逐条记录，KTable 按 key 维护最新视图，两者关联时流与表的角色要分清。聚合结果写出前确认输出主题的分区策略与 key 一致，否则下游读取时同 key 分散到多分区。拓扑可以拆成多个子拓扑，各自输入输出，降低单张图的复杂度；子拓扑之间通过主题衔接。
 
-```
-KStream：只追加的记录流
-KTable：变更日志（key → 最新值，可看成"表"）
-GlobalKTable：全量复制（适合小维表）
-```
+### 状态存储与 changelog
 
-**"用 KStream 做 join"** → 只能窗口内 join；维表要用 KTable。
+有状态算子把聚合结果存在本地状态存储里；为了实例重启或迁移后能恢复状态，Kafka 为每个状态存储维护一个 changelog 主题，状态变更按 key 写入 changelog，恢复时回放重建本地状态。
 
-### 一个最小拓扑
+状态大小决定恢复时长与存储压力：聚合维度基数大、状态长期不清理，本地状态目录会持续膨胀。窗口聚合要配置状态保留时间，过期数据从状态中清除；changelog 主题分区与对应输入分区一致，扩缩分区时状态存储也要规划。备份与恢复依赖 changelog，不要随意清理 changelog 主题，否则实例重启后状态无法重建。
 
-```java
-StreamsBuilder b = new StreamsBuilder();
+状态存储分窗口聚合、键值聚合等类型，保留时间决定状态何时清理；时间语义按事件时间还是处理时间配置，事件时间要处理乱序与迟到数据。本地状态目录放在磁盘性能好的路径，状态过大时磁盘 IO 会成为瓶颈。实例迁移时状态从 changelog 回放，状态越大恢复越久，扩容时分批滚动，避免多实例同时恢复。
 
-KStream<String, Order> orders = b.stream("orders");
-KTable<String, User> users = b.table("users");
+### 恰好一次的代价
 
-KStream<String, String> out = orders
-    .filter((k, v) -> v.getAmount() > 100)
-    .join(users, (o, u) -> o.getId() + ":" + u.getLevel())
-    .to("big-orders");
+流处理语义分至少一次、恰好一次。至少一次下，重启或重试可能重复处理记录；恰好一次通过事务与位点提交保证结果不重复，代价是额外的事务开销、主题与配置要求，以及更高的延迟。
 
-Properties p = new Properties();
-p.put(StreamsConfig.APPLICATION_ID_CONFIG, "order-enrich");
-p.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "kafka:9092");
-p.put(StreamsConfig.PROCESSING_GUARANTEE_CONFIG, StreamsConfig.EXACTLY_ONCE_V2);
-new KafkaStreams(b.build(), p).start();
-```
+是否启用恰好一次按业务容忍度定：计数、账单等不能重复累加的场景用恰好一次；日志清洗、指标上报等可容忍重复的场景用至少一次换取吞吐与简单度。启用恰好一次后，输出主题、changelog 与消费位点在同一事务里提交，配置不当会出现既重复又丢数据的边界情况，上线前用重复与重放场景验证。
 
-**`APPLICATION_ID`** 决定消费组与 changelog 主题名（改了就"从零开始"）。
+恰好一次还要求生产者、消费者与流处理配置配套，事务超时与提交间隔按吞吐调整。语义切换不能在运行中直接改，需要按版本升级或重启重建。评估代价时除延迟外，还看事务对 broker 的压力与主题数量；状态与输出主题都参与事务，主题越多事务开销越大。
 
-### 状态与容错
+### 再平衡与分区数
+
+应用实例加入、离开或拓扑变更都会触发消费者组再平衡：分区重新分配到各实例，期间对应任务暂停处理。再平衡频繁会造成吞吐抖动与状态迁移开销。
+
+分区数决定并行度上限：实例数超过分区数，多余实例空闲；分区过少则扩容无法提升吞吐。规划时按峰值吞吐与单实例处理能力估算分区数，分区数一旦确定不易频繁调整，新增分区会改变 key 归属，影响有状态聚合。会话超时与最大空闲间隔按单条记录处理时长配置，避免处理慢被误判下线引发反复再平衡。
+
+任务分配按分区到实例，一个实例挂掉，它持有的分区与状态任务迁到其他实例；有状态任务迁移要先恢复状态再开始处理，比无状态任务慢。扩容时先加实例再观察分区分配，缩容时优雅下线让任务平稳迁出。分区数规划留有余量，但不要盲目设过大：分区过多增加 broker 开销与再平衡成本。
+
+分区数调整需评估对下游的影响：新增分区后同 key 可能换到新分区，有状态聚合的连续性依赖框架内部迁移。扩分区尽量在低峰进行，观察任务迁移与状态恢复进度。实例数与分区数保持匹配，长期空闲实例及时缩容，避免资源浪费。
+
+### 用命令核对拓扑与消费进度
+
+部署后用命令核对主题分区与消费组进度，判断并行度与积压情况：
 
 ```
-本地状态（RocksDB）+ changelog 主题（远端备份）
-故障时：从 changelog 重建本地状态
+$ kafka-topics.sh --describe --topic order-events --bootstrap-server kafka:9092
+Topic: order-events  PartitionCount: 6  ReplicationFactor: 3
+  Topic: order-events  Partition: 0  Leader: 1  Replicas: 1,2,3  Isr: 1,2,3
 ```
 
-**"重启后状态没了"** → changelog 被删或 `application.id` 变了。
-
-### 五个"用它算错了"
-
-**① 用处理时间做窗口**
-
 ```
-迟到数据算错 → 用 event time + grace
+$ kafka-consumer-groups.sh --describe --group order-streams-app --bootstrap-server kafka:9092
+GROUP              TOPIC           PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG
+order-streams-app  order-events    0          102340          102340          0
+order-streams-app  order-events    1          102338          102341          3
+order-streams-app  order-events    2          102339          102341          2
 ```
 
-```java
-TimeWindows.ofSizeAndGrace(Duration.ofMinutes(1), Duration.ofSeconds(30))
-```
+`--describe` 看分区数、副本与 leader；消费组看各分区当前位点、日志末端与积压 LAG。LAG 持续增长说明处理速度跟不上写入速度，先看分区与实例是否匹配，再看单条处理耗时与状态操作。状态存储对应的 changelog 主题也在消费组列表里，恢复阶段看到 changelog 位点追平属于正常过程。
 
-**② KTable 的"更新"没处理好**
+除 LAG 外，关注各分区积压是否均衡：某分区持续积压而其他分区空闲，可能是 key 分布不均或该分区处理慢。消费组里除业务流任务外，还包含状态存储对应的 changelog 任务，核对时区分两类主题。扩容后观察分区是否均匀分配到各实例，状态恢复完成后 LAG 应逐步回落。
 
-```
-同一 key 的旧值被覆盖 → 聚合结果与预期不同
-```
+### 常见问题判断表
 
-**③ 分区数变了**
+| 现象 | 可能原因 | 先看什么 |
+| --- | --- | --- |
+| 处理延迟高、LAG 上涨 | 分区不足或状态过大拖慢处理 | 分区数、实例数与各分区积压 |
+| 再平衡频繁 | 会话超时过短或处理时长超阈值 | 消费者组配置与单条处理耗时 |
+| 状态恢复慢 | changelog 分区多或本地状态过大 | 状态目录大小与 changelog 主题位点 |
+| 出现重复处理 | 语义配置或重启时机问题 | 消费位点提交方式与事务配置 |
+| 聚合结果不符合预期 | 窗口或状态保留配置不当 | 拓扑算子、时间语义与状态保留 |
 
-```
-state 按分区分布 → 改分区会导致状态重分布（耗时/丢）
-```
+### 本章要点
 
-**④ 拓扑改了没重启**
-
-```
-原地升级拓扑 → 状态不兼容（要用新 application.id 重建）
-```
-
-**⑤ exactly-once 只在 Kafka 内部**
-
-```
-写到外部系统（DB/HTTP）就不保证 → 要幂等
-```
-
-### 与 Flink 的选择判据
-
-```
-选 Kafka Streams：
-① 已在 Kafka 生态
-② 逻辑不复杂（过滤/join/聚合）
-③ 想少一套集群
-
-选 Flink：
-① 需要复杂窗口/事件时间语义
-② 状态大（TB 级）
-③ 多源多汇（非 Kafka）
-```
-
-### 运维要点
-
-```
-① 监控 lag 与重启次数
-② changelog 主题要有足够保留
-③ 有"状态重建耗时"预估
-④ 扩缩容时注意"分区与实例"的对应
-```
-
-### 检查清单
-
-```
-□ application.id 稳定
-□ 用事件时间 + grace
-□ changelog 保留足够
-□ 分区数变更流程明确
-□ 拓扑升级用新 id 或兼容方案
-□ 外部写入幂等
-□ 有 lag 与重启监控
-□ 有状态重建演练
-□ 选择理由写清（vs Flink）
-```
+- 拓扑由输入主题、无状态与有状态算子、输出主题组成，有状态算子按 key 路由保证聚合正确
+- 本地状态靠 changelog 主题回放重建，控制状态规模与保留时间，不随意清理 changelog
+- 恰好一次保证不重复但有事务开销与延迟，按业务容忍度选择，上线前验证重放场景
+- 分区数决定并行度上限，实例不超过分区数；会话超时按处理时长配置，避免反复再平衡
+- 用 topics 命令核对分区副本，consumer-groups 命令看各分区 LAG 与积压分布
+- 状态恢复时 changelog 追平属正常过程，持续高 LAG 先核对并行度与单条处理耗时
