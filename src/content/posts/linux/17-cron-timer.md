@@ -5,14 +5,21 @@ date: 2024-09-30
 tags: [Linux,自动化,排障]
 ---
 
-### 先说结论
+### 起因：半夜任务没跑，先分清该选 cron 还是 systemd timer
+
+凌晨被叫起来查任务，第一步不是看脚本，而是判断调度器：简单周期、单机脚本 cron 够用；要日志、依赖、错峰、失败重试就上 systemd timer。调度器选错，后面补环境变量、补补跑、补错峰都被动。
 
 ```
 简单周期任务、单机脚本 → cron（够用、简单）
 需要日志/依赖/错峰/失败重试 → systemd timer（更现代）
 ```
 
-**"cron 用得好不好"往往决定"半夜有没有人被打起来"**。
+| 需求形态 | 用 cron 还是 timer | 关键差异 |
+| --- | --- | --- |
+| 单机周期脚本，跑完即走，无需补跑 | cron | 配置简单，PATH 极简需自己显式设置 |
+| 错过执行后要开机补跑 | systemd timer | 靠 `Persistent=true` 补跑，cron 直接跳过 |
+| 多台机器同时备份，要错开峰值 | systemd timer | `RandomizedDelaySec` 随机延迟摊平压力 |
+| 任务要挂依赖、限资源、日志进 journal | systemd timer | 有 After/Requires、CPUQuota、journalctl 统一收集 |
 
 ### cron 的五个坑
 
@@ -23,15 +30,13 @@ cron 的 PATH 只有 /usr/bin:/bin
 → 脚本里用到的 /usr/local/bin 下的命令找不到
 ```
 
-**修复**：
-
 ```bash
 #!/usr/bin/env bash
 PATH=/usr/local/bin:/usr/bin:/bin
 set -euo pipefail
 ```
 
-**或者**在 crontab 顶部显式设置：
+或在 crontab 顶部显式设置：
 
 ```
 PATH=/usr/local/bin:/usr/bin:/bin
@@ -52,8 +57,6 @@ cron 的工作目录是用户 home
 → /var/mail 越积越大，或干脆没人看
 ```
 
-**修复**：
-
 ```
 把输出重定向到日志文件：>> /var/log/job.log 2>&1
 或者 MAILTO="" 关掉邮件
@@ -68,7 +71,7 @@ cron 的工作目录是用户 home
 0 2 1 * *    每月 1 日 02:00
 ```
 
-**注意"每周日"是 0 或 7**。
+"每周日"是 0 或 7。
 
 **⑤ 没有"错过执行"的补偿**
 
@@ -76,13 +79,9 @@ cron 的工作目录是用户 home
 机器在 02:00 关机 → 这个任务就跳过了（不会补跑）
 ```
 
-**systemd timer 有 `Persistent=true`**：
+systemd timer 有 `Persistent=true`，错过的任务开机后补跑一次。
 
-```
-错过的任务在开机后补跑一次
-```
-
-### systemd timer 的优势
+### systemd timer 的优势与语法
 
 ```ini
 # /etc/systemd/system/backup.timer
@@ -112,8 +111,6 @@ StandardOutput=journal
 StandardError=journal
 ```
 
-**比 cron 强的五点**：
-
 ```
 ① 日志走 journalctl（统一收集）
 ② 有依赖（After/Requires）
@@ -122,14 +119,9 @@ StandardError=journal
 ⑤ 有资源限制（CPUQuota/MemoryMax）
 ```
 
-**"RandomizedDelaySec 是错峰的关键"**：
+`RandomizedDelaySec` 是错峰关键：100 台机器都在 02:00 跑备份会打满存储，加 10 分钟随机延迟压力摊平。
 
-```
-100 台机器都在 02:00 跑备份 → 存储瞬间被打满
-加 10 分钟随机延迟 → 压力摊平
-```
-
-### 常用 OnCalendar 语法
+**常用 OnCalendar 语法**：
 
 ```
 daily                    每天 00:00
@@ -140,16 +132,14 @@ Mon-Fri 09:00            工作日 09:00
 every 15min              每 15 分钟
 ```
 
-**验证**：
-
 ```bash
 systemd-analyze calendar "Mon-Fri 09:00"
 # 会显示"下次触发时间"，非常有用
 ```
 
-### 排查"任务没跑"
+### 排查：任务没跑与产出不对
 
-**cron**：
+**cron 排查**：
 
 ```bash
 # 1. 是否被加载
@@ -164,9 +154,9 @@ journalctl -u cron --since -1h
 env -i PATH=/usr/bin:/bin /bin/bash /path/script.sh
 ```
 
-**"手动能跑，cron 不跑"** 基本都是环境变量/路径/权限问题。
+"手动能跑，cron 不跑"基本都是环境变量/路径/权限问题。
 
-**systemd timer**：
+**systemd timer 排查**：
 
 ```bash
 systemctl list-timers                 # 看下次触发与上次触发
@@ -175,9 +165,9 @@ journalctl -u backup.service -n 50
 systemd-analyze verify /etc/systemd/system/backup.timer
 ```
 
-**`list-timers` 直接显示"NEXT/LEFT/LAST"**，一眼看出是否正常。
+`list-timers` 直接显示"NEXT/LEFT/LAST"，一眼看出是否正常。
 
-### 五个"能跑但产出不对"的原因
+**五个"能跑但产出不对"的原因**：
 
 ```
 ① 工作目录不对（写到了 home 而不是目标目录）
@@ -187,7 +177,7 @@ systemd-analyze verify /etc/systemd/system/backup.timer
 ⑤ 权限变了（脚本能跑但读不到文件）
 ```
 
-**并发运行的解法**：
+并发解法：
 
 ```
 cron：用 flock
@@ -198,9 +188,9 @@ cron：用 flock
 systemd：默认不并发（同 unit 不会重复启动）
 ```
 
-**`flock -n` 的意义**：拿不到锁就跳过（不排队堆积）。
+`flock -n` 拿不到锁就跳过，不排队堆积。
 
-### 一个"可靠"的备份 cron
+### 可靠的备份任务与检查清单
 
 ```bash
 #!/usr/bin/env bash
@@ -220,16 +210,12 @@ echo "=== $(date +%F' '%T) done rc=$rc ==="
 exit $rc
 ```
 
-**要点**：
-
 ```
 ① 显式 PATH + 严格模式
 ② 输出重定向到日志（不依赖邮件）
 ③ flock 防并发
 ④ 有开始/结束标记（便于判断"是否卡住"）
 ```
-
-### 检查清单
 
 ```
 □ cron 里显式设 PATH 与 SHELL
@@ -243,3 +229,11 @@ exit $rc
 □ 排查顺序：是否加载 → 日志 → 手动模拟环境
 □ systemctl list-timers 定期巡一遍
 ```
+
+### 本章要点
+
+- 简单单机周期任务用 cron，要补跑、依赖、错峰、资源限制和统一日志就上 systemd timer
+- cron 的 PATH 与工作目录极简，脚本必须显式设 PATH、用绝对路径、把输出重定向到日志
+- 错过执行要补跑只能靠 timer 的 Persistent=true；多机错峰用 RandomizedDelaySec
+- 并发用 flock -n 防堆积；systemd 同 unit 默认不并发
+- 排查顺序：是否加载 → 看日志 → 手动模拟 cron 环境；产出不对先查目录、时区、并发、磁盘与权限

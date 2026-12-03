@@ -5,7 +5,9 @@ date: 2022-02-21
 tags: [监控,Prometheus,实验]
 ---
 
-### 四件套各干什么
+### 起因：从零搭一套能用的监控，四件套各干什么
+
+想给几台线上机器搭一套最小可用监控，不知道从哪下手：采什么、存哪、怎么看、告警发给谁。这套栈由四件套组成——node_exporter 在被监控机上采数据，Prometheus 拉取、存储并查询，Grafana 画图，Alertmanager 分组去重后发通知；关键认知是 Prometheus 是拉模型（pull），服务端主动去目标抓，不是目标推。
 
 ```text
 node_exporter（被监控机上采数据） → Prometheus（拉取 + 存储 + 查询）
@@ -13,9 +15,16 @@ node_exporter（被监控机上采数据） → Prometheus（拉取 + 存储 + �
                                    → Alertmanager（分组 + 去重 + 发通知）
 ```
 
-关键认知：**Prometheus 是拉模型（pull）**，服务端主动去目标抓，不是目标推。
+| 组件 | 负责什么 | 常见误配 |
+| --- | --- | --- |
+| node_exporter | 在被监控机上暴露主机指标（CPU/内存/磁盘/网络） | 用 root 跑或未建专用用户；9100 端口未放通，Prometheus 抓不到 |
+| Prometheus | 拉取、存储指标并执行 PromQL 与告警规则 | scrape_interval 配得过短；规则文件路径写错，未用 promtool 校验就重启 |
+| Grafana | 把指标画成面板与仪表盘 | 直接抄大盘却不懂查询；数据源指向错误实例 |
+| Alertmanager | 告警分组、去重、抑制与发通知 | 缺 group_wait/repeat_interval，一次抖动刷出大量通知 |
 
-### 1. 启动 node_exporter
+### node_exporter 采集与 Prometheus 抓取
+
+**启动 node_exporter**：
 
 ```bash
 wget https://github.com/prometheus/node_exporter/releases/download/v1.8.2/node_exporter-1.8.2.linux-amd64.tar.gz
@@ -43,9 +52,7 @@ curl -s localhost:9100/metrics | head
 
 看到 `node_cpu_seconds_total` 之类就说明采集正常。
 
-### 2. 配置 Prometheus 抓取
-
-`/etc/prometheus/prometheus.yml`：
+**配置 Prometheus 抓取**：`/etc/prometheus/prometheus.yml`：
 
 ```yaml
 global:
@@ -73,7 +80,7 @@ systemctl restart prometheus
 
 `promtool check` 这一步能省掉大量"改完起不来"的时间。
 
-### 3. 三条必会的 PromQL
+### 三条必会的 PromQL
 
 ```promql
 # CPU 使用率（按实例）
@@ -92,7 +99,7 @@ node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / 1024^3
 - 瞬时值（`_bytes`）直接算比例。
 - `by(instance)` 让结果按机器分组，方便一台一台看。
 
-### 4. 告警规则
+### 告警规则
 
 `/etc/prometheus/rules/node.yml`：
 
@@ -119,9 +126,9 @@ groups:
 
 `for` 用来抑制抖动：持续 10 分钟才报。
 
-### 5. Grafana 面板
+### Grafana 面板与 Alertmanager 分组去重
 
-导入 Node Exporter Full（ID `1860`）能立刻得到一套完整面板；但建议自己搭一版只含六个格子的：
+**Grafana 面板**：导入 Node Exporter Full（ID `1860`）能立刻得到一套完整面板；但建议自己搭一版只含六个格子的：
 
 ```text
 CPU 使用率 | 内存使用率 | 磁盘剩余
@@ -130,7 +137,7 @@ CPU 使用率 | 内存使用率 | 磁盘剩余
 
 自己搭的好处是知道每个查询在算什么，出问题能改。
 
-### 6. Alertmanager 去重与分组
+**Alertmanager 去重与分组**：
 
 ```yaml
 route:
@@ -145,7 +152,8 @@ route:
 
 ### 本章要点
 
-- Prometheus 是 pull 模型，node_exporter 负责暴露指标。
-- 计数器用 `rate()`，瞬时值直接算，`by(instance)` 分组。
-- `predict_linear` 预测磁盘写满，比阈值告警更早。
-- Alertmanager 的 group/repeat 是防告警风暴的关键。
+- Prometheus 是 pull 模型，node_exporter 负责暴露指标；采集前先确认 9100 可访问
+- 计数器用 `rate()`，瞬时值直接算，`by(instance)` 分组
+- `predict_linear` 预测磁盘写满，比阈值告警更早；`for` 用来抑制抖动
+- Grafana 大盘可直接导入，但自己搭一版才知道每个查询在算什么
+- Alertmanager 的 group_wait、group_interval、repeat_interval 是防告警风暴的关键

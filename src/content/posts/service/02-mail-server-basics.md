@@ -5,7 +5,9 @@ date: 2022-02-22
 tags: [邮件,DNS,TLS]
 ---
 
-### 现实先说清楚
+### 起因：想自建邮件服务器，发出去的信全进了垃圾箱
+
+想在云主机上自建一套邮件服务，Web 服务器装完就能用，邮件却完全不是这个节奏：家宽和云主机默认封 25 端口，新 IP 没有发信信誉，反垃圾系统还要逐条校验 SPF、DKIM、DMARC、PTR 与 HELO 一致性，少一条就扣分。这篇讲清邮件系统组成、三条认证记录、25 端口限制与自建/托管的选择；告警邮件、通知网关那类场景另由专门一篇展开，这里不深入。
 
 自建邮件服务器从来没有像 Web 服务器那样"装上就能用"。原因不在软件，在**信誉体系**：
 
@@ -28,7 +30,7 @@ tags: [邮件,DNS,TLS]
 
 最小可用组合：**Postfix（收发）+ Dovecot（IMAP 与认证）+ MySQL（虚拟用户）**。
 
-### 三条 DNS 记录，缺一不可
+### 三条 DNS 记录与 PTR 信誉
 
 假设域 `example.com`，发信服务器 `mail.example.com`（A 记录指向 1.2.3.4）。
 
@@ -58,7 +60,9 @@ _dmarc.example.com.  TXT  "v=DMARC1; p=quarantine; rua=mailto:dmarc@example.com;
 
 **还有一条常被忘**：PTR（反向解析）。云厂商控制台里给 1.2.3.4 配 `mail.example.com`，并且 HELO 名与 PTR 一致，否则 Gmail 直接降权。
 
-### Postfix 最小配置要点
+### Postfix 配置与 25 端口中继
+
+**Postfix 最小配置要点**：
 
 ```
 myhostname = mail.example.com
@@ -75,9 +79,7 @@ smtpd_tls_security_level = may
 
 虚拟用户走 MySQL 时用 `virtual_mailbox_domains`、`virtual_mailbox_maps`，别用系统用户——否则每加一个邮箱就要建一个系统账号。
 
-### 25 端口与中继
-
-云主机上先测：
+**25 端口与中继**：云主机上先测：
 
 ```bash
 nc -zv smtp.example.com 25
@@ -115,7 +117,7 @@ dig -x 1.2.3.4 +short
 
 三条都 pass，仍然进垃圾箱，通常是**内容与 IP 信誉问题**：新 IP 需要预热（从每天几十封开始逐步放量），且不要群发同样内容。
 
-### 别忘了这些运维细节
+### 运维细节与边界
 
 - 邮箱存储会一直涨，配额和归档策略必须提前定。
 - 一定要做备份：邮件既是业务数据也是法律证据。
@@ -123,3 +125,11 @@ dig -x 1.2.3.4 +short
 - 日志保留：`/var/log/mail.log` 至少 30 天，排"某封信没收到"全靠它。
 
 邮件系统是唯一一个"配置全对也可能失败"的服务。接受这个现实，把认证记录做齐、把 IP 信誉养起来，比反复折腾 Postfix 参数有效。
+
+### 本章要点
+
+- 收信可以自建，发信建议走第三方中继加自有域名；上百人规模直接买企业邮箱更省事
+- 邮件系统四个组件：MTA 投递、MDA/LDA 写邮箱、IMAP/POP3 拉取、Webmail 网页收发
+- SPF 声明授权发信 IP 且宁严不宽用 -all，DKIM 签名防篡改，DMARC 定不通过时的处置并收报告，先 p=none 观察再升级
+- PTR 反向解析与 HELO 名必须一致；25 端口被封时要么申请解封，要么配 relayhost 走 587 第三方中继
+- 发信达标看 Gmail 原始邮件里 spf/dkim/dmarc 三行是否全 pass；仍进垃圾箱多为内容与 IP 信誉问题，新 IP 要预热

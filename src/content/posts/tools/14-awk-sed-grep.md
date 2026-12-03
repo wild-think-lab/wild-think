@@ -5,7 +5,9 @@ date: 2024-05-16
 tags: [Shell,工具,日志]
 ---
 
-### 三者分工
+### 起因：筛行、改写、统计各用哪个工具，先分工再动手
+
+值班面对 `access.log`，先按需求选工具：筛行用 grep，取范围/替换用 sed，按字段分组求和用 awk。
 
 ```
 grep  按行筛选（有什么）
@@ -15,7 +17,16 @@ awk   按字段处理与统计（算什么）
 
 **记忆法**：**筛选 -> 改写 -> 汇总**。
 
-### grep 的六个用法
+| 场景 | 该用哪个 | 一句话理由 |
+| --- | --- | --- |
+| 按关键字找行、排除噪音、数出现次数 | grep | 只做整行匹配，正则最直接 |
+| 取行号范围、批量替换、删注释或前几行 | sed | 流式按行编辑，不用打开文件 |
+| 取第 N 列、分组计数、求和与格式化输出 | awk | 按字段解析，自带统计与 printf |
+| 解析 JSON、跨文件关联、调接口 | Python | 字符串与结构处理比 awk 强 |
+
+### 三个工具的基本用法
+
+**grep：**
 
 ```bash
 grep -n "error" app.log              # 带行号
@@ -27,14 +38,12 @@ grep -A3 -B1 "exceptions" app.log    # 前后各几行（看上下文）
 grep -r "TODO" src/                  # 递归目录
 ```
 
-**最实用的组合**：
-
 ```bash
 # 排除噪音再统计
 grep -v -E "healthcheck|favicon" access.log | grep -c " 500 "
 ```
 
-### sed 的六个用法
+**sed：**
 
 ```bash
 sed -n '10,20p' file              # 打印 10–20 行
@@ -45,17 +54,11 @@ sed '/^#/d' file                  # 删除注释行
 sed '1,5d' file                   # 删除前 5 行
 ```
 
-**"按行号取范围"是看日志最常用的**：
-
 ```bash
 sed -n '/2026-11-27 10:05/,/2026-11-27 10:10/p' app.log
 ```
 
-**注意**：`sed` 是"流编辑"，处理大文件时比 `vim` 快，但**不适合做复杂逻辑**。
-
-### awk 的七个能力
-
-**基本结构**：
+**awk：**
 
 ```
 awk 'BEGIN{初始化} 模式{动作} END{收尾}'
@@ -91,8 +94,6 @@ awk '{printf "%-20s %8d\n", $1, $2}' file
 ```bash
 awk '{print $9}' access.log | sort | uniq -c | sort -rn
 ```
-
-或者一步到位：
 
 ```bash
 awk '{c[$9]++} END {for (k in c) print c[k], k}' access.log | sort -rn
@@ -143,8 +144,6 @@ grep "rid=abc123" *.log | awk '{print $4, $0}'
 awk '{print $7, $NF}' access.log | sort -k2 -n | awk '{a[NR]=$2; p[$1]=NR} END {print a[int(NR*0.99)]}'
 ```
 
-**（真正的分位数建议用工具，如 `goaccess`）**
-
 **⑨ 从 JSON 日志里提字段**
 
 ```bash
@@ -161,8 +160,6 @@ grep '"level":"error"' app.log | sed 's/.*"msg":"\([^"]*\)".*/\1/'
 grep -i error app.log | sed 's/[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}/DATE/g' | sort | uniq -c | sort -rn | head
 ```
 
-**关键技巧：先把变化的部分（时间/ID/IP）替换成占位符，再统计**。
-
 **⑪ 批量改名**
 
 ```bash
@@ -175,7 +172,7 @@ for f in *.log; do mv "$f" "${f%.log}.log.bak"; done
 awk '/2026-11-27 10:00/,/2026-11-27 11:00/' app.log > window.log
 ```
 
-### awk 为什么比 Python 快
+### 选型判断与性能提示
 
 ```
 ① 单进程、无解释器启动开销（Python 启动就要 50ms+）
@@ -183,21 +180,15 @@ awk '/2026-11-27 10:00/,/2026-11-27 11:00/' app.log > window.log
 ③ 不需要加载数据结构（流式处理内存恒定）
 ```
 
-**但**：
-
 ```
 awk 的字符串/日期处理弱
 复杂逻辑（JSON、时间解析、多文件关联）用 Python 更省事
 ```
 
-**判断**：
-
 ```
 "过滤 / 取列 / 求和 / 计数" → awk
 "解析结构 / 跨文件关联 / 调接口" → Python
 ```
-
-### 性能提示
 
 ```bash
 # 大文件先过滤再处理（管道是流式的，不会全读进内存）
@@ -208,7 +199,7 @@ zcat access.log.gz | awk '{c[$9]++} END{...}'
 LC_ALL=C sort file
 ```
 
-### 三个常见坑
+### 常见坑
 
 ```
 ① sed -i 不备份 → 改错了没法回
@@ -221,14 +212,10 @@ LC_ALL=C sort file
    用 grep -E 才是扩展正则（更符合直觉）
 ```
 
-### 检查清单
+### 本章要点
 
-```
-□ 筛选用 grep（-v 排除噪音）
-□ 改动用 sed（-i 前先 .bak）
-□ 统计用 awk（分组计数最常用）
-□ 先替换变化部分再统计（时间/ID 换占位符）
-□ 大文件用流式管道（不落中间文件）
-□ 复杂逻辑换 Python（不硬用 awk）
-□ 正则明确 BRE/ERE（grep 用 -E）
-```
+- 筛行用 grep、按行改写用 sed、取字段做统计用 awk，先分工再动手
+- sed -i 前先 .bak 备份；awk 的 $0 是整行、$1 是第一列；grep 默认 BRE，复杂正则用 -E
+- 统计前先把时间、ID、IP 换成占位符，再 sort/uniq 才看得出重复
+- 大文件走流式管道，先过滤缩小范围，必要时 LC_ALL=C 加速
+- 过滤、取列、求和、计数留在 awk；解析结构、跨文件关联、调接口交给 Python

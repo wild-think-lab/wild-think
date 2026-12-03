@@ -5,20 +5,20 @@ date: 2023-09-04
 tags: [前端,后端,API,协作]
 ---
 
-### "联调三天"的四个根因
+### 起因：一次联调拖三天，根因都在契约没定清
 
-```
-① 字段名不一致（后端 user_name，前端 username）
-② 类型不一致（后端返回 "1"，前端当布尔用）
-③ 空值处理不一致（后端 null，前端当空字符串）
-④ 错误结构不一致（每个接口错误格式都不一样）
-```
+临近上线，前后端对着接口来回改三天：字段名对不上、类型互相猜、空值各按各的理解处理，错误结构每个接口还不一样。这类争吵多是契约动手前没写成同一份文档。
 
-这四个都是**契约没定清**导致的，不是"技术问题"。
+| 契约要素 | 谁维护 | 失守后的症状 |
+| --- | --- | --- |
+| 字段命名与类型（snake/camel、金额、时间、布尔、ID） | 后端在 OpenAPI 定稿，前端按类型引用 | 字段名对不上、金额精度丢失、ID 在 JS 里变值 |
+| 错误结构（code / message / request_id / details） | 后端统一输出结构，前端只依赖 code | 前端解析 message 判断成败，文案一改就崩 |
+| 分页参数与返回（page/page_size、items/total/has_more） | 前后端在契约里约定上限与游标 | 拖库、翻页重复，大数据量用 OFFSET 全扫 |
+| 幂等与版本（Idempotency-Key、URL/Header 版本、只加不删） | 后端设计，前端容忍未知枚举 | 重试重复扣款；破坏性变更把前端打挂 |
 
-### 契约先行
+### 契约先行与字段规范
 
-**顺序**：
+**契约先行顺序**：
 
 ```
 ① 先写 OpenAPI/接口文档（字段、类型、示例、错误码）
@@ -59,14 +59,12 @@ components:
         created_at: { type: string, format: date-time }
 ```
 
-**从文档生成 mock 与客户端**：
-
 ```bash
 npx @stoplight/prism-cli mock openapi.yaml    # 起 mock server
 npx openapi-typescript openapi.yaml -o types.ts   # 前端生成类型
 ```
 
-### 字段规范的六条
+**字段规范的六条**：
 
 ```
 ① 命名统一：JSON 用 snake_case 或 camelCase，全站一致
@@ -77,9 +75,11 @@ npx openapi-typescript openapi.yaml -o types.ts   # 前端生成类型
 ⑥ ID 一律用字符串（避免 JS 大整数精度丢失）
 ```
 
-第⑥条很实际：`9007199254740993` 这种 ID 在 JS 里会变成 `9007199254740992`。
+第⑥条：`9007199254740993` 这种大整数 ID 在 JS 里会被改写成 `9007199254740992`。
 
-### 错误结构统一
+### 错误结构与分页约定
+
+**错误结构统一**：
 
 ```json
 {
@@ -92,8 +92,6 @@ npx openapi-typescript openapi.yaml -o types.ts   # 前端生成类型
 }
 ```
 
-要点：
-
 ```
 ① code 是机器可读的（前端按 code 判断，不解析 message）
 ② message 给人看（可直接展示给用户）
@@ -101,9 +99,9 @@ npx openapi-typescript openapi.yaml -o types.ts   # 前端生成类型
 ④ HTTP 状态码与 code 语义一致（404 配 NOT_FOUND）
 ```
 
-**前端只依赖 code**，后端可以改 message 文案而不破坏前端。
+前端只依赖 code，后端改 message 文案不破坏前端。
 
-### 分页的三层约定
+**分页的三层约定**：
 
 ```
 ① 参数：page/page_size（或 cursor/limit）
@@ -121,16 +119,16 @@ npx openapi-typescript openapi.yaml -o types.ts   # 前端生成类型
 }
 ```
 
-**大数据量用 cursor 分页**（避免 `OFFSET 10000` 的全扫）：
+大数据量用 cursor 分页，避免 `OFFSET 10000` 全扫：
 
 ```
 GET /orders?cursor=eyJpZCI6ODg5MX0&limit=20
 → {"items":[...], "next_cursor":"eyJpZCI6ODkwMX0"}
 ```
 
-### 幂等
+### 幂等与版本演进
 
-**创建类接口必须支持幂等**（网络重试、用户双击）：
+**幂等**：创建类接口必须支持幂等（网络重试、用户双击）：
 
 ```
 方案：客户端带 Idempotency-Key
@@ -152,7 +150,7 @@ def create_payment(key, payload):
     return result
 ```
 
-### 版本演进
+**版本演进**：
 
 ```
 ① URL 版本（/api/v1/、/api/v2/）：最直观，前端切换成本明确
@@ -160,7 +158,7 @@ def create_payment(key, payload):
 ③ 字段兼容（只加不删）：小改动首选
 ```
 
-**破坏性变更清单**（必须升版本）：
+破坏性变更必须升版本：
 
 ```
 - 删字段 / 改字段名
@@ -169,7 +167,7 @@ def create_payment(key, payload):
 - 改必填性（原来可选变必填）
 ```
 
-**非破坏性变更**（可直接上）：
+非破坏性变更可直接上：
 
 ```
 - 加可选字段
@@ -177,14 +175,16 @@ def create_payment(key, payload):
 - 加新接口
 ```
 
-**前端要能容忍未知枚举**：
+前端要容忍未知枚举：
 
 ```js
 const LABELS = { pending: "待支付", paid: "已支付" };
 const label = LABELS[order.status] ?? order.status;   // 兜底显示原值
 ```
 
-### 联调流程（避免三天）
+### 联调流程
+
+**联调流程（避免三天）**：
 
 ```
 ① 契约先行（OpenAPI 定稿，双方评审）
@@ -194,22 +194,15 @@ const label = LABELS[order.status] ?? order.status;   // 兜底显示原值
 ⑤ 有 request_id，出问题能立刻查日志
 ```
 
-契约测试示例：
-
 ```bash
 # 用 schemathesis 按 OpenAPI 自动生成请求并校验
 schemathesis run https://api.example.com/openapi.json --checks all
 ```
 
-### 检查清单
+### 本章要点
 
-```
-□ 有 OpenAPI 文档且在 Git 里
-□ 字段命名、金额、时间、ID 类型有统一规范
-□ 错误结构统一（code + message + request_id）
-□ 分页有 page_size 上限
-□ 创建接口支持幂等
-□ 破坏性变更走版本，非破坏性变更前端能容忍
-□ CI 有契约测试
-□ 联调有种子数据与 mock
-```
+- 联调拖延多因契约没定清：字段名、类型、空值、错误结构先在同一份 OpenAPI 里写死
+- 字段规范：金额用整数分、时间用 ISO8601、布尔用 true/false、空值统一 null、ID 用字符串
+- 错误结构机器可读靠 code，message 只管展示，request_id 串日志；前端只依赖 code
+- 分页要带上限，大数据量走游标；创建类接口用 Idempotency-Key 做幂等
+- 破坏性变更必须升版本，非破坏性变更只加不删且前端容忍未知枚举；CI 跑契约测试
