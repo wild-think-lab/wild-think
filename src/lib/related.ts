@@ -64,7 +64,7 @@ export const RELATED: Record<string, Related> = {
     courses: ['cloud-native'],
     sheets: [
       { label: 'GitHub Actions', slug: 'devops/github-actions' },
-      { label: 'Ansible', slug: 'devops/ansible' },
+      { label: 'Ansible', slug: 'automation/ansible' },
       { label: 'Terraform', slug: 'devops/terraform' },
     ],
   },
