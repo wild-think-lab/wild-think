@@ -1,150 +1,101 @@
 ---
-title: tmux 与 screen：把"网络断了任务就死"变成历史
-description: 五个必会操作、断线恢复、多人共享会话，以及五个"用了 tmux 还是丢任务"的原因。
+title: 远程开发与容器内终端：code-server、devcontainer 与端口转发
+description: 比较 Remote-SSH、code-server 与 devcontainer 三种远程开发形态的差别，覆盖 systemd 托管、反代鉴权、devcontainer.json 关键字段、端口转发安全边界与环境持久化。
 date: 2025-09-29
-tags: [工具,Linux,SSH]
+tags: [工具,后端,部署]
 ---
 
-### 为什么必须用
+### 起因：本地装一套依赖花了三天，换台机器再来一遍
 
-```
-SSH 断开 → 前台进程收到 SIGHUP → 任务死
-tmux 让进程活在"会话"里，与 SSH 连接解耦
-```
+后端项目经常要跑数据库、消息队列、多个语言工具链，本地装环境的成本越来越高：依赖版本冲突、操作系统差异、新人入职照文档踩一遍坑。远程开发把环境挪到一台固定的机器或容器里，代码、依赖、运行进程都在远端，本地只留一个编辑器界面。这条路有三种主流形态，适用场景并不相同，混在一起选往往会配出一堆端口和权限问题。
 
-**"跑了 3 小时的迁移，网断了"** 是必须避免的经典事故。
+### 三种形态：Remote-SSH、code-server、devcontainer 的分工
 
-### 五个必会操作
+VS Code Remote-SSH 是最朴素的形态：本地编辑器通过 SSH 连上一台远端机器，扩展跑在远端，文件系统也是远端的。适合直接在开发机或虚拟机上写代码。code-server 是把 VS Code 服务端跑在远端，浏览器直接访问，不需要本地装编辑器，适合只能用浏览器的场景。devcontainer 则是把开发环境装进容器，编辑器通过 Remote 协议挂进容器，依赖随镜像定义，容器重建后环境可复现。
 
-```bash
-tmux new -s work          # 新建会话
-tmux ls                   # 列表
-tmux attach -t work       # 进入
-# 前缀键 Ctrl-b
-Ctrl-b d                  # 分离（detach）
-Ctrl-b c                  # 新建窗口
-Ctrl-b n / p              # 下/上窗口
-Ctrl-b %                  # 左右分屏
-Ctrl-b "                  # 上下分屏
-Ctrl-b 方向键             # 切窗格
-```
+| 形态（环境所在） | 适合场景 | 主要风险 |
+| --- | --- | --- |
+| Remote-SSH（远端整机/虚拟机） | 长期使用的开发机，要访问整机资源 | 环境随机器累积，难以复现 |
+| code-server（远端服务进程） | 浏览器办公、跨设备接入 | 鉴权与反代必须配牢 |
+| devcontainer（容器内） | 项目依赖固化、多人一致、可重建 | 持久化边界要提前规划 |
 
-**"分离（detach）"** 是关键动作：`Ctrl-b d` 后进程继续跑。
+### code-server 部署：systemd、配置与反代鉴权
 
-### 断线恢复
+code-server 不要直接裸跑在公网端口上。用 systemd 托管进程，配置文件在 `~/.config/code-server/config.yaml`，里面设置访问密码或对接鉴权；前面再放一层 Nginx 反代，只暴露 HTTPS 端口。
 
-```bash
-# 重新登录后
-tmux ls
-tmux attach -t work
-```
-
-**"attach 后看到滚动历史"**：
-
-```
-Ctrl-b [ 进入复制模式，方向键/PageUp 翻页，q 退出
-```
-
-### 多人共享会话
-
-```bash
-# A 建会话
-tmux new -s pair
-# B 加入（同一台机器，同一用户）
-tmux attach -t pair
-```
-
-**用途**：
-
-```
-结对排障（两人看同一屏幕）
-交接（新人看老人操作）
-```
-
-**注意**：
-
-```
-默认"两人输入会互相干扰"（都在同一窗格）
-→ 各开一个窗格再共享
-```
-
-### 五个"用了 tmux 还是丢任务"
-
-**① 在 tmux 里又开了"前台阻塞命令"然后 detach**
-
-```
-detach 不会杀进程 → 任务继续
-但如果"服务器重启" → 会话全没
-```
-
-**"重启就没了"** → 长期任务要用 systemd/nohup 或"重连后自动恢复"。
-
-**② 用了 tmux 但"忘记 detach"就关终端**
-
-```
-关终端（非 SSH 断开）→ 有些终端会杀进程组
-→ 先 Ctrl-b d 再关
-```
-
-**③ 会话里跑了"需要 tty"的程序**
-
-```
-某些程序（如交互式安装）在 detach 后卡住
-→ 用 `-d`（分离模式）或不 detach
-```
-
-**④ 权限/多用户混乱**
-
-```
-root 会话被普通用户 attach（socket 权限）
-```
-
-**⑤ 服务器重启后不知道有会话**
-
-```
-需要在"启动时自动建会话"（systemd unit 跑 tmux）
-```
-
-### 一个"长期任务"的正确姿势
-
-```bash
-# 方案 A：systemd（最稳，重启也能起）
-cat > /etc/systemd/system/migrate.service <<'EOF'
+```ini
+# /etc/systemd/system/code-server.service
 [Service]
-Type=oneshot
-ExecStart=/usr/local/bin/migrate.sh
-EOF
-systemctl start migrate
-
-# 方案 B：tmux + 日志文件
-tmux new -d -s migrate 'bash /usr/local/bin/migrate.sh 2>&1 | tee /var/log/migrate.log'
+User=dev
+WorkingDirectory=/home/dev
+ExecStart=/usr/bin/code-server --bind-addr 127.0.0.1:8080
+Restart=on-failure
 ```
 
-**"日志落文件"** 才不会因为会话丢了而看不到进度。
-
-### tmux 配置（.tmux.conf）
-
-```conf
-set -g mouse on
-set -g history-limit 50000
-set -g base-index 1
-setw -g pane-base-index 1
-set -g status-right '%Y-%m-%d %H:%M'
-bind r source-file ~/.tmux.conf \; display "reloaded"
+```nginx
+# Nginx 反代骨架：只反代本机 8080，TLS 在网关层终结
+server {
+  listen 443 ssl;
+  server_name ide.example.com;
+  location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+  }
+}
 ```
 
-**"history-limit 50000"** 让滚动历史足够长（排查时很有用）。
+`--bind-addr` 绑回环地址，外部只能经反代访问；密码强度、是否允许匿名访问以 code-server 配置项为准。浏览器接入前先确认反代支持 WebSocket 升级，否则编辑器界面会断连。
 
-### 检查清单
+### devcontainer.json 关键字段
 
+devcontainer 的定义文件放在项目 `.devcontainer/devcontainer.json`，团队成员打开项目即按同一份配置起环境。常用字段包括：
+
+```json
+{
+  "name": "backend-dev",
+  "image": "mcr.microsoft.com/devcontainers/go:1.22",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+  },
+  "mounts": [
+    "source=go-mod-cache,target=/go/pkg/mod,type=volume"
+  ],
+  "forwardPorts": [8080, 5432],
+  "remoteUser": "vscode"
+}
 ```
-□ 会用 new/ls/attach/detach
-□ 会话命名（不只 "0"）
-□ 长期任务配日志落文件
-□ 关键任务用 systemd（不依赖会话）
-□ 会翻滚动历史（复制模式）
-□ 多人共享时各开窗格
-□ 有 .tmux.conf（mouse/历史长度）
-□ 重启后知道怎么恢复
-□ 不在会话里跑"必须前台"的交互程序
+
+`image` 指定基础镜像，也可以换成 `dockerFile` 字段用自建 Dockerfile；`features` 追加常用工具；`mounts` 声明持久化卷；`forwardPorts` 是开发期要转发到本地的端口；`remoteUser` 指定容器内运行身份。字段清单以对应版本的 devcontainer 规范为准，不同版本支持的字段有差异。
+
+### 端口转发与安全边界
+
+开发容器里跑着 Web 服务、数据库，端口转发默认只到本地回环，不要图省事把容器端口直接绑到 `0.0.0.0` 再挂到公网。常见错误是为了从另一台机器访问，把 8080 暴露到节点所有网卡，等于把调试接口、数据库管理面板敞开。
+
+- 开发期服务走 `forwardPorts` 或编辑器端口转发，本地访问 `127.0.0.1` 对应端口。
+- 需要共享给同事临时访问时，走带鉴权的反代或 VPN 网段，不直接暴露容器端口。
+- 数据库、缓存只监听容器内网，不做端口转发；调试需要时临时开，用完关。
+- 反代到 code-server 的站点必须有鉴权，匿名访问等于把开发机交给任何能访问到地址的人。
+
+### 持久化：容器重建后什么会丢
+
+容器是可重建的，写在容器层的依赖、缓存、本地配置在重建后都会丢。需要保留的内容分两类：项目代码本来就挂载在仓库目录里；语言依赖缓存、构建产物这类大目录用命名卷挂出去，避免每次重建重新下载。
+
+```json
+"mounts": [
+  "source=go-mod,target=/go/pkg/mod,type=volume",
+  "source=npm-cache,target=/home/vscode/.npm,type=volume"
+]
 ```
+
+源码、配置进 Git；工具链和系统软件进镜像定义；缓存和可复现的产物进卷。反过来，如果把"只有这台容器里有"的手工改动当成环境的一部分，容器一删就找不回来。
+
+### 本章要点
+
+- Remote-SSH、code-server、devcontainer 分别对应整机开发、浏览器接入、容器化环境，选型先看环境要不要可复现
+- code-server 用 systemd 托管、绑回环、Nginx 反代加 TLS 与鉴权，不要把端口裸奔到公网
+- devcontainer.json 的 `image`/`dockerFile`、`features`、`mounts`、`forwardPorts`、`remoteUser` 是核心字段，版本差异以官方规范为准
+- 端口转发默认走本地回环，数据库与调试接口不直接对外，临时共享走鉴权反代或 VPN
+- 容器层改动重建即丢：代码进 Git，工具链进镜像，缓存进命名卷
+- 持久化边界要在环境搭建前定好，否则容器重建一次就要补一轮手工配置

@@ -1,103 +1,98 @@
 ---
-title: 磁盘满了但文件找不到：df 与 du 对不上的七种原因
-description: df 说 100%、du 算出只有一半，这类"幽灵占用"有固定排查路径：已删除但被进程持有的文件、inode 耗尽、保留块、快照、日志系统自身。
+title: 磁盘配额与目录限额：quota、xfs_quota 怎么落地
+description: ext4 用户/组配额与 XFS 配额的落地路径：挂载选项、quotacheck、edquota、xfs_quota limit 与 project quota 给目录限额，以及 EDQUOT 报错的排查思路。
 date: 2026-03-05
-tags: [Linux,磁盘,排障,工具]
+tags: [Linux,磁盘,容量]
 ---
 
-`df -h` 显示 `/` 用了 100%，`du -sh /*` 加起来只有 60%。这不是 bug，是块级统计与应用层统计的天然差异。下面按出现频率排列七种原因，每种给出验证命令。
+### 起因：一个共享目录被日志写满，其他人全部写不进东西
 
-## 一、已删除但仍被进程打开的文件（最常见）
+`/data/share` 挂在团队服务器上，某应用把运行日志持续写进目录，几天下来占满整块盘；其他用户上传文件、写临时数据全部失败，表现为"磁盘写不进"。df/du 对不上那类问题是排查空间到底被谁占了，配额解决的是另一类问题：主动给用户、组或目录设上限，谁超了谁被拦，不会把整块盘留给一个人写满。
 
-文件被 `rm` 后，目录项消失，`du` 统计不到；但 inode 仍被进程持有，块没有释放，`df` 照样算占用。重启进程或清空句柄即释放。
+### 配额解决什么：和 df/du 排查不是一类问题
+
+磁盘配额（quota）限制的是单个主体能用的块数与 inode 数。用户配额管某个账号，组配额管一组账号，XFS 还支持 project 配额给目录限额。它不替代"磁盘满了找不到文件"的排查，而是提前设好边界：超限动作直接被文件系统拒绝，报错明确，不需要事后清理。
+
+落地前先想清楚限额对象：按人分还是按目录分。多用户共享一台机器，通常按用户限额；单机上跑多个应用、每个应用一个目录，project 目录配额更合适。
+
+### ext4 配额落地：挂载选项到 repquota
+
+ext4 启用用户与组配额，分四步。先在 fstab 的挂载选项里加 `usrquota,grpquota`：
+
+```
+# /etc/fstab 示例
+/dev/sdb1  /data  ext4  defaults,usrquota,grpquota  0 0
+```
+
+重新挂载后生成配额文件，编辑限额并开启：
 
 ```bash
-# 直接列出所有 deleted 句柄及其大小（lsof 可能未安装）
-sudo lsof +L1 2>/dev/null | awk '{print $1,$2,$7,$NF}' | sort -k3 -nr | head
-
-# 没有 lsof 时的等价手段：遍历 fd 找 deleted
-sudo find /proc/*/fd -lname '*(deleted)*' 2>/dev/null | head -20
-
-# 更精确：直接看每个进程持有的已删除文件大小
-for p in /proc/[0-9]*; do
-  s=$(ls -l $p/fd 2>/dev/null | grep -c deleted)
-  [ "$s" -gt 0 ] && echo "$(cat $p/comm) $p deleted=$s"
-done
+sudo mount -o remount /data
+# -c 创建配额文件，-u 用户，-g 组，-m 不重新挂载只读检查
+sudo quotacheck -cugm /data
+# 编辑指定用户的软/硬限额
+sudo edquota -u alice
+# 查看全系统配额使用情况
+sudo repquota -a
 ```
 
-确认后两种处理方式：重启对应服务；或对日志类文件先 `: > /proc/<pid>/fd/<n>` 截断（**不要**用 `rm` 再 `touch`，那会让持有句柄的进程继续写旧 inode，空间照样不还）。
+`edquota` 打开的编辑器里分块数（blocks）与 inode 数两栏，各有软限额与硬限额：软限额可临时超过并按宽限天数使用，硬限额是绝对上限。宽限期、默认块单位等以 `edquota` 与 `quota` 手册为准。改完用 `repquota` 确认限额已生效、用量在统计。
 
-## 二、inode 耗尽（`df -i` 才看得到）
+### XFS 配额：user/group 与 project quota
 
-大量小文件把 inode 用光，`df -h` 仍有余量，但创建新文件报 `No space left on device`。
+XFS 配额不靠 `quotacheck`，直接在挂载选项里启用，用 `xfs_quota` 管理。用户/组限额示例：
 
 ```bash
-df -i
-# 定位 inode 大户
-sudo find / -xdev -type f 2>/dev/null | sed 's|/[^/]*$||' | sort | uniq -c | sort -rn | head
+# 挂载选项 uquota,gquota；project 配额用 prjquota
+sudo xfs_quota -x -c 'limit bsoft=10g bhard=12g user=alice' /data
 ```
 
-典型来源：session 文件（PHP `session.save_path`）、邮件队列、Docker 层、碎片的日志切分文件。清理后 `df -i` 立刻回落。
-
-## 三、ext4 保留块（默认 5%）
-
-`df` 显示给 root 预留了 5%，普通用户看到的是"可用"数额。大容量盘上 5% 很可观，通常调整到 1%：
+给目录做 project 配额，要先在 `/etc/projects` 与 `/etc/projid` 里登记项目 ID 与目录映射，再定义项目并设置限额：
 
 ```bash
-sudo tune2fs -m 1 /dev/sdb1
+# 把项目关联到目录
+sudo xfs_quota -x -c 'project -s webapp' /data
+# 给项目设硬限额
+sudo xfs_quota -x -c 'limit -p bhard=5g project=webapp' /data
+# 查看项目配额报告
+sudo xfs_quota -x -c 'report -p' /data
 ```
 
-XFS 没有这套机制，改用 `xfs_quota` 的预留比例。这也是 ext4 与 xfs 在容量语义上不一样的地方，别混着套经验。
+project 配额不依赖 Unix 用户归属，适合"一个目录一个应用"的隔离场景。XFS 的限额单位、参数名以所装版本 `xfs_quota` 手册为准。
 
-## 四、快照与精简置备
+| 维度 | ext4 | XFS |
+| --- | --- | --- |
+| 用户/组配额启用 | fstab 加 `usrquota,grpquota` | 挂载选项 `uquota,gquota`，由 `xfs_quota` 管理 |
+| 配额文件 | `quotacheck` 生成 aquota.user/aquota.group | 无需 `quotacheck`，配额元数据由文件系统维护 |
+| 目录限额 | 不支持 project 级 | project quota，靠 `/etc/projects`、`/etc/projid` 登记 |
+| 查看用量 | `repquota -a` | `xfs_quota -x -c 'report'` |
 
-LVM 快照、ZFS/Btrfs 快照会占真实块但不出现在挂载点的 `du` 里；虚拟化平台的精简置备盘，宿主机占用可能远超客户机使用量。
+### 超限时的报错与排查
+
+超限后写入会被拒绝，典型报错是 `Disk quota exceeded`，对应 errno EDQUOT。排查时先区分是空间块超限还是 inode 超限：
 
 ```bash
-sudo lvs                       # 看 LVM 快照与数据百分比
-sudo zfs list -t snapshot      # ZFS
-sudo btrfs subvolume list /    # Btrfs
+# 查看当前用户配额与用量
+quota -u alice
+# XFS 下查看项目用量
+xfs_quota -x -c 'report -p' /data
 ```
 
-## 五、日志系统自己占的空间
+如果应用报"磁盘满了"但 `df` 还有余量，优先查配额：块数或 inode 撞到硬限额，就会出现 df 没满却写不进的现象。处理是清理超限主体的文件，或上调限额并说明理由，不要简单关掉配额了事。
 
-journald 的二进制日志在 `/var/log/journal`，`du` 能统计到，但容易被忘记：
+### 容器与共享目录的限额思路
 
-```bash
-journalctl --disk-usage
-sudo journalctl --vacuum-size=1G
-```
+容器场景下，配额有两层：节点整机磁盘由宿主机文件系统配额或卷配额限制；容器写到宿主机绑定目录的部分，受目录所在文件系统的配额约束。Kubernetes 里更常见的是 ephemeral-storage 配额与 PVC 容量限制，那属于集群调度层，和文件系统 quota 不是同一套机制，不要混着配。
 
-容器运行时日志（`/var/lib/docker/containers/*/*-json.log`）常无上限增长，必须在 `daemon.json` 里限制：
+给单个开发容器限制磁盘，也可以在编排层设 ephemeral-storage 的 requests/limits；这层限额由 kubelet 统计容器可写层与日志用量，超出后按策略告警或驱逐，和文件系统 quota 是互补关系，不能互相替代。
 
-```json
-{ "log-driver": "json-file", "log-opts": { "max-size": "50m", "max-file": "3" } }
-```
+共享目录（NFS/SMB）的限额取决于服务端实现：服务端文件系统设配额，客户端只看到报错；客户端本地磁盘配额不约束写到 NFS 的数据。规划共享存储时，限额要落在真正持有文件的那一侧。
 
-## 六、稀疏文件与硬链接的统计差异
+### 本章要点
 
-稀疏文件 `du` 报的是实际占用块，`ls -l` 报的是逻辑大小；硬链接被 `du` 只算一次但多路径存在。用 `du --apparent-size` 与默认结果对比即可区分。
-
-```bash
-du -sh --apparent-size /var 2>/dev/null
-du -sh /var 2>/dev/null
-```
-
-## 七、挂载点被覆盖
-
-目录上叠加了新的挂载点，原目录里的数据被"盖住"，`df` 看不到那部分空间，`du` 却可能把被盖住的旧数据算进去（取决于你从哪里跑）。
-
-```bash
-findmnt -T /path
-mount | grep -c overlay
-```
-
-## 排查顺序
-
-1. `df -h` 与 `df -i` 各看一遍——先区分空间不足还是 inode 不足。
-2. `lsof +L1` 找已删除句柄，这一项通常占 70%。
-3. `du -x -sh /*` 与挂载点清单对比，找出被覆盖或未统计的区域。
-4. 快照/精简置备/容器日志三类按环境分别确认。
-5. 清理动作执行后**再跑一遍 df 验证**，避免"看起来删了但没释放"。
-
-> 一个真实案例：Nginx access 日志被 logrotate 配置成 `copytruncate`，但因为写日志的是 nginx worker 的旧句柄，`copytruncate` 与跑在 2 个 worker 上的场景配合不当，导致磁盘始终不降。最终靠 `lsof +L1` 定位，改成 `create` 模式 + `USR1` 信号 reload 才稳定。
+- 配额是主动设边界：限制用户、组或目录的块数与 inode 数，超限直接拒绝，和 df/du 占用排查是两类问题
+- ext4 走 fstab 挂载选项 `usrquota,grpquota`，再 `quotacheck`、`edquota`、`repquota` 全流程
+- XFS 用 `xfs_quota` 管理，project 配额靠 `/etc/projects`、`/etc/projid` 登记目录，适合按应用目录隔离
+- 软限额可宽限、硬限额是上限；超限报 `Disk quota exceeded`（EDQUOT），df 有余量也要查配额
+- 容器磁盘限制分节点文件系统配额与集群 ephemeral-storage/PVC 两层，机制不同不要混用
+- NFS 等共享目录的限额落在服务端文件系统，客户端本地配额不约束远端写入

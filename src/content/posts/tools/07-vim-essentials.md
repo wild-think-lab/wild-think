@@ -1,155 +1,88 @@
 ---
-title: Vim 必会的 20 个操作：改配置时不至于手忙脚乱
-description: 模式与最小动作集、移动与选区、改动与撤销、搜索替换、窗口与批量编辑，以及"只记住 5 个键也能活"的降级方案。
+title: Neovim 与 LSP：把 Vim 配成能补全的编辑器
+description: 从纯 Vim 的操作清单跳到带 LSP 的编辑器：lazy.nvim 插件管理、nvim-lspconfig 与 mason 的分工、treesitter 高亮、诊断与跳转键位，以及用 --startuptime 衡量启动性能。
 date: 2023-01-01
-tags: [工具,工程化,命令行]
+tags: [工具,命令行,工程化]
 ---
 
-### 先接受一件事：Vim 是"动词 + 对象"
+### 起因：改 Go 代码想跳到函数定义，只能全局 grep 猜位置
 
-```
-操作 = 动词（d 删除 / c 修改 / y 复制）+ 对象（w 词 / i 内 / a 周围 / $ 行尾）
-```
+纯 Vim 用熟了编辑动作很快，但缺一样东西：语言感知。函数定义在哪、有哪些引用、参数类型是什么、当前文件有没有未处理的报错，编辑器并不知道，只能靠人记和 grep。Neovim 配 LSP（语言服务器）之后，编辑器才能完成跳转定义、查找引用、补全与诊断，从"能改文本的编辑器"变成"认识代码的编辑器"。
 
-理解这个结构，就不用背 200 个组合：`diw`（删掉光标所在的词）、`ci"`（改引号内的内容）、`ya}`（复制到大括号结尾）。
+### 版本前提：0.10 与 0.11 的 API 差别
 
-### 20 个操作，按使用频率排
+先说版本，避免照抄网上过时配置。Neovim 0.11 起把 LSP 配置收进核心 API：`vim.lsp.config()` 定义或修改配置，`vim.lsp.enable()` 激活对应语言服务器。Neovim 0.10 及更早版本没有这套核心 API，等价能力来自 `nvim-lspconfig` 插件的 `require('lspconfig').setup()`。网上配置混着两种写法，先确认自己的版本再选用哪一套。
 
-**移动（最高频）**
-
-```
-h j k l        ← ↓ ↑ →
-w / b          下一个/上一个词首
-0 / $          行首 / 行尾
-gg / G         文件首 / 文件尾
-:42            跳到第 42 行
-Ctrl-d/u       半页下/上
-%              跳到匹配的括号
+```bash
+nvim --version    # 先看版本号，再决定配置写法
 ```
 
-**编辑**
+配好之后用 `:checkhealth` 检查 LSP 与对应语言服务器是否被 Neovim 识别、二进制是否在 PATH 上；补全或跳转不生效时，先排除"服务器根本没起来"，再去查配置字段，顺序反了容易在键位映射上空转。
 
-```
-i / a          插入（光标前 / 后）
-o / O          下一行新开 / 上一行新开
-x             删一个字符
-dd            删整行
-cc            改整行（= dd + i）
-yy            复制整行
-p / P         粘贴到后 / 前
-u             撤销
-Ctrl-r        重做
-.             重复上一次修改 ← 最值钱的一个键
-```
+### 插件分层：lazy.nvim、mason、lspconfig、treesitter
 
-**选区与块操作**
+一套能补全的 Neovim 通常分四层，各管一件事：
 
-```
-v             字符选区
-V             行选区
-Ctrl-v        块选区（列编辑）
-> / <         缩进 / 反缩进（选区内）
-I             块选区插入（配合 Ctrl-v，批量加注释神器）
-```
+| 层 | 角色 | 代表插件 |
+| --- | --- | --- |
+| 插件管理器 | 下载、加载、延迟启用插件 | lazy.nvim |
+| 工具安装 | 安装 LSP 服务器、格式化工具、调试器 | mason |
+| LSP 配置 | 提供各语言服务器的默认启动配置 | nvim-lspconfig（或核心 API） |
+| 语法解析 | 代码结构解析与高亮 | nvim-treesitter |
 
-**搜索替换**
+mason 负责把语言服务器二进制装好，lspconfig 负责告诉 Neovim 怎么启动它；两者之间常用 mason-lspconfig 做桥接。treesitter 解决语法高亮和文本对象，和 LSP 是两套独立能力，不要混为一谈。
 
-```
-/word          向下搜（n 下一个，N 上一个）
-?word          向上搜
-:%s/old/new/g  全文替换
-:%s/old/new/gc 全文替换并逐条确认
-:noh           清除搜索高亮
-```
+### 一份最小可用 Lua 配置
 
-**保存退出**
+配置目录在 `~/.config/nvim/`。下面以 0.11 核心 API 写法为例，结构按自己版本调整：
 
-```
-:w / :q / :wq / :q!
-:w !sudo tee %     用 sudo 保存（改系统配置时用）
+```lua
+-- ~/.config/nvim/init.lua
+-- 语言服务器默认配置
+vim.lsp.config('gopls', {
+  settings = { gopls = { gofumpt = true } },
+})
+vim.lsp.enable({ 'gopls', 'lua_ls', 'pyright' })
+
+-- treesitter 高亮（经 lazy.nvim 加载时写在插件 spec 里）
+require('nvim-treesitter.configs').setup({
+  ensure_installed = { 'go', 'lua', 'python' },
+  highlight = { enable = true },
+})
 ```
 
-### 三个立刻提升效率的组合
+lazy.nvim 把每个插件写成一个 spec 文件，指定加载条件与依赖关系；延迟加载是控制启动速度的主要手段。插件 spec 里可以按文件类型设置加载条件，比如 Go 相关插件只在打开 Go 文件时启用，能进一步压低启动开销。具体键位与字段名以所装插件的 README 为准，插件版本更新后 API 可能调整。
 
-**① `.` 重复**
+### 诊断与跳转键位
 
-改一处 → 用 `n` 跳到下一个匹配 → 按 `.` 重复。这是 Vim 的核心效率来源，比宏更常用。
+LSP 生效后，常用动作围绕定义、引用、诊断展开：
 
-**② 宏（`q` 录制）**
+- `gd`：跳到定义；`gD`：跳到声明；`gI`：跳到实现。
+- `gr`：查找引用（0.11 默认映射，旧版本需自行绑定 `vim.lsp.buf.references`）。
+- `<C-]>`：按 tag 跳转，LSP 挂上 tagfunc 后也能走到定义。
+- `K`：悬停查看签名与文档；诊断列表在缓冲区里以符号标出，配合 `vim.diagnostic` 的跳转命令上下切换。
 
-```
-qa             开始录制到寄存器 a
-...操作...
-q              结束录制
-@a             执行一次
-10@a           执行 10 次
-```
+补全由 LSP 协议提供，插入模式下可走 `<C-X><C-O>` 调用 omnifunc，或接补全插件管理候选列表。第一次打开项目时语言服务器要加载索引，大型仓库会有一段预热时间，属正常现象。
 
-场景：给 50 行加同样的前缀/后缀，手改要 5 分钟，宏 10 秒。
+### 启动性能：--startuptime 定位慢插件
 
-**③ 块选区批量注释**
+插件装多了，Neovim 启动会明显变慢。用内置启动计时定位耗时环节：
 
-```
-Ctrl-v          进入块选区
-jjjj            向下选 4 行
-I               进入插入
-#               输入注释符
-Esc             等一秒，4 行全部加上
+```bash
+nvim --startuptime /tmp/nvim-start.log +q
+# 查看日志按耗时排序的条目
+sort -k2 -nr /tmp/nvim-start.log | head
 ```
 
-### 编辑配置文件时最实用的动作
+日志里每条记录插件或配置块的加载耗时。优化方向是把非启动必需的插件改成按需加载、减少启动时自动执行的命令、避免在配置顶层做重型计算。如果某台机器上 Neovim 卡顿，先看启动日志和语言服务器 CPU 占用，区分是编辑器慢还是 LSP 慢。
 
-改 Nginx/SSH/systemd 配置，最常用这套：
+除了启动耗时，日常卡顿还要分开看：语言服务器在后台跑索引、单条补全响应慢，属于 LSP 侧；输入本身有延迟、界面刷新卡，才是编辑器侧。两者调优手段不同，混在一起判断会浪费时间。
 
-```
-/word        定位到段落
-V            选中整段
-y p          复制一段做备份（心里有数）
-cc           整段重写
-:w !sudo tee %   需要 root 时保存
-.            改同结构的多行
-```
+### 本章要点
 
-**改之前先 `cp file file.bak` 或 `git diff`**，别把 sshd_config 改坏把自己锁外面。
-
-### 三个新手坑
-
-**① 模式搞混**
-
-按了 `i` 想退出，按 `Esc` 后又按了 `i`……记住：**不确定自己在哪个模式时，连按两次 Esc，然后看左下角有没有 `-- INSERT --`**。
-
-**② 粘贴缩进全乱**
-
-在 `:set paste` 前粘贴会自动缩进。现代 Vim（8+）用 `:set paste` 或 bracketed paste（终端支持时自动生效）。临时办法：先 `:set paste`，粘完 `:set nopaste`。
-
-**③ 搜索高亮不消失**
-
-`:noh` 清掉。或在 `.vimrc` 加 `nnoremap <Esc> :noh<CR>`。
-
-### 最小可用 `.vimrc`
-
-```vim
-set number relativenumber     " 相对行号，配合 5j 这种跳转
-set expandtab tabstop=2 shiftwidth=2
-set ignorecase smartcase      " 小写忽略大小写，含大写则精确
-set incsearch hlsearch
-set backspace=indent,eol,start
-set noswapfile                " 避免残留 .swp
-syntax on
-```
-
-不想折腾插件的话，这 8 行足够应付服务器上的所有编辑。
-
-### 降级方案：只记 5 个键
-
-在客户现场、临时机器上，紧张时只需要：
-
-```
-i   进入编辑
-Esc 退出编辑
-:wq 保存退出
-dd  删行
-u   撤销
-```
-
-能改完配置不把事情弄坏，比会 200 个快捷键更重要。
+- LSP 让编辑器具备语言感知：跳转定义、查找引用、诊断与补全，纯 Vim 操作清单解决不了这一层
+- 核心 `vim.lsp.config`/`vim.lsp.enable` 在 0.11 落地，0.10 及更早走 nvim-lspconfig，照抄配置前先核对版本
+- 插件分四层：lazy.nvim 管理、mason 装工具、lspconfig 给启动配置、treesitter 做语法解析，职责不要混
+- 常用跳转 `gd`/`gD`/`gI`，引用 `gr`，悬停 `K`，诊断走 `vim.diagnostic` 跳转
+- 补全走 LSP 协议，大型仓库首次打开有索引预热期
+- 启动慢用 `--startuptime` 定位耗时节流，优先把非必需插件改成按需加载

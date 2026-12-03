@@ -1,90 +1,60 @@
 ---
-title: Docker 与 K8s 面试：三个层次答法，别一上来就背组件
-description: 面试里"讲讲 Docker 原理"这类问题的失分点不在知识量，而在层次。按结论—原理—追问三层组织答案，20 个高频题的实际考法。
+title: Docker 面试：镜像分层、cgroup 与网络隔离怎么答
+description: 围绕镜像分层与写时复制、namespace 与 cgroup 的职责边界、网络模式与端口映射、overlay2 存储驱动，梳理 Docker 原理题的答法与高频追问。
 date: 2026-04-29
-tags: [面试,容器,Kubernetes,云原生]
+tags: [面试,容器,镜像]
 ---
 
-面试官问"讲讲 Docker 和虚拟机的区别"，想听的不是"一个轻一个重"，而是你知不知道这个"轻"轻在哪、代价是什么。
+### 起因：面试官一句"讲讲 Docker 原理"，考生答成了"Docker 就是轻量虚拟机"
 
-## 一、三层答法是什么
+容器题最容易失分在概念边界：说"轻量虚拟机"听着顺口，却把隔离层次讲混了。Docker 相关面试题通常围绕四条主线展开：镜像分层与写时复制、namespace 与 cgroup 的职责、网络模式与端口映射、存储驱动；再加上 1 号进程、`docker exec` 原理这类追问。回答时先给结论，再讲机制和边界，最后补代价与场景，避免停留在组件名词层面。本篇只讲 Docker 本身，不展开编排层内容。
 
-| 层 | 内容 | 时长 |
+### 镜像分层与写时复制
+
+Dockerfile 里每条 `FROM`、`COPY`、`RUN`、`ADD` 指令都会产生一层只读镜像层，最终镜像由多层叠加而成。容器启动时在最上层挂载一个可写层，底层镜像层保持只读；进程修改文件时，写时复制机制先把文件从只读层复制到可写层再修改，底层原文件不动。分层带来两个直接好处：多个镜像共享相同基础层，节省磁盘和拉取时间；构建时按指令顺序缓存，前面层没变就复用缓存。代价是可写层的数据在容器删除后消失，需要持久化的数据必须走 volume。
+
+```dockerfile
+# 合并 RUN 减少层数，缓存顺序影响后续安装
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+COPY app /app
+```
+
+常见追问：为什么 `apt-get update` 和 `install` 要写在同一行？分层缓存以指令为单位，拆成两行时 `update` 命中缓存，后续安装可能拿到过期的软件索引。镜像瘦身同理：多阶段构建只把产物拷进最终镜像，合并 RUN 清理包缓存，用 `.dockerignore` 排除无关文件。
+
+### namespace 与 cgroup：各管什么
+
+容器隔离靠两组内核机制配合，边界要分清。namespace 负责进程视图隔离：pid（进程编号视图）、net（网络栈）、mnt（挂载点）、uts（主机名）、ipc（进程间通信）、user（用户映射），让容器内看到一套独立的系统视图。cgroup 负责资源限制：CPU、内存、磁盘 IO 等用量被约束在设定上限内。两者分工不同：namespace 决定"看不见"，cgroup 决定"用多少"。容器与虚拟机的边界也在这里：虚拟机靠 hypervisor 虚拟出独立硬件、跑独立内核；容器共享宿主内核，启动快但内核漏洞是逃逸面，需要强隔离时才考虑虚拟机级方案。
+
+### 网络模式与端口映射
+
+Docker 常见网络模式：`bridge` 是默认模式，容器各自在网桥后获得内部 IP，通过端口映射把宿主端口转到容器端口；`host` 直接使用宿主网络栈，没有网络隔离，性能好但端口冲突风险高；`none` 只有 lo 接口，无外部网络；`container` 复用另一个容器的网络命名空间，常见于同组进程配合的场景。端口映射（`-p 宿主端口:容器端口`）本质是在宿主上做 DNAT，访问宿主端口时转发到容器 IP 和端口。容器之间用内部网络名互访，不要把容器内部 IP 写死到配置里，容器重建后 IP 可能变化。
+
+### 存储驱动 overlay2
+
+Linux 上常用存储驱动是 overlay2，它把镜像的多个只读层（lowerdir）叠加，加上容器可写层（upperdir）和合并视图（merged）。读文件时沿 lowerdir 向上查找，写文件时触发写时复制复制到 upperdir。容器的可写层、匿名卷和具名卷要分清：可写层随容器生命周期存在，具名卷由 Docker 管理并独立于容器生命周期，bind mount 直接挂宿主目录。排查"容器里改的文件没了"时，先看改动落在可写层还是卷上。
+
+### 常见追问：1 号进程与 exec 原理
+
+容器里主进程是 PID 1，而 PID 1 在内核里有特殊地位：默认不转发信号、必须回收僵尸子进程。应用直接作为 PID 1 时，`docker stop` 发出的 SIGTERM 可能被忽略，等到宽限超时后被 SIGKILL。解法是用 `tini`、`dumb-init` 之类的 init 程序作为 1 号进程，或让应用自己处理信号并回收子进程。
+
+`docker exec` 不是在原容器进程里开线程，而是由容器运行时在该容器的 namespace 和 cgroup 里新建一个进程，挂进同一套隔离环境；所以 exec 进去看到的文件系统、网络栈与主进程一致，但新进程是独立进程。退出 exec 不会影响主进程。
+
+### 概念边界对比
+
+| 机制 | 职责 | 常见追问 |
 | --- | --- | --- |
-| 结论层 | 一句话给出判断 | 10 秒 |
-| 原理层 | 机制、边界、代价 | 60–90 秒 |
-| 追问层 | 场景、故障、取舍 | 剩余时间 |
+| 镜像分层 | 只读层叠加 + 可写层写时复制 | RUN 拆分导致缓存过期、可写层数据易失 |
+| namespace | 隔离进程视图（pid/net/mnt/uts/ipc/user） | 容器共享宿主内核，隔离强度低于虚拟机 |
+| cgroup | 限制 CPU/内存/IO 用量 | 只做限额，不提供视图隔离 |
+| 网络模式 | bridge/host/none/container 四种隔离程度 | 端口映射是 DNAT，容器 IP 不固定 |
+| overlay2 | lowerdir 叠加 upperdir 形成合并视图 | 数据持久化要走卷，不依赖可写层 |
 
-示例（"容器和虚拟机的区别"）：
+### 本章要点
 
-> **结论**：虚拟机隔离的是硬件，容器隔离的是进程视图；所以容器启动是毫秒级，但内核是共享的。
-> **原理**：容器靠 namespace 做视图隔离（pid/net/mnt/uts/ipc/user）、cgroup 做资源限制、rootfs 做文件系统隔离；虚拟机靠 hypervisor 虚拟出完整硬件，跑独立内核。
-> **代价**：共享内核意味着内核漏洞是逃逸面，也意味着容器内看到的 `/proc`、内核参数与宿主相关；需要强隔离时用 Kata / gVisor / 独立节点。
-
-## 二、容器部分高频题
-
-**Q：镜像分层是什么，为什么要分层？**
-
-每层是只读的，`COPY`/`RUN` 各产生一层，容器启动时在最上面加一层可写层（overlay2 的 upperdir）。分层让多个镜像共享基础层，节省磁盘与拉取时间；但**可写层的数据在容器删除时消失**，所以需要 volume。
-
-追问"为什么 Dockerfile 里 `RUN apt-get update && apt-get install` 要写在一行"：分层缓存以指令为单位，拆成两行时 `update` 的缓存会让后续安装拿到过期索引。
-
-**Q：容器里 PID 1 有什么特殊？**
-
-PID 1 不处理默认信号、不回收僵尸进程。应用直接作为 PID 1 时，`docker stop` 的 SIGTERM 可能被忽略，10 秒后被 SIGKILL。解法：用 `tini`/`dumb-init` 做 init，或应用自己处理信号并 `wait` 子进程。
-
-**Q：镜像怎么减小？**
-
-多阶段构建（build 阶段带编译器，final 阶段只拷产物）、用 slim/alpine 基础镜像（注意 musl 与 glibc 的兼容性）、合并 `RUN` 减少层数、`.dockerignore` 排除无关文件、清理包管理器缓存。
-
-## 三、K8s 部分高频题
-
-**Q：一个 Pod 从创建到 Running 经历了什么？**
-
-`kubectl apply` → apiserver 写入 etcd → scheduler 绑定 Node → kubelet 收到绑定事件 → 拉镜像 → 创建 sandbox（pause 容器）→ 建网络命名空间 → 启动业务容器 → 探针通过 → Ready。排障时"卡在哪一步"就是这条链。
-
-**Q：Pod 一直 Pending，怎么查？**
-
-`kubectl describe pod` 的 Events 是唯一入口，四类原因：
-
-1. 资源不足（`Insufficient cpu/memory`）→ 看 `kubectl describe node` 的 Allocated；
-2. 污点与亲和（`node(s) had untolerated taint`）→ 检查 taint/toleration；
-3. PVC 未绑定（`pod has unbound immediate PersistentVolumeClaims`）→ 看 StorageClass、PV 容量与访问模式；
-4. 调度器不可用或 Pod 有 `nodeName` 但节点 NotReady。
-
-**Q：Service 是怎么把流量送到 Pod 的？**
-
-Service 有 ClusterIP + Endpoints（或 EndpointSlice），kube-proxy 用 iptables/IPVS 在节点上写转发规则，DNAT 到后端 Pod IP；`type: LoadBalancer` 再多一层云厂商 LB，`NodePort` 则在每个节点开同一端口。
-
-追问"为什么 Service 的 ClusterIP 能 ping 不通但 curl 能通"：ClusterIP 是虚拟 IP，没有实体接口，iptables 只处理 TCP 转发，ICMP 没有对应规则。
-
-**Q：Ingress 和 Service 的区别？**
-
-Service 是四层（IP+端口）负载均衡；Ingress 是七层入口，按 Host/Path 路由到不同 Service，本身需要 Ingress Controller（nginx/traefik）实现。没有 Controller 的 Ingress 资源只是一份配置。
-
-**Q：探针 liveness 和 readiness 用错会怎样？**
-
-- `liveness` 失败 → 重启容器。配置过严（如依赖下游）会导致级联重启风暴；
-- `readiness` 失败 → 从 Endpoints 摘除，不重启。依赖未就绪时应该只影响 readiness。
-
-原则：**liveness 只检查"进程自身是否死锁"，readiness 检查"能否接流量"**。启动慢的应用配 `startupProbe`，否则 liveness 会在启动期杀掉进程。
-
-**Q：节点 NotReady 怎么排查？**
-
-顺序：`kubectl describe node` 看 Conditions → 节点上 `systemctl status kubelet` → `journalctl -u kubelet` → 检查容器运行时（`crictl ps`）、磁盘压力（`DiskPressure` 常见于镜像/日志写满）、CNI 插件 Pod 是否正常。
-
-## 四、被追问时最容易被抓住的三点
-
-1. **说"容器就是轻量虚拟机"** —— 直接暴露概念错误；
-2. **说"K8s 会自动处理一切"** —— 追问"etcd 挂了会怎样"就答不上；
-3. **只背组件名不讲数据流** —— 追问"kube-proxy 用什么模式、规则在哪"立刻卡住。
-
-补救方式：任何组件问题都回到"**谁写、谁读、写在哪**"三问。例如 kube-proxy 写 iptables 规则在节点上，读的是 apiserver 的 Service/EndpointSlice。
-
-## 五、准备方式
-
-- 每题按三层写成 5 行以内的提纲，**只背提纲不背全文**；
-- 手上有 2–3 个真实故障案例（Pending、CrashLoopBackOff、ImagePullBackOff、节点 NotReady 各一个），面试官更信案例；
-- 命令记最小集：`describe`、`logs`、`exec`、`get events`、`crictl`、`journalctl`。
-
-> 一句经验：**面试答云原生，永远从"这条链路上数据在哪、谁改的"讲起**。组件名谁都能背，能讲清数据流的才算真懂。
+- 镜像由只读层叠加加顶层可写层组成，修改走写时复制；分层换共享与缓存，可写层数据随容器删除消失
+- namespace 管视图隔离，cgroup 管资源限额，两者分工不同；容器共享宿主内核，不能等同于轻量虚拟机
+- bridge 是默认网络，host 无隔离，none 断网，container 复用他人网络；端口映射是宿主侧 DNAT
+- overlay2 用 lowerdir 叠加 upperdir，持久化数据用具名卷或 bind mount，不能依赖可写层
+- PID 1 不处理默认信号、不回收僵尸进程，需要 init 程序或应用自行处理
+- `docker exec` 是在容器隔离环境内新建进程，不是侵入主进程，退出 exec 不影响主进程

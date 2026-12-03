@@ -1,167 +1,66 @@
 ---
-title: K8s 面试：从调度到网络的十道真问题
-description: 十道"能问出深度"的题、答法要点，以及面试官最想听的那句话。
+title: K8s 面试的现场题：十五分钟用 kubectl 定位一个故障
+description: 给定一个 K8s 故障场景后，按 get/describe/logs/exec/events/top 的标准动作，梳理五类典型现象的判断路径、现场讲解要点与常见减分项。
 date: 2025-03-15
-tags: [Kubernetes,面试,发布]
+tags: [面试,Kubernetes,排障]
 ---
 
-### 一、Pod 创建后发生了什么
+### 起因：面试不是背概念，而是给你一套集群让你现场找问题
 
-```
-1) kubectl → apiserver（鉴权/准入）→ etcd 写入
-2) scheduler 监听到"未绑定节点"的 Pod → 选节点 → 回写 nodeName
-3) kubelet 监听到"属于我且未启动"的 Pod → 拉镜像 → 调 CRI 创建容器
-4) CNI 分配 IP → 挂载卷 → 启动容器
-5) 探针开始工作 → Ready → Endpoint 加入
-```
+K8s 现场题常见形式：面试官给出一个现象（"这个服务访问不通，你看一下"），让你在 15 分钟里边敲命令边讲思路。这道题考的不是你能不能背出 Pod 生命周期，而是你有没有稳定的排查顺序：先确认现象和范围，再逐层定位，每一步根据输出判断下一步看哪里。把命令背得很熟但没有路径，容易在 describe、logs、exec 之间来回跳；有路径的人会先把现象分类，再按固定顺序收窄假设。下面这套动作和五类典型现象的判断路径，可以直接作为现场答题框架。
 
-**关键点**：**"三个阶段都在 watch + 回写，不是 RPC 调用链"**。
+### 标准动作：从 get 到 top 的顺序
 
-### 二、Deployment 滚动更新的过程
-
-```
-① 新 ReplicaSet 创建（revision+1）
-② 逐个扩新 Pod（受 maxSurge 限制）
-③ 新 Pod Ready 后，缩老 Pod（受 maxUnavailable 限制）
-④ 全部切换完成，老 RS 保留（用于回滚）
-```
-
-**追问**：为什么"新 Pod 没 Ready 就缩老 Pod"会中断服务？
-
-```
-API 调用会被打到未就绪的新 Pod → 报错
-（readinessProbe 正确配置就是为了避免这个）
-```
-
-### 三、为什么 Pod 会被驱逐
-
-```
-① 资源压力（MemoryPressure/DiskPressure）
-② 节点 NotReady
-③ 污点（taint）与容忍
-④ 优先级（priorityClass 抢占）
-⑤ 手动 drain
-```
-
-**"驱逐 ≠ 删除"**：Pod 会被重建（在别的节点或同节点）。
-
-### 四、Service 是怎么找到 Pod 的
-
-```
-Service → ClusterIP（虚拟 IP）
-kube-proxy（iptables/ipvs）维护"ClusterIP:Port → Pod IP:Port"的转发规则
-Endpoints/EndpointSlice 由 controller 从 Pod 的 Ready 状态生成
-```
-
-**"Pod 没 Ready → Endpoint 里没有它"** —— 所以探针错会导致 503。
-
-### 五、为什么跨节点 Pod 不通
-
-```
-排查顺序：
-① Pod 有没有 IP（CNI 是否就绪）
-② 同节点通不通（判断是不是 CNI 本机问题）
-③ 跨节点通不通（判断路由/overlay）
-④ NetworkPolicy 是否拒绝
-⑤ MTU（大包不通/小包通 = MTU）
-```
-
-**"ping 通但大包不通"** → 几乎一定是 MTU/overlay 封装。
-
-### 六、HPA 为什么不扩容
-
-```
-① metrics 采不到（metrics-server 未部署/证书问题）
-② 请求量没到阈值（需要看实际 vs target）
-③ 已达 maxReplicas
-④ 资源 request 太大，节点放不下新 Pod
-⑤ 自定义指标配置错（metric name/selector）
-```
+第一步先看全局：`kubectl get pods -o wide`，确认 Pod 在哪个节点、状态是什么、重启次数多少；再看同服务的其他 Pod 是否同样异常，判断是单点还是批量问题。第二步 `kubectl describe pod <name>`，重点看 Events 段：调度失败、镜像拉取、探针失败、挂载卷问题都会在这里留下原因。第三步看日志：`kubectl logs <pod>` 看当前容器，`kubectl logs <pod> --previous` 看崩溃前上一个容器的日志。第四步必要时 `kubectl exec` 进容器，验证进程、端口、配置和连通性。第五步 `kubectl get events --sort-by=.metadata.creationTimestamp` 看集群近期事件，第六步 `kubectl top pods` / `kubectl top nodes` 看资源使用。现场边敲边说："我先确认 Pod 状态和分布，再看 Events 定位卡在哪一步。"
 
 ```bash
-kubectl get hpa -o wide
-kubectl describe hpa <name>     # 看 Events 里的"unable to..."
+kubectl get pods -o wide
+kubectl describe pod <pod-name>
+kubectl logs <pod-name> --previous
+kubectl exec -it <pod-name> -- sh
+kubectl get events --sort-by=.metadata.creationTimestamp
+kubectl top pods
 ```
 
-### 七、etcd 磁盘满了会怎样
+### Pending：调度没成功，先看 Events 的拒绝原因
 
-```
-① quota（默认 2GiB）超限 → 集群变只读
-② 所有写操作失败（"database space exceeded"）
-③ 读还能用，但新 Pod/新配置都写不进去
-```
+Pod 一直 Pending 说明调度器没把它绑到节点上。describe 的 Events 里找调度原因：资源不足（CPU/内存 request 超过节点可用量）、污点未容忍、节点亲和不匹配、PVC 未绑定、节点处于 NotReady。对应验证：`kubectl describe node <node>` 看已分配资源和 Conditions；检查 taint 与 toleration；`kubectl get pvc` 看卷绑定状态。判断要点是 Pending 阶段容器还没启动，看 logs 没有意义，不要在日志上浪费时间。
 
-**处理**：
+### CrashLoopBackOff：容器在反复退出
 
-```
-compact + defrag + disarm alarm
-长期：调 quota + 自动压缩 + 控制事件量（不要高频更新 status）
-```
+Pod 能创建但反复重启，先看重启次数，再 `--previous` 日志找退出原因：应用启动报错、配置缺失、依赖未就绪、健康检查被误杀。区分两类情况：进程自己退出（看日志堆栈和退出码），还是探针失败被 kubelet 杀掉（describe Events 里有 Liveness 失败记录）。启动慢的应用可能被过严的 liveness 探针提前杀掉，这种情况要谈 startupProbe 的作用。进容器 `exec` 验证配置文件、环境变量和依赖连通性，不要只看一轮当前日志就下结论。
 
-### 八、怎么做到"零停机发布"
+### ImagePullBackOff：镜像拉不下来
 
-```
-① 探针正确（readiness 能反映真实可服务）
-② 优雅退出（preStop + terminationGracePeriod）
-③ 滚动策略（maxUnavailable 小、maxSurge 允许）
-④ 双版本兼容（数据库迁移与代码解耦）
-⑤ 流量灰度（Canary/按比例）
-```
+状态是 ImagePullBackOff 或 ErrImagePull，Events 里记录拉取失败原因：镜像名或 tag 写错、仓库需要认证但未配置 imagePullSecret、节点到镜像仓库网络不通、镜像不存在于对应仓库。验证：在节点上用容器运行时工具检查镜像能否拉取，核对仓库地址、tag 和密钥是否挂到对应命名空间。这类问题与应用本身无关，卡在镜像环节，logs 通常看不到业务信息。
 
-**"优雅退出"最常被忽略**：
+### Service 不通：先分清是 Pod 问题还是转发问题
 
-```yaml
-lifecycle:
-  preStop:
-    exec: {command: ["sh","-c","sleep 5"]}
-terminationGracePeriodSeconds: 30
-```
+访问不通时先确认后端 Pod 是否 Ready：未 Ready 的 Pod 不会进 Endpoints。`kubectl get endpoints <svc>` 看后端列表是否为空；再从同节点 Pod 和跨节点 Pod 分别 curl，判断问题在本机还是跨节点网络。检查 NetworkPolicy 是否拦截、Service 端口与容器端口是否对齐、kube-proxy 是否正常。一个常考细节：ClusterIP 是虚拟 IP，ping 不通但 TCP 能通属于正常现象，不要把 ICMP 不通当成 Service 故障。
 
-**"sleep 5"** 给"正在处理的请求"留出完成时间。
+### 节点 NotReady：问题出在节点层
 
-### 九、StatefulSet 与 Deployment 的差别
+Pod 被驱逐或调度异常时，看 `kubectl get nodes` 的 Conditions：MemoryPressure、DiskPressure、PIDPressure、NetworkUnavailable。登到节点上检查 kubelet 状态与日志、容器运行时是否正常、磁盘是否写满（镜像和日志堆积是 DiskPressure 常见原因）、CNI 插件 Pod 是否健康。节点 NotReady 时其上 Pod 会被标记并在别处重建，先确认节点状态再看个别 Pod，避免在已失联节点上反复排查。
 
-```
-① 稳定网络标识（<name>-<ordinal>）
-② 有序创建/删除（可以并行，但默认有序）
-③ 每副本独立 PVC（volumeClaimTemplates）
-④ 更新按 ordinal 逆序滚动
-```
+### 五类现象的判断路径
 
-**"有状态服务必须 StatefulSet"不完全对**：
+| 现象 | 判断路径（首看证据与命令） | 易误判点 |
+| --- | --- | --- |
+| Pending | Events 调度拒绝原因；describe node、get pvc | 容器未启动，看日志无效 |
+| CrashLoopBackOff | 重启次数与 previous 日志；logs --previous、exec 验配置 | 探针误杀与自身退出要分开 |
+| ImagePullBackOff | Events 拉取错误；核对镜像 tag、imagePullSecret | 与应用报错无关 |
+| Service 不通 | Endpoints 是否有 Ready Pod；get endpoints、分节点 curl | ClusterIP 不通 ICMP 属正常 |
+| 节点 NotReady | node Conditions；节点上查 kubelet、运行时、磁盘 | 先修节点再看个别 Pod |
 
-```
-如果状态全在外部（DB/对象存储），无状态 Pod + Deployment 就行
-```
+### 常见减分项
 
-### 十、什么时候不该用 K8s
+现场答题的扣分点往往不在知识，而在习惯：跳过现象确认直接猜原因；只看当前日志不看 previous；把 Pending 当崩溃问题去翻应用日志；只复述命令不解释每一步在验证什么；发现一个错误就停止排查，不确认其他 Pod 和节点是否同类；把 ClusterIP ping 不通当成转发故障。加分项是先说清排查顺序和假设，每步用输出收窄范围，最后给出临时处置（重启、回滚、摘流量）和根因预防（探针配置、资源 request、镜像治理）。
 
-```
-① 单机小服务（运维成本 > 收益）
-② 极低延迟/强实时（调度与网络开销不可接受）
-③ 团队没有容器化能力（会变成灾难）
-④ 只需要"定时任务"（CronJob 之外的选择更轻）
-```
+### 本章要点
 
-**"不是所有服务都要上 K8s"** 是面试官喜欢听的成熟判断。
-
-### 面试官想听的那句话
-
-```
-"我会先确认现象、再看是哪一层，然后用最小代价验证假设"
-```
-
-**"直接给结论"** 往往是背的；**"给排查路径"** 才是真懂。
-
-### 检查清单（自测）
-
-```
-□ 能讲清 Pod 创建的三个阶段
-□ 知道 readiness 与 Endpoints 的关系
-□ 会区分 HPA 不扩容的五种原因
-□ 知道 etcd 满后的只读状态与处理
-□ 会说"零停机"的五个前提
-□ 能讲跨节点不通的排查顺序
-□ 知道什么时候不该用 K8s
-□ 每题都能落到"具体命令"
-```
+- 现场排查先确认现象范围：get -wide 看节点与重启次数，判断单点还是批量，再逐层深入
+- 标准顺序：get → describe Events → logs/--previous → exec 验证 → events → top，每步按输出决定下一步
+- Pending 看调度拒绝原因，容器尚未启动；CrashLoopBackOff 区分自身退出与探针误杀
+- ImagePullBackOff 核对镜像 tag、仓库认证与节点网络；Service 不通先看 Endpoints 与 Ready 状态
+- 节点 NotReady 先查节点 Conditions、kubelet、运行时与磁盘，再处理被驱逐的 Pod
+- 答题要边敲边讲思路，按现象→定位→根因→处置→预防收尾，避免跳步猜因

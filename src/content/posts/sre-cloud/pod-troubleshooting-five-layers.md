@@ -1,107 +1,73 @@
 ---
-title: Pod 起不来的五层排查法：从 Pending 到 CrashLoopBackOff
-description: K8s 里"Pod 不健康"是一句无效描述。按调度—网络—存储—镜像—进程五层拆解，每一层都有对应的 describe/events/logs 判据。
+title: 容器退出码：137、143、1 分别意味着什么
+description: 读懂容器退出码背后的信号语义：137 是 SIGKILL（常为 OOMKilled）、143 是 SIGTERM、139 是段错误；结合 describe 的 Last State/Reason、OOMKilled 与 Evicted 的区别，以及排查顺序。
 date: 2026-08-28
-tags: [Kubernetes,排障,云原生,SRE]
+tags: [Kubernetes,容器,排障]
 ---
 
-排查 Pod 的第一步永远是把状态说清楚：`Pending`、`ContainerCreating`、`ImagePullBackOff`、`CrashLoopBackOff`、`Running 但不 Ready`——这五种状态的成因完全不同。
+### 起因：Pod 一直重启，describe 里只看到 CrashLoopBackOff
 
-```bash
-kubectl get pod -o wide
-kubectl describe pod <pod>        # 先看 Events，90% 的答案在这
-kubectl logs <pod> --previous     # CrashLoop 必须看上一个容器实例
-```
+排查 K8s 故障时，"Pod 又崩了"是一句无效描述。真正能定位问题的线索藏在退出码和 Last State 字段里：同样是重启，被 OOM 杀掉、收到终止信号、应用自身报错退出，成因和处理方向完全不同。先读懂退出码背后的信号语义，再顺着 describe、previous 日志、节点日志往下查。
 
-## 第一层：调度（Pending）
+### 退出码与信号：128 + 信号号 的换算
 
-Pod 已创建但没有被分配到节点。Events 里通常是 `0/3 nodes are available: ...`。
+Linux 进程被信号终止时，退出码不是信号本身，而是 `128 + 信号编号`。常见信号：SIGKILL 是 9，SIGTERM 是 15，SIGSEGV 是 11。于是：
 
-| 事件关键词 | 原因 | 处理 |
+- 退出码 137 = 128 + 9，SIGKILL，进程被强制杀死，常见于 OOMKilled。
+- 退出码 143 = 128 + 15，SIGTERM，进程收到优雅终止信号，可能是正常滚动更新，也可能是被探针或控制器终止。
+- 退出码 139 = 128 + 11，SIGSEGV，段错误，通常是程序内存访问违规。
+- 退出码 1：应用自身错误退出，业务代码抛异常后没有兜底。
+- 退出码 0：正常退出；常驻服务退出码 0，要查启动命令是不是该一直挂着。
+
+### 常见退出码对照表
+
+| 退出码（信号/语义） | 常见成因 | 排查方向 |
 | --- | --- | --- |
-| `Insufficient cpu/memory` | requests 超过节点可分配量 | 降 requests 或扩容 |
-| `node(s) had taint` | 节点污点不匹配 | 加 toleration 或去污点 |
-| `didn't match node selector/affinity` | 标签或亲和性不满足 | 修 selector 或给节点打标签 |
-| `no available volume zone` | PV 的可用区与节点不一致 | 调整 topology 或 PV |
-| `exceeded quota` | 命名空间配额耗尽 | 提配额或清理 |
+| 0（正常退出） | 主进程跑完就退出，本应常驻 | 查启动命令、entrypoint 是否缺前台进程 |
+| 1（应用错误） | 业务异常、配置错误、依赖初始化失败 | 看日志首个错误堆栈 |
+| 137（SIGKILL，128+9） | OOMKilled、被强杀、节点压力驱逐 | describe 看 Reason 与 OOMKilled，查 limits |
+| 143（SIGTERM，128+15） | 滚动更新、探针终止、缩容 | 查部署抖动、探针配置与优雅停机 |
+| 139（SIGSEGV，128+11） | 段错误、内存越界 | 查程序崩溃栈、依赖库与架构匹配 |
+| 126/127（权限/命令不存在） | entrypoint 无执行位、命令路径错、镜像架构不符 | 查可执行位、PATH、镜像架构 |
+
+### describe 里该看哪几个字段
+
+`kubectl describe pod` 的 Events 之外，容器状态里有两组关键字段：`Last State` 记录上一次退出的状态，包含 `Exit Code`、`Reason`、`Signal`、退出时间；`State` 是当前状态。OOMKilled 会在 Last State 的 Reason 里写明。
 
 ```bash
-kubectl describe node <node> | grep -A5 Allocatable
-kubectl get nodes -o custom-columns=NAME:.metadata.name,TAINTS:.spec.taints
-kubectl describe quota -n <ns>
+kubectl describe pod <pod> | sed -n '/Last State/,/^$/p'
+kubectl describe pod <pod> | grep -E 'Exit Code|Reason|OOMKilled|Signal'
 ```
 
-常见坑：**requests 设成 0** 时调度很容易成功，但节点上实际资源不够，表现为"起来后立刻被 OOM 或频繁驱逐"。requests 应反映真实需求，limits 才是上限。
+只看 `CrashLoopBackOff` 状态名没有信息量，必须下钻到退出码和 Reason。`OOMKilled: true` 直接指向内存超限；Reason 为 `Error` 配合退出码 1，回到应用日志找首条报错。
 
-## 第二层：网络（ContainerCreating 卡住 / 起来了但连不通）
+### OOMKilled 与 Evicted 的区别
 
-- CNI 插件异常：`kubectl -n kube-system logs <cni-pod>` 看 IP 分配是否失败。
-- IP 池耗尽：`calico`/`flannel` 的 IPAM 用尽时会卡在 ContainerCreating。
-- 跨节点不通：检查 kube-proxy、节点间防火墙、隧道 MTU。
+两个概念容易混：OOMKilled 是容器内存撞到 limits，被内核 OOM 机制杀掉，退出码 137，Pod 会重启；Evicted 是节点层面资源紧张（磁盘、内存压力），kubelet 把 Pod 驱逐出去，Pod 状态变为 Evicted，不再由容器重启拉起。
 
-```bash
-kubectl -n kube-system get pod | grep -E 'calico|flannel|cni|kube-proxy'
-kubectl exec -it <pod> -- sh -c 'ip a; ip route'
-```
+- OOMKilled：查容器 memory limits 是否低于实际需求，应用是否有内存泄漏；调 limits 前先看真实用量，不是一味放大。
+- Evicted：看节点 `kubectl describe node` 的 Conditions 与压力原因（MemoryPressure、DiskPressure），区分是节点容量问题还是本地存储膨胀。
+- 两者都可能表现为 Pod 消失或重启，但一个在容器内、一个在节点层，处理方向不同。
 
-**DNS 是最常见的"网络问题"**：Pod 内 `nslookup kubernetes.default` 不通，先看 `/etc/resolv.conf` 与 CoreDNS 状态，而不是怀疑业务代码。
+退出码 0 出现在常驻服务上，还要区分是不是主进程退出而 sidecar 仍在跑：多容器 Pod 里某个容器正常退出，Pod 状态不一定立刻变不健康，但主容器退出会触发重启策略。结合 `kubectl describe` 里每个容器各自的 State 分开看，不要把整个 Pod 的状态当成单一容器的结论。
 
-## 第三层：存储（挂载失败）
+### init 容器失败与排查顺序
 
-Events 里出现 `FailedMount`、`Unable to attach or mount volumes`。
-
-- PVC 未 Bound：`kubectl get pvc` 看状态，`describe` 看 provisioning 报错。
-- StorageClass 不存在或参数错：`kubectl get sc`。
-- NFS 服务端不可达或权限不对：在节点上手动 `mount -t nfs ...` 验证。
-- RWX 与 RWO 用错：多副本共享写必须 RWX，RWO 只能单节点挂载。
-
-## 第四层：镜像（ImagePullBackOff / ErrImagePull）
+Pod 里有 init 容器时，主容器还没起来就可能失败。init 容器失败会在 Events 里显示对应状态，日志要单独指定容器名查看：
 
 ```bash
-kubectl describe pod <pod> | grep -A3 'Failed'   # 会写明具体错误
-```
-
-| 错误 | 原因 |
-| --- | --- |
-| `manifest unknown` | tag 不存在或写错 |
-| `unauthorized` | imagePullSecret 缺失/过期 |
-| `dial tcp ... i/o timeout` | 节点到 registry 网络不通 |
-| `x509 certificate` | 私有 registry 证书不受信 |
-
-注意 `imagePullPolicy`：`:latest` 默认 `Always`，固定 tag 默认 `IfNotPresent`——改了镜像但 tag 没变时，节点可能一直用旧镜像。
-
-## 第五层：进程（CrashLoopBackOff / Running 但 NotReady）
-
-到这里才是应用自身的问题。
-
-```bash
+kubectl logs <pod> -c <init-container-name>
+# 崩溃的主容器看上一次实例日志
 kubectl logs <pod> --previous --tail=100
-kubectl describe pod <pod> | grep -E 'Last State|Exit Code|Reason|OOMKilled'
 ```
 
-按退出码判断：
+固定排查顺序：先 `describe` 看状态、退出码、Reason 与 Events；再 `logs --previous` 找上一实例日志；仍定位不到时上节点看 kubelet 与运行时日志、`dmesg` 确认 OOM 记录。不要一上来就删 Pod 重建，重建会丢掉退出现场和上一份日志。
 
-| 退出码 | 含义 | 排查方向 |
-| --- | --- | --- |
-| 0 | 正常退出 | 主进程跑完了，检查启动命令是否该常驻 |
-| 1 | 应用异常 | 看日志首个错误堆栈 |
-| 137 | SIGKILL / OOM | 看 `OOMKilled` 是否为 true，调 limits |
-| 143 | SIGTERM | 被优雅终止，检查探针或部署抖动 |
-| 126/127 | 权限/命令不存在 | 检查 entrypoint、可执行位、镜像架构 |
+### 本章要点
 
-**探针误杀**是"Running 但不 Ready"的常见原因：`livenessProbe` 的 `initialDelaySeconds` 太短，应用还在初始化就被重启，形成循环。检查 `describe` 里的 `Liveness probe failed` 事件。
-
-## 一份可直接照做的排查脚本
-
-```bash
-POD=<pod-name>
-kubectl get pod $POD -o wide
-kubectl describe pod $POD | sed -n '/Events:/,$p'
-kubectl logs $POD --tail=80 2>/dev/null || true
-kubectl logs $POD --previous --tail=80 2>/dev/null || true
-kubectl get events --sort-by=.lastTimestamp | tail -20
-```
-
-顺序固定，先状态、再事件、再日志、最后看节点侧（`journalctl -u kubelet`、`docker/containerd` 日志）。**不要一上来就重建 Pod**——重建会丢掉现场。
-
-> 判断口诀：**Pending 看调度，Creating 看网络与存储，Pull 看仓库与凭据，Crash 看日志与退出码，NotReady 看探针。**
+- 退出码按 `128 + 信号号` 换算：137 是 SIGKILL（常见 OOMKilled），143 是 SIGTERM，139 是段错误，1 是应用错误
+- 同样是重启，OOM、被终止、应用报错的成因不同，先读退出码再定方向
+- describe 重点看 Last State 的 Exit Code、Reason、Signal 与 OOMKilled 标记，状态名本身没有信息量
+- OOMKilled 是容器内内存超限被杀，Evicted 是节点资源压力驱逐，层级与处理方向不同
+- init 容器失败要单独 `-c` 取日志，主容器崩溃用 `--previous` 看上一实例
+- 排查顺序固定为 describe → previous 日志 → 节点 dmesg/kubelet 日志，别急着重建 Pod 丢现场

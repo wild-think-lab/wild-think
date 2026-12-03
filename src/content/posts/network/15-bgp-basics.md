@@ -1,222 +1,134 @@
 ---
-title: BGP 入门：运维要懂到什么程度
-description: AS/对等/路由宣告的基本概念、BGP 为什么"不按最短路径"、多线机房的实现、以及五个常见的 BGP 故障判断。
+title: BGP 路由策略：route-map、prefix-list 与 AS-PATH 过滤怎么配
+description: 从 in/out 方向讲清 route-map 的 match/set、prefix-list 精确宣告自有 /24、AS-PATH 过滤与 prepend 对回程的影响，附 Cisco IOS 与 FRR 语法对照和 soft reset 验证口径。
 date: 2023-10-16
-tags: [网络,路由交换,排障]
+tags: [路由交换,网络,排障]
 ---
 
-### 为什么运维要懂 BGP
+### 起因：配完宣告，对端却收到了不该有的网段
+
+一次双线割接，出口路由器只在出方向挂了策略，把自有 /24 宣告给上游；入方向没做任何过滤。几天后 looking glass 上看到，这台设备把从另一条线学到的明细也往外送，同时把上游发来的更具体前缀全盘收下，路由表越攒越杂，个别用户回程绕到了异常链路。这类问题不是 BGP 邻居没起来，而是策略方向配反、过滤只做了一半。这篇只讲运维侧的策略配置：怎么用 prefix-list 圈定宣告范围，用 route-map 做 match/set，用 AS-PATH 过滤和 prepend 影响选路，以及改完配置怎么用 soft reset 验证，不重复选路规则的科普。
+
+### 方向先分清：in 管收，out 管发
+
+BGP 策略最容易栽在方向上。`in` 作用于从邻居收到的路由，决定哪些前缀被本机接受、哪些直接丢弃；`out` 作用于向邻居发出的路由，决定本机把哪些前缀宣告出去。一条 route-map 挂在 in 还是 out，语义完全不同，挂反了等于没配。
+
+企业里最常见的疏漏就是"只配了 out 没配 in"：出方向限制了自己宣告什么，入方向却来者不拒。上游如果推送了更具体的前缀、或者一条被泄露的默认路由，本机照单全收，轻则路由表膨胀，重则流量被引到错误路径。稳妥做法是两侧都配：out 只宣告注册在自己名下的前缀，in 只接受对等方应当发来的前缀范围。
+
+### prefix-list：把"只宣告自己的 /24"写死
+
+前缀过滤比 distribute-list 精确，能同时匹配地址和掩码长度。只宣告自有网段时，先写一条精确匹配的 prefix-list，再挂到出方向。
+
+Cisco IOS：
 
 ```
-① 多线机房/双线接入要靠 BGP 做智能选路
-② 云上的"Anycast"、"全球加速"底层是 BGP
-③ 看到"路由被劫持"的新闻，要知道在说什么
-④ 排查"海外访问慢"时，需要看路由路径
+ip prefix-list OWN-PREFIX seq 5 permit 203.0.113.0/24
+! 其余前缀默认拒绝，不必再写 deny
+router bgp 65001
+ neighbor 203.0.113.1 remote-as 65002
+ neighbor 203.0.113.1 prefix-list OWN-PREFIX out
 ```
 
-**不需要会配，但要看懂。**
-
-### 五个基础概念
+FRR（vtysh 配置）：
 
 ```
-AS（Autonomous System）：一个自治系统，一个 ASN 标识
-  - 如中国电信 4134、阿里云 45102
-  - 每个 AS 内部用 IGP（OSPF/ISIS），AS 之间用 BGP
-
-eBGP：不同 AS 之间交换路由
-iBGP：同一 AS 内部交换"外部路由"
-
-对等（Peering）：两个 AS 互相交换路由
-  - 免费对等（双方都受益，如两家 ISP 互联）
-  - 付费对等（一方付钱给另一方，如企业向 ISP 买带宽）
+ip prefix-list OWN-PREFIX seq 5 permit 203.0.113.0/24
+router bgp 65001
+ neighbor 203.0.113.1 remote-as 65002
+ neighbor 203.0.113.1 prefix-list OWN-PREFIX out
 ```
 
-### 为什么 BGP "不按最短路径"
+需要放通一段地址范围时，prefix-list 可以用 `ge`、`le` 限定掩码区间；只写地址不带长度则精确匹配该 /24。配完先在本地看 advertised-routes，确认出去的只有目标网段，再去对端或 looking glass 核对。
+
+### route-map：match 挑路由，set 改属性
+
+prefix-list 负责"哪些前缀"，route-map 负责"挑出来之后做什么"。route-map 由序号从小到大逐条匹配，命中一条就按该条的动作执行；末尾隐含一条 deny。match 可以挂前缀列表、AS-PATH 列表、度量值等，set 用来改 local-pref、metric、AS-PATH、团体属性等。
+
+Cisco IOS 出方向示例，给发给上游的路由打上度量：
 
 ```
-OSPF 按"链路开销"选最短路径
-BGP 按"策略"选路：
-  ① 优先 AS 路径短（但可被策略覆盖）
-  ② 优先特定对等方（如"优先走电信"）
-  ③ 优先 MED/本地优先级
+route-map TO-ISP permit 10
+ match ip address prefix-list OWN-PREFIX
+ set metric 100
+router bgp 65001
+ neighbor 203.0.113.1 route-map TO-ISP out
 ```
 
-**运营商选路是商业决策，不是物理最优**：
+FRR 对应写法：
 
 ```
-你的流量走了一条"绕地球半圈"的路径，
-可能只是因为两家 ISP 之间是免费对等（不花钱）
+route-map TO-ISP permit 10
+ match ip address prefix-list OWN-PREFIX
+ set metric 100
+router bgp 65001
+ neighbor 203.0.113.1 route-map TO-ISP out
 ```
 
-这就是为什么"换个出口 IP，速度天差地别"。
+判断取舍：一条 route-map 里 permit 才会继续处理 set；被 deny 的路由不进入策略。新增策略条目时注意序号间隔，方便以后插规则，不要把序号写死成连续的 1、2、3。
 
-### 多线机房怎么实现
+### AS-PATH 过滤与 prepend：管得住别人，也调得动回程
 
-```
-机房有电信 + 联通 + 移动三条线
-→ 机房自己有一个 ASN（或从 ISP 申请一段 IP）
-→ 向三个运营商都宣告同一段 IP
-→ 外部用户访问时，由 BGP 决定走哪条线
-```
+AS-PATH 是路由经过的 AS 序列。入方向可以用 AS-PATH 访问列表只接受来自指定对等 AS 的路由，挡住来路不明的前缀；出方向则常用 prepend 把自己的 AS 号在路径前多叠几层，让这条路径在外部看来更长，从而引导回程流量优先走另一条线。
 
-**关键：宣告"你自己的 IP 段"**。
+要分清两类策略的作用域：影响本机出去走哪条路，靠 local-pref、weight 这类本机属性；影响别人回来走哪条路，才靠 prepend、MED、团体属性这类对外宣告的信息。prepend 叠几层、叠哪条线，是为了让外部选路偏向预期链路，不是越多越好，叠得过长可能让路径在某些对等方那里直接被丢弃。
+
+Cisco IOS AS-PATH 过滤：
 
 ```
-如果你的服务器用的是运营商给的 IP，
-你无法自己做 BGP 选路（那段 IP 属于运营商）
+ip as-path access-list 1 permit ^65002$
+route-map FROM-ISP permit 10
+ match as-path 1
+router bgp 65001
+ neighbor 203.0.113.1 route-map FROM-ISP in
 ```
 
-**所以"BGP 多线"的前提是：有自己的 IP 段（PI 地址）+ 自己的 ASN**。
-
-### 宣告与"路由劫持"
+prepend 示例（Cisco IOS）：
 
 ```
-正常：你向对等方宣告 "1.2.3.0/24 在我这里"
-劫持：别人也宣告 "1.2.3.0/24 在我这里"，且路径更短
-→ 流量跑到别人那里
+route-map PREPEND permit 10
+ match ip address prefix-list OWN-PREFIX
+ set as-path prepend 65001 65001
 ```
 
-**为什么会发生**：
+FRR 的 AS-PATH 列表与 route-map 语法与上面接近，具体关键字以 vtysh 帮助和官方文档为准。
+
+### 改完怎么验证：soft reset 与路由刷新
+
+策略改完不会自动重新协商已有路由。硬重置（clear 整条邻居）会中断会话、触发全量重收，生产上尽量避免。soft reset 让设备在不断邻接的前提下，按新策略重新应用路由：入方向如果邻居协商了 route-refresh 能力，设备可以请求对端重发路由；否则部分平台需要预先配置 inbound soft-reconfiguration 缓存收到的路由。
+
+Cisco IOS：
 
 ```
-① 配置错误（把别人的段写进自己的宣告）
-② 恶意劫持
-③ BGP 本身没有认证机制（靠"信任"）
+clear ip bgp 203.0.113.1 soft out
+clear ip bgp * soft in
 ```
 
-**防护**：
+FRR（vtysh）：
 
 ```
-RPKI（资源公钥基础设施）：给 IP 段做密码学签名
-  → 路由器校验"这个 AS 有权宣告这段 IP 吗"
-  → 没签名/签名不符的宣告被丢弃
+clear bgp * soft
+show bgp summary
+show bgp neighbors 203.0.113.1 advertised-routes
+show bgp neighbors 203.0.113.1 received-routes
 ```
 
-**这是目前最有效的防护**，大型运营商都在部署。
+验证顺序：先看邻居状态仍是 Established，再核对本机 RIB 里的入向前缀是否符合过滤预期，最后看 advertised-routes 和外部 looking glass。策略没生效时，先查 route-map 挂在哪个方向、序号有没有被前面的条目拦截，再查 prefix-list 本身是不是写错了掩码。
 
-### 五个常见故障判断
+### 两种语法对照
 
-**① 某个地区访问不通**
+| 用途 | Cisco IOS | FRR |
+| --- | --- | --- |
+| 前缀列表 | `ip prefix-list OWN seq 5 permit 203.0.113.0/24` | `ip prefix-list OWN seq 5 permit 203.0.113.0/24` |
+| 挂出方向 | `neighbor x prefix-list OWN out` | `neighbor x prefix-list OWN out` |
+| 策略挂接 | `neighbor x route-map TO-ISP out` | `neighbor x route-map TO-ISP out` |
+| AS-PATH 过滤 | `ip as-path access-list 1 permit ^65002$` | `ip as-path access-list 1 permit ^65002$` |
+| 软重置 | `clear ip bgp * soft` | `clear bgp * soft` |
 
-```bash
-# 从本地看路径
-traceroute -T -p 443 1.2.3.4
-mtr -T -p 443 1.2.3.4       # 更持续地看
+### 本章要点
 
-# 看外部视角的路径（在线工具/另一地域的机器）
-```
-
-**判断**：如果特定地区不通，但其他地区正常 → 大概率是 BGP 路由问题。
-
-**② 路径"绕远"**
-
-```bash
-mtr -T -p 443 target
-# 看经过的 AS（可以用 IP 归属查询）
-```
-
-**常见原因**：免费对等导致绕行；或某条链路拥塞后被切到备用路径。
-
-**③ 宣告丢失（自己的 IP 在某些地方不可达）**
-
-```bash
-# 用公共 looking glass 查
-# 如 https://bgp.tools / https://lookingglass.example
-```
-
-搜索你的 IP 段，看有几个 AS 能看到你的宣告。
-
-**④ 双线切换后部分用户不通**
-
-```
-原因：TTL 未过期（旧路由还在缓存）
-或：宣告被某个运营商过滤（如小于 /24 的段被丢弃）
-```
-
-**关键规则**：**IPv4 通常只接受 /24 及更大的段**（/25 会被很多运营商过滤）。
-
-**⑤ 路由抖动（flapping）**
-
-```
-链路不稳 → BGP 反复撤销/宣告 → 全网路由表反复更新 → 影响面很大
-```
-
-对策：BGP 有"抑制"机制（route dampening），但配置不当会误伤。
-
-### 看懂一份 BGP 路由
-
-```
-show ip bgp 1.2.3.0/24
-
-BGP routing table entry for 1.2.3.0/24
-Paths: (2 available, best #2)
-  Advertised to update-groups:
-     3
-  65001 65002 65003
-    10.0.0.1 from 10.0.0.1 (1.2.3.1)
-      Origin IGP, metric 0, localpref 100, valid, external
-  65001 65002
-    10.0.0.2 from 10.0.0.2 (1.2.3.2)
-      Origin IGP, metric 0, localpref 100, valid, external, best
-```
-
-**逐段读**：
-
-```
-"65001 65002"        AS 路径（经过的 AS 序列）
-"from 10.0.0.2"      从哪个邻居收到的
-"localpref 100"      本地优先级
-"best"               选中的路由
-```
-
-**路径越短不一定 best**：`localpref` 更高会优先。
-
-### 云上的 BGP 应用
-
-**Anycast**：
-
-```
-同一段 IP 在多个地域宣告
-→ 用户被路由到"最近"的那个（BGP 最短路径）
-→ DNS/CDN 大量使用
-```
-
-**全球加速**：
-
-```
-在多个接入点宣告同一 IP + 内部专线回源
-→ 用户就近接入，走专线到源站
-```
-
-**这也是"为什么海外访问突然快了"的原因**：路由从公网绕行变成了专线。
-
-### 运维要掌握的三个命令
-
-```bash
-# 1. 看路径与丢包
-mtr -T -p 443 -n target
-
-# 2. 查 IP 归属与 AS
-whois 1.2.3.4
-# 或在线工具
-
-# 3. 查宣告情况
-# bgp.tools / 各家 looking glass
-```
-
-**`mtr` 比 `traceroute` 好**：它是持续的（能看到丢包率变化），traceroute 只采样一次。
-
-**`-T -p 443` 的意义**：用 TCP 443 探测，绕过 ICMP 被限速/禁用的问题。
-
-### 检查清单
-
-```
-□ 知道自己的 IP 段与 ASN（如果做 BGP）
-□ 有自有 IP 段（PI），不是运营商分配的
-□ 宣告段不小于 /24（IPv4）
-□ 部署了 RPKI（防劫持）
-□ 排查用 mtr -T -p 443，不用 ping
-□ 知道用 looking glass 看外部视角
-□ 理解"绕远"是商业选路，不一定是故障
-□ Anycast/全球加速知道底层是 BGP
-```
+- 先分清 in 管收、out 管发，两侧都要过滤，只配出方向等于把入向敞开
+- prefix-list 同时匹配地址与掩码，宣告自有网段用精确 /24，避免更具体前缀外泄
+- route-map 按序号逐条匹配，match 挑路由、set 改属性，末尾隐含 deny
+- prepend 只影响回程选路，本机出向选路要靠 local-pref 这类本机属性，二者不要混用
+- 改策略后用 soft reset 重应用路由，优先核对 advertised-routes 与 received-routes，而不是直接硬重置邻居
+- 语法差异主要在平台命令入口，前缀列表与 AS-PATH 列表的语义两边基本一致
