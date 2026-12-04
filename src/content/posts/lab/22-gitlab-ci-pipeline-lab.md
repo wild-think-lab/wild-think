@@ -1,37 +1,17 @@
 ---
 title: GitLab CI 流水线实验：从 commit 到镜像进仓库
-description: 一次 push 跑通构建、测试、扫描、推送四阶段，验证依赖关系、缓存制品、规则与镜像推送及重试超时配置。
+description: 流水线阶段镜像与附属服务，构建镜像推送仓库，触发规则控制，制品与缓存区别，执行器选择，失败重跑与调试追踪。
 date: 2025-07-04
 tags: [实验,CI/CD,构建]
 ---
 
-### 目标：一次 push 跑完 build、test、scan、push 四个阶段
+### 起因：一次 push 从编译到镜像进仓库，中间每一步都要能被看见
 
-这个实验在一个示例服务仓库里配出一条完整流水线：提交代码后自动编译构建、跑测试、做镜像安全扫描，最后把镜像推送到镜像仓库。通过判据是一次 `git push` 触发的流水线四个阶段顺序跑通，scan 发现高危漏洞时任务失败且不进入 push 阶段；依赖关系清晰，改动一个阶段能看出谁被牵动。通用流水线模板与常见报错另文整理，这里按实验步骤把配置项和行为逐个验证清楚。GitLab CI 的字段语义以对应版本官方文档和 CI 配置参考为准。
+CI 流水线把代码提交后的构建、测试、扫描、打包串成自动化链路。实验目标是用 GitLab CI 跑通从 commit 到镜像推送到仓库的完整流程，看清各阶段如何依赖、镜像与附属服务怎么声明、触发规则如何控制、制品与缓存分别解决什么问题，以及 Runner 类型怎么选、失败后如何重跑与调试。这篇按实验结构组织：配置文件骨架、阶段与镜像、推送 Registry、规则与制品缓存、Runner 选择、失败排查。
 
-### 环境与 runner executor 选择
+### 配置文件骨架与 stages
 
-实验需要一个已注册的 GitLab Runner。executor 决定任务在什么环境里执行：`shell` 直接跑在 runner 主机上，简单但环境脏、依赖要提前装好；`docker` 每次任务起一个干净容器，按镜像声明依赖，隔离性好，是实验和生产最常用的方式；`docker-compose` 适合需要多服务联调的集成测试。本实验选 `docker` executor，构建与测试在声明的镜像里完成，镜像推送阶段再登录私有 registry。先确认 runner 在线、标签与流水线 `tags` 匹配，否则任务一直挂在 pending。
-
-```bash
-# 查看 runner 注册状态与标签（runner 主机上执行）
-gitlab-runner list
-gitlab-runner verify
-```
-
-### stage 与 needs：阶段顺序和显式依赖
-
-`.gitlab-ci.yml` 里 `stages` 定义阶段顺序，同名 `stage` 的作业默认按阶段排队，前一阶段全部成功才进下一阶段。`needs` 则是显式声明依赖：作业可以不等整个阶段结束，只在指定作业完成后启动，适合缩短流水线。实验先按隐式阶段依赖写 build → test → scan → push，跑通后再把某个作业改成 `needs:` 直连前置作业，对比流水线总时长。依赖关系要表达清楚：push 只依赖 scan 通过，scan 依赖 test，test 依赖 build，避免出现绕过扫描直接推镜像的路径。
-
-### cache 与 artifacts 的区别，rules 替代 only/except
-
-`cache` 用于加速重复构建：把依赖目录（如 `node_modules`、`.m2`）缓存下来，跨作业甚至跨流水线复用，内容不保证可持久，主要省下载和安装时间。`artifacts` 是作业产物归档：把构建出的二进制、测试报告、扫描结果打包传给后续作业，是流水线里要流转的交付物。两者不要混用：依赖用 cache，产物用 artifacts。
-
-触发规则上，`only/except` 是早期写法，新项目用 `rules`：按分支、标签、变更文件、流水线变量决定作业是否执行、何时手动执行。实验给 push 阶段加规则：只在主干分支打标签时推送正式镜像，其他分支只构建不推送。
-
-### 镜像构建、registry 登录与失败重试超时
-
-镜像推送阶段先登录 registry，再 `docker build` 并 `docker push`。registry 的地址、账号密码不写明文，通过 CI/CD 变量注入，密码型变量在日志里被遮蔽。作业可配 `retry` 应对网络抖动等偶发失败，`timeout` 限制单作业最长运行时间，防止卡死任务占住 runner。扫描阶段要把高危结果判为失败：任务退出码非零即阻断后续 push。
+`.gitlab-ci.yml` 放在仓库根目录，定义 stages 顺序与各 job。stage 决定执行阶段，同一 stage 的 job 可并行，下一 stage 等上一 stage 全部成功后开始。`image` 指定 job 运行所用镜像，`services` 声明需要的附属服务（如数据库）。
 
 ```yaml
 stages:
@@ -44,57 +24,86 @@ build:
   stage: build
   image: golang:1.22
   script:
-    - go build -o app ./cmd/server
-  artifacts:
-    paths: [app]
-  cache:
-    paths: [.go-cache]
+    - go build -o app .
+```
 
-test:
-  stage: test
-  image: golang:1.22
-  needs: [build]
-  script:
-    - go test ./...
-  retry: 2
+job 默认继承全局配置，可用 `image`、`before_script`、`variables` 覆盖。阶段命名按交付链路划分，job 名称体现职责。先让最小骨架在 Runner 上跑通，再逐步补测试与扫描，避免一次写入过多难以定位失败。
 
-scan:
-  stage: scan
-  image: aquasec/trivy:latest
-  needs: [build]
-  script:
-    - trivy image --exit-code 1 --severity HIGH,CRITICAL app-image:local
-  timeout: 10m
+### 构建镜像并推送到 Registry
 
+推送镜像阶段使用 CI 预置变量访问内置 Registry：`CI_REGISTRY`、`CI_REGISTRY_USER`、`CI_REGISTRY_PASSWORD`、`CI_PROJECT_PATH` 等。登录后构建镜像并打上提交标识标签，推送成功即完成制品入库。
+
+```yaml
 push:
   stage: push
   image: docker:24
-  needs: [scan]
-  rules:
-    - if: '$CI_COMMIT_BRANCH == "main"'
+  services:
+    - docker:24-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
   script:
-    - docker login -u "$REGISTRY_USER" -p "$REGISTRY_PASS" registry.example.com
-    - docker build -t registry.example.com/wild/app:$CI_COMMIT_SHORT_SHA .
-    - docker push registry.example.com/wild/app:$CI_COMMIT_SHORT_SHA
+    - docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+    - docker build -t "$CI_REGISTRY/$CI_PROJECT_PATH/app:$CI_COMMIT_SHORT_SHA" .
+    - docker push "$CI_REGISTRY/$CI_PROJECT_PATH/app:$CI_COMMIT_SHORT_SHA"
+  only:
+    - main
 ```
 
-### 实验记录：一次完整跑通与一处失败回滚
+镜像标签应包含提交短哈希，保证可追溯到具体代码。推送失败常见于登录凭据、DIND 服务未就绪或镜像命名不符合 Registry 规范。内置 Registry 地址与项目路径由变量拼接，不要硬编码环境相关地址。
 
-第一轮在主干 push，四阶段依次变绿，镜像出现在 registry 仓库，标签为提交短 SHA。第二轮故意在代码里引入一个依赖已知高危漏洞，scan 阶段按退出码失败，push 被跳过，流水线状态为 failed，符合阻断预期。回滚时确认失败产物没有被推送到正式仓库；分支流水线只跑到 build/test，push 规则未命中。实验记录每阶段耗时、runner 执行环境、缓存命中与否，作为后续优化并行度和缓存策略的基线。
+### rules 控制触发时机
 
-| 概念 | 作用 | 常见误用 |
+`rules`（或旧版 only/except）决定 job 在什么条件下运行：按分支、标签、变更路径、手动触发等。把不同阶段与环境的触发条件分开，例如只在主干推送上推送生产镜像，特性分支只跑构建与测试。
+
+规则评估顺序从上到下，匹配即定。避免规则过宽导致无关变更触发重型任务，也避免规则过窄漏跑必要检查。修改规则后用流水线预览或一次实际提交验证触发分支是否符合预期。
+
+### artifacts 与 cache 的区别
+
+两者都与文件复用有关，但目的不同。artifacts 是 job 产物，在阶段之间传递并可下载留存，用于把构建结果交给后续测试或归档；cache 是加速用的依赖缓存，跨流水线复用，通常存依赖目录，不保证持久。
+
+| 机制 | 用途与生命周期 | 典型内容 |
 | --- | --- | --- |
-| stage | 定义阶段顺序，同阶段作业排队 | 把有依赖的作业放进同一阶段，绕过前置校验 |
-| needs | 显式声明前置作业，提前启动 | 依赖写错导致未构建就跑测试，或漏声明产物依赖 |
-| cache | 复用依赖目录，加速重复构建 | 把要交付的构建产物放进 cache，结果不可靠 |
-| artifacts | 归档产物传给后续作业 | 上传不必要的大文件，拖慢制品传递 |
-| rules | 按分支、标签、变量控制执行 | 仍用 only/except 堆叠复杂条件，可读性差 |
-| retry / timeout | 偶发失败重试与作业时限 | 对必然失败的任务反复重试，超时不设上限占住 runner |
+| artifacts | 阶段间传递产物，按保留期留存 | 编译产物、测试报告 |
+| cache | 跨流水线加速依赖，可失效重建 | 模块依赖、包管理器缓存 |
+| services | 提供附属依赖，随 job 启停 | 数据库、缓存 |
+| rules | 按条件评估是否运行 job | 分支、路径、标签 |
+
+把构建产物放进 cache 会导致依赖不可靠，把仅需加速的目录做成 artifacts 会浪费存储。按用途选择，配置里写明目录与过期策略。
+
+### Runner 注册与 executor 选择
+
+Runner 是实际执行 job 的节点，executor 决定隔离方式：shell 直接在 Runner 机器上执行，docker 在容器内执行，docker-compose 多容器，k8s 在集群里调度。共享 Runner 适合通用构建，专用 Runner 承接需要特定环境或权限的任务。
+
+注册时绑定 Runner 标签，job 通过 `tags` 指定使用哪类 Runner。隔离要求高的流水线优先容器或 k8s executor，避免污染 Runner 主机。Runner 离线、标签不匹配、镜像拉取失败都会导致 job 卡住或失败，先确认 Runner 在线再排查脚本。
+
+### 失败重跑与调试
+
+流水线失败后，可在界面重跑单个 job 或整条流水线；开启调试追踪后，脚本执行细节输出更完整，便于定位卡在哪一步。
+
+```bash
+# 开启调试追踪的变量（在 CI 变量或 job 中配置）
+# CI_DEBUG_TRACE=true
+```
+
+调试时按阶段缩小范围：先确认依赖服务与镜像可用，再看脚本命令在本地等价环境能否执行，最后检查权限与网络。保留失败 job 的日志与产物，区分代码问题、环境问题与配置问题。实验报告记录每个阶段的成功标志：编译产出文件、测试通过退出码、扫描无高危、镜像推送返回 digest。
+
+流水线设计上，阶段划分应与交付链路对应，避免一个 job 承担过多职责。构建阶段只产出制品，测试阶段消费制品，扫描与推送各自独立，便于定位失败环节。缓存目录只放可重建的依赖，制品目录通过 artifacts 显式传递，两者不要混在同一目录。变量区分全局默认与 job 覆盖，敏感凭据走 CI 密文变量，不写进配置文件。
+
+Runner 容量与并发数要与流水线规模匹配：并发过高会争抢资源导致 job 超时，过低则排队等待。专用 Runner 绑定特定标签，承接需要 Docker 权限或特定网络的任务；通用任务跑在共享 Runner 上。定期清理过期镜像与缓存，避免 Runner 磁盘耗尽。流水线失败重跑前先判断是否为瞬时环境问题，代码缺陷类问题应修复后再跑，而不是反复重试掩盖错误。
+
+环境隔离上，特性分支流水线与主干生产流水线使用不同部署目标，凭据按环境分开管理。镜像标签除提交短哈希外，可区分环境与版本，避免测试镜像与生产镜像混淆。制品保留策略按需要设置，构建中间产物定期清理，只留存需要追溯的版本镜像。
+
+调试高级别问题时开启追踪变量查看完整命令执行链路，必要时在 job 中加入环境与依赖版本输出。流水线配置变更同样走版本评审，避免直接在生产配置上试错。实验结束后沉淀一份流水线说明：阶段职责、触发条件、缓存与制品内容、常用排障命令，供后续项目复用。
+
+阶段间依赖通过 artifacts 显式传递，不要假设文件在 Runner 上天然保留。缓存用于可重建的依赖目录，命中率与目录范围按实际配置。多 job 并行时确认彼此无共享文件需求，避免互相覆盖制品。
+
+流水线配置应纳入版本管理，变更可追溯、可回退；敏感变量走密文存储，不写进 YAML。阶段命名与 job 职责保持一致，便于他人阅读流水线结构。
 
 ### 本章要点
 
-- 流水线按 build、test、scan、push 串联，push 必须在 scan 通过后执行，阻断高危镜像出仓库
-- `needs` 是显式依赖，可缩短流水线；隐式 stage 依赖保证整阶段通过后再进下一阶段
-- cache 存可重建的依赖，artifacts 存要流转的产物，两者用途不可互换
-- 触发条件用 `rules` 按分支、标签、变量判断，凭证走 CI/CD 变量不写明文
-- 偶发失败用 `retry` 兜底，单作业配 `timeout` 防卡死；扫描高危以非零退出码阻断后续阶段
+- stages 定义阶段顺序，同阶段并行，下阶段等上阶段成功；image 定运行镜像，services 定附属服务。
+- 推送镜像用 CI 预置 Registry 变量登录构建，标签带提交短哈希保证可追溯。
+- rules 按分支、路径、标签控制触发，规则不宜过宽或过窄，提交后验证触发范围。
+- artifacts 传递与留存产物，cache 跨流水线加速依赖，两者用途不可混用。
+- Runner executor 按隔离要求选择，标签匹配 Runner，离线与标签问题先于脚本排查。
+- 失败按阶段缩小范围，用调试追踪看细节，保留日志产物区分代码、环境与配置问题。

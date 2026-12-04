@@ -1,236 +1,92 @@
 ---
 title: SaltStack 还值得学吗：和 Ansible 的真实差别
-description: master-minion 架构、state 与 pillar、事件总线与 mine，以及"什么时候该用 Salt 而不是 Ansible"的四个判断。
+description: 主从推模式与无 agent 差别，状态与模板，事件总线与运行工具，大规模性能运维成本，适合选用的团队判断。
 date: 2023-12-20
 tags: [自动化,配置管理,工具]
 ---
 
-### 一句话差别
+### 起因：配置管理选型，Salt 和 Ansible 常被放在一起比，差别到底在哪
 
-```
-Ansible：无 agent、SSH 推送、按 playbook 顺序执行
-Salt：有 agent、消息队列（ZeroMQ）、并行执行 + 事件总线
-```
+配置管理选型时，SaltStack 与 Ansible 最常被对比：都能批量下发配置、管理服务状态，学习曲线与架构却不同。Ansible 无 agent、靠 SSH 推剧本，上手快；SaltStack 走主从架构，自带消息总线，追求大规模执行效率。这篇讲两者真实差别：架构模式、State 与模板、事件总线与运行工具、大规模性能与运维成本，以及什么团队适合选 Salt；模块写法另文展开，本篇聚焦选型判断。
 
-**Ansible 是"远程执行脚本"，Salt 是"分布式执行引擎"**。
+### 架构：主从推模式与无 agent
 
-### 架构差别带来的四个实际影响
+Ansible 不需要在被管机装 agent，控制端通过 SSH 连接执行 Playbook，连接结束即断开，架构简单，被管机额外组件少。SaltStack 采用 Master/Minion 模式：每个被管机运行 Minion 进程，主动或被动与 Master 保持通信，指令通过 Master 经总线下发。主从模式换来长连接与高并发通道，代价是要部署维护 Master、管理 Minion 注册与密钥信任。
 
-| | Ansible | Salt |
+| 维度 | SaltStack | Ansible |
 | --- | --- | --- |
-| 规模 | 数百台还行，上千台变慢 | 上万台仍可（并行） |
-| 速度 | 慢（SSH 串行、fork 进程） | 快（并行、长连接） |
-| 依赖 | 仅需 SSH | 需要装 minion（或 ssh 模式） |
-| 灵活性 | 极强（任何命令都能跑） | 强（但更"结构化"） |
+| 被管端组件 | Minion 常驻进程 | 无 agent，靠 SSH |
+| 通信方式 | Master 经消息总线长连接 | 控制端临时 SSH 连接 |
+| 上手成本 | 需理解主从与密钥注册 | 剧本即配置，起步较轻 |
+| 大规模并发 | 总线通道吞吐高 | 受 SSH 并发与连接开销影响 |
 
-**Ansible 上千台的真实痛点**：默认 fork 5 个进程，1000 台要跑很久；即使开了 `strategy: free` 与 `forks: 100`，也受 SSH 握手开销限制。
+小批量、偶发配置，SSH 模式足够；成百上千节点常态管理，长连接架构在并发下发上更有优势。选型先看被管规模与运行频率，而不是工具流行度。
 
-### 核心概念
+主从架构还要处理 Minion 首次注册时的密钥信任：Master 接收并签发 Minion 公钥，未批准的节点不接收指令；节点更换或重装后密钥变化，需要重新登记。Ansible 不存在这层认证，控制端有 SSH 凭据即可连接。网络方向上，Salt 通常要求 Minion 能回连 Master，Ansible 由控制端主动连被管机，防火墙与网络策略要按各自方向准备。
 
-**① State（相当于 playbook 的"声明"）**
+### State 与 Jinja 模板
+
+Salt 用 State 描述目标状态：软件是否安装、服务是否运行、配置文件内容是什么，State 按声明式写法编排，依赖关系在状态间声明。配置模板常用 Jinja，结合 Grain（主机事实）与 Pillar（变量数据）渲染出不同主机的配置文件。Ansible 的 Playbook 同样声明式，模块加任务列表，模板也常用 Jinja，变量放在 Inventory 与变量文件中。
 
 ```yaml
-# /srv/salt/nginx/init.sls
+# Salt State 片段：装包、起服务、下发配置
 nginx:
   pkg.installed: []
   service.running:
-    - enable: true
-    - reload: true
-    - watch:
-      - file: /etc/nginx/nginx.conf
-
-/etc/nginx/nginx.conf:
+    - enable: True
   file.managed:
-    - source: salt://nginx/nginx.conf
-    - user: root
-    - group: root
-    - mode: 644
+    - source: salt://nginx/nginx.conf.j2
+    - template: jinja
 ```
 
-**语法是"ID + 模块.函数 + 参数"**，比 Ansible 的 YAML 更紧凑。
+两者描述思路接近，差异在数据组织与执行模型：Salt 的 Pillar 按主机或分组隔离变量，Grain 采集本机事实；Ansible 变量分层在 Inventory、Group、Host 与 Play 级别。写复杂模板时，先理清变量来源与作用域，避免不同层级覆盖混乱。
 
-**② Top file（决定谁执行什么）**
+State 编排强调期望状态重复执行：同一套配置跑多次结果一致，已安装的包不重复操作，服务按声明保持运行。模板渲染时 Grain 提供操作系统、架构、网卡等本机信息，Pillar 提供环境相关的敏感与差异化变量，两者分工明确。跨分组的公共配置抽到基础 State，按目标组叠加专属状态，便于复用与维护。
 
-```yaml
-# /srv/salt/top.sls
-base:
-  'roles:web':
-    - match: grain
-    - nginx
-    - app.deploy
-  'roles:db':
-    - match: grain
-    - mysql
-```
+### 事件总线与 salt-run
 
-**③ Grain（minion 自身的属性）**
+Salt 的消息总线不仅传指令，还承载事件：Minion 上线、执行完成、状态变更都可发事件，外部系统可订阅事件做自动化联动。`salt-run` 在 Master 侧执行管理类命令，查看 Minion 在线情况、执行作业与跨节点状态汇总。事件总线是 Salt 区别于无 agent 工具的重要能力：除了被动下发，还能基于主机上报事件驱动后续动作。
 
 ```bash
-# 内置 grain：os、os_family、num_cpus、mem_total、fqdn...
-salt '*' grains.items
-
-# 自定义 grain
-salt 'web01' grains.setval roles '["web","prod"]'
+# 查看在线 Minion（Master 侧示意）
+salt-run manage.status
+# 批量执行探查命令
+salt '*' cmd.run 'hostname'
 ```
 
-**④ Pillar（保密/差异化数据）**
+Ansible 也有回调与事件通知，但没有常驻总线作为一等组件；要做实时联动，通常需要额外集成。事件能力在自动化巡检、动态扩缩容联动场景价值明显，纯配置下发则用不上这层能力。
 
-```yaml
-# /srv/pillar/db.sls
-db:
-  password: "******"
-  port: 3306
+基于事件可以做被动响应：Minion 上线后自动应用初始状态，监控事件触发配置复核，作业完成后通知下游系统。`salt-run` 还能汇总在线节点、查看历史作业与跨组状态，减少逐台登录排查。总线本身也要纳入运维：Master 高可用、消息队列积压、事件丢失都需要监控，否则联动链路不可靠。
+
+### 大规模下的性能与运维成本
+
+大规模场景下，Salt 的长连接总线减少了反复建 SSH 连接的开销，批量执行吞吐更高；但要运维 Master 集群、Minion 认证、总线稳定性与高可用。Ansible 部署简单、被管端零依赖，但节点数量上来后 SSH 并发、连接超时与批量窗口会成为瓶颈，常需调大 forks、分批执行。运维成本要算总账：Salt 省的是执行时间，投入的是主从架构维护；Ansible 省的是架构组件，付出的是大规模下的并发限制。
+
+长期维护还要考虑团队熟悉度：State、Pillar、Grain、事件这些概念有学习成本，新人上手比 Playbook 慢。工具版本升级、模块兼容性、Minion 与 Master 版本匹配，都纳入日常运维。若团队已有成熟 Ansible 流程且规模未到瓶颈，切换 Salt 未必划算。
+
+性能测算要看实际作业类型：批量执行命令与下发配置的瓶颈不同，长连接减少了连接建立开销，但 Master 聚合返回结果、总线转发仍有上限。节点规模扩大后，Master 可能需要按区域或分组拆分，Minion 离线、延迟与重试也要纳入监控。Ansible 侧则可通过连接复用、调大并发、分批跑改善，但被管端无 agent 的简洁性不变。
+
+### 什么团队适合选 Salt
+
+适合选 Salt 的场景：被管节点数量大、配置下发频繁、需要高并发批量执行，且有专人维护配置管理平台；希望利用事件总线做主机上报与自动化联动；团队愿意承担主从架构的部署与运维。规模小、变更不频繁、追求零被管端组件、团队 SSH 脚本经验为主的团队，Ansible 更轻量直接。
+
+```text
+选型判断要点
+- 节点规模与下发频率：大规模高频倾向 Salt，小规模偶发倾向 Ansible
+- 是否需要事件驱动与实时联动：需要则评估 Salt 总线
+- 团队是否有能力维护 Master 集群与 Minion 认证
+- 现有工具与流程是否已满足，避免为换工具而换工具
 ```
 
-```yaml
-# /srv/pillar/top.sls
-base:
-  'roles:db':
-    - db
-```
+结论不是谁绝对更好，而是匹配场景：Salt 用架构复杂度换大规模效率与事件能力，Ansible 用受限并发换简单轻量。选型时把节点数、变更频率、事件需求与运维人力放在一起权衡，再决定投入哪套体系。
 
-**Pillar 与 Grain 的区别**：
+迁移成本也要计入：现有剧本、模块与团队经验都有沉淀，换工具不是重装软件那么简单。多数团队从轻量工具起步，规模与事件需求上来后再评估是否引入主从架构；也有团队在大规模场景下坚持 Ansible，靠调度与并发优化满足需求。先把自身规模瓶颈与能力缺口列清，再对照两套机制的代价，避免被单一工具宣传带偏。
 
-```
-Grain：minion 自己的信息（OS、CPU、自定义标签），minion 可改
-Pillar：master 下发的数据（密码、配置），minion 只读
-```
+### 本章要点
 
-### 远程执行（Salt 最强的地方）
-
-```bash
-salt '*' test.ping                    # 所有 minion
-salt 'web*' cmd.run 'uptime'          # 按 glob
-salt -G 'os:Ubuntu' pkg.list_upgrades # 按 grain
-salt -N webservers cmd.run 'date'     # 按 group
-salt -E 'web0[1-9]' test.ping         # 正则
-salt --batch 20 '*' cmd.run 'apt-get update'   # 分批（重要）
-```
-
-**`--batch` 是生产必须的**：一次推 1000 台等于瞬间打满网络与包源。
-
-**`cmd.run` 与 `cmd.wait` 的区别**：
-
-```
-cmd.run    立即执行（不幂等）
-cmd.wait   等到 watch 触发才执行
-```
-
-### 事件总线（Ansible 没有的能力）
-
-```bash
-# 监听事件
-salt-run state.event pretty=True
-```
-
-minion 上线、任务完成、自定义事件都会发到总线。用途：
-
-```
-① 自动注册（minion 上线时自动分配角色）
-② 任务编排（A 完成后触发 B，不用写 playbook 顺序）
-③ 告警联动（某台机器 state 失败 → 发通知）
-```
-
-**这是 Salt 与 Ansible 最本质的差别**：Ansible 是"我推你执行"，Salt 是"事情发生了，谁该响应"。
-
-### Mine（跨 minion 共享数据）
-
-```yaml
-# minion 端：声明要共享什么
-mine_functions:
-  network.ip_addrs:
-    - eth0
-```
-
-```bash
-# master 端：拿到所有机器的 IP
-salt '*' mine.get '*' network.ip_addrs
-```
-
-用途：**自动生成配置**（如所有 web 节点配置里要列出所有 db 节点 IP）。
-
-**Ansible 里做这事需要 `hostvars` 或动态 inventory**，Salt 的 mine 更自然。
-
-### 什么时候该用 Salt
-
-**① 规模上千台**
-
-```
-真实门槛：> 500 台时 Ansible 开始难受，> 2000 台明显
-```
-
-**② 需要"秒级"下发**
-
-```
-如：紧急下线所有节点的某个服务、全量改一个配置
-Ansible 要几分钟，Salt 可以几十秒
-```
-
-**③ 需要事件驱动**
-
-```
-自愈、自动注册、联动告警
-```
-
-**④ 已有 Salt 存量**
-
-```
-迁移成本 > 收益时，不要为了"统一用 Ansible"而迁
-```
-
-### 什么时候 Ansible 更合适
-
-```
-① 规模 < 300 台
-② 不允许装 agent（合规/客户环境）
-③ 团队已熟练 Ansible
-④ 临时/一次性任务多（Ansible 的 ad-hoc 更顺手）
-```
-
-**"没 agent"是很现实的理由**：很多客户环境只给你 SSH。
-
-### 一次典型的 Salt 落地
-
-```
-① 装 salt-master（1–2 台，做 HA 用多 master）
-② 装 salt-minion（批量脚本/bootstrapping）
-③ 接受密钥：salt-key -L / -A
-④ 写 grain 标记角色：salt '*' grains.setval roles '["base"]'
-⑤ 写 top.sls 按 role 分发
-⑥ 分批首次执行：salt --batch 20 '*' state.apply
-⑦ 接入 Git（state 文件在 Git 里，CI 校验语法）
-```
-
-**`salt-key` 的坑**：默认自动接受关闭，新 minion 要手动 accept；大批量时用 `salt-key -A -y`。
-
-### State 幂等性的坑
-
-```yaml
-# 差：每次都执行
-run-script:
-  cmd.run:
-    - name: /opt/deploy.sh
-
-# 好：只在文件变化时执行
-run-script:
-  cmd.wait:
-    - name: /opt/deploy.sh
-    - watch:
-      - file: /opt/app.tar.gz
-```
-
-**`cmd.run` 不幂等**，会导致每次 `state.apply` 都执行一遍（高 state 变成"每次都重启服务"）。
-
-### 检查清单
-
-```
-□ master 有备份或 HA（多 master）
-□ 密钥接受流程明确（不盲目 -A）
-□ grain 定义角色规范
-□ pillar 里放密码，不放 state
-□ 大批量执行用 --batch
-□ state 用 cmd.wait 而不是 cmd.run（含 watch）
-□ state 文件在 Git + CI 校验
-□ 有事件总线监控（state 失败告警）
-□ 规模超 500 台时认真评估 Salt
-```
+- Salt 是 Master/Minion 主从常驻架构，Ansible 无 agent 靠临时 SSH；前者长连接高并发，后者被管端零组件。
+- State 声明目标状态，Jinja 模板结合 Grain 事实与 Pillar 变量渲染配置；Ansible Playbook 思路相近，变量分层不同。
+- Salt 总线承载事件与作业，`salt-run` 做 Master 侧管理，可订阅主机上报事件做自动化联动。
+- 大规模下 Salt 吞吐更高但要维护 Master、认证与高可用；Ansible 简单但受 SSH 并发与批量窗口限制。
+- 选型按节点规模、下发频率、事件联动需求与运维人力综合判断，现有流程够用不必为换工具而切换。
+- Salt 以架构复杂度换效率与事件能力，Ansible 以并发上限换轻量，匹配团队场景才是合理选择。

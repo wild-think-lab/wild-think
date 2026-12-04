@@ -1,103 +1,93 @@
 ---
 title: systemctl start 失败之后：服务起不来的四层排查法
-description: 服务启动失败时，systemctl status 只给一行红字。真正要查的是 unit 解析、依赖顺序、权限与资源四层，按层往下走，比反复重启快。
+description: 服务起不来四层排查：单元解析校验，依赖与启动顺序，权限路径与安全模块，端口资源占用，反复重启定位首次崩溃。
 date: 2026-11-20
 tags: [Linux,排障,权限]
 ---
 
-`systemctl start nginx` 失败，屏幕上只有一行 `Job for nginx.service failed`。把它当成入口，而不是结论。
+### 起因：systemctl start 失败，报错信息却看不出根因
 
-## 一、第一层：unit 有没有被正确解析
+执行启动后服务进入 failed，状态输出只有一行退出码，直接翻日志常被海量记录淹没。原因分布在不同层次：单元解析不过、依赖没就绪、运行账号无权访问路径或端口、端口被占或资源不足。本篇按四层顺序排查：先解析单元，再查依赖顺序，然后权限路径与安全模块，最后端口与资源，并说明反复重启时如何定位。
 
-配置写错时，systemd 连启动都不会尝试。
+### 第一层：单元解析与 systemd-analyze verify
 
-```bash
-systemctl cat nginx.service          # 实际生效的内容（含 override）
-systemd-analyze verify nginx.service # 静态检查：语法、ExecStart 路径、依赖是否存在
-```
-
-`systemd-analyze verify` 是最省时间的一步，它能提前发现：
-
-- `ExecStart` 指向的文件不存在或没有执行位；
-- `Type=` 与实际进程行为不符（`simple` 配了个会 fork 的守护进程，systemd 会认为主进程退出）；
-- `After=` / `Requires=` 引用了不存在的 unit，启动时直接报 `dependency failed`。
-
-排查 override 干扰记住一句：**`systemctl cat` 从上到下依次是主 unit 与各 `*.d/*.conf`，后面的覆盖前面的，不是合并**。同名指令以最后一个为准。
-
-## 二、第二层：依赖顺序真的满足了吗
-
-`dependency failed` 意味着某个 `Requires=` 的 unit 挂了，而不是本服务有问题。
+最先排除单元文件格式问题：路径、指令拼写、缩进、引号与空行都可能让 systemd 解析失败。`systemd-analyze verify` 对单元做静态校验，报出未知指令、路径缺失、依赖循环等问题，比直接启动先拿到一批语法线索。状态里显示 `loaded failed` 或单元找不到时，先确认单元放在正确目录，且 `daemon-reload` 后配置被重新加载。
 
 ```bash
-systemctl list-dependencies --reverse nginx.service   # 谁依赖我
-systemctl list-dependencies nginx.service             # 我依赖谁
-journalctl -u nginx.service -b --no-pager | tail -40
+# 静态校验单元文件
+systemd-analyze verify /etc/systemd/system/myapp.service
+# 重新加载单元配置后再启动
+systemctl daemon-reload
+systemctl status myapp.service
 ```
 
-常见坑：
+单元文件路径优先级：`/etc/systemd/system` 覆盖 `/usr/lib/systemd/system`，排查时确认编辑的是生效的那份。`verify` 也会提示指令顺序与类型问题，输出里的 warning 逐条核对。校验通过不代表能运行，只排除了解析层。单元引用的 ExecStart 路径不存在、工作目录拼写错误，verify 阶段就能暴露；修改单元后忘记 reload 是高频低级失误。
 
-| 现象 | 原因 |
-| --- | --- |
-| 启动瞬间就 failed | `Requires=` 的 unit 未启动 |
-| 启动成功但端口没监听 | 网络未就绪，缺 `After=network-online.target` |
-| 数据库客户端连不上 | 只写了 `After=` 没写 `Wants=`，对方根本没被拉起 |
-| 重启系统后不自启 | 只 `start` 了，没有 `enable` |
+单元里的环境变量、ExecStart 相对路径也在解析阶段核对：工作目录不存在、程序路径写错、环境变量引用了未定义值，都会在启动瞬间失败。`systemctl cat` 展开单元内容，确认实际生效的是预期那份，drop-in 覆盖项一并查看。校验通过后再进入运行期判断，避免把语法问题当成权限或资源问题排查。
 
-`network.target` 只表示网络栈已加载，**不保证网卡拿到地址**。要等地址就绪必须用 `network-online.target`，且系统上得有等网络的服务（`NetworkManager-wait-online` 或 `systemd-networkd-wait-online`）真正启用。
+### 第二层：依赖与启动顺序
 
-## 三、第三层：权限与文件描述符
-
-systemd 拉起的是无登录 shell、无继承环境、受限权限的进程，手工在 shell 里跑得通不代表服务能跑通。
+单元解析没问题后看依赖：`After=`/`Wants=`/`Requires=` 声明的网络、存储、数据库或消息队列是否真的就绪。启动顺序错位时，主进程先起来而依赖还没准备好，连接失败退出。用 `systemctl list-dependencies` 展开依赖树，逐个确认依赖单元状态；依赖单元自身 failed 会连带影响主服务。
 
 ```bash
-# 用服务的身份跑一次，复现权限问题
-sudo -u www-data /usr/sbin/nginx -t
-
-# 看它的安全沙箱限制
-systemctl show nginx.service -p ProtectSystem -p PrivateTmp -p NoNewPrivileges -p ReadWritePaths
+# 查看单元依赖树
+systemctl list-dependencies myapp.service
+# 查看依赖单元状态
+systemctl status network-online.target mysql.service
 ```
 
-高频原因：
+`Requires=` 强依赖失败会停止主服务，`Wants=` 弱依赖只提示；区分两者判断是必须修还是可降级。等待依赖完全就绪不能只看进程启动，网络就绪要用 `network-online.target`，存储挂载完成再启应用。依赖循环会在 verify 与启动日志里直接报出，先打断循环再谈启动。套接字激活、模板单元等特殊依赖也要在依赖树里确认对应实例是否存在。
 
-1. **工作目录**：`WorkingDirectory=` 未设置，相对路径全部落到 `/`。
-2. **环境变量**：手工 `export` 的变量在服务里不存在，需写进 `Environment=` 或 `EnvironmentFile=`。
-3. **写权限**：`ProtectSystem=strict` 下 `/usr`、`/boot` 只读，日志/缓存目录必须显式加进 `ReadWritePaths=`。
-4. **端口权限**：非 root 绑 80/443 需要 `CAP_NET_BIND_SERVICE` 或 `AmbientCapabilities=`。
-5. **SELinux / AppArmor**：`ausearch -m avc -ts recent` 或 `dmesg | grep -i denied` 能看到拒绝记录，`setenforce 0` 仅用于确认因果，不要留在生产。
+依赖服务虽在运行，但监听地址或端口与主程序预期不一致，同样表现为连接失败。核对依赖单元实际暴露的接口，而不只看进程是否存活。启动顺序上 `After=` 只约定先后，不保证依赖完全就绪，需要应用自身做连接重试或等待就绪信号。
 
-## 四、第四层：资源与内核限制
+### 第三层：权限、路径与 SELinux
 
-进程起来了又被内核杀掉，日志里通常有 `status=...` 的退出码。
+依赖就绪后，问题常出在运行身份上：`User=` 指定的账号不存在、工作目录或程序文件无执行权限、日志目录与配置文件属主不对。服务以非 root 运行时，对特权端口、受保护路径的访问都会被拒。SELinux/AppArmor 开启时，即使 Unix 权限放行，安全上下文也可能拦截；查看拒绝日志确认是否被强制访问控制挡住。
 
-| 退出码 | 含义 | 处理 |
+```bash
+# 查看运行账号与工作目录配置
+systemctl cat myapp.service
+# 核对程序与目录权限
+ls -l /opt/myapp/bin/app /var/log/myapp
+# 查看 SELinux 拒绝记录
+ausearch -m AVC -ts recent
+```
+
+`journalctl -u myapp -x` 带解释信息输出，权限类报错会给出具体路径与拒绝原因。服务账号需要加入对应组才能读配置或访问设备；目录属主与服务账号一致，别把日志目录留在 root 下且不可写。安全模块拦截时先确认策略上下文，必要时补规则而不是直接关闭模块。能力权限（capability）缺失也会表现为非 root 绑定特权端口失败，核对单元 Capability 配置。
+
+非 root 运行时还要核对文件能力与目录属主：程序需要写的日志、缓存、socket 目录都归服务账号所有，配置文件可读不可写不必强求。临时目录、运行目录在单元里指定，避免落到默认路径后权限不对。安全模块策略自定义时，把新增路径的上下文纳入策略，不要用关闭模块来绕过。
+
+### 第四层：端口、资源与反复重启定位
+
+最后是运行期冲突：监听端口已被其他进程占用、内存或文件描述符不足、配置里地址写错。`ss` 或 `lsof` 核对端口占用，单元 `ResourceLimit` 与系统 ulimit 对照。配置了 `Restart=` 的单元会反复崩溃拉起，状态里看到启动计数递增、短时间内多次 active→failed，此时不要只看最新一条日志，要取一段连续时间窗定位第一次崩溃原因。
+
+```bash
+# 查看端口占用
+ss -tlnp | grep 8080
+# 取最近一段服务日志，带解释
+journalctl -u myapp.service -x --since "20 min ago"
+# 查看重启计数与当前状态
+systemctl show myapp.service -p NRestarts,ExecMainStatus,ActiveState
+```
+
+| 层次 | 排查命令 | 典型问题 |
 | --- | --- | --- |
-| 1 / 2 | 应用自身报错 | 看应用日志，不是 systemd 问题 |
-| 203 | ExecStart 不可执行 | 权限位 / shebang / 文件系统挂载为 noexec |
-| 226 | ExecStart 执行失败 | 路径不存在、缺动态库（`ldd` 查） |
-| 137 (SIGKILL) | 被 OOM 或 stop 超时强杀 | `dmesg -T | grep -i oom`；调 `MemoryMax` 或 `TimeoutStopSec` |
-| 143 (SIGTERM) | 正常停止信号 | 通常不是故障 |
+| 单元解析 | `systemd-analyze verify` | 指令拼写、路径、重载未生效 |
+| 依赖顺序 | `list-dependencies` | 依赖未就绪、强弱依赖错位 |
+| 权限路径 | `systemctl cat`、`ausearch` | 账号缺失、目录属主、SELinux 拦截 |
+| 端口资源 | `ss`、`journalctl` | 端口占用、ulimit 不足、配置错误 |
+| 反复重启 | `NRestarts`、时间窗日志 | 首次崩溃根因被重启掩盖 |
 
-被 OOM 杀掉时 `systemctl status` 只显示 `killed`，必须看 `dmesg` 才有 `Out of memory: Killed process`。容器里同样成立：容器内存上限低于应用峰值，表现也是 137。
+反复重启时把日志窗口拉长，找第一次退出的堆栈或报错；`RestartSec` 间隔过小会让日志刷屏。崩溃循环定位到根因后再调重启策略，不要靠加大重启次数掩盖问题。资源不足类问题结合 dmesg 看 OOM 记录，文件描述符耗尽对照进程打开句柄数。
 
-文件描述符不够则是另一类：
+四层排查结论要记录到问题单：哪一层命中、报错关键字、修复动作，同类服务复用判断路径。单元配置变更后 `daemon-reload` 再观察状态，改完不重载是反复排错的常见原因。服务恢复后连续观察重启计数与资源占用，确认根因消除而不是被重启策略掩盖。
 
-```bash
-systemctl show nginx.service -p LimitNOFILE
-cat /proc/$(systemctl show -p MainPID --value nginx.service)/limits | grep 'open files'
-```
+排查过程保留关键命令输出：状态摘要、依赖树、权限核对与日志片段，便于回溯根因。同类服务起不来时复用四层清单，先排除高频的单元重载、依赖未就绪与权限问题，再深入资源与配置细节。修复后观察一个运行周期，确认没有再次崩溃。
 
-`LimitNOFILE=` 写在 unit 里才会对服务生效，改 `/etc/security/limits.conf` 对 systemd 服务**无效**。
+### 本章要点
 
-## 五、一份可复用的排查脚本
-
-```bash
-svc=$1
-systemd-analyze verify "$svc" 2>&1
-systemctl status "$svc" --no-pager -l | head -12
-journalctl -u "$svc" -b -n 60 --no-pager
-systemctl show "$svc" -p ExecStart -p User -p WorkingDirectory -p Restart -p LimitNOFILE
-```
-
-四层按顺序走：**解析 → 依赖 → 权限 → 资源**。跳层排查的典型表现是"改了三个地方，最后发现是拼错路径"。
-
-> 一句经验：`systemd-analyze verify` + `journalctl -u <svc> -b` 这两条命令覆盖了八成启动失败；剩下两成里，退出码 203/226 查路径与库，137 查内存。
+- 先 `systemd-analyze verify` 排除单元语法与路径问题，改完单元记得 `daemon-reload`。
+- 用 `list-dependencies` 核对依赖状态与强弱依赖，网络、存储等待到真正就绪再启应用。
+- 第三层查运行账号、目录属主与执行权限，安全模块拒绝看 AVC 日志，不要直接关闭模块。
+- 端口占用用 `ss` 核对，资源限制对照 ulimit；反复重启时拉长日志窗口找首次崩溃原因。
+- 排障沿解析→依赖→权限→资源四层推进，每层确认排除后再进下一层。

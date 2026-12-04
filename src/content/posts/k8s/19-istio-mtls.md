@@ -1,267 +1,113 @@
 ---
 title: Istio mTLS 与服务间认证：从"网格内互信"到"零信任"
-description: PERMISSIVE/STRICT 两种模式、证书怎么签发、三种身份（SPIFFE/DNS/自定义），以及多集群的信任域。
+description: Istio mTLS：认证策略三种模式与覆盖，出站 TLS 模式，证书轮换验证，迁移期明文窗口风险与收紧步骤。
 date: 2025-02-02
 tags: [服务网格,TLS,安全]
 ---
 
-### 先说 Istio 的"默认信任"
+### 起因：网格内仍有明文访问或证书不被信任，认证策略落在哪层、由谁强制并不清楚
 
-```
-默认：网格内所有工作负载相互信任（不校验对端身份）
-→ 任何能进网格的 Pod 都能调任何服务
-```
+服务网格要做到零信任，前提是服务间流量默认加密并双向认证。mTLS 不会随 sidecar 自动生效：服务端是否强制校验证书、客户端是否发起 TLS、策略按命名空间还是工作负载覆盖，都要显式配置。不少团队配了认证策略却忽略客户端侧目标规则，服务端允许明文、客户端仍用 http，加密只做了一半。
 
-**这是一个很大的假设**。mTLS 就是把"信任"变成"认证"。
+### 网格内互信与 mTLS 在解决什么
 
-### 两种模式
+传统内网默认信任所有接入机器，服务间只靠网络位置区分身份。mTLS 给每个工作负载颁发身份证书，调用方与被调方在握手时互相校验证书，连接建立前先完成认证。这样即使网络层面可达，没有合法身份的工作负载也无法建立连接。身份由网格根证书签发，sidecar 负责收发与轮换，业务代码一般不直接处理证书。
 
-```yaml
-# mesh 级别
-spec:
-  meshConfig:
-    defaultConfig:
-      holdApplicationUntilProxyStarts: true
-```
+排查时先分清目标：是要开启加密、要强制双向认证，还是要允许老版本在过渡期同时接受明文和加密。三种目标对应不同策略，不能用一个全局开关解决全部问题。
+
+### PeerAuthentication 的三种模式与层级覆盖
+
+`PeerAuthentication` 管服务端是否对入站连接校验，常见模式有 `STRICT`、`PERMISSIVE` 和 `DISABLE`。`STRICT` 只接受 mTLS，明文连接被拒绝；`PERMISSIVE` 同时接受明文与 mTLS，用于迁移过渡；`DISABLE` 关闭该工作负载的入站认证。策略可绑定命名空间或具体工作负载，工作负载级配置覆盖命名空间级，命名空间级覆盖网格默认。
 
 ```yaml
-# PeerAuthentication 控制"如何认证入站"
-apiVersion: security.istio.io/v1
+apiVersion: security.istio.io/v1beta1
 kind: PeerAuthentication
 metadata:
   name: default
-  namespace: istio-system     # 全局
+  namespace: order
 spec:
   mtls:
     mode: STRICT
 ```
 
-**三种模式**：
-
-```
-PERMISSIVE：接受明文与 mTLS（迁移期用）
-STRICT    ：只接受 mTLS
-DISABLE   ：完全关闭该工作负载的 mTLS
-```
-
-**迁移路径**：
-
-```
-① 全网格 PERMISSIVE（观察哪些流量是明文的）
-② 逐个命名空间 STRICT
-③ 全网格 STRICT
-```
-
-**直接上 STRICT 会断掉所有未配证书的流量**（包括外部来的）。
-
-### 证书怎么签发
-
-**Istio 自带两种方式**：
-
-```
-① istiod 内置 CA（自签，用于实验）
-② 接入外部 CA（Citadel 已弃用，现在推荐 cert-manager 或 SPIFFE）
-```
-
-**生产推荐**：
-
-```
-cert-manager 用同一个 CA 给 Istio 的 workload 签证书
-（istio-csr 项目：cert-manager + istio-csr）
-```
-
-**为什么不用"每个服务各自一张证书"**：
-
-```
-Istio 的 sidecar 要拿证书做 mTLS 握手
-→ 证书由控制面统一签发与轮转（服务无感知）
-```
-
-### 三种身份
-
-**① SPIFFE ID（Istio 默认）**
-
-```
-spiffe://cluster.local/ns/<namespace>/sa/<serviceaccount>
-```
-
-**② DNS 身份**
-
-```
-<service-account>.<namespace>.serviceaccount.identity.linkerd.cluster.local（那是 Linkerd）
-Istio 里可用 DNS 形式做授权匹配
-```
-
-**③ 自定义**
-
 ```yaml
-# 从 JWT 或 header 派生身份（需 RequestAuthentication）
-```
-
-**授权用 AuthorizationPolicy 匹配身份**：
-
-```yaml
-apiVersion: security.istio.io/v1
-kind: AuthorizationPolicy
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
 metadata:
-  name: allow-web-to-api
-  namespace: prod
+  name: legacy-api
+  namespace: order
 spec:
   selector:
-    matchLabels: { app: api }
-  action: ALLOW
-  rules:
-  - from:
-    - source:
-        principals: ["cluster.local/ns/prod/sa/web"]
-    to:
-    - operation:
-        methods: ["GET"]
-        paths: ["/api/v1/*"]
+    matchLabels:
+      app: legacy-api
+  mtls:
+    mode: PERMISSIVE
 ```
 
-**关键点**：
+层级覆盖容易踩的坑是：命名空间设了 `STRICT`，某个未注入 sidecar 或老版本工作负载没被覆盖，单独实例仍走明文。调整策略时要先列出命名空间内所有工作负载的标签选择结果，确认规则命中范围。
 
-```
-principals 匹配的是"对端证书里的身份"
-→ 这意味着"只允许 web 这个 ServiceAccount 调 api 的 GET"
-```
+### DestinationRule 客户端侧 tls.mode
 
-**不配 AuthorizationPolicy 时，mTLS 只保证"对端持有有效证书"，不限制"谁能调谁"**。
-
-### mTLS 的完整链路
-
-```
-① web Pod 发起请求 → 出站 sidecar
-② 出站 sidecar 与 api 的入站 sidecar 做 TLS 握手
-③ 双方交换证书（由 istiod 签发）
-④ api 的 sidecar 校验证书链 + 提取 SPIFFE 身份
-⑤ AuthorizationPolicy 用该身份做决策
-⑥ 转发给业务容器
-```
-
-**注意"业务容器看不到证书"**：mTLS 在 sidecar 之间完成，业务代码无感知。
-
-### 常见问题一：外部调用方被拒绝
-
-```
-现象：STRICT 后，从网格外（如 SLB、其他集群）来的请求 503
-原因：外部流量没有 Istio 签发的证书
-处理：
-① 入口处用 PERMISSIVE（按命名空间/端口区分）
-② 或让外部系统接入同一 CA 签发的证书
-```
-
-**按端口区分模式**：
+`PeerAuthentication` 只约束入站，出站是否主动用 mTLS 由 `DestinationRule` 的 `tls.mode` 控制。客户端侧配 `ISTIO_MUTUAL` 时，sidecar 用网格身份证书发起双向 TLS；配 `DISABLE` 则走明文。只服务端强制、客户端不加密，握手仍可能退回明文，因此两端要成对配置。
 
 ```yaml
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: order-api
+  namespace: order
 spec:
-  selector:
-    matchLabels: { app: api }
-  portLevelMtls:
-    8080:
-      mode: PERMISSIVE
-  mtls:
-    mode: STRICT
+  host: order-api.order.svc.cluster.local
+  trafficPolicy:
+    tls:
+      mode: ISTIO_MUTUAL
 ```
 
-**这是"内部 STRICT、外部端口 PERMISSIVE"的标准做法**。
+同一主机上可能有多套目标规则，合并以最具体匹配为准。排查不通时分别确认：服务端策略是否允许该模式，客户端规则是否指向正确主机，服务名与命名空间是否一致。
 
-### 常见问题二：证书轮转导致短暂中断
+### 证书轮换与 authn tls-check 验证
 
-```
-istiod 默认证书有效期短（如 24 小时，自动轮转）
-如果轮转时 Sidecar 没有平滑切换 → 握手失败
-```
+证书由 `istiod` 自动签发并周期性轮换，工作负载启动后从控制面获取身份证书，到期前自动续期。业务不需要手工维护证书文件，但要确认 sidecar 与 `istiod` 之间通信正常，证书发放不会因注入异常或配置错误而卡住。
 
-**检查**：
+验证某条服务间链路的认证状态，用网格命令行检查目标工作负载与策略是否匹配：
 
 ```bash
-istioctl proxy-config secret <pod> -n <ns>
-# 看证书的有效期与剩余时间
+istioctl authn tls-check order-api.order.svc.cluster.local
 ```
 
-**处理**：
+输出会显示目标端口、认证模式与证书来源。若某条链路显示明文或不匹配，回到对应 `PeerAuthentication` 与 `DestinationRule` 核对层级和主机。轮换异常时先看 sidecar 日志里证书获取失败的原因，再检查控制面地址与网络连通性。
 
-```
-① 不要手动改证书有效期（让 istiod 管）
-② 有大量 503 时先查"是否刚发生轮转"
-③ 时钟必须准（证书校验依赖时间）
-```
+### 迁移期 PERMISSIVE 的窗口与风险
 
-### 常见问题三：与 NetworkPolicy 的关系
+把存量服务逐步接入网格时，常先在命名空间用 `PERMISSIVE`：已注入的服务走 mTLS，未注入或不支持 TLS 的老服务仍走明文，避免一次性切断业务。这个阶段的风险是明文长期保留，策略看起来已开启，实际强制并未生效，安全基线被高估。
 
-```
-Istio 的 mTLS 是"应用层认证"
-K8s NetworkPolicy 是"网络层隔离"
-```
+过渡窗口应设定明确清单：哪些工作负载还没注入、哪些客户端需要补目标规则、计划何时切到 `STRICT`。切换前先盘点明文链路数量与调用方，再逐个服务收紧。`PERMISSIVE` 状态下监控明文连接占比，占比降到零并稳定一段时间后，再全局改 `STRICT`。
 
-**两者互补，不能互相替代**：
+### 常见认证问题的排查顺序
 
-```
-NetworkPolicy：阻止 Pod 连接不该连的 IP/端口
-mTLS          ：即使能连上，也校验"你是谁"
-```
+先确认工作负载是否都注入了 sidecar，未注入的实例不受策略约束。再核对 `PeerAuthentication` 命中的是命名空间还是具体工作负载，选择标签是否正确。接着检查客户端 `DestinationRule` 的 TLS 模式与主机名。最后用认证检查命令读出站链路的实际模式，结合 sidecar 日志判断是握手失败、证书不被信任还是策略拒绝。
 
-**只上 mTLS 不上 NetworkPolicy，攻击面仍然很大**。
+| 现象 | 先查位置 | 典型原因 |
+| --- | --- | --- |
+| 明文连接仍能访问 | PeerAuthentication 模式 | 策略为 PERMISSIVE 或未命中目标工作负载 |
+| 客户端握手失败 | DestinationRule 出站模式 | 未配 ISTIO_MUTUAL 或主机名写错 |
+| 证书获取异常 | sidecar 与 istiod 通信 | 注入缺失、控制面地址不可达 |
+| 切换 STRICT 后报错 | 未覆盖的老服务 | 存量实例仍依赖明文，未先完成迁移 |
 
-### 多集群信任域
+网格外的入口与跨集群调用另有认证方式，本篇只覆盖网格内部服务间。未注入 sidecar 的工作负载不受策略约束，排查 mTLS 时第一件事是确认注入状态。策略层级调整后滚动生效，引用证书与身份的工作负载需要重新加载才能拿到新配置。
 
-```
-集群 A 的 istiod 与集群 B 的 istiod 各有自己的 CA
-→ A 的服务不信任 B 的证书
-```
+证书过期或轮换异常会表现为握手失败、调用偶发中断。检查 sidecar 日志里证书获取与到期记录，确认 istiod 可达。认证检查命令输出的模式与实际配置对照，不一致时回到策略与目标规则逐项核对，而不是直接放宽到 DISABLE。
 
-**方案**：
+服务端与客户端配置要成对核对：只改一端会导致握手退回或被拒。策略选择工作负载级还是命名空间级，取决于是否需要单独放宽个别老服务。变更前列出受影响的工作负载清单，切换后用认证检查命令逐条确认链路状态。
 
-```
-① 共享根 CA（都从同一个根签发）→ 最简单
-② 交换信任（各自签发的根互相加入 trust store）
-③ SPIFFE 联邦（标准化的跨域信任）
-```
+日常巡检可周期性核对认证模式与链路状态，确认迁移后明文占比为零。工作负载标签变更后复核策略选择是否仍命中。新增服务接入网格时默认纳入严格模式，有特殊需求再单独放宽。
 
-**共享根 CA 的代价**：一个集群的 CA 泄露，全盘皆输 → 生产更推荐"分层 CA"（根 + 中间 CA）。
+配置变更后观察一段时间链路状态，确认没有回退到明文。
 
-### 性能开销
+### 本章要点
 
-```
-mTLS 每次新建连接要握手（几 ms）
-→ 已有连接复用则无额外开销
-```
-
-**实测影响**：
-
-```
-小请求（< 1KB）场景，mTLS 增加的延迟可感知（约 1–5ms）
-大请求场景几乎无感
-```
-
-**缓解**：确保 sidecar 间连接复用（Istio 默认有连接池）。
-
-### 一个落地顺序
-
-```
-① 全网格 PERMISSIVE，观察 1 周（看有没有明文流量告警）
-② 逐个命名空间 STRICT（从内部服务开始）
-③ 对入口端口保持 PERMISSIVE
-④ 加 AuthorizationPolicy（最小权限）
-⑤ 配合 NetworkPolicy
-⑥ 监控 503/证书过期
-```
-
-**每一步都要能回滚**（改 PeerAuthentication 即可）。
-
-### 检查清单
-
-```
-□ 明确默认信任的假设（网格内互信）
-□ 迁移从 PERMISSIVE 开始
-□ 入口端口单独 PERMISSIVE
-□ 有 AuthorizationPolicy（不只靠 mTLS）
-□ 配合 NetworkPolicy
-□ 证书由统一 CA 签发（不手改有效期）
-□ 监控证书轮转与 503
-□ 时钟同步（chrony）
-□ 多集群有共享根/联邦方案
-□ 知道小请求下 mTLS 有毫秒级开销
-```
+- mTLS 双向认证由服务端 `PeerAuthentication` 与客户端 `DestinationRule` 两端配合，缺一端都不算完整加密。
+- STRICT 只接受加密，PERMISSIVE 过渡期同时接受明文与加密，DISABLE 关闭入站认证；工作负载级覆盖命名空间级。
+- 身份证书由 istiod 自动签发轮换，用 `istioctl authn tls-check` 逐链路核对实际认证模式。
+- 迁移期要盘点明文链路与未注入实例，设定切 STRICT 的时间点，避免 PERMISSIVE 长期悬挂。
+- 排查按注入状态、策略命中、出站规则、握手日志的顺序推进，先确认规则生效范围再看证书细节。

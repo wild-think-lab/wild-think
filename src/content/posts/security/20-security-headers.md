@@ -1,271 +1,75 @@
 ---
 title: 安全响应头：五个 header 挡住一大半低级攻击
-description: CSP、HSTS、X-Frame-Options、Referrer-Policy、Permissions-Policy 的配置、验证与踩坑。
+description: 五个安全响应头各防什么，Nginx 头继承坑、HSTS preload 风险与 curl 在线工具验证。
 date: 2024-06-06
 tags: [安全,Web安全,HTTP]
 ---
 
-### 成本最低的一层防线
+### 起因：上线评审才发现响应头几乎是空的
 
-```
-改几行配置 → 挡住点击劫持、部分 XSS、协议降级、信息泄露
-```
+有一类低级攻击不靠复杂漏洞，利用浏览器默认行为得手：协议降级、类型嗅探、iframe 嵌套点击劫持、Referer 泄露参数、随意调用定位麦克风。响应头是成本最低的防线，改几行配置就能收掉大部分攻击面。本文讲五个头防什么、Nginx 继承陷阱、HSTS preload 风险与验证；CSP 渐进上线在专文展开。
 
-**"上线前没配响应头"是最常见的疏漏**。
+### 五个头分别防什么
 
-### 五个必备 header
+**HSTS（Strict-Transport-Security）**：告诉浏览器后续一段时间内只用 HTTPS 访问本站，防止首次访问被降级到 HTTP。`max-age` 设记住秒数，`includeSubDomains` 覆盖子域。**X-Content-Type-Options: nosniff**：禁止浏览器猜测响应内容类型，防止上传的伪装文件被当成脚本执行，是最便宜也最该配的一个。**X-Frame-Options 或 CSP frame-ancestors**：限制谁能把本站页面嵌进 iframe，防点击劫持；现代写法用 `frame-ancestors` 指定可信来源，粒度更细。**Referrer-Policy**：控制跳转时 Referer 携带多少信息，推荐 `strict-origin-when-cross-origin`，同源发全路径、跨源只带来源。**Permissions-Policy**：关闭页面用不到的浏览器能力（定位、麦克风、摄像头、剪贴板等），缩小被滥用面。
+
+各头防御层次不同：HSTS 与 Referrer-Policy 保护传输与来源信息，nosniff 与 frame-ancestors 约束浏览器解析与嵌入行为，Permissions-Policy 收窄设备与 API 权限。它们之间不互相替代，配置时按页面是否需要嵌入、是否调用设备逐项取舍；内部管理后台通常不需要定位与摄像头，可直接全部关闭。
 
 ```nginx
 add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 add_header X-Content-Type-Options "nosniff" always;
 add_header X-Frame-Options "DENY" always;
 add_header Referrer-Policy "strict-origin-when-cross-origin" always;
-add_header Content-Security-Policy "default-src 'self'; ..." always;
+add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
 ```
 
----
+| 响应头 | 主要防护 | 配置要点 |
+| --- | --- | --- |
+| HSTS | 协议降级、强制 HTTPS | 先小 max-age 验证，子域全支持 HTTPS 再 include |
+| nosniff | 内容类型嗅探 | 始终加，值固定 nosniff |
+| frame-ancestors | 点击劫持 iframe 嵌套 | 列可信来源，无需嵌入用 none |
+| Referrer-Policy | Referer 泄露参数 | 跨源只发 origin，避免全路径外泄 |
+| Permissions-Policy | 浏览器能力滥用 | 逐项关闭未使用的设备与 API |
 
-**① HSTS（强制 HTTPS）**
+### HSTS 的 preload 风险与上线节奏
 
-```
-max-age=31536000          一年内浏览器只用 HTTPS
-includeSubDomains         所有子域也强制
-preload                   申请加入浏览器预置列表（需谨慎）
-```
+HSTS 配 `preload` 后可申请加入浏览器预置列表，用户首次访问也强制 HTTPS；但这是不可逆程度较高的操作：一旦入列，后续即便撤掉响应头，浏览器端仍按预置策略走，且所有子域必须长期支持 HTTPS，某个子域还是 HTTP 会被直接打死。上线节奏建议先用较小的 `max-age`（如 300）观察一段时间，确认主域与子域 HTTPS 都正常、证书续期可靠，再逐步调大；preload 只在域名 HTTPS 基础设施成熟、长期不打算回退时才考虑。HSTS 只应在 HTTPS 响应上下发，HTTP 端口返回的 HSTS 不被浏览器采纳。
 
-**注意**：
+### Nginx add_header 的继承坑
 
-```
-① 上线前确认所有子域都支持 HTTPS（否则会把子域打死）
-② max-age 先用小的（如 300）验证，再调大
-③ 一旦浏览器记住，回滚要等 max-age 过期
-```
-
-**"直接上 preload"是高危操作**。
-
----
-
-**② X-Content-Type-Options: nosniff**
-
-```
-禁止浏览器"猜"内容类型
-→ 防"上传一个 .jpg 实际是 HTML/脚本"被当脚本执行
-```
-
-**这是最便宜、最该配的一个**。
-
----
-
-**③ X-Frame-Options / frame-ancestors**
-
-```
-DENY                 不允许任何页面嵌套
-SAMEORIGIN           只允许同源嵌套
-ALLOW-FROM uri       指定来源（已废弃，兼容性差）
-```
-
-**现代做法**：用 CSP 的 `frame-ancestors`（更细粒度）
-
-```
-Content-Security-Policy: frame-ancestors 'self' https://trusted.example.com;
-```
-
-**作用**：防点击劫持（把银行页面透明叠在你的页面上，骗用户点击）。
-
----
-
-**④ Referrer-Policy**
-
-```
-no-referrer                          完全不发 Referer
-same-origin                          只同源发
-strict-origin-when-cross-origin      同源发全路径，跨源只发 origin（推荐）
-no-referrer-when-downgrade           降级时不发（默认行为，不够安全）
-```
-
-**为什么要管**：
-
-```
-URL 里可能有 token/参数 → Referer 泄露到第三方
-外部图片/统计服务都能拿到 Referer
-```
-
-**推荐**：`strict-origin-when-cross-origin`。
-
----
-
-**⑤ Content-Security-Policy（最难但最强）**
-
-**一个可用的起点**：
-
-```
-Content-Security-Policy:
-  default-src 'self';
-  script-src 'self' https://cdn.example.com;
-  style-src 'self' 'unsafe-inline';
-  img-src 'self' data: https:;
-  font-src 'self' https://fonts.example.com;
-  connect-src 'self' https://api.example.com;
-  frame-ancestors 'none';
-  base-uri 'self';
-  form-action 'self';
-  object-src 'none';
-```
-
-**逐项解释**：
-
-```
-default-src      ：兜底（其他没写的都按这个）
-script-src       ：脚本来源（XSS 的主要防线）
-style-src        ：样式（'unsafe-inline' 常见妥协）
-img-src          ：图片
-connect-src      ：fetch/XHR/WebSocket
-frame-ancestors  ：谁能嵌我
-base-uri         ：<base> 标签限制（防 base 劫持）
-form-action      ：表单能提交到哪
-object-src       ：禁止 Flash/插件（直接 none）
-```
-
-**先"报告模式"再"强制模式"**：
-
-```
-Content-Security-Policy-Report-Only: default-src 'self'; ... ; report-uri /csp-report
-```
-
-**观察一周的报告**，把误拦的合法来源加入白名单，再切到强制模式。
-
-**"直接上严格 CSP 把线上打挂"是经典事故**。
-
-### 五个常见 CSP 坑
-
-**① `'unsafe-inline'` 让 CSP 形同虚设**
-
-```
-script-src 'unsafe-inline' → 行内脚本可执行 → XSS 依然成功
-```
-
-**改用 nonce/hash**：
-
-```
-Content-Security-Policy: script-src 'nonce-abc123' 'strict-dynamic';
-```
-
-```html
-<script nonce="abc123">...</script>
-```
-
-**`nonce` 必须每次请求随机**（由服务端生成）。
-
-**② `'strict-dynamic'` 的行为惯性**
-
-```
-开启后，'self' 与白名单会被忽略（只认 nonce/hash）
-→ 老代码里靠白名单的脚本会突然挂
-```
-
-**③ 第三方 SDK 加不进来**
-
-```
-统计/客服/支付 SDK 常需要多个域 + 行内脚本
-→ 必须先跑 Report-Only 收集
-```
-
-**④ 报告太多了**
-
-```
-report-uri 收到海量报告 → 存储/告警都爆
-→ 用 report-to + 采样，或只记录关键类型
-```
-
-**⑤ 子域与 CDN**
-
-```
-用了多个 CDN 子域 → 白名单越来越长
-→ 定期清理（不要留"历史遗留"的域名）
-```
-
-### 验证方法
-
-**用 curl 看响应头**：
-
-```bash
-curl -sI https://example.com | grep -iE "strict-transport|content-security|x-frame|x-content|referrer"
-```
-
-**用在线工具**：
-
-```
-securityheaders.com
-observatory.mozilla.org
-```
-
-**"扫一遍拿个 A 评级"** 是很直观的目标。
-
-### 其他值得配的
-
-```
-X-XSS-Protection: 0           （现代浏览器已废弃，建议显式关掉旧的过滤，避免误伤）
-Cross-Origin-Opener-Policy    （防 Spectre 类侧信道，same-origin）
-Cross-Origin-Resource-Policy  （防跨源读取资源，same-site）
-Cross-Origin-Embedder-Policy  （需配合 COOP 使用）
-```
-
-**COOP/CORP/COEP 三兄弟**是"高安全场景"（如需要 SharedArrayBuffer）才需要，普通站点可后置。
-
-### Nginx 里的注意点
-
-```nginx
-# add_header 在子 location 里会"覆盖"父级
-# 如果子 location 有自己的 add_header，父级的会全部失效
-```
-
-**这是最坑的一点**：
-
-```
-父 location 配了 5 个 header
-子 location 只配了 1 个 add_header
-→ 子 location 只剩那 1 个
-```
-
-**解决**：
-
-```
-① 用 include 引入公共 header 片段
-② 或子 location 也写全
-③ 或用 more_set_headers（headers-more 模块，能"追加"）
-```
-
-### 一个"标准模板"（可复制）
+Nginx 的 `add_header` 不会层层叠加：父级 server 配了多个头，子级 location 一旦写了自己的 `add_header`，父级那些头在该 location 下全部失效，只剩子级写的那几个。常见现象是首页响应头齐全，某个静态资源或 API location 下安全头集体丢失。规避方式：把公共头抽成 snippet 文件，各 server/location 统一 `include`；或子 location 把需要的头写全；用 headers-more 模块的 `more_set_headers` 可在追加语义下统一管理。改完要分别请求首页、静态资源、API 路径核对，不能只看一个页面。
 
 ```nginx
 # /etc/nginx/snippets/security-headers.conf
-add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 add_header X-Content-Type-Options "nosniff" always;
-add_header X-Frame-Options "SAMEORIGIN" always;
 add_header Referrer-Policy "strict-origin-when-cross-origin" always;
-add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
-add_header Content-Security-Policy "default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'" always;
 
-# 使用
 server {
     include /etc/nginx/snippets/security-headers.conf;
-    ...
+    location /api/ {
+        # 若此处再写 add_header，上面 include 的头会失效，需一并补齐
+    }
 }
 ```
 
-**`Permissions-Policy`** 关掉不需要的浏览器能力（定位/麦克风/摄像头），减少被滥用面。
+### 验证：curl 看头与在线评级
 
-### 检查清单
+配置落地后用 `curl -I` 或 `curl -sI` 看响应头实际返回，逐条核对名称与值；注意分别请求 HTTP 跳转与 HTTPS 最终响应。在线工具 securityheaders.com 与 Mozilla Observatory 会按头齐全度评级并提示缺失项，适合上线前整体扫一遍。验证时关注两个易漏点：头是否只在部分 location 出现；HSTS 是否真的只由 HTTPS 返回。评级不是唯一目标，但头缺失、值写错、继承失效这类问题能被一次扫出。
 
+跨域资源还要配合 CORP、COOP 等隔离策略，但那属于高安全场景的额外配置，普通站点先把这五个基础头配齐。响应头改动随 Nginx reload 生效，改动后回归一次首页、静态资源与 API 路径；证书与子域 HTTPS 状态变化时，回头复查 HSTS 的 max-age 与 includeSubDomains 是否仍合适。
+
+```bash
+curl -sI https://example.com | grep -iE "strict-transport|x-content|x-frame|referrer|permissions-policy"
 ```
-□ HSTS（先小 max-age 验证）
-□ X-Content-Type-Options: nosniff
-□ X-Frame-Options 或 CSP frame-ancestors
-□ Referrer-Policy: strict-origin-when-cross-origin
-□ CSP（先 Report-Only 观察）
-□ CSP 不用 'unsafe-inline'（改用 nonce/hash）
-□ object-src 'none'、base-uri 'self'
-□ Nginx 子 location 的 add_header 覆盖问题已处理
-□ 用 securityheaders.com 验证
-□ 定期清理白名单里的历史域名
-```
+
+### 落地检查清单
+
+按域名梳理哪些子域支持 HTTPS，再决定 HSTS 的 max-age 与 includeSubDomains；nosniff 全站开启；不需要被嵌入的页面用 frame-ancestors 限制；Referrer-Policy 选跨源脱敏策略；Permissions-Policy 按业务关闭定位、麦克风、摄像头等未用能力。公共头抽到 snippet 统一 include，避免子 location 覆盖；curl 与在线工具各验一遍，后续新增页面或 location 时回归检查响应头，防止新路由把旧头丢掉。
+
+### 本章要点
+
+- HSTS 防协议降级，nosniff 防类型嗅探，frame-ancestors 防点击劫持，Referrer-Policy 防参数泄露，Permissions-Policy 收窄设备能力。
+- HSTS 先小 max-age 验证子域 HTTPS，preload 不可逆程度高，基础设施成熟后再考虑。
+- Nginx add_header 不叠加，子 location 写头会覆盖父级，用 snippet include 统一管理。
+- curl -sI 逐条核对实际响应头，在线工具补全评级，首页与各 location 分别验证。
+- 公共头集中维护，新增路由时回归检查，避免局部页面安全头丢失。

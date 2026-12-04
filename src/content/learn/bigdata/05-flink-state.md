@@ -7,211 +7,162 @@ minutes: 55
 
 ## 一、先弄懂它是什么
 
-**有状态流处理的本质，是把"过去来了哪些数据"记在内存里，再和当前数据一起算出结果；一旦进程挂掉，这份记忆就必须能被完整恢复。**
+把 Flink 流式作业想成一条一直在运转的加工线：每个工序记住之前见过的计数、窗口与状态；机器重启后要能从记住的快照接着算，而不是从头再来。checkpoint 就是周期性给整条加工线拍一致快照，savepoint 是手工留存的版本镜像。本章讲状态后端、快照配置、barrier 对齐、升级迁移与端到端一致性条件，作业 SQL 与窗口定义另有章节。
 
-无状态算子只看当前一条记录，处理完就忘；有状态算子（按 key 聚合、去重、会话窗口、模式匹配）必须记住"每个 key 已经累计了什么"。流是永不停机的，故障恢复时不能从头重放全部历史，所以系统必须周期性地给状态拍快照，这就是 checkpoint 要解决的问题。
+一句话定义：本章讲 state backend（HashMap/RocksDB）与增量 checkpoint、`CheckpointConfig` 间隔/超时/`EXACTLY_ONCE`、barrier 对齐与反压、savepoint 与升级、端到端 exactly-once 需要 source 可重放加 sink 幂等或两阶段提交、checkpoint 失败排查。边界：不重复 DataStream API 与窗口函数写法。
 
-### 状态分两类，存放位置和恢复语义不同
+### 有状态流处理为什么要管状态
 
-```
-Keyed State（按键状态）
-  绑定到流的 key 上，只能在 KeyedStream 的算子里用
-  典型：ValueState、ListState、MapState、ReducingState、AggregatingState
-  并行度变化时按 key 重新分布，随 key 走
+流式作业持续处理无界数据，聚合、去重、会话窗口都依赖历史信息，这些信息存在状态里。故障重启后若状态丢失，计数与窗口全部重算，结果错误且重复。状态管理解决两件事：状态存在哪、多大；故障时如何从一致快照恢复。状态规模随业务增长，后端选型与快照策略直接影响重启恢复速度与资源占用。
 
-Operator State（算子状态）
-  绑定到算子并行实例上，不区分 key
-  典型：Source 的消费位点、Sink 的待提交缓冲、自定义对齐缓冲
-  并行度变化时按实例重分配（均分或轮转）
-```
+### state backend 与增量 checkpoint
 
-**判据**：状态只和某个业务 key（如订单号、用户 id）有关，用 keyed state；状态是"这一个并行实例自己的进度"（如消费偏移量），用 operator state。混用会导致并行度调整后状态错乱。
+HashMap 后端把状态存在 JVM 堆内存，访问快但受堆大小限制，全量快照复制状态。RocksDB 后端把状态存本地磁盘（可配远端增量），支持大状态，代价是访问经过序列化与本地存储。增量 checkpoint 只拍上次快照以来的变更，大状态下缩短快照时长、减少传输；全量快照每次复制全部状态。状态很大时选 RocksDB 加增量，状态小且追求快选 HashMap。后端类型在作业配置里固定，迁移要走 savepoint。
 
-### 状态大小直接决定托管内存与快照成本
+### checkpoint 配置与一致性级别
 
-```
-小状态（几十万 key 以内）：常驻堆内存，访问快，快照开销小
-大状态（亿级 key）：堆内存放不下，必须落盘到 RocksDB，访问要走磁盘，快照增量
-状态膨胀的常见原因：去重集合只加不减、key 设计过细、会话超时没配 TTL
-```
+`CheckpointConfig` 设间隔（多久拍一次）、超时（单次快照最长时长）、最小间隔（两次快照缓冲）与一致性级别。`EXACTLY_ONCE` 保证快照里每条记录只算一次；`AT_LEAST_ONCE` 可能重复但快照更快。间隔权衡：太短增加快照压力与反压，太长故障重算范围大。超时过小会把慢快照判失败；最小间隔避免快照堆叠。外部快照保留策略决定失败与取消后快照是否留存。
 
-托管内存（managed memory）在批处理中主要给排序、哈希等算子用；流处理的 RocksDB 后端使用堆外本地磁盘存储状态，受 TaskManager 内存与本地磁盘配额约束。状态超出内存预算会触发 RocksDB 写盘、压缩甚至 RocksDB 超时，表现为处理延迟陡增。
+### barrier 对齐与反压
 
-### checkpoint：barrier 把无限流切成可快照的片段
+checkpoint 靠插入流中的 barrier 标记划分快照边界：算子收到所有输入分区的 barrier 后对齐，快照自己状态再向下游转发。某工序处理慢形成反压，barrier 对齐被拖住，快照时长拉长甚至超时。反压来源：下游算子慢、外部写入阻塞、状态访问慢或资源不足。看作业背压指标与各算子忙闲定位卡点；反压不解决，checkpoint 反复失败，作业最终不稳。
 
-```
-Source ──┬── record ──┬── record ──┬── Barrier(n) ──┬── record ──►
-         │            │            │                │
-        上游注入 barrier，编号 n，沿数据流向下游扩散
+### savepoint 与版本升级
 
-下游多输入算子：
-  对齐（align）：先到的 barrier 通道暂停消费，等所有通道都到 barrier
-  对齐完成 → 异步拍状态快照 → 继续放行暂停的通道
-  对齐期内其他通道的数据堆积，反压会放大对齐等待时间
-```
+savepoint 是手工触发的快照，用于版本升级、迁移后端、调整并行度或备份回滚。从 savepoint 启动作业可恢复对应状态；升级 Flink 版本或改状态结构时，用 savepoint 迁移，避免直接换集群丢状态。改算子并行度、重分区后从 savepoint 恢复，状态按新布局重分配。savepoint 路径与保留策略在部署时规划，升级前先留一份可用镜像。
 
-barrier 是从 source 周期性注入的记录标记，不承载业务数据。快照是异步的：触发后状态后台复制/落盘，主处理流可以继续跑，不阻塞业务太久。对齐是 exactly-once 语义下的要求；at-least-once 可以跳过对齐，barrier 一到就快照，速度更快但恢复后可能重复处理。
+### 端到端 exactly-once 条件
 
-### 状态后端：内存型与磁盘型的取舍
-
-| 状态后端 | 状态存放 | 快照方式 | 适用场景 | 主要代价 |
-| --- | --- | --- | --- | --- |
-| HashMap（Heap） | JVM 堆内存 | 全量快照到远程存储 | 状态小、访问延迟敏感 | 状态大小受堆内存限制，GC 压力大 |
-| RocksDB | 本地磁盘（LSM 树） | 增量快照，可压缩 | 状态大、需要水平扩展 | 单次读写走磁盘，延迟高于堆内存 |
-| 变体/企业后端 | 以当前版本文档为准 | 以当前版本文档为准 | 特定托管环境 | 先核对官方支持矩阵 |
-
-**判据**：状态远小于堆内存时优先堆后端，少一层磁盘读写；状态增长到亿级 key 或单机内存装不下时，再切 RocksDB。后端不是越快越好，而是和状态规模匹配。
-
-### exactly-once 的三个前提，缺一条都只能是 at-least-once
-
-```
-① Source 可重放、可回拨
-   消费位点随快照一起保存，故障后从上一个 checkpoint 的位点继续读
-   不可重放的 Source（如无重放能力的本地文件流）做不到端到端精确一次
-
-② 状态快照与 Sink 事务绑定到同一个 checkpoint
-   状态快照成功的同一个 barrier 周期内，Sink 的待提交数据一起提交
-   两阶段提交（2PC）：预提交随快照落盘，快照确认后正式提交
-
-③ Sink 支持幂等写入或事务写入
-   幂等：重复写同一主键结果不变（upsert、主键去重表）
-   事务：写入在事务内，checkpoint 确认后才 commit，失败则 abort 回滚
-```
-
-**边界**：只把 Flink 内部状态配成 exactly-once，不等于端到端 exactly-once。Sink 如果直接 append 写无主键的日志文件，重跑必然产生重复记录；Source 如果不能回拨位点，故障后历史数据无法重建。三者必须同时成立。
-
-### savepoint 与 checkpoint 是两类用途
-
-| 维度 | checkpoint | savepoint |
-| --- | --- | --- |
-| 触发方式 | 框架按周期自动触发 | 用户手动触发 |
-| 目的 | 故障恢复，失败重启后续跑 | 升级、改并行度、迁移、改逻辑、留档 |
-| 生命周期 | 按保留策略自动清理 | 长期保留，用户主动删除 |
-| 兼容性 | 同一作业版本内恢复 | 要求跨版本兼容，升级时按官方步骤迁移 |
-
-### watermark 与迟到数据决定"状态里的窗口何时关闭"
-
-```
-watermark(t)：声明事件时间早于 t 的数据已基本到齐
-窗口到 watermark 后触发计算并可清理对应状态
-超过 watermark 到达的数据为迟到数据：丢弃 / 进侧输出流 /  allowed lateness 内再更新
-```
-
-**判据**：窗口结果比业务明细少，先查 watermark 策略与 allowed lateness；状态里残留大量过期窗口 key，说明窗口触发后没正确清理状态。
+Flink 内部 checkpoint 保证算子状态一致，但端到端还要求两头：source 可重放（故障后能从快照对应位置重读记录，如带偏移量的消息队列）；sink 要么幂等（重复写不产生重复结果），要么支持两阶段提交（随 checkpoint 事务提交）。只满足内部一致性，下游写入仍可能重复或丢数据。三者齐备：可重放 source、一致状态后端、幂等/事务 sink，端到端 exactly-once 才成立。
 
 ## 二、动手：带 keyed state 的 WordCount，开 checkpoint 并观察恢复
 
-示意：以下作业需要 Flink Standalone / YARN / K8s 集群或本地 Flink 运行环境，依赖 Flink DataStream API 与 Kafka connector；参数名以当前版本文档为准。
+1. 配置状态后端与 checkpoint：
+
+大状态选 RocksDB 增量，小状态选 HashMap；间隔超时按规模定。
 
 ```java
-// WordCountWithCheckpoint.java（示意，Java/Pojo 结构按工程实际补全）
+// 环境配置片段
 StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
-
-// 周期性 checkpoint，间隔与超时按流量调整；checkpoint 存储路径指向分布式存储
-env.enableCheckpointing(60_000L); // 60 秒一次，示意值
-CheckpointConfig cfg = env.getCheckpointConfig();
-cfg.setCheckpointingMode(CheckpointingMode.EXACTLY_ONCE);
-cfg.setCheckpointTimeout(120_000L);
-cfg.setMinPauseBetweenCheckpoints(30_000L);
-cfg.setTolerableCheckpointFailureNumber(3);
-// 状态后端：大状态换 EmbeddedRocksDBStateBackend；小状态用 HashMapStateBackend
-env.setStateBackend(new HashMapStateBackend());
-
-// Source：Kafka 可重放，位点纳入快照
-KafkaSource<String> source = KafkaSource.<String>builder()
-    .setBootstrapServers("kafka-1.internal:9092,kafka-2.internal:9092")
-    .setTopics("wc-input")
-    .setGroupId("flink-wc")
-    .setStartingOffsets(OffsetsInitializer.committedOffsets(OffsetResetStrategy.LATEST))
-    .setValueOnlyDeserializer(new SimpleStringSchema())
-    .build();
-
-DataStream<String> lines = env.fromSource(source, WatermarkStrategy.noWatermarks(), "kafka-source");
-
-DataStream<Tuple2<String, Long>> counts = lines
-    .flatMap((String line, Collector<String> out) -> {
-        for (String w : line.split("\\s+")) { if (!w.isEmpty()) out.collect(w); }
-    })
-    .returns(Types.STRING)
-    .keyBy(word -> word)
-    .process(new KeyedProcessFunction<String, String, Tuple2<String, Long>>() {
-        private ValueState<Long> count;
-        @Override
-        public void open(Configuration p) {
-            count = getRuntimeContext().getState(
-                new ValueStateDescriptor<>("count", Long.class));
-        }
-        @Override
-        public void processElement(String word, Context ctx, Collector<Tuple2<String, Long>> out) throws Exception {
-            Long c = count.value();
-            c = (c == null) ? 1L : c + 1L;
-            count.update(c);
-            out.collect(Tuple2.of(word, c));
-        }
-    })
-    .returns(Types.TUPLE(Types.STRING, Types.LONG));
-
-// Sink：两阶段提交，依赖 Kafka 事务；语义边界见下方说明
-KafkaSink<String> sink = KafkaSink.<String>builder()
-    .setBootstrapServers("kafka-1.internal:9092,kafka-2.internal:9092")
-    .setRecordSerializer(Schema.of(Types.STRING))
-    .setDeliveryGuarantee(DeliveryGuarantee.EXACTLY_ONCE)
-    .setTransactionalIdPrefix("wc-tx-")
-    .build();
-counts.map(r -> r.f0 + "," + r.f1).sinkTo(sink);
-
-env.execute("wordcount-checkpoint");
-```
-
-```yaml
-# flink-conf.yaml（示意片段，完整项以当前版本文档为准）
-execution.checkpointing.interval: 60000
-execution.checkpointing.mode: EXACTLY_ONCE
-execution.checkpointing.timeout: 120000
-execution.checkpointing.min-pause: 30000
-state.backend.type: hashmap          # 大状态改为 rocksdb
-state.checkpoints.dir: file:///data/flink/checkpoints
-state.savepoints.dir: file:///data/flink/savepoints
+env.setStateBackend(new EmbeddedRocksDBBackend(env.getConfiguration()));
+env.getCheckpointConfig().setCheckpointInterval(60_000);
+env.getCheckpointConfig().setCheckpointTimeout(10_000);
+env.getCheckpointConfig().setMinPauseBetweenCheckpoints(30_000);
+env.getCheckpointConfig().setCheckpointingMode(CheckpointingMode.EXACTLY_ONCE);
 ```
 
 ```bash
-# 提交作业；故意 kill 一个 TaskManager 后观察从最近 checkpoint 恢复
-flink run -c com.example.WordCountWithCheckpoint ./job.jar
+# 查看作业 checkpoint 配置与最近快照
 flink list
-# 触发 savepoint（升级/改并行度前使用）
-flink savepoint <jobId> file:///data/flink/savepoints
+flink info <job>
 ```
 
-**观察点**：Web UI 的 Checkpoint 页盯两个数：Completed checkpoints 计数是否持续增长、最新 checkpoint 的 State Size 与 Alignment Duration；手动杀 TaskManager 后，日志里应看到从最近一次成功 checkpoint 恢复，Kafka 位点回到该 checkpoint 对应的偏移量。
+2. 写带 keyed state 的作业：
+
+按 key 聚合计数，状态由后端托管。
+
+```java
+DataStream<String> text = env.addSource(kafkaSource);
+text.flatMap((line, out) -> ...)
+  .keyBy(word -> word)
+  .process(new CountFunction())
+  .addSink(redisSink);
+```
+
+```text
+# CountFunction 用 ValueState 存每词计数
+# 故障重启后从快照恢复计数，不从头重算
+```
+
+3. 观察 barrier 对齐与反压：
+
+在 Web UI 或指标看各算子忙闲与快照时长。
+
+```bash
+# 作业指标：背压、busy、checkpoint 持续时间
+flink list -r
+```
+
+```text
+# 排查方向
+# 某算子 busy 高、其他空闲 -> 下游或该算子卡点
+# checkpoint 时长逐次拉长 -> 反压或状态增长，先定位慢算子
+```
+
+4. 留 savepoint 做升级迁移：
+
+升级前触发 savepoint，从镜像恢复。
+
+```bash
+# 触发 savepoint
+flink savepoint <job-id> /flink/savepoints
+# 从 savepoint 启动
+flink run -s /flink/savepoints/<dir> job.jar
+```
+
+升级 Flink 版本或调整并行度后，按新布局从 savepoint 恢复状态。
+
+5. 核对端到端一致性条件：
+
+确认 source 可重放、sink 幂等或两阶段提交。
+
+```text
+# 条件核对
+# source：消息队列记录偏移量，故障后可从快照位置重读
+# sink：幂等写入去重，或开启两阶段提交随 checkpoint 提交
+# 缺任一条件，端到端只能做到至少一次
+```
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| checkpoint 频繁超时失败 | 状态过大或快照写远端存储慢 | State Size、快照耗时、远端存储带宽 |
-| 对齐时间长、延迟堆积 | 多输入通道速率不均，barrier 等慢通道 | 各输入通道速率、反压指标 |
-| 恢复后结果重复 | Sink 只支持 append，未做幂等/事务 | Sink 写入方式、主键去重、事务配置 |
-| 状态持续膨胀不释放 | 窗口/key 过期后状态未清理 | TTL 配置、窗口触发与状态清理逻辑 |
-| RocksDB 读写延迟陡增 | 本地磁盘满或 compaction 跟不上 | 磁盘容量、 RocksDB compaction 队列 |
-| savepoint 升级后无法恢复 | 算子/串行化类结构变了，兼容性破坏 | 算子 uid、类结构变更记录、官方迁移步骤 |
-| 窗口统计偏少 | watermark 过激，迟到数据被丢弃 | watermark 策略、allowed lateness、侧输出条数 |
+| checkpoint 反复超时失败 | 反压拖住 barrier 对齐，或状态增长过快 | 看算子 busy/背压与快照时长，定位慢算子 |
+| 大状态下快照很慢 | 用了全量快照或 HashMap 后端 | 评估 RocksDB 增量 checkpoint，核对状态规模 |
+| 重启后计数从头算起 | 快照未生效或 source 偏移未对齐 | 查 checkpoint 配置与 source 可重放位置 |
+| 升级后状态丢或对不上 | 未从 savepoint 迁移，后端/结构变更直接换 | 用升级前 savepoint 恢复，核对状态布局 |
+| 下游出现重复结果 | sink 非幂等且未开两阶段提交 | 核对 sink 写入方式，补幂等或事务提交 |
+| 快照间隔过短堆叠 | 最小间隔与超时配置不合理 | 调大 minPause 与间隔，降低快照压力 |
+| 小状态作业状态受限 | 误用 RocksDB 大状态后端 | 小状态可换 HashMap 后端减访问开销 |
 
 ## 四、五个坑
 
-1. **把 Flink 内部 exactly-once 当成端到端不重**：Source 不可重放或 Sink 无幂等，重跑照样重复，必须三段一起核对。
-2. **大状态还用堆内存后端**：堆被撑爆触发频繁 Full GC，应切 RocksDB 并用增量快照。
-3. **不设状态 TTL**：去重集合、会话状态只增不减，状态随时间无限膨胀。
-4. **用 checkpoint 做版本迁移**：checkpoint 不保证跨版本兼容，升级前必须手动触发 savepoint。
-5. **exactly-once 模式下忽略对齐成本**：多输入速率悬殊时对齐等待会放大延迟，必要时评估 at-least-once + 幂等 Sink 的组合。
+1. **只开内部 checkpoint 就宣称端到端精确一次**
+   现象：下游重复写或丢数据，结果对不上。
+   原因：缺可重放 source 与幂等/事务 sink。
+   怎么避免：三个条件齐备再承诺 exactly-once，缺一则按至少一次处理。
+
+2. **大状态用全量快照**
+   现象：快照时长逐次拉长，反压下频繁超时。
+   原因：HashMap 后端或未启用增量 checkpoint。
+   怎么避免：大状态选 RocksDB 增量，只拍变更部分。
+
+3. **反压不治理任由 checkpoint 失败**
+   现象：快照反复超时，作业稳定性下降。
+   原因：慢算子阻塞 barrier 对齐，未先定位卡点。
+   怎么避免：按 busy/背压指标找到慢算子，先解反压再调快照参数。
+
+4. **升级不用 savepoint 直接换集群**
+   现象：状态丢失，聚合与窗口从头重算。
+   原因：版本或结构变更未走快照迁移。
+   怎么避免：升级前触发 savepoint，从镜像恢复到新作业。
+
+5. **快照间隔压得太短**
+   现象：快照互相堆叠，资源被快照占用，业务处理被挤压。
+   原因：间隔与最小间隔没留缓冲。
+   怎么避免：按状态规模设间隔与 minPause，超时给足慢快照余量。
 
 ## 五、检查清单
 
 ```text
-[ ] Source 位点纳入快照，且支持从快照位点重放
-[ ] 状态类型与 keyed/operator 归属正确，并行度调整后可重分布
-[ ] 状态后端与状态规模匹配，大状态使用 RocksDB 增量快照
-[ ] checkpoint 间隔、超时、最小间隔与失败容忍次数已按流量设定
-[ ] Sink 开启幂等 upsert 或两阶段事务，事务前缀与隔离策略核对过
-[ ] 窗口 watermark、allowed lateness 与迟到侧输出策略已明确并监控
-[ ] 升级/改并行度前触发 savepoint，并验证可从该 savepoint 恢复
+[ ] 理解有状态流处理为何要状态快照与故障恢复
+[ ] 按状态规模选 HashMap 或 RocksDB 后端，大状态用增量 checkpoint
+[ ] CheckpointConfig 间隔、超时、最小间隔与一致性级别配置合理
+[ ] 作业按 EXACTLY_ONCE 配置，快照边界由 barrier 对齐划分
+[ ] 能通过算子 busy/背压指标定位反压卡点
+[ ] 快照时长拉长先查反压与状态增长，不只调超时
+[ ] 升级、调并行度、迁后端前触发 savepoint 并从镜像恢复
+[ ] source 记录偏移量可重放，故障后能从快照位置重读
+[ ] sink 幂等去重或支持两阶段提交，随 checkpoint 事务落地
+[ ] 端到端 exactly-once 三条件齐备才承诺精确一次
 ```

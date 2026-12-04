@@ -1,240 +1,91 @@
 ---
 title: Ceph 出问题时先看什么（PG 不干净、OSD down）
-description: 四个最常见故障的排查顺序、为什么"先等 ISR 收敛"比"立刻删 OSD"重要、以及限流避免业务被拖死。
+description: 集群健康分层读法，PG 三种不干净状态含义与处理顺序，OSD down 三类原因，安全销毁与数据修复风险边界。
 date: 2025-09-06
 tags: [Ceph,存储,排障,分布式]
 ---
 
-### 排查的固定顺序
+### 起因：集群告警上来，先看哪一行才不会误删 OSD
+
+分布式存储告警响起时，最忌讳看到 OSD down 就直接销毁重建，或看到 PG 不健康就盲目 repair。Ceph 出问题有明确观察顺序：先看集群整体健康与归置组状态，再区分 PG 降级、陈旧还是不一致，最后判断 OSD 是进程挂了、磁盘坏了还是网络断了。这篇讲排障先看什么、各状态含义与处理顺序、OSD down 三类根因，以及安全销毁与修复的风险边界；搭建演练与架构概念另文展开，本篇聚焦定位与处置分寸。
+
+### ceph -s 与 health detail 的分层读法
+
+`ceph -s` 给集群概览：健康状态、PG 总数与各状态分布、OSD 数量与 up/in 情况、容量占用。先看 HEALTH 是 OK、WARN 还是 ERR，再看 PG 状态占比和 OSD 是否有 down。`ceph health detail` 展开具体告警条目，每条告警对应哪些 PG、哪些 OSD，是定位问题对象的入口。不要只看概览颜色就下结论，detail 里的具体对象才是处置目标。
 
 ```bash
-ceph -s                 # 总体状态
-ceph health detail      # 具体原因
-ceph osd tree           # 谁是 up 谁是 in
-ceph pg stat            # PG 分布
-```
-
-**不要一上来就 `ceph osd out`**：那会触发数据重平衡，可能让本来就紧张的环境雪上加霜。
-
-### 常见故障一：OSD down 但 in
-
-```bash
-ceph osd tree
-# 10  hdd  1.00000  osd.10  down  1.0   ← down 且 in=1
-```
-
-**含义**：
-
-```
-down：OSD 进程不可达（网络/进程/磁盘）
-in  ：仍然参与数据分布
-```
-
-**危险**：如果是"短暂网络抖动"，很快会恢复；如果长时间 down，PG 会 degraded，其他 OSD 承担更多。
-
-**排查**：
-
-```bash
-# 1. OSD 进程在吗
-systemctl status ceph-osd@10
-journalctl -u ceph-osd@10 -n 30
-
-# 2. 节点网络
-ceph osd metadata 10 | grep -E "hostname|front_addr"
-
-# 3. 磁盘健康
-smartctl -a /dev/sdX | grep -E "Reallocated|Pending|Health"
-```
-
-**处理**：
-
-```
-① 进程挂了 → 重启，看日志
-② 磁盘坏 → 换盘（同 OSD ID 重建）
-③ 网络抖动 → 等恢复（同时把 backfill 限速）
-④ 节点彻底坏了 → 先在 CRUSH 里标记 out（谨慎），再换机
-```
-
-### 常见故障二：PG 一直 degraded
-
-```bash
-ceph pg stat
-# 1000 pgs: 960 active+clean, 40 active+degraded
-```
-
-**含义**：有 PG 的副本数不足（3 副本只剩 2）。
-
-**何时可等**：
-
-```
-① OSD 只是短暂 down → 等它回来（PG 会自动恢复）
-② 正在 backfill → 看恢复速率
-```
-
-```bash
-ceph -s | grep -A4 recovery
-# 看 io/sec 与预计完成时间
-```
-
-**何时要动手**：
-
-```
-① 有 OSD 永久丢失（磁盘坏且不修）
-   → 标记 out，让数据在其他 OSD 上重建
-② backfill 卡住（长时间不推进）
-   → 查网络、查目标 OSD 是否快满
-```
-
-### 常见故障三：backfill 把业务拖死
-
-**现象**：
-
-```
-业务读延迟飙升，同时 ceph -s 显示大量 backfilling
-```
-
-**原因**：恢复流量抢占了业务 IO。
-
-**限流（这是必需的）**：
-
-```bash
-# 降低同时恢复的 PG 数与每 OSD 的 backfill 数
-ceph config set osd osd_max_backfills 1
-ceph config set osd osd_recovery_max_active 1
-ceph config set osd osd_recovery_sleep 0.1
-
-# 让业务 IO 优先
-ceph config set osd osd_client_op_priority 63
-ceph config set osd osd_recovery_op_priority 40
-```
-
-**更细的控制（按时间段）**：
-
-```bash
-# 白天限死，晚上放开
-# 用 cron 切换
-0 8 * * * ceph config set osd osd_max_backfills 1
-0 22 * * * ceph config set osd osd_max_backfills 8
-```
-
-### 常见故障四：OSD 快满（nearfull / full）
-
-```bash
-ceph osd df tree
-# 单 OSD 到 85%（nearfull）→ 开始告警
-# 到 95%（full）→ 该 OSD 停止写入
-```
-
-**"一个 OSD 满，整个集群写不进去"的原因**：
-
-```
-CRUSH 决定了某个 PG 的副本落在哪些 OSD
-如果其中一个 OSD 满，那个 PG 就写不进
-→ 该 PG 上的业务报错
-```
-
-**处理（按优先级）**：
-
-```
-① 临时：把满的 OSD weight 调低（让数据迁走）
-   ceph osd reweight 12 0.9
-
-② 中期：加 OSD / 加盘（扩容）
-③ 长期：调整 CRUSH 让分布均匀，或调 full ratio（不推荐）
-```
-
-**监控**：
-
-```bash
-# 每个 OSD 的使用率
-ceph osd df | awk 'NR>1 {print $1, $2, $NF}'
-# 或看 ceph osd df tree 的 %USE 列
-```
-
-### 常见故障五：时钟偏移（clock skew）
-
-```
-ceph health detail: clock skew detected on mon.x, mon.y
-```
-
-**原因**：MON 之间时间不同步（> 0.05s）。
-
-**处理**：
-
-```bash
-timedatectl status
-chronyc sources -v
-chronyc tracking     # 看 System time 偏差
-```
-
-**Ceph 对时间敏感**：MON 的 Paxos 依赖时间戳。
-
-**建议**：全集群统一 chrony 指向同一上游，且 `makestep` 允许大幅纠正。
-
-### 常见故障六：pool 的 PG 数不合理
-
-```bash
+# 集群概览
+ceph -s
+# 展开健康告警与受影响对象
 ceph health detail
-# too many PGs per OSD (312 > max 250)
+# 查看 PG 状态分布
+ceph pg stat
 ```
 
-**为什么重要**：
+读法顺序是从整体到局部：先判断是大面积异常还是个别对象，再按 detail 指向的 PG 或 OSD 深入。容量接近上限、PG 大量降级、OSD 持续掉线，分别对应不同处置方向，混在一起判断容易误操作。
 
-```
-PG 太多 → 每个 OSD 要维护大量 PG 状态 → 内存与 CPU 压力大 → 性能下降
-```
+`ceph health detail` 的告警分信息、警告、错误级别，先处理错误级再看警告。概览里的容量使用率要单独留意：容量逼近上限会触发回退保护，新写入受限，和副本缺失是两类问题。记录告警出现时间，对照近期扩容、换盘、网络变更与 OSD 重启记录，缩小问题范围。
 
-**计算**：
+健康状态还会反映 mon、Mgr、OSD 各组件的在线情况：监控节点丢失会影响集群决策，Mgr 掉线影响监控面板与调度，这些和 PG 不健康是不同层面的问题。先确认控制面组件正常，再看数据面副本状态。排障命令输出保留一份，记录当时容量、PG 分布与 OSD 状态，便于后续对比恢复进度。
 
-```
-PG 总数 ≈ (OSD 数 × 100) / 副本数
-每 OSD 的 PG 数 ≈ PG 总数 × 副本数 / OSD 数
-```
+### PG 三种不干净状态与处理顺序
 
-**处理**：
+PG（归置组）不健康有几种典型状态。`degraded` 表示副本暂时不全，有 OSD 离线导致部分对象缺副本，集群仍可读写，等待恢复即可；`stale` 表示监控端长时间没收到该 PG 所在 OSD 的更新，状态可能已过时，先确认 OSD 心跳与网络；`inconsistent` 表示副本内容校验不一致，对象数据存在分歧，需要谨慎修复。处理顺序一般是先恢复 OSD 与网络让副本补齐，再处理真正的数据不一致。
 
-```
-① 减少不必要的 pool（合并或删除）
-② 调小 pool 的 pg_num（只能减不能随便减，需要工具）
-③ 加 OSD（分散 PG）
-```
-
-**注意**：`pg_num` 只能"增大"（在线），减小需要 `ceph osd pool set <pool> pg_num` 配合 `pgp_num` 与新工具，风险高。
-
-### 一个"全集群慢"的排查表
-
-| 检查项 | 命令 | 判据 |
+| PG 状态 | 含义 | 优先动作 |
 | --- | --- | --- |
-| 整体健康 | `ceph -s` | 有无 HEALTH_WARN/ERR |
-| 恢复流量 | `ceph -s \| grep recovery` | 是否有大量 backfill |
-| OSD 负载 | `ceph osd perf` | 各 OSD 的 apply/commit 延迟 |
-| 网络 | `ceph osd perf` 的延迟突增 | 是否有网络问题 |
-| 磁盘 | `iostat -x 1` | await 与 %util |
-| PG 分布 | `ceph pg stat` | 是否有 stuck PG |
-| 客户端 | 客户端 `rbd`/`cephfs` 的延迟 | 是客户端侧还是集群侧 |
+| degraded | 副本暂时缺失，可读写 | 查对应 OSD 是否 up，等待回填恢复 |
+| stale | 监控未收到更新，状态过时 | 查 OSD 心跳、网络与 mon 连接 |
+| inconsistent | 副本校验不一致，数据分歧 | 先备份现场，再评估 repair 范围 |
+| recovering | 副本正在回填补齐 | 观察恢复进度，不重复触发操作 |
 
-**`ceph osd perf` 非常有用**：
+degraded 多数是短暂状态，OSD 恢复后自动回填；持续不恢复再看 OSD 负载与网络。inconsistent 不能上来就 repair，先确认是哪几个副本分歧、有没有最新副本可参照，盲目修复可能覆盖正确数据。
+
+查看具体 PG 状态时，列出受影响 PG 及其所在 OSD，判断分歧是单对象还是整组。stale 往往是心跳或监控连接问题，OSD 恢复通信后状态会自动刷新，不必急于动数据。恢复期间观察回填速度与后台 IO 占用，避免恢复流量和业务读写互相挤压。
+
+PG 状态会随 OSD 恢复自动迁移和回填，短时间的 degraded 不必干预；只有长期不收敛、回填停滞或状态反复跳转时，才深入查 OSD 健康与网络。多 PG 同时异常通常指向共同底层问题（某主机、某交换机或某后端池），而不是逐个对象的数据损坏。定位共同节点后再决定是恢复连通还是处理硬件。
+
+### OSD down 的三类原因
+
+OSD 状态 down，根因分三类：进程问题、磁盘问题、网络问题。进程问题指 OSD 服务崩溃或被 OOM 杀掉，看系统日志与 OSD 日志有无异常退出；磁盘问题指底层盘故障、坏道或文件系统损坏，表现为读写超时、I/O 错误；网络问题指 OSD 与集群心跳中断，进程本身正常但连不上其他节点。三类处置完全不同，先区分再动手。
 
 ```bash
-ceph osd perf
-# osd  fs_commit_latency(ms)  fs_apply_latency(ms)
-#  10                    2.1                  1.8
-#  11                   25.0                 18.0    ← 明显异常
+# 查看 OSD 状态与所属主机
+ceph osd tree
+# 查看指定 OSD 详细状态
+ceph osd tree <osd-id>
+# 结合系统日志定位进程退出或磁盘错误
+journalctl -u ceph-osd@<osd-id>
 ```
 
-**某个 OSD 延迟远高于其他** → 那块盘/那个节点有问题。
+进程崩溃可先尝试重启 OSD，观察是否反复退出；磁盘问题要准备换盘流程，不要在坏盘上反复重试；网络问题先查链路、心跳端口与防火墙。OSD down 后其他副本承担流量，短时间内延迟上升属正常，重点是尽快恢复冗余而非急于清空旧盘。
 
-### 检查清单
+区分三类根因要看证据：进程日志有段错误或 OOM 记录属进程问题；dmesg 与系统日志出现 I/O 错误、坏道属磁盘问题；进程存活但 peer 心跳超时、网络不通属网络问题。同一主机多块盘同时异常，优先查主机电源、总线与网络，而不是逐盘判定硬件损坏。重启 OSD 后观察是否重新加入集群、PG 是否开始回填。
 
+OSD 短暂下线又自动恢复，要看是否反复抖动：频繁上下线会触发副本迁移与数据平衡，拖累整体性能。记录每次掉线时间与对应系统事件，判断是资源不足、温度电源还是链路不稳。磁盘硬件问题要走更换流程：先确认冗余充足，再把故障 OSD 上的数据迁出，最后销毁旧盘，不在健康副本不足时贸然摘除。
+
+### safe-to-destroy 与 pg repair 的风险边界
+
+销毁 OSD 前先用 `ceph osd safe-to-destroy` 检查：只有该 OSD 上的数据已迁移、不再承担副本，销毁才安全；提示不安全时，强行 destroy 会造成数据丢失。PG 修复命令 `ceph pg repair` 用于处理不一致副本，但它会按集群判断重写对象，修复前应确认已有备份或可参照的正确副本，明确修复范围，避免把错误副本扩散到其他副本。
+
+```bash
+# 判断 OSD 是否可以安全销毁
+ceph osd safe-to-destroy <osd-id>
+# 对指定不一致 PG 执行修复（先确认现场）
+ceph pg repair <pgid>
 ```
-□ 故障先看 ceph -s + health detail（不盲目操作）
-□ OSD down 先查进程/磁盘/网络，再决定是否 out
-□ 恢复期一定限流（backfill/recovery 参数）
-□ 业务 IO 优先级高于恢复
-□ 监控单 OSD 使用率（85% 预警）
-□ 发生 nearfull 先 reweight 再扩容
-□ 时钟统一（chrony）
-□ 每 OSD 的 PG 数 < 200
-□ 用 ceph osd perf 找异常 OSD
-□ 有 runbook（含"先等 ISR 收敛"这一条）
-```
+
+风险边界要记住：恢复副本补齐是常规操作，数据不一致修复是高风险动作；网络与进程问题优先恢复连通，磁盘问题按换盘流程走。处置全程留痕：告警时间、受影响对象、判断依据、执行命令与结果。出现大面积 ERR、容量告急或多 OSD 同时掉线时，先限流保护业务读取，再按顺序恢复，避免恢复风暴把集群拖垮。
+
+销毁与重建 OSD 前确认副本冗余满足要求：集群健康度回到可容忍范围，待销毁 OSD 不再承载最新数据。repair 之后复查 PG 状态是否转为干净，对象校验是否通过；若修复后仍不一致，停止重复执行，保留现场升级处理。日常把 OSD 容量、心跳延迟、PG 状态纳入监控，让问题在影响业务前被发现，而不是等告警响起才排查。
+
+排障顺序总结为先控制面后数据面、先连通后数据、先恢复冗余再处理分歧。每一步记录判断依据与执行结果，避免在压力下连续执行多个高风险动作。集群出现连锁反应时，优先保护业务读取与现有副本完整，再逐步恢复后台回填与平衡。
+
+### 本章要点
+
+- 先 `ceph -s` 看整体健康、PG 分布与 OSD up/in，再用 `health detail` 定位具体 PG 与 OSD，不凭概览颜色下结论。
+- degraded 副本暂缺可等待回填，stale 先查心跳网络，inconsistent 属数据分歧，先备份现场再评估修复。
+- OSD down 分进程崩溃、磁盘故障、网络中断三类，处置不同，先看日志区分根因再动手。
+- 销毁 OSD 前 `safe-to-destroy` 确认数据已迁完，不安全时强毁会丢数据。
+- `pg repair` 重写不一致副本属高风险，先确认正确副本与修复范围，防止错误扩散。
+- 大面积异常先限流保护业务，按顺序恢复，避免恢复风暴；全程记录告警对象、判断依据与执行结果。

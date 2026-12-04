@@ -1,208 +1,94 @@
 ---
 title: OpenShift 和原生 K8s 到底差在哪
-description: 多出来的东西（Route/SCC/OperatorHub/ImageStream）、企业为什么买它、以及运维者需要额外掌握的四件事。
+description: 内置路由、镜像流、安全约束、构建配置与上游对应物，安全约束替代旧权限模型，企业支持许可成本，适用场景与迁移边界。
 date: 2024-05-15
 tags: [云原生,Kubernetes,流程]
 ---
 
-### 它不是"另一个 K8s"
+### 起因：团队在原生 K8s 上拼了一堆组件，有人问要不要直接上 OpenShift
 
-```
-OpenShift = Kubernetes + 一堆默认装好的企业组件 + 强约束的安全模型
-```
+原生 Kubernetes 提供调度、部署、服务发现等核心能力，外围的路由、镜像管理、安全约束、构建流水线往往要自行选型拼装。OpenShift 在上游 K8s 之上内置了一套 Opinionated 组件与企业支持，开箱程度更高，但也带来许可成本与额外学习面。这篇对比两者差异：内置组件及对应上游物、SCC 替代 PSP 的安全模型、企业支持与许可成本、什么场景值得多花钱，以及迁移边界；不展开具体安装命令。
 
-原生 K8s 是"裸引擎"，OpenShift 是"整车"。
+### 内置组件与上游对应物
 
-### 多出来的核心组件
+OpenShift 把若干常见周边能力做成内置对象。Router 承担入口路由，对应上游 Ingress Controller；ImageStream 管理镜像流与标签，对应自有镜像仓库与标签策略；BuildConfig 负责从源码或镜像构建，对应 CI/CD 构建流水线；OperatorHub 提供应用与算子分发，对应上游 Operator 与应用市场。
 
-| 组件 | 作用 | 原生 K8s 对应 |
+| OpenShift 组件 | 上游 K8s 对应物 | 解决的问题 |
 | --- | --- | --- |
-| Route | 七层入口（自动 TLS） | Ingress（需自己装 Controller） |
-| SCC | 安全上下文约束 | PodSecurity（较松） |
-| ImageStream | 镜像版本抽象（可触发构建/部署） | 无（直接用镜像 tag） |
-| OperatorHub | Operator 市场 | 手动装 |
-| BuildConfig | 内置镜像构建 | 需外部 CI |
-| 内置监控 | Prometheus + Alertmanager 预装 | 自己装 |
+| Router | Ingress Controller | 集群入口路由与 TLS |
+| ImageStream | 镜像仓库 + 标签策略 | 镜像版本追踪与触发 |
+| BuildConfig | 外部 CI 构建流水线 | 集群内源码到镜像构建 |
+| SCC | 安全策略（旧 PSP 演进） | 工作负载运行时权限约束 |
+| OperatorHub | Operator 生态与分发 | 应用安装与生命周期管理 |
 
-**Route 的方便之处**：
+内置的价值是默认集成、版本绑定一致；代价是这些对象有自己的概念与用法，不能完全按上游习惯直接套用。理解差异时先把 OpenShift 对象映射到上游对应能力，再看额外约束。
+
+### SCC 替代 PSP 的安全模型
+
+Pod Security Policy（PSP）在上游已被弃用，OpenShift 用 SCC（Security Context Constraints）约束工作负载的运行时权限：允许哪些用户 ID、组、特权提升、宿主机访问与能力挂载。SCC 绑定到用户与服务账号，决定 Pod 能以什么安全上下文运行。
+
+与上游 Pod Security Standards 思路类似，都是限制容器越权，但 SCC 模型更细、历史上更接近 PSP。迁移到 OpenShift 时，原有部署的安全上下文要对照 SCC 规则检查：默认不允许任意特权与宿主目录挂载，需要为特定工作负载显式授权。安全模型从"默认宽松、自行收紧"转向"默认约束、按需放行"，应用镜像的运行用户与权限要相应调整。
 
 ```yaml
+# Route 对应上游 Ingress 路由（示意）
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
-  name: app
+  name: web-route
 spec:
-  host: app.apps.example.com       # 自动生成证书时留空即可
-  to:
-    kind: Service
-    name: app
-  tls:
-    termination: edge               # 边缘终止 / passthrough / reencrypt
+  to: { kind: Service, name: web-svc }
+  tls: { termination: edge }
 ```
 
-**零配置 HTTPS**：OpenShift 有通配符证书 `*.apps.<cluster-domain>`，Route 用子域名就自动有 HTTPS。
-
-### ImageStream 与部署触发
-
 ```yaml
-apiVersion: image.openshift.io/v1
-kind: ImageStream
+# 工作负载通过注解绑定 SCC（Pod 级别示意）
+apiVersion: v1
+kind: Pod
 metadata:
-  name: app
-```
-
-```yaml
-# DeploymentConfig 或 Deployment 引用
+  name: app-pod
+  annotations:
+    openshift.io/scc: restricted-v2
 spec:
-  triggers:
-  - type: ImageChange
-    imageChangeParams:
-      automatic: true
-      containerNames: ["app"]
-      from:
-        kind: ImageStreamTag
-        name: app:latest
+  containers:
+    - name: app
+      image: registry/app:1.0
 ```
 
-**它的价值**：`app:latest` 是个"逻辑指针"，推新镜像后自动触发滚动更新，不用改 Deployment 里的 image。
+SCC 授权按用户与服务账号绑定，而不是在每个 Pod 上放开特权。应用镜像若以任意 UID 运行，需要匹配允许的 SCC；固定宿主用户或挂载宿主目录的场景，要单独评估安全约束。
 
-**坑**：`latest` + 自动触发 = 谁推谁上线（不可控）。生产应该用带版本的 tag。
+### 企业支持与许可成本
 
-### SCC：比 K8s 严格得多
+OpenShift 面向企业场景，提供商业订阅、官方支持、长期版本维护与认证生态。成本包括许可订阅、额外资源开销，以及团队学习内置对象与流程的投入。原生 K8s 免费开源，组件与版本自行选择，但集成、升级、故障兜底都要团队自行承担。
 
-```
-OpenShift 默认禁止容器以 root 运行
-→ 用随机 UID 运行（如 1000000000+）
-→ 挂载卷的权限需要 fsGroup 或显式 chown
-```
+选择时要把隐性成本算进去：原生自建看似免费，但需要投入人力维护控制面、选型周边组件、处理版本兼容与安全补丁；OpenShift 把这些部分打包进支持体系，换取可控的升级路径与厂商背书。订阅按节点或核心计量，规模越大成本越明显，需要结合预算评估。
 
-**典型症状**：
+### 什么时候值得多花钱
 
-```
-容器报 permission denied（写 /var/lib/mysql 或 /data）
-原因：容器以随机 UID 运行，卷属于 root:root
-```
+值得采购 OpenShift 的典型情况：需要厂商官方支持与责任边界；合规要求长期受支持版本与认证软件栈；多团队大规模使用，希望内置一致的流水线、路由与镜像管理；团队缺少自建运维深度，更看重开箱稳定。
 
-**修法**：
+更适合原生 K8s 的情况：团队有能力维护控制面与周边组件；需求轻量、希望技术栈自由组合；预算敏感，愿意用开源社区支持；已有自建 CI/CD、镜像仓库与监控体系，不需要重复内置一套。两者不是功能对错之分，而是"自建灵活性"与"打包交付加支持"的取舍。
 
-```yaml
-securityContext:
-  fsGroup: 1000
-```
+### 迁移边界与注意事项
 
-或用一个允许特定 UID 的 SCC：
+从原生 K8s 迁到 OpenShift，工作负载的 Deployment、Service 等核心对象大体可用，但路由、镜像构建、安全约束需要按 OpenShift 对象调整。迁移前梳理：现有 Ingress 规则如何映射 Router，镜像仓库与标签如何对接 ImageStream，构建流程是保留外部 CI 还是改用 BuildConfig，Pod 安全上下文符合哪些 SCC。
 
-```bash
-oc adm policy add-scc-to-user anyuid -z default -n myns
-```
+反过来从 OpenShift 迁出，要注意对内置对象的耦合：依赖 BuildConfig、ImageStream 触发的流程需要改造为外部流水线与仓库；SCC 授权规则要翻译成上游安全策略。迁移边界先圈定哪些工作负载强依赖内置组件，哪些只是普通工作负载可平滑迁移。核心调度与部署概念通用，周边组件与安全模型是主要差异面。
 
-**`anyuid` 是危险的**（等于放开 root 限制），只应该给确实需要的 ServiceAccount，而不是整个命名空间。
+选型决策还应结合团队现有栈与长期规划。已经围绕开源 CI、自研镜像仓库、标准 Ingress 建立体系的团队，引入 OpenShift 可能造成两套流程并行；团队规模小、缺乏平台运维能力、希望厂商兜底时，打包交付的价值更明显。采购前做小规模试点，验证内置组件能否覆盖实际场景，而不是只看功能清单。
 
-**这是从 K8s 迁到 OpenShift 最常见的"第一天问题"**：所有原本以 root 跑的自制镜像都会起不来。
+成本核算除订阅外，还要评估学习曲线、版本绑定与迁移锁定。OpenShift 对上游版本有自己的发布节奏，特性落地可能滞后于社区；高度依赖最新社区能力的团队需要权衡。运维者额外需要掌握路由对象、镜像流、SCC 与构建配置的概念，以及内置控制台与审批流程。
 
-### 运维者需要额外掌握的四件事
+迁移评估时列出现有工作负载清单，逐项标注依赖的上游资源类型与 OpenShift 对象，区分可直接迁移、需要改造安全上下文、需要重构构建流程三类。先迁普通无状态服务验证路径，再处理强耦合组件。无论进出，核心 Deployment、Service、配置密钥等对象概念通用，差异主要集中在周边集成与安全约束层。
 
-**① `oc` 而不是 `kubectl`**
+团队决策时还应评估平台维护分工：OpenShift 控制面由厂商版本体系支撑，节点与集群升级路径相对规范；原生集群则需要平台团队自行处理版本升级、组件兼容与故障兜底。把人力投入算进总成本，再对比订阅费用，才能判断打包方案是否划算。
 
-```bash
-oc login https://api.cluster.example.com:6443
-oc project myns
-oc get pods
-oc adm top nodes
-```
+两者并非互斥：可以用原生集群承载多数无状态服务，把有合规或支持要求的工作负载放入 OpenShift，按业务属性分层选择。关键是先理清自身运维能力、合规要求与预算，再对照内置组件清单判断哪些能力真正被需要。
 
-大部分 `kubectl` 命令 `oc` 都支持，且 `oc` 有更多的管理员命令。
+### 本章要点
 
-**② Project 与 Namespace 的关系**
-
-```
-Project = Namespace + 注解（显示名、描述）
-普通用户用 oc new-project 创建
-```
-
-普通用户**不能随便创建 Project**（受配额与 RBAC 限制），这点与原生 K8s 不同。
-
-**③ 集群更新（upgrade）**
-
-```bash
-# 查看可用版本
-oc adm upgrade
-
-# 执行更新
-oc adm upgrade --to=4.14.5
-```
-
-**更新是"运维事件"**：会滚动重启控制面与所有节点上的组件，通常要 1–3 小时。要提前：
-
-```
-- 确认 Operator 都支持目标版本
-- 备份 etcd
-- 通知业务方
-```
-
-**④ 节点与机器配置**
-
-```
-MachineConfigPool：按节点角色分组
-MachineConfig：声明式节点配置（如内核参数、systemd unit）
-改完 → MCO 自动滚动重启对应节点
-```
-
-**这是最容易踩坑的地方**：改一个 MachineConfig，**整个池的节点会依次重启**（可能一小时）。
-
-### 企业为什么买它
-
-```
-① 合规：默认就有强安全基线（SCC、SELinux、审计日志）
-② 支持：厂商 SLA（出问题有人兜）
-③ 一体化：监控、日志、CI/CD、镜像仓库都在里面
-④ Operator 生态：很多商业软件只提供 OpenShift Operator
-⑤ 多租户：Project 配额 + SCC + 网络策略开箱可用
-```
-
-**代价**：
-
-```
-① 授权费用（按核/按订阅）
-② 每个版本都要升级（不能长期不动）
-③ 学习曲线（SCC/MCO 是额外的）
-④ 定制受限（不要随便改控制面）
-```
-
-### 迁移时的实际清单
-
-```
-□ 镜像不能以 root 跑（或用 fsGroup / 指定 SCC）
-□ 去掉 hostPath（改用 PVC）
-□ 检查是否依赖特权（privileged / NET_ADMIN）
-□ 检查是否写死 UID/GID
-□ Ingress 改成 Route（或保留 Ingress，但要用支持它的 Controller）
-□ 镜像 tag 不要用 latest（ImageStream 会跟着变）
-□ 自建 CI 改为 BuildConfig 或保留外部 CI（只推 ImageStream）
-□ 资源 requests 必须写（OpenShift 有默认配额）
-```
-
-### 什么时候不要用 OpenShift
-
-```
-① 团队只有 2–3 人、规模 < 10 节点 → 原生 K8s + 自己装监控更省
-② 预算敏感 → 原生 K8s
-③ 需要深度定制控制面 → 原生 K8s
-④ 只需要"跑几个容器" → 直接用 Docker/Compose
-```
-
-**"用了 OpenShift 但没有运维能力"是最糟的状态**：贵、又不能升级、出问题还是不会修。
-
-### 检查清单
-
-```
-□ 镜像能非 root 运行（或配置 fsGroup）
-□ 不用 hostPath，全部 PVC
-□ 不写死 UID
-□ 镜像 tag 带版本，不用 latest + 自动触发
-□ 明确 Ingress 还是 Route
-□ MachineConfig 变更安排在维护窗口
-□ 升级前备份 etcd、确认 Operator 兼容
-□ SCC 只给需要的 SA，不给整个命名空间 anyuid
-□ 资源 requests 全部填写
-```
+- OpenShift 内置 Router、ImageStream、BuildConfig、SCC、OperatorHub，分别对应上游 Ingress、镜像仓库、CI 构建、安全策略与 Operator 生态。
+- SCC 约束工作负载运行时权限，替代旧 PSP 思路，默认收紧、按需放行，镜像运行用户需适配。
+- 商业订阅换官方支持、长期版本与认证生态，成本含许可、资源与学习投入；原生自建靠团队自担运维。
+- 需要支持背书、合规长期版本、大规模一致流水线时倾向 OpenShift；技术自由、预算敏感、已有自建体系时倾向原生。
+- 核心部署对象大体通用，路由、镜像、构建、安全上下文是迁移主要改造点。
+- 迁出时先识别对内置对象的耦合，再把构建、镜像与安全规则改造回上游方案。

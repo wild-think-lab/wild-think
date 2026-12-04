@@ -1,171 +1,87 @@
 ---
 title: curl 排障手册：把"接口不通"拆成五步
-description: 十五个真正有用的 curl 参数、从 DNS 到 TLS 的验证顺序，以及五个"curl 通了但应用不通"的原因。
+description: 把接口不通按域名、连接、握手、状态码、响应体五层拆解，配对应命令与时间分解，讲清两类超时区别和常见报错。
 date: 2025-04-15
 tags: [工具,排障,HTTP]
 ---
 
-### 五个阶段分离验证
+### 起因：一句"接口不通"，不知道卡在哪一层
 
-```bash
-# ① DNS
-getent hosts api.example.com
-# ② TCP 连通
-curl -v telnet://api.example.com:443
-# ③ TLS
-curl -vI https://api.example.com
-# ④ HTTP
-curl -sS -o /dev/null -w '%{http_code} %{time_total}\n' https://api.example.com/health
-# ⑤ 业务
-curl -sS -X POST https://api.example.com/api -H 'Content-Type: application/json' -d '{}'
-```
+调用方反馈接口不通，描述往往只有"连不上"或"报错了"，直接看应用日志很难判断是域名解析不了、TCP 没连上、TLS 握手失败，还是服务返回了错误状态码。排障需要把一次请求拆成可分别验证的环节，从底层到上层逐层定位。本篇用 curl 把"接口不通"拆成五步：域名解析、TCP 连接、TLS 握手、HTTP 状态码、响应体，每步对应一条命令和判断口径，并讲清连接超时与总超时的区别、常见报错原文怎么对照。
 
-**"分开验证"** 才能知道是哪一层出了问题。
+### 五步排障链路总览
 
-### 十五个高频参数
+一次 HTTPS 请求依次经过域名解析、建立 TCP 连接、TLS 握手、发送请求拿到状态码、读取响应体。任一环失败，上层都无从谈起，因此按从下到上的顺序排查，能快速缩小范围。每一步用 curl 的对应参数拿到该环节的证据，而不是只看最终成败。
 
-```bash
--v                        # 详细（含请求/响应头）
--sS                       # 静默但显示错误
--o /dev/null -w '%{...}'   # 只要指标
--I                        # 只要响应头（HEAD）
--X POST                   # 方法
--H 'k: v'                 # 头
--d '{"a":1}'              # body（默认 JSON）
---data-binary @file       # 从文件读 body（保留换行）
---resolve host:443:1.2.3.4  # 绕过 DNS 指定 IP（测证书/后端）
---connect-timeout 3       # 连接超时
--m 10                     # 总超时
--L                        # 跟随重定向
--k                        # 忽略证书（仅调试）
---http2                   # 强制 HTTP/2
--x http://proxy:8080      # 走代理
-```
-
-**`--resolve`** 是最有用的调试参数：
-
-```
-域名不变，指向指定 IP → 能测"某个后端是否正常"，且 TLS SNI 正确
-```
-
-### 指标模板
-
-```bash
-curl -sS -o /dev/null -w \
-'dns=%{time_namelookup} tcp=%{time_connect} tls=%{time_appconnect} ttfb=%{time_starttransfer} total=%{time_total} code=%{http_code}\n' \
-https://api.example.com
-```
-
-**判读**：
-
-```
-time_namelookup 大 → DNS 慢
-time_connect - time_namelookup 大 → TCP 握手慢（网络/队列）
-time_appconnect - time_connect 大 → TLS 握手慢（证书链/CPU）
-time_starttransfer - time_appconnect 大 → 服务端处理慢
-```
-
-**"ttfb 大"** 才是应用问题，其他都是链路问题。
-
-### 常见错误码对应
-
-| 错误 | 含义 | 方向 |
+| 步骤 | 排查对象与命令参数 | 失败典型表现 |
 | --- | --- | --- |
-| Could not resolve host | DNS | DNS 配置/网络 |
-| Connection refused | 端口没监听/防火墙 REJECT | 服务/防火墙 |
-| Connection timed out | 丢包/防火墙 DROP | 网络/安全组 |
-| SSL certificate problem | 证书链/时间 | 证书/时间同步 |
-| Empty reply from server | 服务端断开（协议错/崩溃） | 应用/协议 |
-| HTTP/2 stream error | 协议协商问题 | h2 配置/中间设备 |
+| DNS | 域名解析，-v 看过程 | 域名找不到、解析超时 |
+| TCP | 端口连通，--resolve 直连 | 连接拒绝、连接超时 |
+| TLS | 证书握手，-k、--trace-time | 证书报错、握手失败 |
+| 状态码 | 服务响应，-w 输出码 | 4xx/5xx 错误 |
+| 响应体 | 返回内容核对 | 空响应、业务错误内容 |
 
-**"Connection refused" 和 "timed out" 的差别很重要**：
+排障先确认目标域名、端口和协议是否正确，再逐层推进。前一层没通，不必急着分析响应体；前一层通了，再往上找。每步保留命令输出，便于对照报错和后续复盘。
 
-```
-refused → 有主机响应但端口不通（服务没起/防火墙 REJECT）
-timed out → 完全没响应（丢包/DROP/路由错）
-```
+### DNS 与 TCP 连接
 
-### 五个"curl 通了但应用不通"
-
-**① 应用走了代理**
-
-```
-curl 直连成功，但应用配了 HTTP_PROXY → 走代理失败
-```
+DNS 层看域名解析到哪个 IP、是否符合预期。`-v` 会输出解析过程和选中的地址；要绕过本地 DNS 直接指定地址时用 `--resolve`，把域名映射到指定 IP，验证是不是解析结果不对。解析不到域名多为 DNS 配置、域名记录或本机 resolver 问题。
 
 ```bash
-env | grep -i proxy
+# 查看解析与连接过程（示例）
+curl -v https://api.example.com/health
+# 绕过 DNS，直连指定 IP 验证服务本身
+curl -v --resolve api.example.com:443:203.0.11.10 https://api.example.com/health
 ```
 
-**② 应用用的是 IPv6**
+TCP 层看端口是否可连通：连接被拒绝通常是端口未监听或防火墙拦截，连接超时多为网络不可达、安全组或中间设备丢弃。`-v` 输出里能看到尝试连接的地址和端口，连接失败时先核对目标端口和网络策略。TCP 不通时，再用端口连通性工具辅助确认，但 curl 的连接阶段已经能给出基本判断。注意区分本机到目标网络不通，还是目标服务未监听；前者看路由和防火墙，后者看服务进程和端口。
 
-```
-curl 默认可能走 v4，应用走 v6 → 目标没监听 v6
-```
+`--resolve` 在验证后端服务本身时很有用：当怀疑 DNS 解析到了错误或旧 IP，跳过解析直连正确地址，若能通则问题在解析层。多个 IP 时可分别指定测试。连接阶段输出里的地址端口要和预期一致，避免连到备用节点或错误环境。代理环境下 curl 走代理还是直连也要确认，代理配置会改变连接目标。
+
+### TLS 握手与证书
+
+TCP 通了之后进入 TLS 握手。证书不受信、域名不匹配、过期或链不完整都会在握手阶段报错。临时忽略证书校验用 `-k`，仅用于排查，确认是证书问题后再修证书，不要在正常请求里长期跳过校验。`--trace-time` 给各阶段加上时间戳，便于看握手耗时和卡在哪一步。
 
 ```bash
-curl -6 https://api.example.com
+# 跳过证书校验临时排查，并带时间戳跟踪各阶段（示例）
+curl -k --trace-time https://api.example.com/health
 ```
 
-**③ 应用只信任特定 CA**
+TLS 报错原文通常包含证书过期、主机名不匹配、颁发者不受信等信息，对照证书链和有效期判断。握手慢可能是网络往返或证书协商问题，结合时间戳看是连接阶段慢还是握手阶段慢。生产环境不要依赖 `-k` 放过证书问题，排查后应把证书链和受信配置修正确。证书问题常见于中间证书缺失、域名 SAN 不匹配、证书过期和自签名未受信，按报错对应处理。
 
-```
-curl 用系统 CA，应用用自己的 truststore → 证书校验失败
-```
+握手阶段还可能受协议版本和密码套件影响，客户端与服务端不匹配也会失败。`--trace-time` 把解析、连接、握手各阶段时间分开，判断慢在哪段。若 TCP 已通但 TLS 报错，问题集中在证书或协商，不必回头查网络。排查时记录证书主体、有效期和颁发链，便于和运维核对配置。
 
-**④ 请求头/编码差异**
+### 状态码与响应体、时间分解
 
-```
-curl 发的是 UTF-8 JSON，应用发了 form-data
-→ 服务端解析失败（400）
-```
-
-**⑤ MTU/大包**
-
-```
-小请求 OK，上传大文件失败
-→ 用 `--limit-rate` 或 `-H 'Expect:'` 排查
-```
-
-### "TLS 握手慢"的排查
+握手成功后请求到达服务，先看 HTTP 状态码：2xx 正常，3xx 看重定向是否跟随，4xx 多为请求或权限问题，5xx 是服务端故障。用 `-w` 输出状态码和各阶段耗时，把总时间拆成 DNS、连接、TLS、首字节等部分，定位慢在哪个环节。
 
 ```bash
-curl -vI https://api.example.com 2>&1 | grep -iE "SSL|TLS|certificate"
-openssl s_client -connect api.example.com:443 -servername api.example.com </dev/null 2>&1 | grep -E "Verify|Protocol|Cipher"
+# 输出状态码与各阶段耗时，不打印默认进度（示例）
+curl -s -o /dev/null -w "code=%{http_code} dns=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} ttfb=%{time_starttransfer}\n" https://api.example.com/health
 ```
 
-**两个常见原因**：
+状态码正常但业务不对，再看响应体：是否空响应、错误信息或不符合预期的数据。`-w` 的时间分解能区分是建连慢、握手慢还是服务处理慢。首字节时间长指向服务端处理或后端依赖，连接和握手时间长指向网络或 TLS 配置。响应体结合接口契约核对字段和错误码，必要时带上请求头和参数复现。401、403 多为认证或权限问题，404 是路径或路由不对，405 是方法不允许，502、503、504 指向网关、服务不可用或上游超时。
 
-```
-① 证书链不全（缺中间证书）→ 客户端要去下载 → 慢/失败
-② OCSP 校验超时
-```
+状态码正常但内容异常时，区分是接口返回了业务错误码还是数据本身不对。必要时用 `-v` 看请求头发送是否正确，按需要补认证、内容类型和查询参数。时间分解里首字节慢说明服务端处理或后端依赖慢，连接握手慢说明网络或 TLS 问题，据此把排查转回对应层。
 
-**"证书链不全"是最常见的问题**（浏览器能容忍，某些客户端不能）。
+### 超时参数与常见报错
 
-### 一个"一键体检"脚本
+`--connect-timeout` 只限制建立 TCP 连接的等待时间，`--max-time` 限制整个请求的总时长，包括连接、握手和响应读取。连接慢用前者控制，整体超时用后者兜底。两者都要设置，避免请求无限挂起。
 
 ```bash
-#!/usr/bin/env bash
-url=$1
-echo "== DNS ==";  getent hosts "${url#https://*/}" || echo FAIL
-echo "== TLS ==";  curl -svI "$url" 2>&1 | grep -E "SSL connection|subject:|expire"
-echo "== HTTP =="
-curl -sS -o /dev/null -w 'code=%{http_code} ttfb=%{time_starttransfer} total=%{time_total}\n' "$url"
-echo "== HTTP/2 =="; curl -sS --http2 -o /dev/null -w '%{http_version}\n' "$url"
+# 连接超时 5 秒，总超时 20 秒（示例）
+curl --connect-timeout 5 --max-time 20 https://api.example.com/health
 ```
 
-### 检查清单
+常见报错原文对照：解析阶段的域名找不到对应记录，连接阶段的连接拒绝或超时，TLS 阶段的证书和握手错误，响应阶段的超时关闭连接。报错信息先归类到对应环节，再按上面的命令验证。排障记录目标地址、端口、协议、使用的参数和各环节结果，便于他人复现和后续排查。超时设置要和服务正常响应时间匹配：过短会误杀慢请求，过长会让故障请求长期挂住；批处理脚本调用 curl 时务必带上超时，避免网络异常导致脚本卡住。复杂链路经过代理、网关或负载均衡时，逐层确认流量落点，避免在最后一环反复重试。GET 与 POST 排查时注意方法和请求体，路径、认证头缺失同样返回 4xx，不要误判为网络不通。
 
-```
-□ 会分五阶段验证（DNS/TCP/TLS/HTTP/业务）
-□ 会用 -w 打指标
-□ 会用 --resolve 测指定后端
-□ 分清 refused 与 timeout
-□ 会查代理环境变量
-□ 会测 IPv6
-□ 会用 openssl s_client 看证书链
-□ 会看 ttfb 判断应用 vs 链路
-□ 有大包/MTU 的排查手段
-□ 有一个可复用的体检脚本
-```
+遇到间歇性不通，在不同时间多次执行并保留 `-v` 输出，对比解析地址、连接节点和耗时变化，区分是稳定故障还是偶发抖动。HTTP/2 或 TLS 协商异常时可先强制 HTTP/1.1 复现，排除协议层因素。排查结论写清是哪一层失败、证据是什么，减少来回沟通。curl 适合快速复现单个请求，批量压测和并发验证另用专门工具，本篇不展开。
+
+### 本章要点
+
+- 按 DNS、TCP、TLS、状态码、响应体从下到上逐层排查，前一层不通不分析上层
+- `-v` 看解析连接过程，`--resolve` 绕过 DNS 直连指定 IP 验证服务
+- `-k` 临时跳过证书校验定位 TLS 问题，`--trace-time` 标注各阶段时间
+- `-w` 输出状态码和分段耗时，连接、握手、首字节分别对应不同瓶颈
+- `--connect-timeout` 只管建连，`--max-time` 管整体请求，两者分别设置兜底
+- 报错按环节归类对照，记录地址、参数和各阶段结果便于复现

@@ -1,198 +1,96 @@
 ---
 title: 容器安全：从镜像到运行时的六道关
-description: 镜像来源与最小化、非 root 与只读根文件系统、capabilities 收口、seccomp 与网络策略、密钥注入、以及逃逸风险怎么评估。
+description: 容器安全六道关：基础镜像、构建凭据、镜像扫描、运行用户、运行时隔离、网络挂载，各给配置、常见漏法与防护效果。
 date: 2022-10-16
 tags: [安全,容器,Kubernetes]
 ---
 
-### 一句话原则
+### 起因：镜像跑起来了，但安全是哪一层兜的
 
-**容器不是安全边界，但它可以是"减少爆炸半径"的工具**——前提是把它按最坏情况配置。
+容器交付链路很长：基础镜像从哪来、构建时凭据会不会带进镜像、上线前有没有扫漏洞、运行时用什么身份跑、隔离做到什么程度、网络与存储怎么挂。任何一关漏了，风险就从那一层进入。很多团队只在部署时关注运行状态，却忽略镜像本身和构建过程里已经埋下的问题。容器不是强安全边界，但按关卡收紧可以缩小爆炸半径。下面把从镜像到运行时拆成六道关，每关给一条可落地的命令或配置、常见漏法，以及过了这关能挡住什么。
 
-```
-假设攻击者已经拿到容器内的执行权限，问：他能做什么？
-```
+### 第一关：基础镜像与依赖
 
-六道关，就是逐步压缩这个"能做什么"。
-
-### 第一关：镜像来源与最小化
+基础镜像决定了容器里默认带什么。用官方精简镜像、固定版本、少装不必要的包，依赖清单可追溯。常见漏法是直接用通用大镜像当底座，里面夹带一堆用不到的工具和库，补丁面大；或者拉取不校验来源，用了被污染的镜像。过了这关，能减少镜像自带的已知漏洞与多余攻击面。
 
 ```dockerfile
-FROM golang:1.22 AS build
-WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -o /out/app ./cmd/app
-
-FROM gcr.io/distroless/static-debian12:nonroot
-COPY --from=build /out/app /app
-USER nonroot
-ENTRYPOINT ["/app"]
+# 基于精简官方镜像，固定版本，只装运行所需依赖
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates tzdata
 ```
 
-要点：
+构建依赖与运行依赖分开：编译期工具不进入最终镜像，多阶段构建把编译产物拷进干净运行镜像。镜像层里不要留下缓存包文件。定期回顾基础镜像版本，跟进上游补丁。镜像来源用可信仓库并做摘要校验，避免名称相似的冒名镜像。基础镜像本身也要纳入扫描与更新节奏，不能选完就长期冻结。更换底座版本时对照应用依赖兼容性，避免为了精简丢掉运行时必需的库。
 
-- **固定 digest**，不用 `latest`：`FROM x@sha256:...`
-- **多阶段构建**：最终镜像不含编译器、包管理器、源码。
-- **distroless / alpine**：没有 shell，攻击者拿到执行权也没法 `cat /etc/passwd` 找下一步。
+### 第二关：构建期凭据
 
-检查镜像里有什么：
+构建镜像时容易把密钥、证书、仓库密码写进 Dockerfile 或构建上下文，这些内容会留在镜像层历史里，后续任何人拉取镜像都能导出。凭据应通过构建参数临时注入、构建结束不落地，或运行时从密钥管理获取，不写进镜像层。常见漏法是把 `.env`、私钥复制进镜像，或在构建命令里明文传密钥。过了这关，能挡住从镜像历史里翻取凭据。
+
+```dockerfile
+# 凭据不作为构建产物留在镜像层，运行时再注入
+ARG BUILD_TOKEN
+# 不在镜像内保存 token 文件；镜像只包含应用代码
+```
+
+多阶段构建中，含密钥的中间阶段不进入最终镜像。`.dockerignore` 排除本地密钥、配置与环境文件，防止被打包进上下文。构建日志同样不打印明文密钥。镜像推送前检查历史层是否残留敏感文件。运行期密钥交给挂载的秘密或密钥服务，而不是固化在镜像里。即使镜像只在内网流转，层历史仍可能被复制扩散，按不可信假设处理。需要临时访问私有仓库拉依赖时，用短期有效的拉取凭证，构建完成即失效。
+
+### 第三关：镜像扫描
+
+镜像上线前扫描已知漏洞：操作系统包、第三方依赖、配置弱点都要过一遍。扫描结果按严重级别处理，高危先修或换基础镜像。常见漏法是扫了只看报告不处置，或镜像更新后不重扫，新拉的基础镜像又带入漏洞。过了这关，能在部署前发现已知 CVE 与明显配置风险。
 
 ```bash
-docker sbom myimage:1.0            # 或 syft myimage:1.0
-docker history myimage:1.0 --no-trunc
+# 扫描本地镜像，按严重级别输出漏洞
+docker scout cves my-app:latest
 ```
 
-### 第二关：非 root 运行
+扫描纳入 CI 流程，构建产物自动过检，高危未解决不允许推进。漏洞要区分可利用性：在不可达组件里的低危漏洞优先级降低。基础镜像与依赖定期重建刷新补丁。扫描工具覆盖语言依赖与系统包两类。镜像入库前留存扫描结论，便于追溯版本对应的漏洞状态。扫描出的漏洞要有处置期限与负责人，不能停留在报告层面。对暂无补丁的高危组件，评估是否换用替代库或在上层加访问限制缓解。
+
+扫描不只看第三方库漏洞，还要检查镜像配置弱点：是否漏了非 root 用户、是否暴露敏感端口、是否包含调试工具与示例文件。同一份镜像在不同环境重复使用，基础镜像一旦更新，派生镜像要重新构建并复扫，不能长期沿用带旧漏洞的缓存层。扫描结论随镜像版本留存，出问题时能追溯当时的漏洞状态与处置记录。若基础镜像官方已停止维护，尽早迁移到受支持的版本，而不是在过期底座上持续打补丁。
+
+### 第四关：运行用户与权限
+
+容器内进程默认可能以 root 跑，容器一旦被突破，宿主机上的权限面更大。指定非 root 用户运行，进程只拿到完成工作所需权限，文件归属对应到该用户。常见漏法是沿用默认 root，或为省事给容器挂过高权限。过了这关，能限制容器内进程被利用后的横向动作。
+
+```dockerfile
+# 创建并切换到非 root 用户运行
+RUN addgroup -S app && adduser -S app -G app
+USER app
+```
+
+工作目录与写入目录归非 root 用户所有，避免进程需要写时被迫用 root。容器内不需要的 capabilities 主动 drop。用户只在容器内存在，不映射到宿主机高权账号。配合只读根文件系统，限制进程在容器内改写文件。应用若监听特权端口，改用端口转发或在启动前降权，而不是全程 root 运行。检查入口脚本是否有额外提权动作，确保启动后身份不被重新抬高。
+
+### 第五关：运行时隔离
+
+运行时隔离限制容器能访问的内核能力与系统资源：去掉多余 capabilities、用 seccomp 限制系统调用、必要时用只读根文件系统。隔离越强，逃逸到宿主的路径越少。常见漏法是为兼容旧程序直接给特权模式，把宿主设备与命名空间整体暴露。过了这关，能缩小内核接口暴露面，降低容器逃逸风险。
 
 ```yaml
-# k8s
+# 去掉多余 capability，根文件系统只读
 securityContext:
-  runAsNonRoot: true
-  runAsUser: 10001
-  runAsGroup: 10001
   allowPrivilegeEscalation: false
-```
-
-三个必须同时上：
-
-1. `runAsNonRoot`：不满足就拒绝启动（而不是"以 root 跑着"）。
-2. `allowPrivilegeEscalation: false`：禁止 setuid 提权。
-3. 镜像里也设 `USER`：双层保险。
-
-很多官方镜像默认 root，**不改就等于所有容器都是 root**。检查：
-
-```bash
-kubectl get pod <p> -o jsonpath='{.spec.containers[0].securityContext}'
-```
-
-### 第三关：capabilities 收口
-
-容器默认带着一批 capabilities（`CHOWN`、`NET_RAW`、`SETUID` 等），很多根本用不到。
-
-```yaml
-securityContext:
-  capabilities:
-    drop: ["ALL"]
-    add: ["NET_BIND_SERVICE"]   # 只有需要绑 80 的服务才加
-```
-
-常见需要：
-
-| 能力 | 场景 |
-| --- | --- |
-| `NET_BIND_SERVICE` | 监听 <1024 端口 |
-| `NET_ADMIN` | 配网络（VPN/代理类） |
-| `SYS_TIME` | 改系统时间（几乎不该给） |
-| `SYS_ADMIN` | **等价于 root**，绝不能给业务容器 |
-
-`SYS_ADMIN` 是逃逸的常见跳板，加它基本等于放弃隔离。
-
-### 第四关：只读根文件系统
-
-```yaml
-securityContext:
   readOnlyRootFilesystem: true
-volumeMounts:
-- name: tmp
-  mountPath: /tmp
-- name: cache
-  mountPath: /var/cache/app
 ```
 
-只读根文件系统能挡住：
+特权模式只在确有硬件或内核需求时使用，并单独评估。seccomp 按应用实际调用的系统调用配置，不过度放宽。宿主共享的命名空间尽量避免。运行时策略集中管理，新工作负载默认按收紧基线创建。隔离配置在部署清单里可审计，不隐式继承宽松默认值。需要写临时数据的目录单独挂 tmpfs，而不是放开整个根文件系统。隔离策略上线前在预发布环境验证应用兼容性，避免限制过严导致正常功能报错。
 
-- 攻击者上传 webshell 到 `/app`。
-- 篡改二进制。
-- 写入 crontab（虽然容器里一般没有 cron）。
+### 第六关：网络与挂载
 
-代价：应用要写临时目录时必须显式挂卷。日志应该走 stdout，不要写文件。
+最后一关管容器能连到哪里、能读到宿主机什么。网络用策略限制通信范围，只放行必要的入站出站；挂载只挂必要目录，避免把宿主敏感路径挂进容器。常见漏法是容器之间全互通、把宿主根目录或 Docker socket 挂进容器。过了这关，能限制容器横向移动与通过挂载接触宿主敏感数据。
 
-### 第五关：seccomp / AppArmor
+| 关卡 | 核心配置动作 | 过了这关能挡住什么 |
+| --- | --- | --- |
+| 基础镜像与依赖 | 可信精简镜像、固定版本、多阶段构建 | 镜像自带的已知漏洞与多余攻击面 |
+| 构建期凭据 | 临时注入、不进镜像层、排除上下文文件 | 从镜像历史翻取密钥与证书 |
+| 镜像扫描 | CI 过检、按级别处置、更新后重扫 | 部署前发现已知 CVE 与配置弱点 |
+| 运行用户与权限 | 非 root 运行、归属写入目录、drop capabilities | 容器被突破后的提权与横向动作 |
+| 运行时隔离 | seccomp 限调用、只读根、避免特权模式 | 内核接口暴露与容器逃逸路径 |
+| 网络与挂载 | 默认拒绝加白名单、只挂必要目录 | 横向移动与接触宿主敏感数据 |
 
-```yaml
-# 用运行时默认 profile（推荐起点）
-securityContext:
-  seccompProfile:
-    type: RuntimeDefault
-```
+Docker socket 挂进容器等于把宿主容器控制权交出，非必要不挂。网络策略默认拒绝，再按服务白名单放行。对外暴露的端口最小化，内部服务不直接对外。挂载目录权限只读优先，需要写入的单独划分。定期核对运行中容器的挂载与网络规则，确认没有偏离基线。网络与挂载配置要和前几关一起复核，单收紧用户权限却放开挂载，风险仍会从挂载进入。
 
-`RuntimeDefault` 会拦掉约 40+ 个危险系统调用（`ptrace`、`reboot`、`mount` 的部分参数）。
+### 本章要点
 
-自定义 profile 的门槛高，先上默认的，再按需放宽。
-
-检查是否生效：
-
-```bash
-kubectl exec <pod> -- grep Seccomp /proc/self/status
-```
-
-### 第六关：网络与密钥
-
-**网络策略**：默认拒绝所有，按需放通。
-
-```yaml
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: { name: default-deny }
-spec:
-  podSelector: {}
-  policyTypes: [Ingress, Egress]
-```
-
-然后给每个服务单独放通"谁能访问我、我能访问谁"。这能显著限制横向移动。
-
-**密钥注入**：
-
-| 方式 | 评价 |
-| --- | --- |
-| 写进镜像 / 环境变量明文 | 最差，镜像一泄露全泄露 |
-| K8s Secret（base64） | 弱，能读 Secret 的人就能看到 |
-| Secret 挂载成文件 + 严格 RBAC | 中 |
-| Vault / KMS 动态注入 | 好，但要防"注入本身被滥用" |
-
-```yaml
-volumes:
-- name: secret
-  secret: { secretName: db-cred, defaultMode: 0400 }
-```
-
-**不要**把密钥放环境变量：`kubectl exec` 里 `env` 就能看到，且会被 child process 继承。
-
-### 逃逸风险评估
-
-判断一个容器"有多危险"，看四项：
-
-```
-① 是否 privileged: true           → 直接逃逸（等于宿主机 root）
-② 是否挂载 docker.sock            → 可创建特权容器，等价逃逸
-③ 是否 hostPath 挂载 / 或 /proc   → 可能改宿主机
-④ 是否 hostNetwork / hostPID      → 能看到宿主机进程与网络
-```
-
-```bash
-# 快速扫描集群里的高风险 Pod
-kubectl get pod -A -o json | jq -r '
-  .items[] | select(
-    .spec.hostNetwork==true or
-    (.spec.containers[].securityContext.privileged==true)
-  ) | "\(.metadata.namespace)/\(.metadata.name)"'
-```
-
-这四项里任意一项成立，就不要指望"容器隔离"能救你。
-
-### 上线检查清单
-
-```
-□ 镜像来自受控仓库，digest 固定
-□ 多阶段构建 + 无 shell 基础镜像
-□ 非 root（USER + runAsNonRoot）
-□ allowPrivilegeEscalation: false
-□ capabilities drop ALL，按需 add
-□ readOnlyRootFilesystem + 显式挂卷
-□ seccompProfile: RuntimeDefault
-□ NetworkPolicy 默认拒绝
-□ 密钥走文件挂载或 KMS，不进环境变量
-□ 无 privileged / hostPath / docker.sock
-```
+- 基础镜像用可信精简版本，多阶段构建分离编译与运行依赖，减少自带攻击面
+- 构建期凭据不进镜像层与上下文，`.dockerignore` 排除密钥，运行时从密钥服务注入
+- 镜像扫描纳入 CI，高危未修不推进，按可利用性分级处置，更新后重扫
+- 非 root 用户运行，归属写入目录，drop 多余 capabilities，配只读根文件系统
+- 运行时隔离收紧 capabilities 与系统调用，避免特权模式与宿主共享命名空间
+- 网络默认拒绝加白名单，挂载只开放必要目录，不挂 Docker socket 与宿主敏感路径

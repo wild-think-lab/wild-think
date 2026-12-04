@@ -1,173 +1,107 @@
 ---
 title: 实验：MySQL 主从复制从零搭到能切换
-description: 两台机器、30 分钟，搭一套一主一从，验证延迟、模拟主库故障、手工提升从库，附完整命令与踩坑记录。
+description: 一主一从实验：主库二进制日志与标识配置，快照带位点初始化，从库指定主库启动复制，状态列判读，写入验证与手动切换。
 date: 2021-11-16
 tags: [实验,MySQL,主从复制,高可用]
 ---
 
-### 实验目的
+### 起因：想看复制到底怎么跑起来，纸面原理不够直观
 
-1. 搭起一主一从，复制状态为双 Yes。
-2. 观察到复制延迟，并能解释原因。
-3. 模拟主库宕机，手工把从库提升为主，业务侧改连接串后恢复。
+主从复制的原理文档看过不少，但真正自己搭一套、写入验证、再模拟故障切一次，才记得住每一步要配什么、状态看哪几列。这个实验用两台 MySQL 实例，从零配一主一从：主库开启二进制日志与唯一 server-id，导出一份带坐标的快照初始化从库，从库指定主库信息并启动复制，观察状态与延迟，最后模拟主库故障手动把从库提为新主。实验聚焦操作步骤与状态判读，复制原理与 GTID 机制另文展开。
 
-### 环境
+### 实验环境与主库配置
 
-| 角色 | IP | 版本 | 配置 |
-| --- | --- | --- | --- |
-| 主库 db-m | 10.10.10.31 | MySQL 8.0.36 | 2C4G |
-| 从库 db-s | 10.10.10.32 | MySQL 8.0.36 | 2C4G |
-| 应用 | 10.10.10.40 | — | 测试连接用 |
-
-系统 CentOS 7 / Rocky 9 均可，关闭 selinux 或放行 3306。
-
-### 原理简述
-
-1. 主库写 binlog。
-2. 从库 IO 线程拉取 binlog 写入 relay log。
-3. 从库 SQL 线程回放 relay log 到本地数据。
-
-因此：**主库 binlog 丢失 = 复制中断且数据丢**；从库 `read_only` 只是防误写，不是安全边界。
-
-### 步骤一：主库配置
+准备两台实例，版本一致，网络互通，防火墙放开 MySQL 端口。主库与从库各自有独立的数据目录与 server-id，不能重复。主库配置二进制日志，复制依赖 binlog 记录变更。实验前记录初始数据量，便于对照同步结果。
 
 ```ini
-# /etc/my.cnf.d/replication.cnf
+# 主库 my.cnf：唯一 server-id 与二进制日志
 [mysqld]
-server_id = 31
-log_bin = /var/lib/mysql/binlog
-binlog_format = ROW
-binlog_row_image = FULL
-binlog_expire_logs_seconds = 604800
-sync_binlog = 1
-innodb_flush_log_at_trx_commit = 1
+server-id=1
+log_bin=mysql-bin
+binlog_format=ROW
 ```
+
+主库创建复制专用账号，授予复制权限，从库用它连接。账号只给复制所需权限，不开放其他业务权限。配置改完重启主库生效。确认主库当前 binlog 文件名与位点，导出快照时记录。
+
+实验用两个实例可以是同机不同端口，也可以是两台虚机，关键是 server-id 在整个复制组内唯一，重复会导致复制识别异常。主库开启 binlog 后，所有数据变更以事件形式记入二进制日志，从库正是靠拉取这些事件重放来保持一致；格式选 ROW，记录行级变更，重放时对原始语句依赖更低。主库还要确认 binlog 保留时间足够从库追上快照后的增量，实验环境避免 binlog 过早清理导致位点断裂。两实例字符集、时区、版本尽量一致，减少初始化后重放时的兼容性问题。开始前在主库记下库表清单与大致行数，作为后续一致性核对的基线。
+
+### 主库快照：mysqldump 带坐标
+
+从库要从一份一致的初始数据开始，再追主库后续变更。用 `mysqldump` 导出全量，`--source-data=2` 把主库 binlog 文件名与位点记进 dump 文件注释，不锁全局读锁那样阻塞写入。导出文件传到从库导入。
 
 ```bash
-sudo systemctl restart mysqld
-mysql -e "SELECT @@server_id, @@log_bin, @@binlog_format;"
+# 导出全量并记录主库坐标（位点写入注释）
+mysqldump -u root -p --all-databases --source-data=2 --single-transaction > dump.sql
 ```
 
-### 步骤二：建复制账号
+`--single-transaction` 在 InnoDB 下用事务保证一致性快照，业务写入不受长时间阻塞。导入从库前确认从库为空或已清库，避免数据混入。dump 里记录的位点用于从库配置复制起点。导出后核对库表数量与主库一致。
+
+`--source-data=2` 与旧版 `--master-data=2` 作用相同，都是把主库坐标写成注释，值为 2 时注释不被自动执行，便于人工核对位点；写成 1 会作为语句执行，初始化场景一般用 2。快照导出期间主库仍可读写，一致性由事务隔离保证，但非 InnoDB 表仍可能短暂锁表，实验环境提前说明。dump 文件传输注意大小与完整性，导入从库后先核对表数量与行数再配复制，避免带着不一致的数据起步。位点文件名和位点号要与 dump 注释里记录的一致，配置从库起点时照抄，位点填错会导致从库从错误位置开始追，出现重放冲突或数据缺失。
+
+### 从库配置与启动复制
+
+从库同样配唯一 server-id，开启必要的复制相关配置。导入快照后，用 `CHANGE REPLICATION SOURCE TO` 指定主库地址、端口、复制账号密码与记录的起点位点，再 `START REPLICA` 启动复制线程。
 
 ```sql
-CREATE USER 'repl'@'10.10.10.%' IDENTIFIED WITH mysql_native_password BY 'Repl@2026';
-GRANT REPLICATION SLAVE ON *.* TO 'repl'@'10.10.10.%';
-```
-
-MySQL 8 默认 `caching_sha2_password`，老版本从库可能不兼容，所以显式指定 `mysql_native_password`（生产按版本统一）。
-
-### 步骤三：主库做一致性备份并传过去
-
-```bash
-# 不锁表的逻辑备份（InnoDB 用 --single-transaction）
-mysqldump -uroot -p --single-transaction --master-data=2 \
-  --routines --triggers --events --all-databases > /tmp/full.sql
-
-scp /tmp/full.sql root@10.10.10.32:/tmp/
-```
-
-`--master-data=2` 会把 binlog 位点以注释写进备份文件头部：
-
-```bash
-head -30 /tmp/full.sql | grep CHANGE MASTER
-# -- CHANGE MASTER TO MASTER_LOG_FILE='binlog.000003', MASTER_LOG_POS=1571;
-```
-
-记住这个位点，从库要用。
-
-### 步骤四：从库配置并导入
-
-```ini
-[mysqld]
-server_id = 32
-relay_log = /var/lib/mysql/relay
-read_only = ON
-super_read_only = ON
-log_slave_updates = ON
-```
-
-```bash
-sudo systemctl restart mysqld
-mysql -uroot -p < /tmp/full.sql
-```
-
-### 步骤五：建立复制
-
-```sql
+-- 指定主库信息与起点坐标
 CHANGE REPLICATION SOURCE TO
-  SOURCE_HOST='10.10.10.31',
+  SOURCE_HOST='10.0.0.11',
   SOURCE_USER='repl',
-  SOURCE_PASSWORD='Repl@2026',
-  SOURCE_LOG_FILE='binlog.000003',
-  SOURCE_LOG_POS=1571;
+  SOURCE_PASSWORD='repl-pass',
+  SOURCE_LOG_FILE='mysql-bin.000003',
+  SOURCE_LOG_POS=157;
 START REPLICA;
+```
+
+旧版本语法 `CHANGE MASTER TO` 与 `START SLAVE` 等价，按实例版本选用。配置错误常见在账号权限、网络连通、位点不对。启动后看状态判断线程是否正常。复制账号密码避免明文长期留存，实验环境记录后清理。
+
+配置前先在从库上用复制账号连一次主库，确认网络可达、账号能登录、具备复制权限，再写进复制配置，避免启动线程后才卡在连接阶段。主库地址、端口、账号、密码与起点位点逐项对应 `CHANGE REPLICATION SOURCE TO` 的字段，位点来自快照注释。若主库开启了 GTID，起点方式会改为自动定位事务，本实验用传统位点方式，两种机制细节另文展开。`START REPLICA` 后两个线程依次拉起，先 IO 线程连上主库读 binlog 写入中继日志，再 SQL 线程重放中继；任一线程没起来，复制都不完整。配置改动可在停止复制状态下重新执行 `CHANGE` 覆盖，不必重建实例。
+
+### 状态判读：SHOW REPLICA STATUS
+
+`SHOW REPLICA STATUS` 一行结果含多个关键列，判断复制是否正常主要看几个：复制线程运行状态、已读到的主库位点、中继日志、延迟秒数、最近错误。两个复制线程（读主库、重放中继）都要为运行状态。
+
+```sql
 SHOW REPLICA STATUS\G
 ```
 
-### 验证
-
-```sql
--- 主库
-CREATE DATABASE lab;
-CREATE TABLE lab.t(id INT PRIMARY KEY, v VARCHAR(20));
-INSERT INTO lab.t VALUES (1,'hello');
-
--- 从库
-SELECT * FROM lab.t;      -- 应能查到
-SHOW REPLICA STATUS\G     -- 三个 Yes
-```
-
-`SHOW REPLICA STATUS` 必看四行：`Replica_IO_Running: Yes`、`Replica_SQL_Running: Yes`、`Seconds_Behind_Source: 0`、`Last_Error` 为空。
-
-### 观察延迟
-
-造一个慢回放：
-
-```sql
--- 主库：一次插 5 万行（不要在生产做）
-INSERT INTO lab.t SELECT seq, 'x' FROM (SELECT @row:=@row+1 AS seq FROM information_schema.columns a, information_schema.columns b LIMIT 50000) x;
-```
-
-从库上：
-
-```bash
-while true; do mysql -e "SHOW REPLICA STATUS\G" | grep -E 'Seconds_Behind|Exec_Master'; sleep 1; done
-```
-
-看到延迟上涨再回落，理解"大事务导致延迟"的直观感受。
-
-### 故障切换演练（手工版）
-
-1. 停主库：
-
-```bash
-sudo systemctl stop mysqld      # db-m
-```
-
-2. 从库确认已追平并提升：
-
-```sql
--- 确保 Seconds_Behind_Source = 0
-STOP REPLICA;
-RESET REPLICA ALL;
-SET GLOBAL read_only = OFF;
-SET GLOBAL super_read_only = OFF;
-```
-
-3. 应用改连接串指向 10.10.10.32（配置中心改，别改代码）。
-4. 原主库修好后，反向搭建（它变从库）。
-
-### 踩坑记录
-
-| 现象 | 原因 | 处理 |
+| 关键列 | 正常表现 | 异常含义 |
 | --- | --- | --- |
-| `Last_IO_Error: Access denied` | 账号或密码错，或 `caching_sha2` 不兼容 | 检查 `repl` 授权、认证插件 |
-| `Replica_SQL_Running: No` + 1062 | 从库已有数据，主键冲突 | 重新做全量，`RESET REPLICA ALL` 后重建 |
-| `server_id` 相同 | 两台都写 1 | 必须互不相同 |
-| 切完没追平就提升 | 数据少一截 | 必须等 `Seconds_Behind_Source=0` |
-| 主库 binlog 被 purge | 从库长期离线 | 保留期 ≥ 最长离线窗口 |
+| Replica_IO_Running | Yes | 连接主库读 binlog 失败，查网络/账号/权限 |
+| Replica_SQL_Running | Yes | 重放出错，看 Last_SQL_Error |
+| Seconds_Behind_Source | 接近 0 | 复制积压，主库写入快或从库重放慢 |
+| Last_Error / Last_SQL_Error | 空 | 记录最近报错与原因 |
+| Exec_Source_Log_Pos | 持续跟进主库 | 位点停滞说明复制中断 |
 
-### 结论与下一步
+线程为 No 时按报错码排查：IO 线程多为连接与权限问题，SQL 线程多为重放冲突或数据不一致。延迟看 Seconds_Behind_Source，持续偏高要分析主库写入与从库性能。状态定期查看，不只在搭建时确认一次。
 
-这个实验建立的认知是：**复制不是备份，切换必须演练。** 生产上加 `MHA` / `Orchestrator` / `InnoDB Cluster` 做自动切换，但原理和这个手工流程完全一样——先追平、再提升、再改连接串。
+### 写入验证与延迟观察
+
+主库建表、插入测试数据，到从库查询确认同步过来。反复写入一批记录，观察从库位点跟进与延迟变化。验证增删改各类操作都能复制，不只测插入。记录从库追上主库所需时间，形成延迟量级认知。在从库用 `SELECT COUNT(*)` 比对测试表行数，与主库结果对照。
+
+验证时注意主从数据一致：表结构、行数、抽样记录比对。延迟在正常写入波动内可接受；持续拉大要查从库重放能力。实验中故意制造一条冲突或错误 SQL，观察 SQL 线程报错与状态变化，理解故障表现。验证通过后清理测试库表。
+
+### 模拟主库故障与手动切换
+
+演练一次主库故障切换：停掉主库写入，确认从库已追平主库位点；把从库提升为新主，应用连接指向新主；原主修复后作为从库重新接入。手动切换的关键是确认数据追平、避免脑裂，切换窗口内停止写入。
+
+```text
+手动切换步骤：
+  1) 主库停止写入，确认从库位点追平
+  2) 从库 STOP REPLICA 并提升为主库
+  3) 应用连接切到新主
+  4) 原主修复后清空重建，作为从库接入新主
+```
+
+切换前确认没有未同步事务，提升后新主可写。原主直接重新加回可能有数据分歧，按规范重建复制关系。演练记录切换耗时与每步命令，对照 RTO 判断是否达标。真实高可用有自动故障转移与仲裁，本实验只练手动流程与状态判断。
+
+手动切换最容易出问题的环节是追平判断：不能只看延迟接近零，要在停写后确认从库位点与主库当前位点一致、中继日志重放完毕，再提升。提升从库前先停止复制线程，清除复制指向，使其具备独立写入能力；提升后核对新主可以建表写入。应用连接串或配置切到新主地址，确认业务从新主读写。原主恢复后若直接以旧数据重新接入，可能与新主已有分歧，稳妥做法是按新主重新导出快照、重建为从库，避免双向数据冲突。演练时记录从停写到业务恢复的各段耗时，区分等待追平、提升操作与切换连接分别花了多久，作为后续评估自动切换方案的基线。切换过程中确保只有一个节点可写，防止脑裂导致两套数据并行写入。
+
+### 本章要点
+
+- 主库配唯一 server-id 与 log_bin，从库独立 server-id；复制账号最小授权，网络与端口先打通
+- `mysqldump --source-data=2 --single-transaction` 导出一致性快照并记录位点，从库导入后按起点配置
+- `CHANGE REPLICATION SOURCE TO` 指定主库与位点，`START REPLICA` 启动；旧语法 MASTER/SLAVE 按版本选用
+- 状态看两个线程是否 Yes、延迟秒数、错误列与跟进位点；IO 线程查连接权限，SQL 线程查重放冲突
+- 主库写入后从库验证增删改一致，观察延迟量级；制造一次错误理解故障表现
+- 手动切换先追平位点、停写防脑裂，提升从库后切应用；原主修复后重建复制，演练记录耗时

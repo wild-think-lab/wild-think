@@ -7,213 +7,172 @@ minutes: 55
 
 ## 一、先弄懂它是什么
 
-**进程与线程的差别，不在"能不能并发"，而在内核里到底共享哪些内核对象。** 两者都能调度执行，但一个线程组内的线程共享地址空间，而 `fork` 出来的进程拿到的是一份被复制的私有视图。
+C 语言层面的并发分两条线：`fork` 出的独立进程，和同一进程内的线程；信号则是异步打断进程执行的软中断。本章讲 fork 后父子各自持有什么、`waitpid` 怎么回收僵尸进程、信号处理函数里能安全调用哪些函数，以及用标志位把信号转成主循环事件。C++ 线程封装、锁与内存序见 C++ 并发章节。
 
-```
-内核视角（task_struct）
-┌─────────────────────┬──────────────────────┐
-│ 同一进程的多个线程    │ fork 出的子进程       │
-│ mm_struct（地址空间）│ mm_struct 写时复制    │
-│ fd 表               │ fd 表被拷贝一份       │
-│ 全局变量/堆          │ 私有 COW 副本         │
-│ 栈各自私有           │ 栈各自私有            │
-└─────────────────────┴──────────────────────┘
-```
+### fork 后父子共享什么
 
-### fork 到底复制了什么
+`fork` 后子进程得到父进程地址空间的副本（写时复制），打开的文件描述符表被继承，父子指向同一打开文件描述，偏移量共享。互斥锁的状态也被复制：父进程持有的锁，子进程里看起来仍被持有，子进程若再解锁就出错。fork 后子进程应尽快 `exec`，避免在复制来的锁与堆状态上继续跑。
 
-`fork` 不急于整份拷贝内存，而是复制页表，物理页标记为写时复制（COW）：只读页（代码段）父子共享物理页，某一方要写时才复制那一页。
+### waitpid 与僵尸、孤儿
 
-```
-fork 之后子进程得到：
-  · 一份页表（COW，写时才复制物理页）
-  · 一份 fd 表的拷贝——但每个 fd 指向同一个 open file description，读写偏移父子共享
-  · 一份信号处理函数表的拷贝
-  · 从 fork 返回点继续执行（子进程拿到 0，父进程拿到子进程 pid）
-```
+子进程退出后若父进程不回收，它变成僵尸进程，PCB 残留占名额；父进程用 `waitpid` 回收退出状态。父进程先于子进程退出，子进程被 init（或 subreaper）收养，成为孤儿继续跑，不会变僵尸。循环 `waitpid(-1, &status, WNOHANG)` 非阻塞回收已退出的子进程。
 
-**判据**：`fork` 之后子进程里只有调用 `fork` 的那个线程，父进程其他线程被直接丢弃；那些线程持有的锁可能停留在被占用状态，所以多线程程序里 `fork` 后立刻 `exec` 才安全，在子进程里继续跑复杂逻辑很容易踩残留锁。
+### 信号是中断，handler 只能调异步信号安全函数
 
-### 线程与进程的共享矩阵
+信号随时打断当前指令流，处理函数执行完再回到断点。`printf`、`malloc`、`stdio` 缓冲等不可重入，在 handler 里调用可能破坏全局状态；只有 async-signal-safe 函数可重入，如 `write`、`_exit`、`kill`。handler 不做复杂逻辑，只置标志或记编号，复杂处理留给主循环。
 
-| 内核对象 | 同进程线程之间 | fork 父子进程之间 |
-| --- | --- | --- |
-| 代码段 | 共享 | 物理只读页共享，私有映射 |
-| 堆、全局变量 | 共享 | COW 私有副本，写后隔离 |
-| fd 表 | 共享 | 表被拷贝，open 描述偏移仍共享 |
-| 信号处理函数 | 共享 | 拷贝一份 |
-| 栈 | 各自私有 | 各自私有 |
-| 信号掩码 / 待处理信号 | 线程维度 | 进程与线程两层 |
+### volatile sig_atomic_t
 
-### 信号是"中断"，不是"回调"
+跨 handler 与主循环共享的标志用 `volatile sig_atomic_t`：`volatile` 防止编译器把它优化进寄存器，`sig_atomic_t` 保证读写是原子的，不会被信号打断成半截。普通全局变量在 handler 里改可能被优化或出现竞争。
 
-**信号在执行流上打断当前上下文，handler 跑在被打断的那一瞬间，而不是一个独立、干净的线程里。**
+### sigaction 与 SA_RESTART
 
-```
-主流程:  …… → 正在执行指令 / 正卡在系统调用
-                    │ 信号到达
-                    ▼
-              执行 handler（复用当前栈、当前上下文）
-                    │ handler 返回
-                    ▼
-              从断点继续（或按 SA_RESTART 决定是否重启系统调用）
-```
+`sigaction` 注册处理函数，可设置掩码、标志。`SA_RESTART` 让被信号打断的系统调用自动重启，否则 `read`/`accept` 等返回 -1 并置 `EINTR`。信号掩码决定 handler 执行期间屏蔽哪些信号，避免同一信号重入打断自己。
 
-这带来三条硬边界：
+### EINTR 重试
 
-```
-① handler 可能在 malloc 正持有堆锁时被打断 → 再调 malloc 就是自相死锁
-② handler 打断的地方可能正改 errno → 函数返回前要保存恢复 errno
-③ 默认情况下，handler 执行期间同一种信号被阻塞；别的信号仍可能嵌套打断它
-```
+系统调用被信号打断会返回 `EINTR`，正确做法是判断 `errno == EINTR` 后重试，而不是当错误退出。阻塞在 `read`/`accept`/`waitpid` 上的调用尤其常见；重试要保留循环条件，不能漏掉真正的错误。
 
-### 为什么 handler 里只能调异步信号安全函数
+这张表是本节字典：
 
-可重入的核心是：函数不依赖一个"调用到一半可能被改坏"的全局状态。`malloc/free` 依赖堆元数据和堆锁，`printf`/stdio 依赖内部缓冲和锁，`exit` 还会跑清理逻辑——它们都不可重入，进了 handler 就是未定义行为。
+| 词 | 一句话解释 |
+| --- | --- |
+| fork | 创建子进程，地址空间写时复制，fd 表继承 |
+| 僵尸进程 | 已退出未被父进程 wait 回收的子进程，PCB 残留 |
+| 孤儿进程 | 父进程先退出，被 init 收养继续运行的子进程 |
+| async-signal-safe | 可在信号处理函数里安全重入调用的函数 |
+| sig_atomic_t | 读写原子的整数类型，配合 volatile 做跨上下文标志 |
+| SA_RESTART | 被信号打断的系统调用自动重启的标志 |
+| EINTR | 系统调用被信号打断返回的错误号，需重试 |
 
-| 函数类别 | 例子 | 能否在 handler 里调 |
-| --- | --- | --- |
-| 系统调用级 | `write`、`_exit`、`sigaction`、`sigprocmask`、`_setjmp` | 可以（async-signal-safe） |
-| 堆管理 | `malloc`、`free`、`realloc` | 不行，堆状态不可重入 |
-| stdio | `printf`、`fprintf`、`malloc` 封装 | 不行，缓冲与锁不可重入 |
-| 进程退出 | `exit` | 不行，走清理路径；要退出用 `_exit` |
+合格信号处理与在 handler 里乱调函数的差别在安全边界、标志类型、回收闭环与 EINTR 处理：
 
-**判据**：async-signal-safe 只保证"在信号上下文可重入"，不等于线程安全；反过来线程安全的函数（内部加了锁）也未必能在 handler 里调，因为锁可能正是被打断时持有的那一把。
+- 合格：handler 只置标志，用 volatile sig_atomic_t，waitpid 回收子进程，系统调用遇 EINTR 重试。
+- 不合格：handler 调 printf/malloc，标志被优化，子进程变僵尸，EINTR 当致命错误退出。
 
-### volatile 与 sig_atomic_t 各解决什么
-
-handler 和主流程之间通信最常见的就是一个标志位，这里两个关键字各管一件事：
-
-```
-volatile       → 告诉编译器：这个变量每次都要真实读写内存，别缓存到寄存器、别优化掉
-sig_atomic_t   → 类型保证对它的读和写是原子的，不会被读到/写到一半
-```
-
-正确的标志位写法是两者配合：`volatile sig_atomic_t flag = 0;`。**边界**：`volatile` 不保证原子，也不保证多处理器上的内存顺序；计数器、累加值不要靠 `volatile` 保证一致性，那是锁或原子操作的活。
-
-### 把信号变成 IO 事件：自管道 / eventfd
-
-handler 里只做最轻的事（置标志、往管道写一个字节），真正的处理放到主循环的 IO 多路复用里。自管道思路：建一对管道，handler 往写端写一个字节，主循环用 `poll`/`epoll` 监听读端，信号就被归并成一个可读事件。
-
-```
-信号到达 → handler 写一字节到管道写端 → 读端变可读 → 主循环读到后处理
-```
-
-`eventfd` 是同类机制的专用形式，内部是一个 64 位计数器；具体可用接口以当前系统的 man 手册为准。
+**底线：fork 后子进程尽快 exec；waitpid 回收僵尸；handler 只调 async-signal-safe 函数并置标志；标志用 volatile sig_atomic_t；SA_RESTART 与 EINTR 重试配对处理。**
 
 ## 二、动手：写一个 handler 只置标志、主循环轮询的信号示例
 
-下面程序注册 `SIGUSR1`，handler 只置标志并往自管道写一字节；`write` 一律走可重试封装，被信号打断（`EINTR`）就重来。
+1. 注册 SIGINT 处理，只设置标志：
+
+handler 不做日志与清理，复杂逻辑放回主循环。
 
 ```c
-// sigdemo.c
-#include <stdio.h>
-#include <stdlib.h>
-#include <unistd.h>
 #include <signal.h>
-#include <errno.h>
-#include <poll.h>
-#include <string.h>
-
-static int self_pipe[2] = {-1, -1};
-static volatile sig_atomic_t got_flag = 0;
-
-static void on_usr1(int sig) {
-    int saved = errno;                 // 保存被打断时的 errno
-    got_flag = 1;
-    char byte = (char)sig;
-    if (write(self_pipe[1], &byte, 1) < 0) {
-        // handler 内不做日志、不 malloc，写失败就放弃
-    }
-    errno = saved;                     // 恢复 errno
-}
-
-static ssize_t write_retry(int fd, const char *buf, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, buf + off, len - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;   // 被信号打断，重试
-            return -1;
-        }
-        off += (size_t)n;
-    }
-    return (ssize_t)off;
-}
+volatile sig_atomic_t stop = 0;
+void on_int(int sig) { stop = 1; }
 
 int main(void) {
-    if (pipe(self_pipe) < 0) { perror("pipe"); return 1; }
-
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_usr1;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    if (sigaction(SIGUSR1, &sa, NULL) < 0) { perror("sigaction"); return 1; }
-
-    struct pollfd pfd;
-    pfd.fd = self_pipe[0];
-    pfd.events = POLLIN;
-
-    for (int round = 0; round < 5; round++) {
-        int r = poll(&pfd, 1, 1000);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            perror("poll"); return 1;
-        }
-        if (r > 0 && (pfd.revents & POLLIN)) {
-            char byte;
-            if (read(self_pipe[0], &byte, 1) > 0) {
-                if (got_flag) {
-                    write_retry(STDOUT_FILENO, "got signal via pipe\n", 20);
-                    got_flag = 0;
-                }
-            }
-        } else {
-            write_retry(STDOUT_FILENO, "waiting...\n", 11);
-        }
-    }
-    close(self_pipe[0]);
-    close(self_pipe[1]);
-    return 0;
+  struct sigaction sa = {0};
+  sa.sa_handler = on_int;
+  sa.sa_flags = SA_RESTART;
+  sigaction(SIGINT, &sa, NULL);
+  // 主循环检查 stop
 }
 ```
 
-```bash
-gcc -Wall -Wextra -g -o sigdemo sigdemo.c
-./sigdemo &            # 记下输出里的 pid
-kill -USR1 进程号       # 另一个终端发送信号
+2. 主循环轮询标志，退出前做清理：
+
+信号只改变标志，业务仍在主流程里按顺序处理。
+
+```c
+while (!stop) {
+  /* 正常工作；被打断后回到循环条件判断 */
+}
+/* 退出前清理资源 */
 ```
 
-**观察点**：发送信号后，主循环打印的是 `got signal via pipe`，而不是在 handler 里直接打印；把 handler 改成直接 `printf` 再跑一次，观察信号密集时输出错乱——这就是不可重入的表现。
+3. fork 后用 waitpid 回收子进程：
+
+非阻塞循环回收已退出子进程，避免僵尸堆积。
+
+```c
+#include <sys/wait.h>
+pid_t pid = fork();
+if (pid == 0) { _exit(0); }
+int status;
+while (waitpid(-1, &status, WNOHANG) > 0) { /* 回收退出状态 */ }
+```
+
+4. 处理被信号打断的系统调用：
+
+`read`/`accept` 返回 EINTR 时重试，不直接当错误。
+
+```c
+ssize_t n;
+while ((n = read(fd, buf, sizeof buf)) == -1 && errno == EINTR) {
+  continue;  /* 被信号打断，重试 */
+}
+```
+
+handler 里需要输出时用 `write` 写到固定 fd，不用 `printf`；需要退出用 `_exit`，不走 stdio 缓冲冲刷。
+
+5. 用 sigaction 设掩码与重启标志：
+
+注册时屏蔽同信号重入，`SA_RESTART` 让可重启的系统调用自动续跑；掩码在 `sa_mask` 里列出。
+
+```c
+struct sigaction sa = {0};
+sa.sa_handler = on_int;
+sa.sa_flags = SA_RESTART;
+sigemptyset(&sa.sa_mask);
+sigaddset(&sa.sa_mask, SIGINT);  /* handler 期间屏蔽 SIGINT */
+sigaction(SIGINT, &sa, NULL);
+```
+
+分清僵尸与孤儿：子进程退出未回收是僵尸，靠 `waitpid` 收；父进程先退子进程被 init 收养是孤儿，会继续运行。多线程程序里信号送到哪条线程、锁状态如何共享，要结合线程模型单独分析，不在 fork 模型上类推。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 信号一来程序就死锁 | handler 里调了 malloc/printf，撞上堆锁或 stdio 锁 | handler 内调用是否都在 async-signal-safe 名单 |
-| 信号偶尔让系统调用返回 -1，errno=4 | 被信号打断（EINTR），没重试 | read/write/poll 是否有 EINTR 重试循环 |
-| handler 里改了全局标志，主循环读不到 | 变量没加 volatile，被优化进寄存器 | 标志位类型是否为 `volatile sig_atomic_t` |
-| 多线程 fork 子进程莫名卡住 | 子进程继承了其他线程持有的残留锁 | fork 后是否立刻 exec，有无在子进程跑复杂逻辑 |
-| 信号处理完 errno 变成意外值 | handler 中途改了 errno 没恢复 | handler 入口是否保存、出口是否恢复 errno |
-| 同一份信号反复丢失 | handler 只置标志但没有队列，多次到达被合并 | 是否需要自管道/eventfd 计数 |
+| 进程列表出现大量僵尸子进程 | 父进程没 waitpid 回收 | 查 waitpid 循环与 WNOHANG，回收退出状态 |
+| handler 里调 printf 后偶发崩溃 | printf 不可重入，被信号打断破坏缓冲 | 把输出移出 handler，主循环用 write/printf |
+| 标志在主循环里读不到最新值 | 变量未 volatile，被优化进寄存器 | 改用 volatile sig_atomic_t |
+| read/accept 偶发返回 -1 | 被信号打断置 EINTR | 判断 errno == EINTR 后重试 |
+| 信号处理被同一信号再次打断 | 执行期间未屏蔽自身信号 | 用 sa_mask 屏蔽当前信号 |
+| fork 后子进程解锁报错 | 锁状态被复制，父进程持锁进入子进程 | 子进程尽快 exec，不在复制的锁上操作 |
+| 子进程父进程都退出后仍在跑 | 子进程成孤儿被 init 收养 | 属正常收养；需退出要在父进程显式通知并回收 |
 
 ## 四、五个坑
 
-1. **把信号当普通回调写**：在 handler 里打日志、分配内存、跑清理逻辑，等于在任意中断点重入不可重入函数。
-2. **标志位只写 `int` 不加 volatile**：优化后主循环一直读寄存器里的旧值，信号来了也不响应。
-3. **`exit` 当安全退出**：handler 里调 `exit` 会走 stdio 清理路径，要立即退出应使用 `_exit`。
-4. **多线程程序 fork 后继续执行业务**：只有调 fork 的线程存活，其他线程的锁状态残留在子进程里，极易死锁。
-5. **靠 handler 直接做复杂响应**：handler 只该置标志或写一字节，耗时处理放回主循环，用自管道/eventfd 接进多路复用。
+1. **在 handler 里调 printf、malloc 等不可重入函数**
+   现象：偶发崩溃、堆损坏或输出错乱。
+   原因：这些函数依赖全局状态，被信号中途打断再入会破坏状态。
+   怎么避免：handler 只置标志，输出与分配留在主循环，必要时用 write。
+
+2. **标志用普通全局变量**
+   现象：编译器优化后主循环读不到置位，或读写被打断成半截。
+   原因：缺 volatile 与原子类型保障。
+   怎么避免：跨 handler 与主循环的标志用 volatile sig_atomic_t。
+
+3. **fork 后在子进程继续跑带锁的逻辑**
+   现象：解锁断言失败或互斥状态错乱。
+   原因：锁状态随地址空间复制，父进程持有的锁在子进程仍被占用。
+   怎么避免：fork 后子进程尽快 exec，不操作复制来的锁与堆。
+
+4. **不回收子进程造成僵尸堆积**
+   现象：子进程退出后 PCB 残留，名额被占。
+   原因：父进程没 waitpid。
+   怎么避免：循环 waitpid WNOHANG 回收，记录退出状态。
+
+5. **把 EINTR 当致命错误直接退出**
+   现象：阻塞调用偶发失败退出，与信号时序相关。
+   原因：被信号打断返回 EINTR 未重试。
+   怎么避免：判断 errno == EINTR 后重试，其余错误再按错误处理。
 
 ## 五、检查清单
 
 ```text
-[ ] handler 内只调用 async-signal-safe 函数，无 malloc/printf/exit
-[ ] 跨 handler 与主流程的标志位声明为 volatile sig_atomic_t
-[ ] handler 入口保存 errno，出口恢复 errno
-[ ] 所有可能被打断的系统调用都处理 EINTR 并重试
-[ ] fork 后的子进程要么立刻 exec，要么只做异步信号安全的事
-[ ] 信号归并到自管道/eventfd，主循环在 poll/epoll 里统一分发
-[ ] 多线程程序里复核 fork 残留锁的风险
+[ ] 说得出 fork 后父子继承的 fd 表与被复制的锁状态
+[ ] 会用 waitpid/WNOHANG 回收子进程，分清僵尸与孤儿
+[ ] 知道哪些函数 async-signal-safe，handler 里不调 printf/malloc
+[ ] 跨上下文标志用 volatile sig_atomic_t
+[ ] 会用 sigaction 注册 handler，理解 sa_mask 与 SA_RESTART
+[ ] 系统调用遇 EINTR 能正确重试而不是退出
+[ ] 理解信号是异步中断，handler 执行完回到断点
+[ ] fork 后子进程优先 exec，不在复制状态上继续业务
+[ ] 能用"handler 置标志、主循环轮询"的模式写信号处理
+[ ] 在练习目录保留信号示例与 waitpid、EINTR 重试片段
 ```

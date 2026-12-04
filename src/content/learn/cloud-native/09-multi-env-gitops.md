@@ -7,184 +7,178 @@ minutes: 50
 
 ## 一、先弄懂它是什么
 
-把多环境部署想成一套装修图纸分发给多套房子：图纸（Git 仓库）是唯一事实来源，每套房子（集群或命名空间）按自己那套施工图施工，监理（Argo CD）定期比对现场和图纸，不一致就标出来。改房子必须先改图纸，现场手改的部分迟早被监理发现并纠正，这样所有环境的状态都能追溯到一次提交。
+把多环境交付想成分批次备货：同一套基线配置，按开发、测试、生产套上不同参数，再分别推到对应集群；谁改了什么、哪套环境在跑哪个版本，都从仓库与控制器状态查到。本章讲 Argo CD 管多环境多集群的方案选择、差异层组织、批量下发与同步风险，CI 到 GitOps 的三段职责与渐进发布另有章节。
 
-一句话定义：GitOps 把集群期望状态写进版本库，由控制器把仓库内容同步到集群；Argo CD 用 Application 描述一个部署单元，用 ApplicationSet 按模板批量生成多个 Application。边界：GitOps 管的是集群内声明式资源，不替代镜像构建流水线；有状态数据、手工创建的外部资源不在它的自动管辖范围内。
+一句话定义：本章讲单实例多集群与多实例两方案、`kustomize` overlays 做环境差异、ApplicationSet 的目录/集群/矩阵 generator、`syncPolicy` 与 `selfHeal`/`prune` 的风险、环境间 promote 的 tag 策略与漂移告警。边界：不重复 CI 流水线职责与金丝雀蓝绿发布细节。
 
-这张表是本节的字典，卡住时回来查一行就行。
+### 多环境管理要解决什么
 
-| 词 | 一句话解释 |
-| --- | --- |
-| GitOps | 以 Git 仓库为期望状态来源，控制器负责把集群对齐到仓库内容 |
-| Application | Argo CD 中对应一个部署单元的对象，指向仓库路径、目标集群与命名空间 |
-| ApplicationSet | 按模板加生成器批量产出多个 Application，避免逐份复制粘贴 |
-| generator | ApplicationSet 的生成器，按列表、目录、集群等规则展开成多份参数 |
-| 基线 | 各环境共用的通用配置，放在基础目录里被各环境引用 |
-| overlay | 环境差异化层，在基线之上覆盖副本数、镜像 tag、域名等环境特有值 |
-| 漂移 | 集群实际状态偏离 Git 期望状态，可能来自手改或控制器未同步 |
-| OutOfSync | Argo CD 检测到集群与仓库不一致时的状态标识 |
-| selfHeal | 自动同步策略之一，检测到漂移就把集群改回 Git 中的状态 |
-| prune | 自动同步时删除 Git 中已不存在、但集群里仍残留的资源 |
-| Project | Argo CD 的项目隔离单元，限制可拉仓库、可部署目标与集群级资源 |
+环境差异集中在副本数、资源限额、域名、副本因子、配置参数与镜像版本；基线不变，差异按环境叠加。管理目标：一套模板维护多套配置，版本可追溯，环境间 promotion 有顺序，漂移能被发现。手工给每个环境复制一份清单会导致基线改动要改多处，容易漏改；用基线加差异层后，公共变更只改基线，环境参数留在各自 overlay。
+
+### 单实例多集群 vs 多实例
+
+单实例方案：一个 Argo CD 实例纳管多个集群，通过集群凭证下发配置，集中视图与权限管理；适合集群规模中等、团队集中。多实例方案：每个环境或集群一套 Argo CD，各自独立同步，隔离性强，但视图与配置分散、升级要逐套做。选择看安全隔离要求与运维成本：跨集群统一管控选单实例，强隔离或合规要求环境互不可见选多实例。多集群纳管前先打通控制器到各集群 API 的访问凭证。
+
+### kustomize overlays 基线加差异层
+
+`base` 放公共清单与默认参数，`overlays/<env>` 放该环境补丁：改副本数、镜像标签、配置值与域名。overlay 用 `patches` 或 `components` 覆盖基线字段，不复制整份清单。新增环境就是加一个 overlay 目录引用同一 base；基线修正自动带到所有环境。差异层只放环境特有项，公共配置不下沉到 overlay，避免两套事实来源。
+
+### ApplicationSet 批量生成
+
+ApplicationSet 按 generator 批量生成 Argo CD Application，避免逐环境手写应用。目录 generator 扫仓库目录为每个环境生成应用；集群 generator 按纳管集群列表生成；矩阵 generator 组合环境与集群维度。模板里用生成参数填目标集群、路径与镜像版本。批量下发后逐个核对应用状态，generator 规则改动会影响一批应用，先在小范围验证。
+
+### syncPolicy 与 selfHeal/prune 风险
+
+`syncPolicy` 控制自动同步行为：`automated.selfHeal` 发现线上漂移自动纠回，`prune` 清理不再被仓库声明的资源。两者便利但有风险：selfHeal 可能冲掉紧急手工修复，prune 会删掉仓库里已移除但线上仍需保留的资源。生产环境可先关自动同步保留人工确认，或开启 selfHeal 但关闭 prune；删除类变更单独走评审。启用前看清应用包含哪些资源，避免误删数据库或有状态对象。
+
+### promote tag 策略与漂移告警
+
+环境间 promotion 按版本顺序：开发验证通过的镜像 tag 或 digest 提升到测试，再到生产。tag 与 digest 记录在仓库配置里，环境当前版本可追溯；避免测试与生产指向同一可变 `latest`。漂移指线上被手工改动与仓库不一致，Argo CD 检测 OutOfSync 并告警；告警按环境分级，生产漂移立即通知，离线环境汇总处理。定期复核同步历史，确认纠回动作没有覆盖未登记的必要变更。
 
 ## 二、动手：把多环境部署收进 Git 统一管理
 
-**Step 1｜先选环境隔离方式**
+1. 组织 base 与 overlay 目录：
 
-为什么：隔离强度决定误操作的爆炸半径，三种方式成本与稳妥程度不同，要按团队规模和环境重要性选。
-
-```bash
-kubectl get namespaces
-# 预期：看到 dev、prod 等命名空间；同集群多命名空间是最轻的隔离方式
-kubectl config get-contexts
-# 预期：列出可访问的集群上下文；生产与预发各自独立集群是最稳的隔离方式
-```
-
-三种方式：命名空间隔离，同集群分 namespace，成本低，适合小团队与开发测试环境；独立集群隔离，生产与预发各跑一套，故障与权限互不串，适合生产环境；目录分层隔离，在仓库里按 `overlays/dev`、`overlays/prod` 分目录管理差异，配合前两种使用。测试和生产挤在同一集群时，至少要用 Project 把可部署目标限死，避免一次误操作影响生产。
-
-偏差排查：同一集群里给生产命名空间配了过宽的权限，先回到 Project 收窄 destinations，而不是靠人记住别点错。
-
-**Step 2｜组织基线加 overlay，写第一个 Application**
-
-为什么：共用配置放基线，环境差异放 overlay，改通用项只动一处，改环境值只动对应目录，避免三份 YAML 互相复制后漂移。
+公共清单进 base，环境参数进 overlays，互不复制整份清单。
 
 ```text
-apps/app/
-  base/            # 基线：Deployment、Service 通用定义
-  overlays/
-    dev/           # 开发环境：副本 1、测试镜像 tag
-    prod/          # 生产环境：副本 3、正式镜像 tag
-```
-
-```yaml
-# app-prod-application.yaml
-# argoproj.io 是 Argo CD 的 API 组，不是网址
-apiVersion: argoproj.io/v1alpha1
-kind: Application
-metadata: { name: app-prod, namespace: argocd }
-spec:
-  project: app
-  source:
-    repoURL: https://git.example.com/org/deploy
-    path: apps/app/overlays/prod
-    targetRevision: main
-  destination:
-    server: https://192.0.2.20:6443
-    namespace: app-prod
-  syncPolicy:
-    automated: { prune: false, selfHeal: false }
-    syncOptions: [CreateNamespace=true]
+# 仓库结构
+# base/            Deployment、Service、ConfigMap 公共清单
+# overlays/dev/    副本 1、开发域名与配置补丁
+# overlays/test/   副本 2、测试参数
+# overlays/prod/  副本 3、生产域名与限额补丁
 ```
 
 ```bash
-kubectl apply -f app-prod-application.yaml
-kubectl get application -n argocd
-# 预期：列出 app-prod，SYNC STATUS 为 Synced 或 OutOfSync，HEALTH 为 Healthy 或异常
+kustomize build overlays/prod
+# 预期：渲染出生产合并后的清单；核对基线被正确带入
 ```
 
-偏差排查：Application 一直 Missing 或报仓库不可达，先核对 repoURL、targetRevision 与仓库凭据；路径写错时 describe 的 Conditions 段会写 path 不存在。
+2. 配 ApplicationSet 按目录生成应用：
 
-**Step 3｜用 ApplicationSet 加生成器批量下发**
-
-为什么：每个环境复制一份 Application，改一处要改多份，迟早漏改；ApplicationSet 用一份模板按生成器参数展开，新增环境只加一条元素。
+目录 generator 为每个 overlay 生成一个 Application。
 
 ```yaml
-# app-appset.yaml
+# applicationset.yaml
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
-metadata: { name: app, namespace: argocd }
+metadata: { name: env-apps }
 spec:
   generators:
-  - list:
-      elements:
-      - { env: dev, server: https://kubernetes.default.svc, ns: app-dev }
-      - { env: prod, server: https://192.0.2.20:6443, ns: app-prod }
+  - directories:
+      path: overlays/*
   template:
-    metadata: { name: 'app-{{env}}' }
+    metadata: { name: '{{ path.basename }}-app' }
     spec:
-      project: app
       source:
-        repoURL: https://git.example.com/org/deploy
-        path: 'apps/app/overlays/{{env}}'
-        targetRevision: main
-      destination: { server: '{{server}}', namespace: '{{ns}}' }
+        repoURL: https://repo.example.com/gitops
+        path: '{{ path }}'
+      destination:
+        server: https://cluster-api
+        namespace: app
 ```
 
 ```bash
-kubectl get applicationset -n argocd
-# 预期：看到 app 模板；再 get applications 应出现 app-dev、app-prod 两份生成结果
+kubectl apply -f applicationset.yaml
+kubectl get applications -n argocd
+# 预期：dev/test/prod 应用逐个生成并开始同步
 ```
 
-偏差排查：生成出的 Application 缺参数，核对 generator 元素里的键名与模板占位符是否一致；多集群场景下控制器要先把目标集群凭据登记进来，否则 destination 连不上。
+3. 核对同步策略与删除保护：
 
-**Step 4｜读同步状态，识别漂移并手动对齐**
-
-为什么：OutOfSync 是控制器发现"现场和图纸不一致"的信号，先分清是仓库新提交还没同步，还是集群被手改，再决定对齐方向。
-
-```bash
-kubectl get application app-prod -n argocd
-# 预期：SYNC STATUS 显示 Synced 或 OutOfSync；OutOfSync 表示期望与实际有差异
-kubectl describe application app-prod -n argocd
-# 预期：Conditions 与 Resources 段列出哪些资源偏离了 Git 中的定义
-```
-
-漂移来源：仓库有新提交尚未同步；有人在集群里直接改了资源；控制器没连上指标或同步失败。关键环境先手动同步：确认仓库变更经过评审后再执行同步，不要看到 OutOfSync 就立刻自动对齐。
-
-偏差排查：同步后仍 OutOfSync，核对是否有资源由其他控制器管理、或存在字段被集群侧默认值改写；这类差异要先判断以哪一侧为准。
-
-**Step 5｜评估自动同步风险，配项目级权限**
-
-为什么：automated、selfHeal、prune 三个开关各有删除或覆盖风险，生产环境要按评审流程取舍；Project 把"能部署到哪、能拉哪个仓库"限死，避免一个账号通配全集群。
+按环境决定 selfHeal 与 prune 开关，生产先保守。
 
 ```yaml
-# app-project.yaml
-apiVersion: argoproj.io/v1alpha1
-kind: AppProject
-metadata: { name: app, namespace: argocd }
-spec:
-  sourceRepos: ['https://git.example.com/org/deploy']
-  destinations:
-  - { namespace: 'app-*', server: '*' }
-  clusterResourceWhitelist: []
+# Application syncPolicy 片段
+syncPolicy:
+  automated:
+    selfHeal: true
+    prune: false
 ```
 
 ```bash
-kubectl apply -f app-project.yaml
-kubectl describe appproject app -n argocd
-# 预期：sourceRepos、destinations、集群资源白名单与模板一致
+kubectl get application prod-app -n argocd -o jsonpath='{.spec.syncPolicy}'
+# 预期：生产开启 selfHeal、关闭 prune；删除资源走单独评审
 ```
 
-风险边界：automated 会把仓库变更直接同步，生产应配合仓库分支保护与 PR 评审；selfHeal 会把人工紧急修复改回 Git 状态，排障期间可能需要临时关闭；prune 会删掉 Git 里没登记的残留资源，手工建的 PVC、ConfigMap 可能被误删。Project 层用 sourceRepos 限定仓库、destinations 限定命名空间与集群、clusterResourceWhitelist 收紧集群级资源，不要用通配放开全部目标。
+prune 开启前清点应用资源，确认不会误删有状态对象与外部依赖。
+
+4. 管理版本 promote：
+
+镜像 digest 写进对应 overlay 配置，环境按顺序提升版本。
+
+```text
+# promote 顺序
+# dev 验证通过 -> digest 写入 test overlay -> 测试通过 -> 写入 prod overlay
+# 仓库提交记录可追溯每个环境当前版本
+```
+
+```bash
+argocd app history prod-app
+# 预期：同步历史列出配置版本与镜像变更，可指回上一版本
+```
+
+5. 接漂移告警并复核：
+
+OutOfSync 状态按环境分级通知，定期回看纠回记录。
+
+```bash
+argocd app list
+# 预期：Synced 为正常；OutOfSync 列出漂移应用，核对是误改还是未提交变更
+```
+
+漂移先区分预期变更与误改；紧急修复补提交回仓库后再让同步承认。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| Application 一直 OutOfSync | 仓库新提交未同步，或集群被手改 | describe Application 的 Conditions 与偏离资源清单 |
-| 控制器报仓库不可达 | repoURL 写错、凭据缺失或分支名不对 | 核对仓库地址、targetRevision 与仓库拉取凭据 |
-| ApplicationSet 只生成了部分环境 | generator 元素缺键，或目标集群未登记 | 核对 list 元素键名与模板占位符；查集群连接凭据 |
-| 同步后某资源又变回旧值 | selfHeal 把手工改动对齐回 Git | 确认该资源期望以仓库为准；排障期临时关闭 selfHeal |
-| prune 后手工建的资源消失 | 残留资源未登记进 Git 被一并删除 | 查 prune 日志与资源归属；外部持久资源先移出自动管辖 |
-| 某账号能部署到任意命名空间 | Project 未收窄 destinations 与 sourceRepos | describe AppProject，核对目标命名空间与仓库白名单 |
-| 生产环境被未评审变更直接部署 | automated 未配合分支保护与审批 | 查仓库分支保护规则；评估生产改手动同步或加审批闸门 |
+| 基线改动要逐环境改多处 | 差异层复制了整份清单 | 检查 base 与 overlay 划分，公共项收进 base |
+| 单实例看不到某集群应用 | 集群凭证未纳管或 API 不通 | 核对集群注册与控制器到集群 API 的连通性 |
+| ApplicationSet 批量生成错一批 | generator 规则或模板参数错 | 先小目录验证模板，核对 path/集群参数替换 |
+| 手工修复被自动冲掉 | selfHeal 开启且未先评审 | 看同步策略，紧急修复先补提交再纠回 |
+| 仓库移除的资源被 prune 误删 | prune 开启且清单未保护 | 清点应用资源，生产关闭 prune 或加保留注解 |
+| 环境版本对不上追溯不清 | 用可变 latest tag 无 digest 记录 | 核对 overlay 镜像 digest，promote 按版本留痕 |
+| 漂移告警一直不出现 | 控制器未检测 OutOfSync 或告警未接 | 查应用同步状态与告警通道配置 |
 
 ## 四、五个坑
 
-1. **三份 Application 逐份复制粘贴**：dev、test、prod 各写一份 YAML，改路径、改上限时容易只改两处。错了会怎样：环境间配置悄悄分叉，出问题时说清第三份为什么不同要翻半天。用 ApplicationSet 模板加生成器，新增环境只加一条参数元素。
-2. **把基线和环境差异混在一份 YAML**：通用定义和生产专属值写在同一处，改副本数会牵动开发环境。错了会怎样：基线一改全环境跟着变，环境特有值无处安放。基线放共用目录，差异用 overlay 覆盖，变更时知道动的是哪一层。
-3. **生产直接开 automated 加 selfHeal 加 prune**：三个开关叠在一起，未评审提交会自动上线，人工抢修被自动改回，残留资源被删除。错了会怎样：一次误提交或一次紧急手改直接变成生产事故。生产先手动同步或加审批，selfHeal 与 prune 按资源类型逐项评估，打开前确认 Git 已登记所有在用资源。
-4. **以为 GitOps 会自动管好有状态数据**：GitOps 同步的是声明式工作负载，数据库里的业务数据、手工绑定的外部卷不在版本库描述范围内。错了会怎样：prune 或重新同步时误判外部资源，数据面没有得到同等保护。有状态资源单独做备份与归属标注，不放进自动删除范围。
-5. **Project 用通配放开全部目标**：destinations 写 `*`、sourceRepos 写全部仓库，等于没有边界。错了会怎样：任一部署账号都能把内容推到生产命名空间，GitOps 的隔离承诺落空。按应用划分 Project，限定仓库前缀、命名空间前缀与允许的集群，定期审计谁能部署到哪。
+1. **每个环境复制一份完整清单**
+   现象：基线改一处要改多份，漏改导致环境不一致。
+   原因：没有基线加差异层，环境配置各自成副本。
+   怎么避免：公共项进 base，overlay 只放环境补丁。
+
+2. **生产直接开 prune 自动删除**
+   现象：仓库移除条目后，线上有状态或外部依赖被一并清理。
+   原因：prune 不加区分地回收未声明资源。
+   怎么避免：生产先关 prune，删除变更单独评审，必要资源加保留注解。
+
+3. **ApplicationSet 规则未验证就全量铺开**
+   现象：生成参数错误影响一批环境应用。
+   原因：generator 模板直接对全部目录生效。
+   怎么避免：先在单目录验证模板，确认参数替换后再批量。
+
+4. **环境间用 latest 可变标签**
+   现象：说不清某环境跑的是哪份构建，回滚找不到版本。
+   原因：镜像 tag 可变，未登记 digest。
+   怎么避免：配置写 digest，promote 顺序与提交记录可追溯。
+
+5. **漂移只纠回不核查原因**
+   现象：误改被覆盖，真正的问题反复出现。
+   原因：selfHeal 自动处理，缺少漂移原因复核。
+   怎么避免：漂移先判预期变更还是误改，紧急修复补提交后再同步。
 
 ## 五、检查清单
 
 ```text
-[ ] 能说清命名空间、独立集群、目录分层三种隔离方式的成本与适用场景
-[ ] 会按基线加 overlay 组织仓库目录，区分共用配置与环境差异
-[ ] 会写 Application 指向仓库路径、目标集群与命名空间
-[ ] 会用 ApplicationSet 加 list 生成器批量生成多份 Application
-[ ] 能读懂 Synced 与 OutOfSync，分清未同步的仓库变更和集群手改漂移
-[ ] 知道 automated、selfHeal、prune 各自覆盖或删除的风险，生产按评审流程取舍
-[ ] 会用 AppProject 限定可拉仓库、可部署命名空间与集群级资源
-[ ] 练习目录里保留基线目录、overlay 目录与一份 ApplicationSet 模板副本
+[ ] 公共配置在 base，环境差异在 overlay，无整份清单复制
+[ ] 单实例多集群或多实例方案按隔离要求与运维成本选定
+[ ] 多集群纳管前打通控制器到各集群 API 的凭证与网络
+[ ] ApplicationSet generator 规则先小范围验证再批量生成
+[ ] 应用按环境列出，dev/test/prod 同步状态逐个核对
+[ ] syncPolicy 的 selfHeal、prune 按环境风险分级开关
+[ ] 生产 prune 保守，删除资源走单独评审与保留保护
+[ ] 镜像 digest 写进 overlay，promote 顺序与提交记录可追溯
+[ ] OutOfSync 漂移按环境分级告警，紧急修复先补提交
+[ ] 定期复核同步历史，确认纠回未覆盖必要变更
 ```

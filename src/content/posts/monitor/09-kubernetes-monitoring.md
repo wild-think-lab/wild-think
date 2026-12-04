@@ -1,182 +1,77 @@
 ---
 title: 集群监控：kube-state-metrics 之外你还缺什么
-description: 集群监控的四类数据、kube-state-metrics 能给你什么、节点与容器的指标怎么采、三类必配告警，以及"节点 NotReady"的排查顺序。
+description: 监控分控制面、节点、工作负载、业务四层，状态指标不给性能，节点与容器采集分工，关注控制面指标与事件。
 date: 2023-09-21
 tags: [Kubernetes,监控,Prometheus]
 ---
 
-### 四类数据
+### 起因：装了 KSM，还是说不清集群哪里不健康
 
-```
-① 集群对象状态（kube-state-metrics）：Deployment 副本数、Pod 重启、PVC 状态
-② 容器资源（cAdvisor / kubelet）：CPU、内存、网络、磁盘
-③ 节点资源（node_exporter）：磁盘、inode、网络、负载
-④ 应用自身（业务 exporter）：QPS、延迟、错误率
-```
+很多集群先装上状态指标组件，看到一堆对象状态就以为监控齐了。真出问题却说不清：节点资源够不够、容器内存有没有逼近限额、控制面是否健康、为什么反复重启。状态组件只反映对象的期望与当前状态，不提供底层资源性能数据，两者不能互相替代。本篇把监控拆成控制面、节点、工作负载、业务四层，讲状态组件能给什么不能给什么、节点与容器采集各采什么、控制面关键指标，以及事件和重启次数为什么必须纳入。
 
-**只采 ②④ 会漏掉"对象级故障"**（比如 Deployment 卡在 0 副本，容器指标看不出来）。
+### 四层监控各看什么
 
-### kube-state-metrics 给什么
+集群监控按层次划分，每一层回答不同问题。控制面层看 apiserver、etcd、调度器、控制器管理器是否健康，决定集群能不能正常响应请求和调度。节点层看机器的 CPU、内存、磁盘、网络和内核状态，节点资源是否充裕。工作负载层看 Pod、Deployment、StatefulSet 的副本状态、重启次数和资源使用。业务层看应用自身的请求量、延迟、错误率和业务指标。四层从上到下定位：业务异常先看工作负载和节点，再回看控制面。
 
-部署：
+| 监控层 | 关注点 | 主要数据源 |
+| --- | --- | --- |
+| 控制面 | apiserver 延迟、etcd 健康与容量 | 控制面组件指标 |
+| 节点 | CPU、内存、磁盘、网络、内核 | node-exporter |
+| 工作负载 | 副本状态、重启、资源使用 | KSM、cAdvisor |
+| 业务 | 请求量、延迟、错误、业务指标 | 应用自身指标 |
 
-```bash
-helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
-helm install ksm prometheus-community/kube-state-metrics -n monitoring
-```
+分层后告警也按层归属：节点磁盘满归节点层，副本不齐归工作负载层，etcd 写入慢归控制面层。避免所有告警堆到一条"集群异常"里无法分流。每层保留基线视图，容量规划和故障定位都能对照。新接入的组件先判断属于哪一层，对应补齐该层指标，而不是重复采集已有数据。业务指标和基础设施指标在仪表盘上分开呈现，避免混在一起难以解读。
 
-有价值的指标：
+### kube-state-metrics：给状态，不给性能
 
-| 指标 | 用途 |
-| --- | --- |
-| `kube_deployment_status_replicas_unavailable` | 副本不足（滚动更新卡住） |
-| `kube_pod_container_status_restarts_total` | 重启次数（CrashLoop） |
-| `kube_pod_status_phase{phase="Pending"}` | 调度失败 |
-| `kube_node_status_condition{condition="Ready",status="true"}` | 节点是否就绪 |
-| `kubelet_volume_stats_available_bytes` | PVC 剩余空间 |
-| `kube_job_status_failed` | CronJob 失败 |
+KSM 把 Kubernetes 对象的状态翻译成指标：Deployment 期望副本与可用副本、Pod 是否 Running、节点是否 Ready、服务是否有端点。它回答"对象处于什么状态"，比如副本数是 3 还是 1、Pod 是 Running 还是 CrashLoopBackOff。但 KSM 不采集 CPU 使用率、内存占用、磁盘 IO 这些性能度量，也不反映容器实际消耗了多少资源。状态指标用于判断期望是否达成、有没有异常对象；性能指标用于判断资源是否充足、要不要扩容。
 
-三个必备查询：
-
-```promql
-# 副本不足的 Deployment
-kube_deployment_status_replicas_unavailable > 0
-
-# 5 分钟内重启超过 3 次的 Pod
-increase(kube_pod_container_status_restarts_total[5m]) > 3
-
-# PVC 使用率 > 85%
-kubelet_volume_stats_used_bytes / kubelet_volume_stats_capacity_bytes > 0.85
+```text
+# KSM 典型指标（示例）
+# kube_deployment_spec_replicas   期望副本数
+# kube_deployment_status_replicas_available  可用副本数
+# kube_pod_status_phase            Pod 阶段
+# kube_pod_container_status_restarts_total  容器重启次数
 ```
 
-### 节点指标（node_exporter）
+判断副本不齐时看 KSM 的期望与可用差值；判断节点是否压垮时看资源指标，不能用 KSM 代替。KSM 本身通过 apiserver 拉取对象状态，采集频率和 apiserver 负载相关。状态指标基数随对象数量增长，命名空间、工作负载标签要克制。仪表盘上把状态类指标和性能类指标分组，分别对应"对不对"和"够不够"。KSM 提供的重启次数、就绪状态是工作负载告警的重要来源，不能因为它不给性能就忽略。
 
-关键项：
+### node-exporter 与 cAdvisor 的分工
 
-| 指标 | 告警线 |
-| --- | --- |
-| `node_filesystem_avail_bytes`（根分区） | < 15% |
-| `node_filesystem_files_free`（inode） | < 10% |
-| `node_load15` | > 核数 × 0.8 |
-| `node_memory_MemAvailable_bytes` | < 10% |
-| `node_network_receive_errs_total` | 持续增长 |
+节点和容器的资源指标由不同组件采集。node-exporter 跑在每个节点上，采集机器层面的 CPU、内存、磁盘、网络、文件系统和内核指标，反映整台机器的使用情况。cAdvisor 同样以节点级 DaemonSet 形式运行，采集节点上各个容器的 CPU、内存、文件系统和网络使用，把容器资源消耗对应到 Pod 和容器。前者看机器总量和系统健康，后者看容器各自消耗，二者配合才能区分是整机紧张还是个别容器占用过高。
 
-**K8s 节点最容易死在"磁盘满"和"inode 满"**，两者都要监控。
+各组件分工明确：node-exporter 采节点整机，典型指标如 node_cpu、node_memory、node_filesystem；cAdvisor 采容器和 Pod 的 CPU、内存用量与限额；KSM 反映对象状态，如副本、阶段、重启次数；控制面组件提供 apiserver、etcd 自身指标。
 
-### 容器指标（cAdvisor）
+cAdvisor 的容器指标要对照 requests/limits 判断是否逼近限额：CPU 接近 limit 会被限流，内存接近 limit 可能被 OOM 终止。node-exporter 看磁盘剩余和读写压力，防止节点磁盘写满导致 kubelet 和容器异常。节点网络和文件系统指标排查容器间歇超时。两者数据都按节点和 Pod 标签聚合，便于从整机下钻到具体容器。容器资源指标缺失时，先确认 cAdvisor 是否正常运行、节点是否被排除采集。
 
-```yaml
-# kubelet 自带 cAdvisor，Prometheus 抓 https://<node>:10250/metrics/cadvisor
-- job_name: 'kubelet'
-  scheme: https
-  bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
-  tls_config: { insecure_skip_verify: true }
-  kubernetes_sd_configs:
-  - role: node
+### etcd 与 apiserver 的关键指标
+
+控制面是集群大脑，etcd 存集群状态，apiserver 是所有操作入口。etcd 关注健康状态、DB 大小、写入延迟和压缩：DB 持续增长不压缩会拖慢读写，leader 变更影响一致性。apiserver 关注请求延迟、请求速率、错误状态码和队列长度：延迟上升或 5xx 增多说明控制面压力或后端异常。控制面指标异常会表现为创建 Pod 慢、调度延迟、API 超时，但根因不在业务容器。
+
+```text
+# 控制面关键指标（示例）
+# etcd_server_db_size_bytes          数据库大小
+# etcd_server_has_leader             是否有 leader
+# etcd_disk_wal_fsync_duration_seconds 磁盘写入延迟
+# apiserver_request_duration_seconds  请求延迟
+# apiserver_request_total            请求计数与状态码
 ```
 
-常见查询：
+etcd 容量要定期评估，配合压缩和碎片整理，定期备份。apiserver 延迟按 verb 和资源类型拆分，定位是哪类操作变慢。控制面组件多以静态 Pod 或托管方式运行，监控其自身存活和重启。控制面告警优先级高于普通工作负载，它不健康会影响整个集群。etcd 磁盘慢是常见隐患，wal fsync 延迟升高要提前处理。apiserver 高可用部署时，对比各副本指标判断是否单副本异常。
 
-```promql
-# 容器内存使用（排除缓存）
-container_memory_working_set_bytes{container!=""}
+### Event 与重启次数：不能只看指标曲线
 
-# CPU 使用率
-rate(container_cpu_usage_seconds_total{container!=""}[5m])
+指标曲线之外，Kubernetes Event 记录了对象生命周期中的异常事件：调度失败、拉镜像失败、探针失败、驱逐、卷挂载出错。很多问题在指标上只表现为一次重启或短暂不可用，Event 里才有原因。容器重启次数 `restarts_total` 配合最近重启时间和退出码，判断是崩溃循环、探针杀还是 OOM。只看 CPU 内存曲线会漏掉拉镜像失败、配额不足这类事件类问题。
 
-# 容器 OOM
-container_oom_events_total
-```
+对照现象判断：Pod 反复重启看 restarts_total 增长，结合 Event 和退出码区分探针失败、OOM 还是进程退出；副本迟迟不齐看可用副本低于期望，Event 多为调度失败或镜像拉取错误；节点异常看资源指标，Event 体现驱逐、压力条件或卷挂载问题；容器启动慢看启动阶段延迟，Event 指向镜像拉取或初始化等待。
 
-### 三类必配告警
+定期汇总未成功的 Event，告警针对反复出现的失败事件，而不是每条瞬态事件都通知。重启次数趋势比单次值更有意义：长期为零偶发一次多为发布，持续增长需要排查。Event 保留时间有限，关键事件应同步到日志或告警记录。排障顺序从 Event 入手拿到原因方向，再用对应层指标验证资源或依赖。把退出码分类纳入看板，区分正常退出、信号终止和异常崩溃。
 
-**① 对象级**
+### 本章要点
 
-```
-- Deployment 副本不足 → warning
-- Pod 重启 > 3 次/5min → warning
-- Pod 长时间 Pending → warning
-- CronJob 连续失败 → warning
-```
-
-**② 节点级**
-
-```
-- 节点 NotReady → critical
-- 磁盘使用 > 85% → warning
-- 内存可用 < 10% → warning
-- kubelet 不响应 → critical
-```
-
-**③ 容量级**
-
-```
-- 节点 Pod 数量接近上限（默认 110）
-- PVC 使用 > 85%
-- 集群有未调度的 Pod 持续 10 分钟
-```
-
-### "节点 NotReady"排查顺序
-
-```bash
-# 1. 节点状态与原因
-kubectl describe node <node> | grep -A 10 Conditions
-
-# 2. kubelet 状态
-systemctl status kubelet
-journalctl -u kubelet -n 100 --no-pager | grep -i 'error\|fail'
-
-# 3. 常见原因逐项
-df -h; df -i                       # 磁盘/inode 满
-free -m                            # 内存耗尽
-systemctl status containerd        # 容器运行时挂了
-journalctl -u containerd -n 50     # 运行时错误
-
-# 4. 网络
-crictl ps                          # 能否列出容器
-ping <apiserver>
-```
-
-四个最常见原因：
-
-| 原因 | 特征 |
-| --- | --- |
-| 磁盘满 | `df -h` 根分区 100%，kubelet 报 `Disk pressure` |
-| 内存耗尽 | 大量 Pod 被驱逐 |
-| containerd 挂 | `crictl ps` 失败 |
-| 时钟漂移 | 证书校验失败 |
-
-**kubelet 有一个"驱逐阈值"**：磁盘可用低于 10% 就会开始驱逐 Pod，这是 NotReady 的常见前兆。
-
-### 监控自身的监控
-
-```
-Prometheus 自己挂了，所有告警都失效。
-必须有：
-① 外部探活（另一个系统探测 Prometheus /-/healthy）
-② Alertmanager 有心跳（watchdog 告警，永远触发，收到说明链路通）
-③ 告警发送通道的可用性监控
-```
-
-Alertmanager 的 watchdog：
-
-```yaml
-- alert: Watchdog
-  expr: vector(1)
-  labels: { severity: none }
-  annotations: { summary: "告警链路心跳" }
-```
-
-**每 24 小时收到一条 watchdog 告警，说明链路是通的**；收不到就说明告警系统本身坏了。
-
-### 检查清单
-
-```
-□ kube-state-metrics 已部署
-□ 节点：磁盘、inode、内存、负载都有监控
-□ 容器：CPU、内存、OOM、重启有监控
-□ 三类告警都配了（对象/节点/容量）
-□ Prometheus 自身有外部探活
-□ 有 watchdog 心跳告警
-□ 知道"节点 NotReady"的排查顺序
-```
+- 监控分控制面、节点、工作负载、业务四层，告警按层归属，先定位异常所在层
+- KSM 只提供对象状态（副本、阶段、重启），不提供 CPU 内存等性能度量
+- node-exporter 采整机资源，cAdvisor 采容器消耗，配合区分整机紧张与个别容器占用
+- 关注 etcd DB 大小、写入延迟与 leader，apiserver 请求延迟、速率与错误码
+- 纳入 Event 和重启次数，结合退出码判断崩溃、探针失败、OOM 或调度拉镜像问题
+- 控制面告警优先，磁盘与容量定期评估，事件及时汇总留痕避免被保留期清掉

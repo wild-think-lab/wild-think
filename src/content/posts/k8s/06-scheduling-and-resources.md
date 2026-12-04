@@ -1,148 +1,96 @@
 ---
 title: K8s 调度与资源：requests、limits 与 QoS 的真实行为
-description: 调度器到底看哪些字段、requests/limits 各自作用于什么、QoS 三档与驱逐顺序、亲和与污点怎么用、HPA 为什么"不扩容"。
+description: K8s 调度资源：requests 与 limits 机制，QoS 驱逐顺序，CPU 限流与内存 OOM 表现。
 date: 2022-10-03
 tags: [Kubernetes,调度,容量,排障]
 ---
 
-### 调度器只看 requests
+### 起因：Pod 一直 Pending 或反复被杀，分不清是申请不足、节点放不下还是超限被处理
 
-一个 Pod 能不能放到某节点，取决于这张表：
+K8s 调度和容器限制分属两套机制：调度器看 requests 决定 Pod 放到哪个节点，运行时按 limits 用 cgroup 限制实际使用。排障常把二者混在一起，以为申请了内存就不会被杀，或设了 CPU 上限就等于调度预留。弄清二者行为，才能解释 Pending、限流、OOMKill 现象。
 
-- 节点的 `allocatable`（capacity 减去系统预留）
-- 该节点上所有 Pod 的 **requests 总和**
-- 加上新 Pod 的 requests 是否还放得下
+### requests 决定调度，limits 决定上限
 
-**limits 完全不参与调度决策**。这意味着：
+requests 是调度承诺：调度器根据节点可分配量与所有 Pod 的 requests 总和挑选节点，节点上 requests 加起来超过可分配容量，新 Pod 就排不上去。limits 是运行上限：CPU 超了会被限流降速，内存超了会触发 OOMKill。二者不必相等，requests 保证基本可用余量，limits 限制突发上限。
 
 ```yaml
 resources:
   requests:
-    cpu: 100m       # 调度时按 100m 算
-    memory: 128Mi
+    cpu: "250m"
+    memory: "256Mi"
   limits:
-    cpu: 2          # 调度器不管这 2 核
-    memory: 4Gi
+    cpu: "500m"
+    memory: "512Mi"
 ```
 
-一个节点能塞下 80 个这样的 Pod（按 CPU requests），但它们同时跑满时，CPU 会严重超卖、互相抢。**超卖不是错，只要你能接受争抢。**
+CPU 以毫核为单位，内存用 Mi、Gi 等单位。requests 设得过高会造成节点预留浪费，集群看起来没满却调度不上；limits 设得过低，正常突发就被限流或杀掉。压测拿到真实占用曲线后再调，不要直接按机器核数拍脑袋填。
 
-### requests 与 limits 各自作用在哪
+### 三种 QoS 与驱逐顺序
 
-| | requests | limits |
+K8s 根据 requests 与 limits 是否相等、是否设置，把 Pod 分成三类 QoS：`Guaranteed` 是 CPU 与内存的 requests 都等于 limits；`Burstable` 是设置了部分 requests 但未达到 Guaranteed；`BestEffort` 是完全没设 requests 和 limits。节点资源紧张时，驱逐倾向从 BestEffort 到 Burstable，Guaranteed 最后被处理。
+
+| QoS 类别 | 判定条件 | 资源紧张时的驱逐倾向 |
 | --- | --- | --- |
-| 调度 | 参与 | 不参与 |
-| CPU | 保证的权重（cpu.shares） | 上限（cfs quota），超了被限流节流 |
-| 内存 | 几乎无实际作用 | **超了直接 OOMKill** |
-| 驱逐 | 无 | 用于计算 Pod 的 QoS 等级 |
+| Guaranteed | CPU、内存 requests 均等于 limits | 优先级最高，最后被驱逐 |
+| Burstable | 设了 requests 但未满足 Guaranteed | 按内存用量相对 requests 排序处理 |
+| BestEffort | 未设任何 requests/limits | 最先被驱逐，稳定性最弱 |
+| 节点级保护 | 系统预留与 eviction 阈值 | 保留给系统组件与关键负载 |
 
-CPU 是"压缩型"资源：超 limit 只是变慢。内存是"不可压缩"资源：超 limit 就杀进程。这也是为什么**内存 limit 设太小是 K8s 最常见的线上事故**——Java 应用没设 `-XX:MaxRAMPercentage`，堆按宿主机算，容器一超就被 OOMKill，日志里什么都没有。
+驱逐排序不只看 QoS 类别，Burstable 内部还要比较实际内存用量超出 requests 的幅度。给关键服务配 Guaranteed 或合理 requests，能降低被节点紧张时波及的概率。
 
-### QoS 三档与驱逐顺序
+### CPU 限流与内存 OOM 的不同表现
 
-Kubernetes 按 requests/limits 的组合自动分级：
+CPU 超限的后果是节流：容器被限制在核数内运行，表现为延迟升高、请求排队，进程不会被直接杀死。内存超限则硬上限：超过 limit 的进程被 OOMKill，容器重启，表现为 CrashLoopBackOff 或退出码 137。两类问题现象不同，排查方向也不同。
 
-1. **Guaranteed**：每个容器都设了 requests 且等于 limits（CPU 与内存都要）。最不容易被驱逐。
-2. **Burstable**：至少设了 requests，但 requests < limits。中间档。
-3. **BestEffort**：什么都没设。节点压力大时第一个被杀。
-
-节点内存不足时的驱逐顺序：BestEffort → Burstable（按"实际用量超出 requests 的程度"排序）→ Guaranteed（原则上不动）。
-
-所以最省事的做法是：**所有生产工作负载都设 requests，关键服务设 Guaranteed 或至少 requests≈limits**。
-
-### 亲和与反亲和：把 Pod 放到"该去的地方"
-
-```yaml
-# 硬约束：必须落在带 ssd 标签的节点
-affinity:
-  nodeAffinity:
-    requiredDuringSchedulingIgnoredDuringExecution:
-      nodeSelectorTerms:
-      - matchExpressions:
-        - key: disktype
-          operator: In
-          values: ["ssd"]
-
-# 软约束：尽量和同 app 的 Pod 在一起（减少跨节点流量）
-podAffinity:
-  preferredDuringSchedulingIgnoredDuringExecution:
-  - weight: 80
-    podAffinityTerm:
-      labelSelector:
-        matchLabels: { app: cache }
-      topologyKey: kubernetes.io/hostname
+```sh
+kubectl top pods <pod> -c <container>
+kubectl describe node <node>
 ```
 
-反亲和用来做"打散"，比如同一个服务的 3 个副本不要落在同一台机器上：
+看 CPU 是否被限流，结合容器运行时长与延迟曲线判断；看内存是否逼近上限，关注是否有缓存泄漏或未释放的大对象。退出码 137 通常对应 SIGKILL，多数是内存超限或被驱逐，需要对照事件与节点压力记录。
 
-```yaml
-podAntiAffinity:
-  requiredDuringSchedulingIgnoredDuringExecution:
-  - labelSelector:
-      matchLabels: { app: api }
-    topologyKey: kubernetes.io/hostname
+### describe node 的 Allocated resources 读法
+
+节点描述里的已分配资源分两列：requests 与 limits，分别显示 CPU、内存以及可扩展资源的总量和占节点容量比例。看 requests 列判断调度余量，看 limits 列判断运行时上限总和。如果 requests 已占满而 limits 还有空间，节点会拒绝新 Pod，但存量容器仍可能突发到 limits。
+
+```sh
+kubectl describe node <node>
+# 关注 Allocated resources 段：
+#  CPU requests / limits 占容量百分比
+#  memory requests / limits 占容量百分比
+#  每个 Pod 的资源条目
 ```
 
-注意 `topologyKey` 选 `hostname` 是"按机器打散"，选 `zone` 是"按可用区打散"。**required 用多了会导致 Pod 一直 Pending**，优先用 preferred。
+再结合 `kubectl top` 看实际用量，区分“申请过高”还是“真实不足”。节点事件里记录驱逐、压力与镜像拉取等原因，配合资源条目一起判断。容量规划看 requests 预留水位，性能调优看 limits 与实际峰值的差距。
 
-### 污点与容忍：专用节点
+### 配置 requests/limits 的常见误区
 
-给 GPU 节点打污点，只有能容忍的 Pod 才上去：
+常见误区一是不设 limits，容器可以吃光节点内存，影响同节点其他 Pod。误区二是 requests 与 limits 拉得过大，节点预留虚高，集群碎片严重。误区三是把 limits 当承诺配置，忽视它只是运行上限。还有一类是只按测试环境配置上线，没覆盖生产峰值与突发。
 
-```bash
-kubectl taint nodes gpu-01 dedicated=gpu:NoSchedule
+调整前先采集一段时间的实际 CPU、内存分布，按峰值余量定 limits，按稳态负载定 requests。不同工作负载区别对待：在线服务留突发余量，批处理可按任务峰值固定上限。定期复核资源条目，清理长期闲置的超配 Pod。
 
-# Pod 侧
-tolerations:
-- key: dedicated
-  operator: Equal
-  value: gpu
-  effect: NoSchedule
-```
+节点上的可分配容量还要扣除系统预留与守护进程占用，并不是整机核数内存全部分给业务 Pod。调度器在预留之后的余量上计算 requests 总和。节点压力达到驱逐阈值时，按 QoS 与实际用量排序回收，关键组件与预留资源优先保留。查看节点容量时同时关注可分配量与已分配比例。资源条目要和监控曲线成对核对，不能只凭配置数字判断余量，否则容易把长期超配误读成节点资源紧张。
 
-`NoSchedule` 只影响新调度，`NoExecute` 会把已有 Pod 赶走。做节点维护时用 `NoExecute` 更彻底。
+CPU 限流容易被误判成应用慢：容器没有被杀，只是运行速度被压低，表现为相同请求耗时变长、队列堆积。对照容器运行时长与 CPU 使用率曲线，再看是否有限流指标。内存问题则更直接，超过上限进程被终止，重启次数与退出码是主要线索，结合日志判断是泄漏还是突发峰值。
 
-### HPA 为什么"不扩容"
+配置资源时先采集稳态负载与峰值，requests 覆盖常态余量，limits 给突发留空间。批量任务与在线服务区别对待：批处理可按任务峰值固定，在线服务关注延迟余量。定期复核超配 Pod，把长期低于 requests 的条目下调，把频繁触限的条目上调，避免集群碎片与资源浪费并存。
 
-`kubectl get hpa` 显示 `TARGETS: <unknown>/50%` 或一直不动，按这个顺序查：
+调度失败事件里常见的资源不足、污点不匹配、卷未绑定，分别对应不同检查方向。资源不足看 requests 与节点余量，污点容忍看节点标签与容忍配置，存储绑定看 PVC 状态。不要一看到 Pending 就盲目调大资源，先定位是哪一类约束阻止了调度。
 
-```bash
-kubectl describe hpa api-hpa
-kubectl top pods
-kubectl get --raw "/apis/metrics.k8s.io/v1beta1/pods" | head -c 200
-```
+资源对象变更后观察新调度结果与运行状态，确认调整生效。把 requests、limits 与实际监控曲线定期对照，形成容量基线。节点压力事件纳入巡检，提前发现即将达到驱逐阈值的节点与负载偏高的 Pod。
 
-1. **metrics-server 没起或不通**：`<unknown>` 基本都是这个。HPA 靠 metrics-server 拿数据，它挂了 HPA 就瞎了。
-2. **requests 没设**：HPA 的利用率 = 实际用量 / requests。没设 requests 时百分比无意义，HPA 不会扩。
-3. **已经在 maxReplicas**：看 `kubectl get hpa -o yaml` 里的 `maxReplicas`。
-4. **扩容了但没用**：新 Pod 也慢，说明瓶颈不在副本数（在 DB 连接、下游限流、单例锁）。
-5. **缩容抖动**：`behavior.scaleDown.stabilizationWindowSeconds` 太短会来回扩缩，设 300s 以上。
+调资源前后对比调度事件与运行指标，确认瓶颈确实在容量而非配置错误。
 
-```yaml
-behavior:
-  scaleUp:
-    stabilizationWindowSeconds: 60
-    policies: [{ type: Percent, value: 100, periodSeconds: 60 }]
-  scaleDown:
-    stabilizationWindowSeconds: 300
-```
+资源评估还要考虑突发与余量，在线服务避免把 limits 压到峰值边缘，批处理关注单次任务的资源占用。节点上混合部署不同 QoS 负载时，优先保障关键业务的预留与驱逐顺序。
 
-### 常见"资源看着够但不调度"的情况
+资源条目调整后观察一段时间监控曲线，确认新配置既不浪费也不触限。
 
-- **节点 Allocatable 比 Capacity 小很多**：`kubeReserved` + `systemReserved` + `evictionHard` 一起吃掉了 10–20%，看 `kubectl describe node` 的 Allocatable。
-- **Pod 数量上限**：kubelet 的 `--max-pods`（默认 110）到了，CPU 还剩一堆也放不进。
-- **端口冲突**：hostPort 被占用，调度器不考虑这个，直接调度失败重试。
-- **PVC 拓扑限制**：本地盘 PV 绑定了节点，Pod 只能去那台。
-- **大页/设备插件资源**：`nvidia.com/gpu: 1` 本质是扩展资源，数量不够就是 Pending。
+记录每次资源调整前后的监控对比，作为容量基线参考。
 
-排查 Pending 的标准三连：
+### 本章要点
 
-```bash
-kubectl get pod -o wide
-kubectl describe pod <name>     # Events 里会写具体原因
-kubectl get events --sort-by=.lastTimestamp | tail -30
-```
-
-### 一句话总结
-
-调度只看 requests，运行看 limits。**requests 决定"能不能上去"，limits 决定"会不会被杀"**——两者都设，且内存 limit 要按应用真实上限 + 余量来定。
+- requests 用于调度预留，决定 Pod 能否落到节点；limits 是 cgroup 运行上限，二者机制不同、不必相等。
+- Guaranteed、Burstable、BestEffort 三类 QoS 决定节点紧张时的驱逐倾向，关键负载优先配 Guaranteed 或合理 requests。
+- CPU 超限表现为限流降速、延迟升高；内存超限触发 OOMKill，退出码常见 137，二者排查方向不同。
+- describe node 的 Allocated resources 分别看 requests 调度余量与 limits 上限总和，再配合 top 对比真实用量。
+- 按稳态定 requests、按峰值定 limits，定期复核超配与闲置，避免不设上限或预留虚高两类极端。

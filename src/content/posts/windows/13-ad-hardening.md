@@ -1,248 +1,96 @@
 ---
 title: AD 域加固：十个最容易被审计开单的地方
-description: 从 kerberoasting 到 SMB 签名，十个具体的域内风险点、检测命令与加固动作。
+description: 域管分离与特权组清点，KRBTGT 与 DSRM 轮换，SMBv1/LLMNR 关闭，审计回收站备份与加固标准。
 date: 2025-06-27
 tags: [Windows,域控,安全,加固]
 ---
 
-### 域环境的安全特点
+### 起因：安全审计一开单，域里最容易被点名的总是那几类老问题
 
-```
-一次拿到域管权限 → 整个域沦陷
-所以攻击者的目标往往不是"某台机器"，是"域管账号"
-```
+AD 是域内身份与权限的中心，一旦域管凭据被拿到，整套域内机器都可能被接管。审计加固时反复出现的问题集中在：管理员账号混用、旧协议没关、本地管理员密码统一、特权组长期没人清点、凭据备份口令与回收站被忽略。本篇列十个最容易被开单的点，每条给查询命令与判定标准；域复制排障另文讨论，本篇聚焦加固项落地与验收。
 
-**下面十个点是域渗透最常走的路，也是审计最爱开的单**。
+### 账号与权限：域管分离、特权组清点、LAPS
 
-### ① 特权组人员过多
+第一类是账号与权限设计。日常登录用普通账号，需要管理时再提权或用专用管理员账号，不要让域管账号日常登录普通机器、浏览网页，减少凭据被窃取的接触面。特权组（Domain Admins、Enterprise Admins、Schema Admins、Administrators）定期清点成员，移除服务账号、离职人员与不再需要的授权；组成员变更本身要进审计日志。
 
 ```powershell
-# 看这些组里都有谁
-Get-ADGroupMember "Domain Admins" | Select Name,ObjectClass
-Get-ADGroupMember "Enterprise Admins"
-Get-ADGroupMember "Schema Admins"
-Get-ADGroupMember "Account Operators"
+# 列出高特权组及其成员
+$groups = 'Domain Admins','Enterprise Admins','Schema Admins'
+foreach ($g in $groups) {
+  Get-ADGroupMember -Identity $g -Recursive |
+    Select-Object @{n='Group';e={$g}}, Name, SamAccountName
+}
 ```
 
-**加固**：
+本地管理员密码统一是横向移动的常见跳板：一台终端被攻破，本机管理员凭据能套到所有同口令机器。部署 LAPS 给每台机器生成随机本地管理员密码，按权限限定谁能读取，避免共用口令。判定标准：特权组无遗留外部账号；域管账号不在普通终端登录；所有受管终端有独立随机本地密码。
 
-```
-Domain Admins 应 < 5 人
-日常运维不用域管（用委派 + 最小权限）
-Schema Admins 平时应空（需要时才临时加）
-```
+权限清点还要覆盖嵌套组成员与委派权限：高特权组可能通过嵌套间接获得权限，递归查询才能看全。服务账号若被加入特权组，往往是历史遗留，按最小权限移出并观察业务登录。组成员变更纳入变更记录，后续审计能追溯谁在何时授权了谁。
 
-**"日常用域管登录"是最大的风险**：域管账号一登录普通工作站，凭据就可能被窃取。
+### 凭据与密码：KRBTGT 重置与 DSRM 口令
 
-### ② 域管账号登录了普通机器
+KRBTGT 是负责 Kerberos 票据加密的内置账号，其哈希泄露后可被用于伪造黄金票据，破坏域凭据体系。定期重置 KRBTGT 密码（连续重置两次使旧票据失效），重置后观察域认证正常。DSRM（目录服务恢复模式）密码用于目录损坏时启动域控，默认长期不改，若被拿到可离线挂载 NTDS 数据库；应设置强口令并定期轮换，禁止与域管密码相同。
 
 ```powershell
-# 查域管账号在哪些机器上有登录记录
-# 需要开"审核登录"或用工具（如 BloodHound 的登录记录）
+# 查看 KRBTGT 账号状态（不直接在生产随意重置）
+Get-ADUser -Identity krbtgt -Properties PasswordLastSet, Enabled
+# 重置 DSRM 密码（在域控上）
+# ntdsutil "set dsrm password" "reset password on server null" q q
 ```
 
-**加固**：
+判定标准：KRBTGT 密码最近轮换过，黄金票据相关旧票据已失效；DSRM 密码为独立强口令，未与任何域账号复用。凭据类加固要配合备份策略：域控系统状态与 NTDS 数据库定期备份，备份介质访问受限，恢复演练能在目标时间内完成。
 
-```
-① 域管只从"特权访问工作站（PAW）"登录
-② 域管账号禁止登录普通工作站（GPO：Deny log on locally / Deny log on through Remote Desktop）
-③ 用 Protected Users 组（禁止 NTLM、禁止凭据缓存、短票据）
-```
+### 协议与攻击面：SMBv1、LLMNR/NBT-NS、匿名绑定
 
-**`Protected Users` 组**是很有效的一招：
+旧协议是嗅探与中继的入口。SMBv1 存在已知漏洞且现代系统不再需要，应在域控与成员机关闭；LLMNR/NBT-NS 用于本地名称解析，容易被应答投毒抓取 NTLM 哈希，通过组策略关闭。匿名绑定允许未认证用户查询域信息，应限制匿名枚举与空会话访问，只保留业务必需的绑定权限。
 
 ```powershell
-Add-ADGroupMember -Identity "Protected Users" -Members "da-user1"
+# 关闭 SMBv1（注册表）
+Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' `
+  -Name SMB1 -Value 0 -Type DWord
+
+# 关闭 LLMNR（组策略/注册表）
+Set-ItemProperty -Path 'HKLM:\Software\Policies\Microsoft\Windows NT\DNSClient' `
+  -Name EnableMulticast -Value 0 -Type DWord
 ```
 
-### ③ Kerberoasting（最容易得手）
+判定标准：SMBv1 服务与协议均关闭，无业务依赖旧共享；LLMNR/NBT-NS 投毒面关闭；匿名用户不能枚举用户、组与共享。检查时对照业务清单：个别老系统可能依赖 SMBv1，先隔离或升级，不要为兼容长期保留高危协议。协议变更后验证文件共享、打印与业务访问正常。
 
-**原理**：任何域用户都能请求"带 SPN 的服务票据"，票据用服务账号的密码 hash 加密 → 离线爆破。
+### 监控与恢复：审计策略、AD 回收站、备份
+
+加固要能被发现、能被恢复。审计策略开启账号管理、登录事件、特权使用等关键类别，组变更、凭据重置、异常登录进入日志并集中收集；没有审计，违规与入侵只能事后猜测。AD 回收站启用后，误删的用户、组、计算机对象可在保留期内恢复，避免误删只能从备份重建。备份覆盖域控系统状态与 NTDS，定期验证可恢复性。
 
 ```powershell
-# 找有 SPN 的账号（这些都可被攻击）
-Get-ADUser -Filter { ServicePrincipalName -ne "$null" } `
-  -Properties ServicePrincipalName,PasswordLastSet |
-  Select Name,ServicePrincipalName,PasswordLastSet
+# 检查 AD 回收站是否启用
+Get-ADOptionalFeature -Identity 'Recycle Bin Feature' |
+  Select-Object Name, EnabledScopes
+# 查看账号管理审计策略
+auditpol /get /subcategory:"User Account Management"
 ```
 
-**加固**：
+判定标准：关键审计类别已开启并上报到集中日志；回收站处于启用状态；备份周期满足 RPO，恢复演练成功一次。审计日志要设告警阈值：特权组变更、异常时间登录、管理员口令修改这类事件实时上报，普通登录汇总留痕，日志集中存储防止本机被清。定期抽查审计能否还原一次授权与登录行为，验证策略真正生效而不只是写在策略里。老系统遗留的弱配置、不再使用的信任关系与遗留计算机账号也要清理，它们长期挂在域里不被注意，却常被作为突破口。
 
-```
-① 清理不必要的 SPN
-② 服务账号不用"用户账号"（改用 gMSA 托管账号）
-③ 强密码 + 定期轮换
-④ 监控"大量请求服务票据"的行为（事件 4769）
-```
+### 十条加固项速查
 
-**事件 4769 的监控规则**：短时间内同一账号请求大量不同 SPN 的票据 = 可疑。
-
-### ④ 密码策略太弱
-
-```powershell
-Get-ADDefaultDomainPasswordPolicy
-# MinPasswordLength / LockoutThreshold / LockoutDuration
-```
-
-**建议值**：
-
-```
-最小长度 ≥ 12（不是 8）
-锁定阈值 ≤ 5 次
-锁定时长 ≥ 30 分钟
-必须启用"密码历史"（禁止重用）
-```
-
-**"复杂度要求"其实价值有限**：`P@ssw0rd` 满足复杂度但一秒被破。长度更重要。
-
-### ⑤ 未限制 NTLM
-
-```
-NTLM 不防中间人，且可被 relay 攻击（NTLM Relay）
-```
-
-**加固（分阶段）**：
-
-```
-① 先开"审核 NTLM"（看谁还在用）
-② 再做"限制 NTLM 出站"（只允许白名单）
-③ 最后才"禁止 NTLM"（需确认没有老系统依赖）
-```
-
-**别一上来就全禁**：老打印机、老 NAS 可能只支持 NTLM。
-
-### ⑥ SMB 签名未强制
-
-```powershell
-Get-SmbServerConfiguration | Select RequireSecuritySignature
-```
-
-**风险**：SMB Relay（把认证中继到另一台机器）。
-
-**加固**：
-
-```powershell
-Set-SmbServerConfiguration -RequireSecuritySignature $true -Force
-Set-SmbClientConfiguration -RequireSecuritySignature $true -Force
-```
-
-**注意**：老设备（老 NAS、某些打印机）可能不支持签名 → 先盘点。
-
-### ⑦ LLMNR / NBT-NS 未关闭
-
-```
-这两个协议用于"局域网名字解析"，可被投毒 → 中间人
-```
-
-**加固（GPO）**：
-
-```
-计算机配置 → 管理模板 → 网络 → DNS 客户端 → 关闭多播名称解析 → 已启用
-```
-
-再通过注册表禁用 NBT-NS：
-
-```
-HKLM\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\*
-  NetbiosOptions = 2
-```
-
-### ⑧ 委派配置过宽
-
-```powershell
-# 无约束委派（最危险）
-Get-ADUser -Filter { TrustedForDelegation -eq $true } -Properties TrustedForDelegation
-Get-ADComputer -Filter { TrustedForDelegation -eq $true }
-```
-
-**加固**：
-
-```
-无约束委派 → 改为"约束委派"或"资源约束委派"
-只允许委派到必要的服务（不是"任意服务"）
-```
-
-**无约束委派等于"拿到该系统权限就能冒充任何用户访问任何服务"**。
-
-### ⑨ 域内 ACL 过宽（最隐蔽）
-
-```
-GenericAll / WriteDACL / WriteOwner 给到了不该给的用户/组
-→ 可以给自己加权限，最终拿到域管
-```
-
-**加固**：
-
-```
-① 定期用 ADACLScanner 出报告
-② 只给"必要的权限"（如 Helpdesk 只给重置密码）
-③ 特别注意 OU 上的 ACL（能改 OU 就可能能改里面的对象）
-```
-
-### ⑩ 老协议与老系统
-
-```
-① SMBv1（勒索病毒的最爱）
-② NTLMv1
-③ 匿名 LDAP 绑定
-④ 未签名的 LDAP
-```
-
-```powershell
-Get-SmbServerConfiguration | Select EnableSMB1Protocol
-Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force
-```
-
-**LDAP 签名**：
-
-```
-域控上：LdapEnforceChannelBinding = 2（要求签名）
-```
-
-### 监控要看的事件
-
-| 事件 ID | 含义 | 关注点 |
+| 加固项 | 查询/配置入口 | 判定标准 |
 | --- | --- | --- |
-| 4624 | 登录成功 | 类型 3（网络）、10（RDP）异常 |
-| 4625 | 登录失败 | 短时间大量 = 爆破 |
-| 4672 | 分配特殊特权 | 域管登录 |
-| 4768/4769 | 请求 TGT/服务票据 | Kerberoasting 迹象 |
-| 4720/4728 | 创建用户/加组 | 权限提升 |
-| 5136 | 目录对象修改 | ACL 变更 |
+| 域管账号分离 | 登录日志与专用账号清单 | 域管不在普通终端日常登录 |
+| 特权组清点 | Get-ADGroupMember 递归成员 | 无离职、服务、外部遗留账号 |
+| LAPS 本地密码 | 终端 LAPS 目录属性 | 每机随机独立本地管理员口令 |
+| KRBTGT 轮换 | PasswordLastSet 与重置流程 | 旧黄金票据失效，密码近期轮换 |
+| DSRM 密码 | ntdsutil 重置并独立保管 | 强口令且不与域账号复用 |
+| SMBv1 关闭 | 注册表 SMB1=0 | 协议与服务均关，无老共享依赖 |
+| LLMNR/NBT-NS | 组策略关闭多播解析 | 无法被投毒抓取 NTLM 哈希 |
+| 匿名绑定限制 | 访问控制与空会话策略 | 匿名不能枚举用户组共享 |
+| 审计策略 | auditpol 与组策略 | 账号/登录/特权事件集中留痕 |
+| 回收站与备份 | Recycle Bin Feature、系统状态备份 | 误删可恢复，备份通过演练 |
 
-**"4672 在普通工作站上出现"是极强的信号**：说明域管在那台机器上登录了。
+加固不是一次扫完就结束：特权组与遗留账号按周期复核，协议开关随系统升级复查，审计日志接入告警后才能在异常发生时响应。变更遵循先测试、再组策略推送、最后核对生效范围；每条加固项保留命令输出作为审计证据。安全基线对照同类基准逐项打分，把长期遗留的老系统排期升级或隔离，避免短板拖累整个域。
 
-### 加固的推进顺序
+### 本章要点
 
-```
-第 1 步（低风险高收益）
-- 关 SMBv1、关 LLMNR
-- 清理特权组成员
-- 强密码策略
-
-第 2 步（需盘点）
-- 限制 NTLM（先审核）
-- 强制 SMB 签名
-- 清理 SPN 与委派
-
-第 3 步（需流程配套）
-- 域管 PAW + Protected Users
-- ACL 收敛
-```
-
-### 检查清单
-
-```
-□ Domain Admins / Enterprise Admins 人数 < 5
-□ 域管账号禁止登录普通工作站
-□ 关键账号在 Protected Users 组
-□ 有 SPN 的账号盘点过，服务账号用 gMSA
-□ 密码长度 ≥ 12、锁定 ≤ 5 次
-□ 审核 NTLM 并有收敛计划
-□ SMB 签名已强制
-□ LLMNR / NBT-NS 已关
-□ 无约束委派已清理
-□ ACL 用工具审过
-□ SMBv1 已关、LDAP 要求签名
-□ 监控 4672 / 4769 / 4720 / 5136
-```
+- 日常用普通账号、管理用专用账号，特权组定期清点成员并审计变更；LAPS 给终端独立随机本地管理员密码，消除共用口令跳板。
+- KRBTGT 定期双次重置使旧票据失效，DSRM 用独立强口令；凭据保护与定期备份、恢复演练配套。
+- 关闭 SMBv1 与 LLMNR/NBT-NS，限制匿名枚举；变更前核对业务依赖，老系统隔离或升级而不是长期留高危协议。
+- 开启账号、登录、特权使用审计并集中收集；启用 AD 回收站，备份覆盖 NTDS 且经过恢复演练。
+- 清理遗留信任、废弃计算机账号与弱配置，这些不被注意的对象常成为突破口。
+- 加固项保留命令输出作为证据，按周期复核账号、协议与日志，先测试再推送并核对生效范围。

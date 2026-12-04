@@ -1,52 +1,49 @@
 ---
 title: 前端与后端的分工边界：接口契约怎么写才不吵架
-description: 契约先行的做法、字段与错误码的规范、分页与幂等的约定、版本演进策略，以及"前后端联调三天"的根因。
+description: 接口契约最小要素、OpenAPI 事实源与 mock 生成、字段时间格式约定、分页筛选统一与字段废弃流程。
 date: 2023-09-04
 tags: [前端,后端,API,协作]
 ---
 
-### 起因：一次联调拖三天，根因都在契约没定清
+### 起因：联调来回改三天，争吵都源于契约没先写死
 
-临近上线，前后端对着接口来回改三天：字段名对不上、类型互相猜、空值各按各的理解处理，错误结构每个接口还不一样。这类争吵多是契约动手前没写成同一份文档。
+临近上线，前后端对着接口来回改三天：字段名对不上、类型互猜、空值各按各的理解处理，错误结构每个接口还不一样，前端按 message 判断成败，后端一改文案页面就崩。复盘下来多数争论是动手前没有共同承认的契约。把路径、方法、入参、响应、错误码、幂等先写成机器可读文档，后端按它实现、前端按它 mock，联调分歧才能降到实现与文档不符这一层。
 
-| 契约要素 | 谁维护 | 失守后的症状 |
+### 契约最小要素：路径、方法、入参、响应、错误码、幂等
+
+一份接口契约至少要回答六个问题：资源路径与 HTTP 方法是什么，入参包含哪些字段、类型与必填性，成功响应的结构与示例是什么，错误响应如何组织，错误码如何区分，写操作是否幂等。缺任何一项，联调时都会变成猜。路径与方法决定调用入口；入参与响应把字段、类型、枚举、空值讲清楚；错误码让前端能机器判断；幂等约定覆盖网络重试与用户双击。
+
+| 契约要素 | 约定内容 | 失守后的症状 |
 | --- | --- | --- |
-| 字段命名与类型（snake/camel、金额、时间、布尔、ID） | 后端在 OpenAPI 定稿，前端按类型引用 | 字段名对不上、金额精度丢失、ID 在 JS 里变值 |
-| 错误结构（code / message / request_id / details） | 后端统一输出结构，前端只依赖 code | 前端解析 message 判断成败，文案一改就崩 |
-| 分页参数与返回（page/page_size、items/total/has_more） | 前后端在契约里约定上限与游标 | 拖库、翻页重复，大数据量用 OFFSET 全扫 |
-| 幂等与版本（Idempotency-Key、URL/Header 版本、只加不删） | 后端设计，前端容忍未知枚举 | 重试重复扣款；破坏性变更把前端打挂 |
+| 路径与方法 | 明确 GET/POST/PUT/DELETE 与资源路径 | 动作语义混乱，重复创建或误删 |
+| 入参与响应 | 字段、类型、必填、枚举与示例 | 字段名对不上、类型互猜、空值处理不一致 |
+| 错误结构 | code、message、request_id、details | 前端解析 message，文案一改就崩 |
+| 分页与筛选 | 页码/游标、条数上限、筛选字段与格式 | 拖库、翻页重复、筛选条件各写一套 |
+| 幂等性 | 写操作携带幂等键，重复请求返回首次结果 | 重试或双击造成重复下单、重复扣款 |
 
-### 契约先行与字段规范
+要素在契约里定稿后，实现与文档不一致就按文档问题处理，而不是现场口头补约定。新增接口或改动字段，先回到契约把这六项补齐，再进入编码。
 
-**契约先行顺序**：
+### OpenAPI 作为唯一事实源与 mock 生成
 
-```
-① 先写 OpenAPI/接口文档（字段、类型、示例、错误码）
-② 后端按文档实现，前端按文档 mock
-③ 双方用同一份文档做联调（不一致就是文档的错）
-```
-
-OpenAPI 片段：
+契约应当是项目里唯一的事实源，而不是前端一份笔记、后端一份注释。OpenAPI 用描述文件把路径、参数、响应模式、错误响应固定下来，双方都从这份文件出发：后端按 schema 实现，前端据此生成类型与 mock 数据，联调时以文件为准。文档不再靠人肉同步，改接口先改描述文件，再落到代码，避免口头约定随迭代走样。
 
 ```yaml
 paths:
   /api/v1/orders:
     get:
       parameters:
-      - name: page
-        in: query
-        schema: { type: integer, minimum: 1, default: 1 }
-      - name: page_size
-        in: query
-        schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: page_size
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
       responses:
         '200':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/OrderList'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
 components:
   schemas:
     Order:
@@ -60,58 +57,34 @@ components:
 ```
 
 ```bash
-npx @stoplight/prism-cli mock openapi.yaml    # 起 mock server
-npx openapi-typescript openapi.yaml -o types.ts   # 前端生成类型
+npx @stoplight/prism-cli mock openapi.yaml
+npx openapi-typescript openapi.yaml -o types.ts
 ```
 
-**字段规范的六条**：
+mock 服务让前端不必等后端完成就能按样例开发；生成的类型把 schema 约束带到前端代码里，字段拼错、类型不符在编译期就能暴露。CI 阶段再跑契约测试，按描述文件自动发请求校验响应结构，实现偏离 schema 时直接报错。
 
-```
-① 命名统一：JSON 用 snake_case 或 camelCase，全站一致
-② 金额用整数（分），不用浮点
-③ 时间用 ISO8601 带时区字符串
-④ 布尔用 true/false，不用 0/1/"1"
-⑤ 空值统一用 null，不用 "" 或 "null"
-⑥ ID 一律用字符串（避免 JS 大整数精度丢失）
-```
+### 字段命名与时间格式约定
 
-第⑥条：`9007199254740993` 这种大整数 ID 在 JS 里会被改写成 `9007199254740992`。
-
-### 错误结构与分页约定
-
-**错误结构统一**：
+命名与基础类型必须全站统一，否则每个接口都要重复解释。JSON 字段统一一种命名风格，snake_case 或 camelCase 选定后不再混用；金额用整数表示单位分，不用浮点数，避免二进制精度问题；时间统一用带时区的 ISO8601 字符串；布尔用 true/false，不用 0/1 或字符串 "1"；空值统一用 null，不用空字符串或 "null" 字面量；ID 一律用字符串，避免大整数在 JavaScript 里精度丢失。
 
 ```json
 {
-  "error": {
-    "code": "ORDER_NOT_FOUND",
-    "message": "订单不存在",
-    "request_id": "req_abc123",
-    "details": {"order_id": "o_8891"}
-  }
+  "id": "o_8891",
+  "status": "paid",
+  "amount": 12900,
+  "created_at": "2026-11-27T10:23:08+08:00"
 }
 ```
 
-```
-① code 是机器可读的（前端按 code 判断，不解析 message）
-② message 给人看（可直接展示给用户）
-③ request_id 用于查日志
-④ HTTP 状态码与 code 语义一致（404 配 NOT_FOUND）
-```
+枚举值要在契约里列全，并约定前端遇到未知值时的兜底展示。字段含义、单位、取值范围写进 schema 描述，不靠注释在代码里流传。评审接口时先看命名风格与基础类型是否符合约定，再看业务字段本身。
 
-前端只依赖 code，后端改 message 文案不破坏前端。
+### 分页与筛选参数统一
 
-**分页的三层约定**：
-
-```
-① 参数：page/page_size（或 cursor/limit）
-② 返回：items + total + has_more
-③ 上限：page_size 有最大值（如 100），防止拖库
-```
+列表接口的分页与筛选要有统一形态，避免每个接口自创参数。分页二选一：页码加每页条数，或游标加限制条数；返回结构包含 items、总数与是否还有更多。每页条数设最大值，防止一次拉取过大拖库；大数据量或深翻页场景用游标分页，避免大偏移量全表扫描。筛选字段、排序字段与格式在契约里固定，时间范围、状态枚举等常用查询条件给出取值示例。
 
 ```json
 {
-  "items": [...],
+  "items": [ ],
   "page": 2,
   "page_size": 20,
   "total": 1532,
@@ -119,90 +92,30 @@ npx openapi-typescript openapi.yaml -o types.ts   # 前端生成类型
 }
 ```
 
-大数据量用 cursor 分页，避免 `OFFSET 10000` 全扫：
+游标分页返回下次查询用的游标，服务端按游标定位而不是按偏移量翻页。筛选条件同样纳入 OpenAPI 参数定义，前端生成类型与校验，后端按约定字段过滤。同类列表接口复用同一套分页命名，减少前端对每个接口单独适配。
 
-```
-GET /orders?cursor=eyJpZCI6ODg5MX0&limit=20
-→ {"items":[...], "next_cursor":"eyJpZCI6ODkwMX0"}
-```
+### 变更流程：新增字段兼容，删除字段留废弃期
 
-### 幂等与版本演进
+接口演进分兼容变更与破坏性变更。新增可选字段、增加新的枚举值、新增接口属于兼容变更，可以直接上线，但前端要能容忍未知枚举与多余字段。删除字段、改字段名、改类型、改语义、把可选改成必填属于破坏性变更，必须通过版本号隔离，不能在同一版本里悄悄改掉。废弃字段先标注废弃期，保留一段时间并给出替代方案，等旧客户端下线后再删除。
 
-**幂等**：创建类接口必须支持幂等（网络重试、用户双击）：
-
-```
-方案：客户端带 Idempotency-Key
-服务端：key + 请求指纹存 Redis，24 小时内重复请求返回首次结果
+```text
+兼容变更：加可选字段、加枚举值、加新接口
+破坏性变更：删字段、改名、改类型、改语义、改必填性
+演进方式：URL 版本 / Header 版本 / 字段只加不删
 ```
 
-```http
-POST /api/v1/payments
-Idempotency-Key: 5f2c1a9e-...
-```
+变更流程上，先在契约里标注废弃与替代关系，通知前端完成切换，再在下一个大版本移除。前端侧对未知枚举保留兜底，不把未知值渲染成空白或报错。每次破坏性升级都保留旧版本运行窗口，避免新老客户端在同一接口上互相破坏。
 
-```python
-def create_payment(key, payload):
-    cached = redis.get(f"idem:{key}")
-    if cached:
-        return json.loads(cached)
-    result = do_create(payload)
-    redis.setex(f"idem:{key}", 86400, json.dumps(result))
-    return result
-```
+契约评审在编码前进行，前后端共同确认入参、响应与错误码；示例数据补齐边界取值，如空列表、空值、非法枚举，避免联调时才发现缺样例。字段变更先回到描述文件，再落到代码与 mock，保证文档、实现、类型生成三方一致。
 
-**版本演进**：
+错误结构里 code 稳定可读，message 面向用户展示，request_id 串联日志；前端按 code 分支处理，不解析 message 文案。创建类接口用幂等键，服务端在有效期内对相同键返回首次结果，网络重试与用户双击不会产生重复记录；幂等范围、有效期与冲突处理同样写进契约。
 
-```
-① URL 版本（/api/v1/、/api/v2/）：最直观，前端切换成本明确
-② Header 版本（Accept: application/vnd.x.v2+json）：URL 稳定
-③ 字段兼容（只加不删）：小改动首选
-```
-
-破坏性变更必须升版本：
-
-```
-- 删字段 / 改字段名
-- 改类型（string → int）
-- 改语义（status 的枚举含义变了）
-- 改必填性（原来可选变必填）
-```
-
-非破坏性变更可直接上：
-
-```
-- 加可选字段
-- 加新的枚举值（前端要能容忍未知值）
-- 加新接口
-```
-
-前端要容忍未知枚举：
-
-```js
-const LABELS = { pending: "待支付", paid: "已支付" };
-const label = LABELS[order.status] ?? order.status;   // 兜底显示原值
-```
-
-### 联调流程
-
-**联调流程（避免三天）**：
-
-```
-① 契约先行（OpenAPI 定稿，双方评审）
-② 前端用 mock 开发（不等后端）
-③ 后端按契约实现，CI 里跑契约测试（schemathesis/dredd）
-④ 联调用固定测试数据（准备一份种子数据脚本）
-⑤ 有 request_id，出问题能立刻查日志
-```
-
-```bash
-# 用 schemathesis 按 OpenAPI 自动生成请求并校验
-schemathesis run https://api.example.com/openapi.json --checks all
-```
+契约文档随代码仓库管理，字段变更在评审中可见；前后端基于同一份描述生成类型与 mock，联调阶段只处理实现偏差，不再口头补约定。
 
 ### 本章要点
 
-- 联调拖延多因契约没定清：字段名、类型、空值、错误结构先在同一份 OpenAPI 里写死
-- 字段规范：金额用整数分、时间用 ISO8601、布尔用 true/false、空值统一 null、ID 用字符串
-- 错误结构机器可读靠 code，message 只管展示，request_id 串日志；前端只依赖 code
-- 分页要带上限，大数据量走游标；创建类接口用 Idempotency-Key 做幂等
-- 破坏性变更必须升版本，非破坏性变更只加不删且前端容忍未知枚举；CI 跑契约测试
+- 契约最小要素覆盖路径方法、入参响应、错误码与幂等，缺一项联调就变成猜。
+- OpenAPI 作为唯一事实源，后端实现、前端 mock 与类型生成都从同一份描述出发。
+- 命名、金额、时间、布尔、空值、ID 类型全站统一，枚举与未知值兜底写进约定。
+- 分页与筛选参数统一形态，条数设上限，深翻页用游标。
+- 兼容变更只加不删，破坏性变更升版本并留废弃期，前端容忍未知枚举。

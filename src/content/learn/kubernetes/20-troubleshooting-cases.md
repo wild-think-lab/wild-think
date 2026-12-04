@@ -7,180 +7,153 @@ minutes: 50
 
 ## 一、先弄懂它是什么
 
-这套案例像急诊分诊：病人不会先报病名，而是先按科室归类——资源、镜像、服务发现、存储、节点、DNS、路由、扩缩、证书，每个科室有自己的检查路径。先判断眼前现象属于哪个维度，再走该维度的查法，比从头到尾乱翻日志快得多。
+把集群故障想成门诊分诊：先看病人挂在哪一科（工作负载、网络、存储、节点、证书），再取一项关键证据（事件、状态、退出码、端点），最后对因处置，而不是上来就重启、删 Pod。本章是十张案例卡，每张按「现象 → 一条关键取证命令 → 根因 → 处置」写，覆盖调度、镜像、崩溃、内存、探针、服务发现、入口、存储、节点与证书十类高频故障。分层诊断路径与验证方法另有章节，本篇只做可对照的案例卡：遇到同类现象先翻到对应条目，取证命令跑一遍，再按根因处置。案例里的命令在自己集群替换命名空间、Pod 名与服务名使用。
 
-一句话定义：本章把十个高频故障按互不重复的维度整理成案例，每案写清现象、第一条该敲的命令、根因类别与修法，遇到时按关键词对号入座。边界：第 6 章的五步法与 Events 读法不再重复，本章聚焦各维度独有的判别特征和处置动作；应用代码级问题仍要回到开发环境调试。
+### 排障先分层取证
 
-这张表是本节的字典，卡住时回来查一行就行。
+故障先归到层：Pod 调度与运行、镜像与启动、资源限额、探针、服务与网络、存储、节点、证书准入。每层取证对象不同，跨层乱查会漏掉真因。先确定报错停在哪一层，再集中取该层证据；不要一看到 Pod 异常就删，删除会丢掉退出码与事件。记录现象出现的时间、最近变更（镜像、配置、节点、证书），多数故障与最近一次发布或节点变动相关。
 
-| 词 | 一句话解释 |
-| --- | --- |
-| OOMKilled | 容器内存超过 limits 被内核杀死，退出原因记在 lastState 里 |
-| Evicted | 节点出现内存、磁盘或 PID 压力时，Pod 被主动驱逐 |
-| CrashLoopBackOff | 容器启动即退出、被反复重启的退避状态 |
-| ImagePullBackOff | 反复拉取镜像失败后的退避状态，含义是镜像拉不到 |
-| Endpoints | Service 选中的后端 Pod 列表，为空说明没有可转发的就绪实例 |
-| PVC Pending | 持久卷申领还没绑定到任何可用 PV 的状态 |
-| NotReady | 节点未通过就绪检查，新 Pod 不会再被调度上去 |
-| Ingress | 集群入口规则，按 host 与 path 把外部流量转到后端 Service |
-| HPA | 水平 Pod 自动扩缩器，按指标增减工作负载副本数 |
-| 证书过期 | apiserver、kubelet 等组件证书到期，握手报 x509 错误 |
+### 状态与事件优先
+
+`kubectl get` 看整体状态与重启次数，`describe` 读 Events 是最直接的线索：调度失败、拉镜像失败、探针失败、卷挂载失败都会在事件里写明原因。事件有时间顺序，最新的一条往往就是当前卡点。事件被清除后再看 Pod 状态、容器状态与日志。先读事件再进容器，能少走很多弯路；反复重启时重点看上一个容器的退出原因，而不是只看当前还在跑的实例。
+
+### 资源与退出码
+
+容器退出码区分故障类型：0 正常退出，非零多为应用错误，137 多为被 OOM 杀掉或强杀，139 段错误，143 是收到终止信号。CrashLoopBackOff 说明反复崩溃，要看上一个容器的日志与退出码。内存超 limits 会被内核回收，CPU 限额导致的是限流变慢，不一定退出。资源问题先看 requests、limits 与实际占用，再回到应用查泄漏。
+
+### 网络与端点
+
+Service 选不到 Pod，先看标签选择器与 Pod 标签是否匹配，再看端点列表是否就绪。探针未通过的 Pod 不会进入端点。ClusterIP 不通还要查 CNI 是否正常、节点间网络是否打通。Ingress 404 区分是入口控制器没路由、后端服务没端点，还是路径与 IngressClass 不匹配。逐段从入口、Service、端点到 Pod 内端口验证。
+
+### 存储与节点
+
+PVC Pending 查绑定事件、存储类与容量；节点 NotReady 看节点条件、运行时与网络插件状态。本地盘与节点亲和会限制 Pod 可调度的节点。存储故障先确认卷是否绑定、是否可挂载，再看后端存储与节点状态。节点异常先隔离再处理，避免新 Pod 继续落到坏节点。
+
+### 证书与准入
+
+证书过期或不被信任时，Webhook、API 访问、镜像拉取会接连报错；准入 Webhook 故障会卡住 Pod 创建。核对证书有效期、CA 信任链与 Webhook 配置，证书问题按轮换流程处理，不要靠跳过校验长期掩盖。入口与内部链路的证书要分别检查。
 
 ## 二、动手：十个案例逐个定位与处置
 
-**Step 1｜案例一：OOMKilled 或被 Evicted（资源维度）**
+1. **Pod 一直 Pending，没有可用节点**
+   取证：`kubectl describe pod <pod>` 看 Events 的调度失败原因。
+   根因：资源 requests 超出节点余量、节点亲和或污点不匹配，或可调度节点不足。
+   处置：核对 requests 与节点可分配量，调小请求或扩节点，修正亲和与污点容忍，再观察重新调度。
 
-为什么：内存超限和节点压力都会让 Pod 消失，但判别字段不同，先看终止原因再看节点压力。
+2. **拉镜像报 401 / 403**
+   取证：`kubectl describe pod <pod>` 看拉取事件的认证错误。
+   根因：私有仓库未配 imagePullSecret，账号无拉取权限，或镜像地址 tag 写错。
+   处置：在命名空间创建对应仓库的拉取凭据并挂到 Pod 模板，核对地址 tag 与账号权限。
 
-```bash
-kubectl get pod <pod> -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}{"\n"}'
-# 预期：打印 OOMKilled；为空则看 Pod 是否被 Evicted
-kubectl top pod <pod>
-# 预期：当前内存与 CPU 用量；对照 limits.memory 判断是否逼近上限
-kubectl describe node <节点> | grep -A5 Conditions
-# 预期：看到 MemoryPressure、DiskPressure 等压力条件
-```
+3. **CrashLoopBackOff，反复重启**
+   取证：`kubectl logs <pod> --previous` 看上一个容器日志与退出码。
+   根因：启动配置错误、依赖连不上、应用启动即抛异常，或命令参数不对。
+   处置：按上一容器日志定位异常点，修正配置或依赖连通性，修复前不要只靠重启掩盖。
 
-根因：limits.memory 偏小或进程内存泄漏；节点资源不足触发驱逐。修法：先调大 limits 并排查泄漏点，再核对节点容量与 requests 设定；被驱逐的 Pod 重新调度前先解除节点压力。
+4. **容器状态 OOMKilled，退出码 137**
+   取证：`kubectl describe pod <pod>` 看 Last State 与 OOMKilled 标记，结合监控看内存峰值。
+   根因：内存超过 limits 被内核回收，或存在内存泄漏、堆外预留不足。
+   处置：核对 limits 与实际占用，排查泄漏，按需要调大限额并给堆外预留余量。
 
-**Step 2｜案例二：CrashLoopBackOff（启动崩溃维度）**
+5. **就绪探针失败，Pod 被反复摘流**
+   取证：`kubectl describe pod <pod>` 看探针失败事件，`kubectl logs` 读启动日志。
+   根因：探针端口路径写错、应用启动慢未配 start_period，或依赖未就绪导致健康检查不通过。
+   处置：核对探针端口与路径，调大初始延迟与周期，确认依赖就绪后再判定健康。
 
-为什么：崩溃原因留在上一次进程里，当前日志常常是空的，必须取上次日志。
-
-```bash
-kubectl logs <pod> --previous --tail=50
-# 预期：上一次退出前的日志；找启动失败的第一行错误而非末尾堆栈
-```
-
-根因：启动命令或参数错误、缺环境变量、依赖未就绪、配置文件读不到、探针过激误杀。修法：按首行错误补齐配置或依赖；init 容器先单独跑通；探针失败阈值放宽后再观察。偏差排查：`--previous` 也为空，说明进程没来得及输出就被杀，回 describe 看 Events 与退出码。
-
-**Step 3｜案例三：ImagePullBackOff（镜像拉取维度）**
-
-为什么：拉取失败分凭据、标签、网络三类，报错字样直接对应类别，不必瞎猜。
-
-```bash
-kubectl describe pod <pod> | grep -A3 "Failed to pull"
-# 预期：看到 unauthorized、not found 或 timeout 等字样
-```
-
-根因：`unauthorized` 是缺 imagePullSecret；`not found` 是镜像名或 tag 不存在；`timeout` 是仓库网络不通。修法：为私有仓库补拉取凭据，核对不可变版本 tag，排查到 registry.example.com 的网络连通性。
-
-**Step 4｜案例四：Service 没有 Endpoints（服务发现维度）**
-
-为什么：Service 配好却无流量，先看后端列表是否为空，再判断是标签没选中还是实例没就绪。
+6. **Service 有 ClusterIP 但选不到 Pod**
+   取证：先看端点列表是否为空，再核对 Pod 标签与选择器。
 
 ```bash
 kubectl get endpoints <svc>
-# 预期：ENDPOINTS 列为空，说明没有可转发的就绪 Pod
-kubectl get pods --show-labels
-# 预期：核对 Pod 标签是否与 Service selector 一致
+kubectl get pods -l app=<x>
 ```
 
-根因：selector 与 Pod 标签不匹配；Pod 未通过 readiness 探针被移出 Endpoints。修法：对齐标签键值，修好就绪探针；注意未就绪的实例不会进入 Endpoints。
+   根因：标签选择器与 Pod 标签不匹配，或后端 Pod 未通过就绪探针。
+   处置：对齐选择器与标签，确认后端就绪进入端点，再从集群内测试连通。
 
-**Step 5｜案例五：PVC Pending（存储维度）**
+7. **Ingress 访问返回 404**
+   取证：核对后端与 IngressClass，再读路由事件。
 
-为什么：卷没绑定通常卡在供给环节，describe 的事件段会写明缺哪一类资源。
+```bash
+kubectl get ingress
+kubectl describe ingress <ing>
+```
+
+   根因：控制器未就绪、IngressClass 不匹配、路径规则错，或后端服务无端点。
+   处置：核对控制器与 class，检查路径与后端 Service、端点，逐段从入口打到 Pod 端口。
+
+8. **PVC 一直 Pending**
+   取证：读绑定 Events，列出可用存储类。
 
 ```bash
 kubectl describe pvc <pvc>
-# 预期：Events 报找不到可用 PV、StorageClass 不存在或容量不足
+kubectl get storageclass
 ```
 
-根因：无匹配 PV、StorageClass 未配置或动态供给失败、访问模式不匹配、存储配额不足。修法：核对 StorageClass 名称、PV 容量与 accessModes，确认存储插件在正常供给。
+   根因：存储类名错、容量不足、访问模式不匹配，或没有可用 PV 与动态供给驱动。
+   处置：核对类名与访问模式，确认存储驱动正常供给，容量不足时调整申请或扩容后端。
 
-**Step 6｜案例六：节点 NotReady（节点维度）**
+9. **节点状态 NotReady**
+   取证：`kubectl describe node <node>` 看 Conditions 与未就绪原因。
+   根因：节点运行时异常、kubelet 掉线、CNI 插件故障、资源耗尽或系统磁盘满。
+   处置：先隔离节点，登主机查运行时、容器网络与磁盘，恢复后再取消接纳。
 
-为什么：节点问题影响其上所有 Pod，先看 Conditions 判定是运行时、磁盘还是时间问题。
-
-```bash
-kubectl describe node <节点> | grep -A8 Conditions
-# 预期：看到 KubeletNotReady、PLEG is not healthy 或磁盘压力等条件
-```
-
-根因：kubelet 或容器运行时无响应、磁盘写满、PLEG 不健康、节点时钟漂移。修法：登节点查看 kubelet 状态与日志，清理磁盘空间，校准系统时间后再让节点恢复。偏差排查：单节点 NotReady 先看本机系统服务，多节点同时异常再怀疑控制面或网络。
-
-**Step 7｜案例七：DNS 解析失败（域名解析维度）**
-
-为什么：集群内服务名解析走 CoreDNS，先确认容器解析配置，再判断是 DNS 服务、策略还是插件问题。
-
-```bash
-kubectl exec -it <pod> -- cat /etc/resolv.conf
-# 预期：看到 nameserver 指向集群 DNS 地址与 search 域
-kubectl exec -it <pod> -- nslookup kubernetes.default
-# 预期：能解析出集群服务地址；超时或 NXDOMAIN 再往下查
-```
-
-根因：CoreDNS Pod 异常、NetworkPolicy 拦截了 53 端口、CNI 插件异常、ndots 导致大量无效查询。修法：查 kube-system 中 CoreDNS 状态与日志，放通 DNS 端口策略，核对网络插件。
-
-**Step 8｜案例八：Ingress 返回 404（入口路由维度）**
-
-为什么：404 说明请求到了入口但没匹配到规则，和后端不可用的 502 不是一类问题。
-
-```bash
-kubectl describe ingress <ingress>
-# 预期：列出 host、path、后端 Service 与 IngressClass
-kubectl get endpoints <后端 svc>
-# 预期：确认后端有就绪实例；无 Endpoints 会表现为 502 而非 404
-```
-
-根因：host 或 path 与规则不匹配、后端 Service 无 Endpoints、IngressClass 选错、rewrite 路径改写错误。修法：核对请求域名、路径与规则逐项对齐，确认后端实例就绪，检查路径改写注解。
-
-**Step 9｜案例九：HPA 不扩容（扩缩维度）**
-
-为什么：自动扩缩有三个前提，缺一个指标就取不到，副本数纹丝不动。
-
-```bash
-kubectl get hpa
-# 预期：看到 REFERENCE、当前副本、目标指标与副本上下限
-kubectl describe hpa <hpa>
-# 预期：事件段指出指标缺失、取不到 metrics 或已达 max 上限
-kubectl top pod
-# 预期：需要 metrics-server 提供指标；无输出说明指标链路未通
-```
-
-根因：未部署 metrics-server、工作负载没设 requests、指标口径取不到、已达 maxReplicas 上限。修法：补齐指标链路与 requests，核对指标类型与扩缩上限。偏差排查：指标正常但不扩容，核对 HPA 的 min/max 边界与目标阈值。
-
-**Step 10｜案例十：证书过期（安全证书维度）**
-
-为什么：证书过期表现为握手失败，先确认到期状态，再轮换；节点时间不准会让新证书也校验失败。
-
-```bash
-kubeadm certs check-expiration
-# 预期：列出各证书有效期；EXPIRED 即已过期
-```
-
-根因：apiserver、kubelet 等组件证书到期且无人监控轮换。修法：用 `kubeadm certs renew all` 轮换证书，再重启对应静态 Pod；操作前先校准节点时钟，避免新证书因时间偏差被判无效。
+10. **证书过期或 Webhook 拒绝请求**
+    取证：查证书有效期与 Webhook 配置，`kubectl get validatingwebhookconfiguration`。
+    根因：证书到期、CA 信任链不匹配，或准入 Webhook 后端不可用。
+    处置：按流程轮换证书并更新信任链，修复或临时停用故障 Webhook，验证 Pod 能正常创建。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 退出码 137 或 reason 为 OOMKilled | 内存超限被内核杀死，或伴随节点压力驱逐 | lastState.terminated.reason 与 `kubectl top pod` 用量 |
-| 404 与 502 分不清 | 404 是规则未匹配，502 是后端无就绪实例 | describe Ingress 规则与 `kubectl get endpoints` |
-| Endpoints 为空 | 标签没选中后端，或后端 Pod 未就绪 | Service selector 与 Pod 标签、readiness 状态 |
-| PVC 一直 Pending | 缺可用 PV、SC 异常或访问模式不匹配 | describe PVC 的 Events 段 |
-| HPA 指标列 Unknown | metrics-server 未就绪或负载没设 requests | `kubectl top pod` 是否有输出，回查 requests |
-| 报 x509 certificate has expired | 组件证书到期 | `kubeadm certs check-expiration` 与节点时钟 |
-| 服务名解析超时但 Pod 互通正常 | DNS 链路问题，而非 CNI 全断 | 容器内 resolv.conf 与 CoreDNS Pod 状态 |
+| Pending 调度不出去 | 资源不足、亲和污点不匹配 | describe pod 看调度 Events 与 requests |
+| 镜像拉取 401/403 | 缺拉取凭据或权限、地址 tag 错 | describe pod 拉取事件，核对 secret 与地址 |
+| CrashLoopBackOff | 启动异常或依赖不通 | logs --previous 看退出码与上一容器日志 |
+| 退出码 137 | 超内存被回收或被强杀 | describe 看 OOMKilled，对照内存峰值 |
+| Pod 反复被摘流 | 探针配置错或启动慢 | 探针事件与端口路径，start_period 设置 |
+| Service 无端点 | 选择器不符或后端未就绪 | get endpoints，对齐标签与就绪状态 |
+| Ingress 404 | class/路径错或后端无端点 | describe ingress，逐段验后端与控制器 |
+| PVC Pending | 类名、容量、模式或驱动问题 | describe pvc 事件，get storageclass |
+| 节点 NotReady | kubelet/CNI/磁盘/运行时故障 | describe node Conditions，登主机核查 |
+| Webhook 卡住创建 | 证书过期或后端不可用 | 证书有效期与 Webhook 配置、后端状态 |
 
 ## 四、五个坑
 
-1. **CrashLoop 只看当前日志**：重启后的新进程还没输出，当前日志往往是空的；崩溃原因留在上一次进程里。不带上 `--previous` 就盯着空日志猜启动命令，方向必然跑偏。
-2. **把 OOMKilled 当成程序自己退出**：137 通常是被内核 SIGKILL 杀掉，根因是内存超限或泄漏；只重启不调 limits、不查泄漏，下次还会被杀。先看终止原因与实际内存曲线，再决定调参还是修代码。
-3. **Ingress 404 就去改应用代码**：404 是入口规则没匹配上，请求可能根本没到后端；代码没接到请求前先核对 host、path、IngressClass 与后端 Endpoints，不要急着改业务。
-4. **HPA 不扩容只归咎算法保守**：扩缩前提缺 metrics-server 或 requests 时，指标取不到，副本数不会变。先验证指标链路通不通、工作负载有没有 requests，再讨论阈值是否合理。
-5. **证书过期后盲目重启组件**：节点时钟漂移会让刚轮换的新证书继续被判无效，重启解决不了时间问题。轮换前先校准系统时间，确认证书有效期，再重启对应静态 Pod。
+1. **不看事件直接删 Pod**
+   现象：退出码与崩溃日志随旧容器消失，真因无从查起。
+   原因：把重启当成处置，没先取事件与上一容器日志。
+   怎么避免：先 describe 读事件、logs --previous 取证据，确认根因再处置。
+
+2. **把 137 一律当应用崩溃**
+   现象：反复调应用代码，内存问题仍在复发。
+   原因：没区分 OOM 回收与普通异常退出。
+   怎么避免：按退出码与 OOMKilled 标记归类，先核限额与内存峰值再查泄漏。
+
+3. **只看 Service 有 IP 不看端点**
+   现象：ClusterIP 存在但请求打不到后端。
+   原因：忽略端点是否就绪，选择器或探针问题没暴露。
+   怎么避免：排网络先查 endpoints，标签与就绪状态逐项对齐。
+
+4. **坏节点不隔离继续落新 Pod**
+   现象：新调度上来的 Pod 接连异常，故障扩散。
+   原因：NotReady 节点未先驱逐与隔离。
+   怎么避免：节点异常先 cordon 并排空，修好后再恢复接纳。
+
+5. **用跳过校验掩盖证书问题**
+   现象：链路暂时通了，到期后故障集中爆发。
+   原因：不信任链未修复，临时关闭校验长期保留。
+   怎么避免：按轮换流程更新证书与 CA，保留到期监控，不长期禁用校验。
 
 ## 五、检查清单
 
-```text
-[ ] 能按资源、崩溃、镜像、发现、存储、节点、DNS、路由、扩缩、证书十个维度归类现象
-[ ] 会读 lastState 终止原因，区分 OOMKilled、Evicted 与普通退出
-[ ] CrashLoop 排障记得带 logs --previous，先找上次崩溃首行错误
-[ ] 会用 Endpoints 与标签核对 Service 后端是否选中就绪实例
-[ ] 能从 PVC describe Events 读出缺 PV、缺 SC 还是访问模式不匹配
-[ ] 会区分 Ingress 404（规则未匹配）与 502（后端无实例）
-[ ] 能核对 HPA 三个前提：metrics-server、requests、指标口径与上限
-[ ] 有自己的案例记录习惯，排障后回填现象、根因与修法
-```
+1. [ ] 能把故障先分层到调度、运行、资源、网络、存储、节点、证书某一类
+2. [ ] 习惯先 get 看状态、describe 读事件，再进容器取日志
+3. [ ] 认识常见退出码：0、137、139、143 各自含义
+4. [ ] 会用 logs --previous 取崩溃前一容器日志与退出码
+5. [ ] 能区分 OOM 回收与 CPU 限流，限额内存峰值一起看
+6. [ ] 排 Service 先查 endpoints，再核对标签选择器与就绪状态
+7. [ ] 排 Ingress 会核对控制器、IngressClass、路径与后端端点
+8. [ ] 排 PVC 会读绑定事件，核对存储类、容量与访问模式
+9. [ ] 节点 NotReady 会先隔离驱逐，再登主机查运行时、网络与磁盘
+10. [ ] 能按有效期与信任链排查证书，按流程轮换而非跳过校验

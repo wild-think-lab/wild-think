@@ -1,333 +1,121 @@
 ---
 title: Go 并发：六个模式与四个必踩的坑
-description: worker pool、fan-out/fan-in、errgroup、限流、超时控制、优雅退出，以及 data race 与 goroutine 泄漏。
+description: 六个并发模式与四个必踩坑：泄漏、变量捕获、循环闭包、select 饿死，附竞态检测与上下文收口。
 date: 2025-08-14
 tags: [Go,并发,后端]
 ---
 
-### 把基础说清
+### 起因：并发代码能跑，但泄漏、竞态和饿死说不清
 
-```
-goroutine：轻量线程（初始 2KB 栈，可增长）
-channel  ：通信（CSP 模型，"不要通过共享内存通信"）
-context  ：传递取消与超时
-sync     ：Mutex / WaitGroup / Once / Pool
-```
+Go 起 goroutine 很方便，线上问题却常在边界：协程不收口导致泄漏，循环闭包捕获同一变量，select 只等一个通道被饿死。先把常用模式结构固定，再对照高频坑排查，配合 -race 与 context 收口，并发代码在压测和故障时才可控。本文覆盖六个模式与四个坑，HTTP 优雅退出在重启专题展开。
 
-**Go 的并发哲学**：用 channel 传递数据，而不是用锁保护共享数据。**但锁在简单场景更高效**。
+### 模式一：worker pool 与 pipeline
 
-### 模式一：Worker Pool（最常用）
+worker pool 用固定数量的 worker 从任务通道取活，防止打爆下游；任务通道由发送方关闭，所有 worker range 完后退出，WaitGroup 等待结束再关结果通道。pipeline 把处理拆成多级通道串联：上游输出接到下游输入，每一级只关心自己的入参与出参，级联取消通过同一个 context 向下传递。
 
 ```go
-func workerPool(jobs <-chan Job, results chan<- Result, workers int) {
+func workerPool(jobs <-chan Job, out chan<- Result, n int) {
     var wg sync.WaitGroup
-    for i := 0; i < workers; i++ {
+    for i := 0; i < n; i++ {
         wg.Add(1)
         go func() {
             defer wg.Done()
-            for job := range jobs {
-                results <- process(job)
+            for j := range jobs {
+                out <- process(j)
             }
         }()
     }
     wg.Wait()
-    close(results)
+    close(out)
 }
-```
 
-**要点**：
-
-```
-① 消费者数量固定（防打爆下游）
-② 由"发送方"关闭 jobs channel（不要由接收方关）
-③ wg.Wait 之后才能 close(results)
-```
-
-**关闭 channel 的规则**：
-
-```
-谁发送，谁关闭
-永远不要关闭一个"可能还会有人发送"的 channel
-永远不要在接收方关闭 channel
-```
-
-### 模式二：Fan-out / Fan-in
-
-```go
-func fanIn(ctx context.Context, chs ...<-chan int) <-chan int {
+// pipeline：读取 → 转换 → 输出，逐级用 channel 连接
+func pipeline(in <-chan int) <-chan int {
     out := make(chan int)
-    var wg sync.WaitGroup
-    for _, c := range chs {
-        wg.Add(1)
-        go func(c <-chan int) {
-            defer wg.Done()
-            for v := range c {
-                select {
-                case out <- v:
-                case <-ctx.Done():
-                    return
-                }
-            }
-        }(c)
-    }
-    go func() { wg.Wait(); close(out) }()
+    go func() {
+        defer close(out)
+        for v := range in {
+            out <- v * 2
+        }
+    }()
     return out
 }
 ```
 
-**注意 `select` 里的 `ctx.Done()`**：没有它，下游不消费时 goroutine 永久阻塞。
+### 模式二：fan-out/fan-in 与 errgroup
 
-### 模式三：errgroup（带错误传播）
+fan-out 把一个输入扇出给多个并发处理，fan-in 把多个结果通道汇总到一个输出；汇总协程各自 range 输入通道，写入公共输出通道，全部结束后关闭输出。errgroup 用于并发调用多个下游：任一返回错误即通过关联 context 取消其他协程，`SetLimit` 限制同时在跑的数量，Wait 汇总第一个错误。结果写入各自索引可避免加锁，共享可变状态仍要走锁或通道。
+
+fan-in 汇总时每个输入通道对应一个协程，避免单个协程顺序轮询造成阻塞；输出通道的关闭由汇总侧 WaitGroup 结束后统一负责，不要在输入协程里关闭公共输出。errgroup 的错误只保留第一个，需要全量错误时另用通道收集；SetLimit 把并发压在下游可承受范围内，配合超时 context 防止慢调用长期占用槽位。
 
 ```go
-import "golang.org/x/sync/errgroup"
-
 g, ctx := errgroup.WithContext(context.Background())
-g.SetLimit(10)                       // 并发上限
-
-for _, url := range urls {
-    url := url
+g.SetLimit(10)
+for _, u := range urls {
+    u := u
     g.Go(func() error {
-        return fetch(ctx, url)       // 任一出错 → ctx 取消 → 其他也退出
+        return fetch(ctx, u)
     })
 }
 if err := g.Wait(); err != nil {
-    log.Fatal(err)
+    return err
 }
 ```
 
-**这是"并发调用多个下游"的最佳实践**：
+### 模式三：信号量限流与超时合并
 
-```
-① 有错误传播
-② 有取消传播
-③ 有限并发（SetLimit）
-```
+限流用信号量控制在飞协程数，或用 `rate.Limiter` 控制请求速率：`Wait(ctx)` 阻塞等待并尊重取消，`Allow()` 立即判断、超限丢弃。超时合并用 context 派生超时，select 同时等待结果通道与 `ctx.Done()`，到点返回超时错误；每个派生的 context 必须 `defer cancel()`，否则定时器与资源无法释放。多个下游调用取最快返回时，每个协程把结果写入各自通道，select 合并第一条有效结果，剩余协程靠 context 取消收口。
 
-### 模式四：限流（rate.Limiter）
-
-```go
-import "golang.org/x/time/rate"
-
-limiter := rate.NewLimiter(100, 10)   // 每秒 100，突发 10
-
-for _, req := range reqs {
-    if err := limiter.Wait(ctx); err != nil {
-        return err
-    }
-    do(req)
-}
-```
-
-**`Wait` vs `Allow`**：
-
-```
-Wait(ctx)  ：阻塞直到可以（尊重 ctx 取消）
-Allow()    ：立即判断（不阻塞，适合"超了就丢弃"）
-```
-
-### 模式五：超时控制
+信号量可用带缓冲通道实现：进入前取槽位、退出后归还，配合 WaitGroup 等待全部结束；在飞数上限要按下游容量与本机资源一起定，而不是无脑放大。超时合并时注意区分"拿到结果"与"所有协程退出"，返回最快结果后仍要让剩余协程随 context 取消结束，避免它们挂在通道上。
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 defer cancel()
-
 select {
-case result := <-ch:
-    return result
+case res := <-ch:
+    return res, nil
 case <-ctx.Done():
     return nil, ctx.Err()
 }
 ```
 
-**必须 `defer cancel()`**，否则会泄漏（ctx 的定时器不释放）。
+| 模式 | 适用场景 | 关键约束 |
+| --- | --- | --- |
+| worker pool | 固定并发处理批量任务 | 发送方关任务通道，Wait 后再关结果 |
+| pipeline | 多级转换级联 | 每级通道串联，context 逐级传递 |
+| fan-out/fan-in | 并行处理再汇总 | 汇总协程全结束再关输出通道 |
+| errgroup | 并发调用下游带错误传播 | SetLimit 限并发，错误触发取消 |
+| 信号量限流 | 控制在飞数或速率 | Wait 尊重 ctx，超限策略事先定 |
+| 超时合并 | 等待结果带兜底 | defer cancel，select 监听 Done |
 
-**HTTP 客户端的超时**（三层）：
+### 坑一：goroutine 泄漏与 context 收口
 
-```go
-client := &http.Client{
-    Timeout: 30 * time.Second,          // 整体
-    Transport: &http.Transport{
-        DialContext: (&net.Dialer{
-            Timeout:   3 * time.Second,  // 连接
-            KeepAlive: 30 * time.Second,
-        }).DialContext,
-        ResponseHeaderTimeout: 10 * time.Second,  // 首字节
-        IdleConnTimeout:       90 * time.Second,
-        MaxIdleConnsPerHost:   20,
-    },
-}
-```
+泄漏本质是协程永久阻塞在没人接收的发送、没人发送的接收，或一直不取消的等待。常见形态：向无接收者的通道发数据；从永远不发送也不关闭的通道读；派生 context 后忘记 cancel，定时器不释放。排查用 pprof 查看 goroutine 数量与栈，测试层可用 goleak 在 TestMain 自动校验。收口原则：所有可阻塞的协程都挂到同一个可取消的 context 上，超时或上游退出时统一取消，通道关闭方向与发送方约定清楚。
 
-**只设 `client.Timeout` 是不够的**：它不控制"首字节等待"，慢接口会拖很久。
+通道缓冲也要配合收口设计：结果通道带与协程数相当的缓冲，可避免发送方在无人接收时阻塞；但缓冲不是越大越好，过大只会掩盖背压问题。判断泄漏时看协程栈停在发送还是接收，再回看通道有没有对应的接收者、发送者或关闭方，问题通常出在通道生命周期约定不清。
 
-### 模式六：优雅退出
+### 坑二：range 变量捕获与循环闭包
+
+循环启动协程时，若闭包直接引用循环变量，多个协程会共享同一个变量地址，最终都读到循环结束后的最后一个值。显式在循环内复制一份局部变量再传入协程，可消除捕获问题；Go 1.22 起循环变量每轮独立，但显式复制在旧版本与阅读上仍更稳妥。不仅是启动协程，把循环变量传给回调、注册到延迟执行的函数里，同样存在捕获同一变量的风险。
+
+切片遍历的下标与元素都可能被捕获：需要在协程里写回切片时，把下标也一并复制成局部变量，按各自索引写入，避免多个协程争抢同一索引。回调注册场景要确认函数调用时机，若延迟到循环结束后执行，捕获的仍是最后一轮的值，显式传参比依赖闭包更清楚。
 
 ```go
-srv := &http.Server{Addr: ":8080", Handler: mux}
-
-go func() { srv.ListenAndServe() }()
-
-quit := make(chan os.Signal, 1)
-signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-<-quit
-
-ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-defer cancel()
-if err := srv.Shutdown(ctx); err != nil {
-    log.Fatal("forced shutdown:", err)
-}
-```
-
-**`Shutdown` 做的事**：
-
-```
-① 停止接受新连接
-② 等待已有请求完成（直到 ctx 超时）
-```
-
-**没有它，滚动发布时会有 5xx**。
-
-### 坑一：data race（必用 `-race`）
-
-```bash
-go test -race ./...
-go run -race main.go
-```
-
-**最常见的 race**：
-
-```go
-// 错：闭包捕获循环变量（Go 1.22 前）
 for _, v := range items {
-    go func() { fmt.Println(v) }()   // 全是最后一个值
-}
-
-// 对（Go 1.22+ 已修复，但显式更安全）
-for _, v := range items {
-    v := v
+    v := v // 显式复制，避免闭包共享循环变量
     go func() { fmt.Println(v) }()
 }
 ```
 
-**`go test -race` 应该进 CI**，不带它等于闭眼开车。
+### 坑三：select 无 default 饿死与 -race 检测
 
-### 坑二：goroutine 泄漏
+select 只写一个 `case <-ch` 时，若该通道长期无数据，协程就饿死在这一支上；需要同时监听多个分支时，把每个可能来源都写成 case，配合 `ctx.Done()` 兜底，确有"都不满足就跳过"语义时再加 default。竞态不影响编译，`go test -race` 进 CI 才能在测试阶段发现共享变量并发读写；线上怀疑 race 时先复现路径再开 race 检测，不要只靠代码审查。协程间优先用通道传递数据，简单计数与状态用 mutex，分清各自适用场景。
 
-**三种泄漏模式**：
+### 本章要点
 
-```go
-// ① 发送方永久阻塞（没人接收）
-ch := make(chan int)
-go func() { ch <- 1 }()      // 泄漏
-
-// ② 接收方永久阻塞（没人发送也没关闭）
-go func() { <-ch }()         // 泄漏
-
-// ③ 忘记 cancel
-ctx, _ := context.WithTimeout(...)   // 定时器不释放
-```
-
-**检测**：
-
-```go
-import "runtime/pprof"
-
-// 定期打印
-pprof.Lookup("goroutine").WriteTo(os.Stdout, 1)
-```
-
-**或**：
-
-```go
-import "github.com/uber-go/goleak"
-
-func TestMain(m *testing.M) {
-    goleak.VerifyTestMain(m)
-}
-```
-
-**`goleak` 是测试层的自动检测**，非常推荐。
-
-### 坑三：channel 缓冲大小
-
-```
-无缓冲：发送方阻塞到接收方就绪（同步）
-有缓冲：缓冲满了才阻塞
-```
-
-**结论**：
-
-```
-① 无缓冲 channel 会强制"配对"，容易造成卡顿
-② 缓冲不是越大越好（掩盖背压问题）
-③ "结果 channel"建议带缓冲 = goroutine 数（防泄漏）
-```
-
-```go
-results := make(chan Result, len(jobs))   // 防"无人接收时发送方卡住"
-```
-
-### 坑四：`sync.Pool` 的误用
-
-```go
-var bufPool = sync.Pool{
-    New: func() any { return new(bytes.Buffer) },
-}
-
-buf := bufPool.Get().(*bytes.Buffer)
-buf.Reset()                    // 必须清空！
-defer bufPool.Put(buf)
-```
-
-**误用**：
-
-```
-① 放进去前没 Reset（下次拿到脏数据）
-② 放进去的对象被外部还持有（race）
-③ 期望 Pool 一定复用（GC 会清空 Pool）
-```
-
-**`sync.Pool` 适合"临时缓冲区"**，不适合当缓存。
-
-### 一个"并发抓取 URL"的完整例子
-
-```go
-func fetchAll(ctx context.Context, urls []string, limit int) ([]string, error) {
-    g, ctx := errgroup.WithContext(ctx)
-    g.SetLimit(limit)
-    results := make([]string, len(urls))
-
-    for i, u := range urls {
-        i, u := i, u
-        g.Go(func() error {
-            body, err := fetch(ctx, u)
-            if err != nil { return err }
-            results[i] = body       // 各写各的索引 → 无 race
-            return nil
-        })
-    }
-    if err := g.Wait(); err != nil {
-        return nil, err
-    }
-    return results, nil
-}
-```
-
-**注意"各写各的索引"**：这是避免锁的常用技巧。
-
-### 检查清单
-
-```
-□ CI 跑 go test -race
-□ 用 errgroup 管理并发（含 SetLimit）
-□ 所有 ctx 有 defer cancel
-□ channel 由发送方关闭
-□ 结果 channel 带缓冲（防阻塞）
-□ 有超时的三层配置（客户端/连接/首字节）
-□ 有优雅退出（Shutdown + 信号）
-□ 用 goleak 检测 goroutine 泄漏
-□ sync.Pool 用前 Reset
-□ 循环变量显式复制（或 Go 1.22+）
-□ 限流用 rate.Limiter
-```
+- worker pool 固定并发，pipeline 逐级通道串联，fan-out/fan-in 并行后汇总。
+- errgroup 带错误传播与取消，SetLimit 限制并发；结果写各自索引可免锁。
+- 信号量或 rate 限并发与速率，超时合并靠 context 与 select，必须 defer cancel。
+- 泄漏来自永久阻塞的收发与未取消的等待，用 pprof、goleak 检测，context 统一收口。
+- 循环启动协程显式复制变量，避免多个闭包捕获同一循环变量。
+- select 多分支加 Done 兜底，race 检测进 CI，通道传数据、锁护简单状态。

@@ -1,334 +1,167 @@
 ---
 title: 从零写一个 Prometheus Exporter（Go，120 行）
-description: 用 Go 写一个真正能用的 exporter：指标设计、自采集逻辑、/metrics 端点、超时与错误处理，以及怎么本地验证。
+description: 用 Go 写可运行采集器：自定义描述与收集接口、命名与标签边界、指标端点挂载、格式自检、重复注册与部署方式。
 date: 2024-08-17
 tags: [Go,Prometheus,监控]
 ---
 
-### 先想清指标设计
+### 起因：先想清指标设计，再动手写采集器
 
-写 exporter 最容易犯的错是"把能拿到的都暴露出去"。先问三个问题：
+写 exporter 最容易把能拿到的信息都暴露出去。动手前先判断指标有没有人看、类型对不对、标签会不会高基数；没人看的指标是负担，标签取值膨胀会让时间序列暴涨。本篇用 Go 写一个能挂到 Prometheus 的 exporter，讲 collector 的 Describe/Collect、NewDesc 与常量和变量标签、命名规范、/metrics 挂载与本地校验，以及重复注册 panic 和两种部署方式。
 
-```
-① 这个指标会有人看吗？（没人看的指标是负担）
-② 它的类型对吗？（counter 还是 gauge）
-③ 标签会不会导致"高基数"？（如用请求 ID 当标签）
-```
+### collector 结构与指标定义
 
-**四种类型的区别**：
-
-```
-counter  只增不减（请求总数、错误总数）
-gauge    可增可减（当前连接数、队列长度）
-histogram 分桶统计（请求耗时）
-summary  分位数（一般由 histogram 算出）
-```
-
-**高基数是 Prometheus 的头号杀手**：一个标签有 10 万个不同值，就让时间序列暴涨。别把用户 ID、URL 全路径放进标签。
-
-### 项目结构
-
-```
-my-exporter/
-├── go.mod
-├── main.go
-└── collector.go
-```
-
-`go.mod`：
-
-```
-module example.com/myexporter
-
-go 1.21
-
-require github.com/prometheus/client_golang v1.18.0
-```
-
-### 第一步：定义 collector
+自定义 collector 持有业务客户端和需要导出的指标描述。客户端库提供的 `NewDesc` 构造函数生成指标描述，参数包括指标名、帮助文本、变量标签名列表和常量标签。常量标签在描述里固定不变，随所有这条指标一起导出；变量标签在每次 Collect 时按具体取值附加，取值集合必须受控，不能把请求 ID、用户 ID、完整路径这类高基 Cardinality 值放进去。
 
 ```go
-package main
-
-import (
-	"sync"
-
-	"github.com/prometheus/client_golang/prometheus"
-)
-
 type Collector struct {
-	mu sync.Mutex
-
-	// 你的业务客户端
-	client *Client
-
-	// 指标
-	up        prometheus.Gauge
-	reqTotal  prometheus.Counter
-	errTotal  prometheus.Counter
-	scrapeDur prometheus.Histogram
-	queueLen  prometheus.Gauge
+    mu     sync.Mutex
+    client *Client
+    queueDesc *prometheus.Desc
+    upDesc    *prometheus.Desc
 }
 
 func NewCollector(c *Client) *Collector {
-	return &Collector{
-		client: c,
-		up: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "myexporter_up",
-			Help: "1 if the target is reachable, 0 otherwise.",
-		}),
-		reqTotal: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "myexporter_requests_total",
-			Help: "Total upstream requests made.",
-		}),
-		errTotal: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "myexporter_errors_total",
-			Help: "Total failed upstream requests.",
-		}),
-		scrapeDur: prometheus.NewHistogram(prometheus.HistogramOpts{
-			Name:    "myexporter_scrape_duration_seconds",
-			Help:    "Time spent collecting metrics.",
-			Buckets: prometheus.DefBuckets,
-		}),
-		queueLen: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "myexporter_queue_length",
-			Help: "Pending items in the upstream queue.",
-		}),
-	}
+    return &Collector{
+        client: c,
+        upDesc: prometheus.NewDesc(
+            "myexporter_up",
+            "1 if the target is reachable, 0 otherwise.",
+            nil,
+            prometheus.Labels{"env": "lab"}, // 常量标签
+        ),
+        queueDesc: prometheus.NewDesc(
+            "myexporter_queue_length",
+            "Pending items in the upstream queue.",
+            []string{"queue"}, // 变量标签：取值只有几个队列名
+            nil,
+        ),
+    }
 }
 ```
 
-**命名规范**：
+| 指标类型 | 用途 | 命名与标签注意 |
+| --- | --- | --- |
+| counter | 只增不减的计数 | 名称以 `_total` 结尾，值只增 |
+| gauge | 可增可减的瞬时值 | 如连接数、队列长度，不带 `_total` |
+| histogram | 分桶统计耗时 | 名称以 `_seconds` 等单位结尾 |
+| summary | 客户端分位数 | 一般优先用 histogram 在服务端算 |
 
-```
-<exporter>_<对象>_<单位>
-例：myexporter_requests_total
-    myexporter_scrape_duration_seconds
-```
+命名遵循 `<exporter>_<对象>_<单位>`，单位写在名字末尾（`_seconds`、`_bytes`），不放进标签；指标名只用小写字母、数字和下划线。counter 必须带 `_total` 后缀，否则 `promtool` 会提示类型与命名不符。变量标签的取值要先枚举清楚，新增一个取值就多一条时间序列。
 
-单位写在名字末尾（`_seconds`、`_bytes`），不要放标签里。
+### Describe 与 Collect 实现
 
-### 第二步：Describe 与 Collect
+`Describe` 把 collector 持有的所有描述发给注册器，用于启动时校验指标名和标签维度是否冲突；回调 `Collect` 方法时，经通道把当前指标送出。两个方法是自定义 collector 必须实现的接口。Collect 里要加锁，因为采集可能并发；上游出错时也要发出 `up=0`，不能 panic 退出，否则 Prometheus 会认为整个 exporter 挂掉、所有指标消失。
 
 ```go
 func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
-	c.up.Describe(ch)
-	c.reqTotal.Describe(ch)
-	c.errTotal.Describe(ch)
-	c.scrapeDur.Describe(ch)
-	c.queueLen.Describe(ch)
+    ch <- c.upDesc
+    ch <- c.queueDesc
 }
 
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+    c.mu.Lock()
+    defer c.mu.Unlock()
 
-	timer := prometheus.NewTimer(c.scrapeDur)
-	defer timer.ObserveDuration()
-
-	stats, err := c.client.Stats()
-	c.reqTotal.Inc()
-	if err != nil {
-		c.errTotal.Inc()
-		c.up.Set(0)
-		ch <- c.up
-		ch <- c.reqTotal
-		ch <- c.errTotal
-		return
-	}
-	c.up.Set(1)
-	c.queueLen.Set(float64(stats.QueueLength))
-
-	ch <- c.up
-	ch <- c.reqTotal
-	ch <- c.errTotal
-	ch <- c.queueLen
+    stats, err := c.client.Stats()
+    if err != nil {
+        ch <- prometheus.MustNewConstMetric(c.upDesc, prometheus.GaugeValue, 0)
+        return
+    }
+    ch <- prometheus.MustNewConstMetric(c.upDesc, prometheus.GaugeValue, 1)
+    ch <- prometheus.MustNewConstMetric(
+        c.queueDesc, prometheus.GaugeValue, float64(stats.QueueLength), stats.Name)
 }
 ```
 
-**两个关键点**：
+`MustNewConstMetric` 用描述和当前值构造常量指标，变量标签值作为可变参数按 `NewDesc` 里声明的顺序传入。Collect 本身只应读取内存里的最新值，不要在这里跑耗时的下游查询；慢数据源放到后台定时采集，Collect 直接取结果。指标发出后不要再保留引用去改值，每次抓取都按当前状态重新构造。
 
-```
-1) 加锁：Prometheus 会并发抓取（多个 target 时）
-2) 出错时也要返回指标（up=0），否则 Prometheus 会认为 exporter 挂了
-```
+### 上游超时与后台采集模式
 
-`prometheus.NewTimer` 会在函数返回时自动记录耗时，很省事。
-
-### 第三步：带上游超时
+访问上游必须带超时，否则上游卡住会拖垮 Prometheus 抓取。超时时间要小于 Prometheus 的 `scrape_timeout`（默认常见 10 秒），建议设 3 到 5 秒。慢速数据源不适合在 Collect 里同步拉取，标准做法是后台 goroutine 定时采集、把结果写进内存，Collect 只读内存值，保证抓取在毫秒级完成。
 
 ```go
 func (c *Client) Stats() (*Stats, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	req, _ := http.NewRequestWithContext(ctx, "GET", c.base+"/stats", nil)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("unexpected status: %d", resp.StatusCode)
-	}
-
-	var s Stats
-	if err := json.NewDecoder(resp.Body).Decode(&s); err != nil {
-		return nil, err
-	}
-	return &s, nil
+    ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+    defer cancel()
+    req, _ := http.NewRequestWithContext(ctx, "GET", c.base+"/stats", nil)
+    resp, err := c.http.Do(req)
+    if err != nil {
+        return nil, err
+    }
+    defer resp.Body.Close()
+    var s Stats
+    if err := json.NewDecoder(resp.Body).Decode(&s); err != nil {
+        return nil, err
+    }
+    return &s, nil
 }
 ```
-
-**必须设超时**：否则上游卡住，Prometheus 抓取也会跟着超时（默认 10s），整个监控变慢。
-
-**默认超时要小于 Prometheus 的 scrape_timeout**（通常 10s），建议 3–5s。
-
-### 第四步：main.go
 
 ```go
-package main
-
-import (
-	"flag"
-	"log"
-	"net/http"
-	"time"
-
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
-)
-
-func main() {
-	addr := flag.String("listen", ":9101", "listen address")
-	target := flag.String("target", "http://127.0.0.1:8080", "upstream base url")
-	flag.Parse()
-
-	client := NewClient(*target, &http.Client{Timeout: 5 * time.Second})
-	col := NewCollector(client)
-
-	reg := prometheus.NewRegistry()
-	reg.MustRegister(col)
-	// 可选：加上 Go 运行时指标
-	// reg.MustRegister(collectors.NewGoCollector())
-
-	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{
-		Timeout: 8 * time.Second,
-	}))
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("ok"))
-	})
-
-	log.Printf("listening on %s, target %s", *addr, *target)
-	log.Fatal(http.ListenAndServe(*addr, mux))
+func (c *Collector) startBackground(ctx context.Context) {
+    t := time.NewTicker(10 * time.Second)
+    defer t.Stop()
+    for {
+        select {
+        case <-ctx.Done():
+            return
+        case <-t.C:
+            if stats, err := c.client.Stats(); err == nil {
+                c.mu.Lock()
+                c.cached = stats
+                c.mu.Unlock()
+            }
+        }
+    }
 }
 ```
 
-**用 `NewRegistry` 而不是默认 registry**：避免把 Go 进程的默认指标混进来（可控性更好）。
+后台采集失败时保留上一次缓存并更新 `up=0`，不要清空指标也不要panic。采集周期按上游承受能力和指标新鲜度折中，不必和抓取周期完全一致。
 
-**`/healthz`** 是给容器探针用的，和 `/metrics` 分开。
+### main 注册、metrics 挂载与本地校验
 
-### 第五步：本地验证
+main 里解析监听地址和上游地址，构造客户端和 collector，用独立 `Registry` 注册，再用 `promhttp.Handler` 把 `/metrics` 挂到 HTTP 服务。独立 registry 比默认 registry 可控，不会把进程内其他默认指标混进来；`/healthz` 单独给探针用，和 `/metrics` 分开。
+
+```go
+func main() {
+    addr := flag.String("listen", ":9101", "listen address")
+    target := flag.String("target", "http://127.0.0.1:8080", "upstream")
+    flag.Parse()
+
+    col := NewCollector(NewClient(*target, &http.Client{Timeout: 5 * time.Second}))
+    reg := prometheus.NewRegistry()
+    reg.MustRegister(col)
+
+    mux := http.NewServeMux()
+    mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Timeout: 8 * time.Second}))
+    mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
+    log.Fatal(http.ListenAndServe(*addr, mux))
+}
+```
 
 ```bash
 go build -o myexporter .
 ./myexporter --target http://127.0.0.1:8080
-
-# 另一个终端
 curl -s localhost:9101/metrics | grep myexporter
-```
-
-期望看到：
-
-```
-# HELP myexporter_up 1 if the target is reachable...
-# TYPE myexporter_up gauge
-myexporter_up 1
-# HELP myexporter_requests_total ...
-# TYPE myexporter_requests_total counter
-myexporter_requests_total 3
-```
-
-**用 `promtool check metrics` 校验格式**：
-
-```bash
 curl -s localhost:9101/metrics | promtool check metrics
 ```
 
-它会检查命名规范与单位问题（如"用了 `_total` 但不是 counter"）。
+期望 `/metrics` 输出带 `# HELP`、`# TYPE` 和当前值的文本，`promtool check metrics` 报告格式和命名通过。接进 Prometheus 后在 Targets 页面看是否 UP，Graph 页查 `myexporter_up`。校验不过时先看指标名是否大小写和下划线合规、counter 是否带 `_total`、标签取值是否受控。
 
-### 第六步：接进 Prometheus
+### 重复注册 panic、部署方式与常见错误
 
-```yaml
-scrape_configs:
-- job_name: my-exporter
-  scrape_interval: 15s
-  scrape_timeout: 10s
-  static_configs:
-  - targets: ['10.0.0.5:9101']
-```
+同一个注册器里注册两个同名、同标签维度的指标会直接 panic，启动即崩；常见于 collector 被重复注册，或包级默认指标和自定义指标重名。避免方式是每个 collector 只注册一次，使用独立 registry，启动时看日志确认注册通过。部署有两种：独立进程，exporter 单独部署、被 Prometheus 抓取；sidecar，和被监控应用同机或同 Pod 伴随运行，负责把应用内部状态转成指标。
 
-验证：
+常见错误与做法：Collect 里做重下游查询会抓取超时，应改为后台定时采集、Collect 读内存；把请求路径或 ID 当标签会造成高基数，应改用受控分组名；上游出错直接 panic 会让所有指标消失，应发 `up=0` 并正常返回；同名指标重复注册会启动 panic，应单 collector 注册一次并用独立 registry；指标名带大写或连字符校验不通过，只用小写、数字和下划线。
 
-```
-Prometheus 界面 → Status → Targets → 看 my-exporter 是否 UP
-Graph 页 → 查 myexporter_up
-```
+独立进程适合采集主机或第三方系统指标，sidecar 适合拿不到内部埋点、需要代理转换的应用。两种方式都要保证 exporter 自身能被健康检查，上游不可达时仍输出 `up=0` 而不是退出进程。部署后观察抓取时长和序列数量，确认没有高基数标签拖垮存储。
 
-### 常见错误
+### 本章要点
 
-```
-❌ 在 Collect 里做重活（下游查询 10 秒）→ 抓取超时
-   → 改用"后台定时采集 + Collect 只读内存值"
-
-❌ 用请求路径当标签 → 高基数
-   → 用"分组名"（如 /api/v1/users 归为 users）
-
-❌ 出错时 panic → exporter 崩 → 所有指标消失
-   → 出错时设置 up=0 并正常返回
-
-❌ 指标名带大写/连字符
-   → 必须小写 + 下划线
-
-❌ counter 用 "requests" 而不是 "requests_total"
-   → 加 _total 后缀
-```
-
-### 后台采集模式（推荐给慢速数据源）
-
-```go
-func (c *Collector) startBackground(ctx context.Context) {
-	t := time.NewTicker(10 * time.Second)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			if stats, err := c.client.Stats(); err == nil {
-				c.mu.Lock()
-				c.queueLen.Set(float64(stats.QueueLength))
-				c.mu.Unlock()
-			}
-		}
-	}
-}
-```
-
-`Collect` 只读内存里的值，**抓取永远在毫秒级**。这是生产 exporter 的标准做法。
-
-### 检查清单
-
-```
-□ 指标名小写 + 下划线 + 单位后缀
-□ counter 用 _total
-□ 不用高基数标签（无 ID/路径/时间戳）
-□ Collect 里没有重活（慢数据源用后台采集）
-□ 上游请求有超时（< scrape_timeout）
-□ 上游失败时返回 up=0 而不是报错退出
-□ 有 /healthz 给探针用
-□ promtool check metrics 通过
-□ 本地 curl 验证过指标输出
-```
+- 写前先定指标有没有用、类型对不对、标签基数是否受控，无意义指标不暴露
+- `NewDesc` 区分常量标签与变量标签，变量标签取值枚举清楚；counter 带 `_total`，耗时用 `_seconds` 单位后缀
+- `Describe` 发描述做校验，`Collect` 加锁并发安全，出错发 `up=0` 不 panic
+- 上游请求超时小于 scrape_timeout，慢数据源走后台采集、Collect 只读内存
+- 独立 registry 注册一次防重复注册 panic，`promhttp.Handler` 挂 `/metrics`，`promtool check metrics` 自检格式
+- 部署分独立进程与 sidecar 两种，上游不可达保持输出 `up=0`，上线后盯抓取时长与序列基数

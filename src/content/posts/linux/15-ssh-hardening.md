@@ -1,268 +1,93 @@
 ---
 title: SSH 加固与堡垒机：不只是改端口
-description: 十项 SSH 加固、密钥管理、跳板与堡垒机的取舍、以及"禁了密码还用不了"的三个原因。
+description: 讲服务端关键配置、交换与套件收紧、双因素与证书取舍、防爆破与分段策略，以及登录审计和成功失败记录。
 date: 2024-04-09
 tags: [Linux,SSH,安全,加固]
 ---
 
-### 改端口不是安全措施
+### 起因：以为改了端口就算加固，爆破和弱口令还在
 
-```
-改 22 为 2222：
-- 减少扫描日志噪音（有用）
-- 挡住自动化脚本（有用）
-- 挡住真正的攻击者？没用
-```
+把 SSH 端口改掉只是让随机扫描不易发现，并不提升认证强度：端口照样能被探测，弱口令和允许 root 登录的风险仍在。SSH 加固要围绕身份认证、算法收紧、访问来源、防爆破和审计几条线。本篇讲 sshd 关键配置、密钥交换与套件收紧、双因素与证书取舍、fail2ban 与 Match 分段策略，以及登录日志和成功失败审计。SSH CA 体系与首次连接另篇展开。
 
-**真正的加固是"减少攻击面 + 强认证 + 可审计"**。
+### sshd_config 关键项
 
-### 十项加固
+配置文件里几项直接决定登录门槛。`PermitRootLogin` 禁止 root 直接登录，用普通账号登录再提权；`PasswordAuthentication` 关闭口令登录，只允许密钥；`AllowUsers` 或 `AllowGroups` 限定可登录的用户和组；`MaxAuthTries` 限制单次连接认证尝试次数。这些项在 `/etc/ssh/sshd_config` 调整后重启或 reload sshd 生效。
 
-**① 禁止 root 直接登录**
-
-```conf
-PermitRootLogin no
+```text
+# sshd_config 关键项（示例）
+# PermitRootLogin no
+# PasswordAuthentication no
+# AllowUsers deploy
+# MaxAuthTries 3
+# PubkeyAuthentication yes
 ```
 
-**为什么**：root 用户名是固定的，攻击者只需爆破密码；普通用户 + sudo 至少要知道用户名。
+关闭口令登录前先确认所有管理员都已配好密钥，否则会把自己锁在门外。AllowUsers 白名单只放行需要登录的账号，其他系统账号天然不可登录。配置改动保留回退备份，验证一条新会话能登录后再关掉旧方式。`MaxAuthTries` 偏小能减慢爆破，但配合 fail2ban 效果更好。检查是否有 Include 目录里的片段覆盖主配置，避免改了主文件却被子配置覆盖。
 
-**② 禁用密码登录**
+关键项之间是递进关系：先关掉 root 直登和口令登录，把认证基础换成密钥；再用白名单把可登录范围收窄到必要账号；最后限制单次尝试次数和登录来源。改动按顺序灰度，每一步都保留一条已验证可用的回退会话，避免配置生效后新会话进不去、旧会话又被断开。服务器上可能存在云平台或自动化工具保留的专用账号，收紧前先梳理这些账号的登录方式，防止加固影响既有运维通道。
 
-```conf
-PasswordAuthentication no
-PubkeyAuthentication yes
+### 密钥算法与 KexAlgorithms、Ciphers 收紧
+
+除了认证方式，还要收紧协商算法。`KexAlgorithms` 指定允许的密钥交换算法，`Ciphers` 指定加密套件，`MACs` 指定消息认证码。移除过时、弱强度的算法，只保留当前认可的集合。算法收紧要兼顾客户端版本，老系统不支持新算法时会连不上，先确认接入端能力再收紧。
+
+```text
+# 算法收紧示例（按当前基线选取）
+# KexAlgorithms curve25519-sha256,ecdh-sha2-nistp256
+# Ciphers aes256-gcm@openssh.com,aes128-gcm@openssh.com
+# MACs hmac-sha2-512,hmac-sha2-256
 ```
 
-**前提**：确认所有用户都已配置密钥（否则会把自己锁在外面）。
+查看本机当前支持的算法清单，再据此裁剪，不要直接照抄一份不确定的列表。旧算法被移除后，非常老的 SSH 客户端可能握手失败，灰度观察接入情况。算法强度与兼容之间取舍，内网老旧终端多时保留必要兼容，公网暴露的机器收紧更严。配置变更后用另一条会话验证握手和登录正常。密钥、口令这类因素与算法强度是两层防护，都要覆盖。
 
-**③ 限定可登录用户/组**
+### 双因素 TOTP PAM 与证书认证的取舍
 
-```conf
-AllowUsers deploy ops
-# 或
-AllowGroups ssh-users
-```
+认证强度在密钥之上还可加双因素：密钥或口令之外再要一次性动态口令。TOTP 通过 PAM 模块接入，登录时输入 App 生成的验证码；适合给人员账号加第二道因素。证书认证则是由内部 CA 签发短期主机或用户证书，替代逐台分发公钥，适合规模较大、需要统一签发和吊销的环境。两者解决的问题不同：双因素防凭据被盗用，证书解决批量密钥管理和吊销。
 
-**④ 限制来源 IP**
-
-```conf
-# /etc/hosts.allow（传统，部分系统已不用）
-sshd: 10.0.0.0/8
-```
-
-**更可靠的方式**：防火墙/安全组限制 22 端口来源。
-
-**⑤ 关闭不必要的转发**
-
-```conf
-AllowAgentForwarding no
-AllowTcpForwarding no        # 不需要隧道时关掉
-X11Forwarding no
-PermitTunnel no
-```
-
-**注意**：`AllowTcpForwarding no` 会让 `ssh -L` 隧道失效（有需要就保留，但要知道风险）。
-
-**⑥ 限制认证尝试**
-
-```conf
-MaxAuthTries 3
-MaxSessions 5
-LoginGraceTime 30
-```
-
-**⑦ 禁用弱算法**
-
-```conf
-KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org
-Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
-MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
-HostKeyAlgorithms ssh-ed25519,rsa-sha2-512
-```
-
-**用 `ssh -Q cipher` 等命令查看本机支持哪些**。
-
-**⑧ 空闲超时**
-
-```conf
-ClientAliveInterval 300
-ClientAliveCountMax 2
-```
-
-（5 分钟无响应就断开，25 分钟无活动则终止）
-
-**⑨ 日志与审计**
-
-```conf
-LogLevel VERBOSE
-SyslogFacility AUTH
-```
-
-**`VERBOSE` 会记录密钥指纹**（能追到"谁用什么密钥登录的"）。
-
-**⑩ 双因素（可选但强烈建议）**
-
-```conf
-AuthenticationMethods publickey,keyboard-interactive
-```
-
-配合 PAM 的 TOTP（google-authenticator）。
-
-### 密钥管理
-
-**生成（用 ed25519）**：
-
-```bash
-ssh-keygen -t ed25519 -C "ops@company" -f ~/.ssh/id_ed25519
-```
-
-**为什么不用 RSA 2048**：ed25519 更短更快，且没有 RSA 的参数陷阱。
-
-**分发**：
-
-```bash
-ssh-copy-id -i ~/.ssh/id_ed25519.pub user@host
-```
-
-**在服务端限制密钥的能力（authorized_keys 的 options）**：
-
-```
-from="10.0.0.0/8",command="/usr/local/bin/backup.sh",no-port-forwarding ssh-ed25519 AAAA...
-```
-
-**这四个限制很有用**：
-
-```
-from=              只允许特定来源
-command=           只能执行这一条命令（其他都拒绝）
-no-port-forwarding 禁止隧道
-no-pty             不分配终端
-```
-
-**轮换与吊销**：
-
-```
-① 每台机器的 authorized_keys 集中管理（配置管理下发，不手工改）
-② 人员离职 → 从所有机器的 authorized_keys 移除
-③ 定期审计：哪些密钥还在、对应谁
-```
-
-**审计脚本**：
-
-```bash
-# 列出所有机器上的所有公钥（配合 Ansible/for 循环）
-for h in $(cat hosts.txt); do
-  echo "== $h"
-  ssh "$h" 'cat ~/.ssh/authorized_keys 2>/dev/null | while read l; do echo "$l" | awk "{print \$NF}"; done'
-done
-```
-
-### 跳板 vs 堡垒机
-
-| | 跳板机（Bastion） | 堡垒机（PAM/JumpServer） |
+| 方案 | 防护重点 | 使用场景 |
 | --- | --- | --- |
-| 做法 | 一台机器，SSH 转发 | 代理登录，记录操作 |
-| 成本 | 低 | 中 |
-| 审计 | 只有登录日志 | 完整命令/录像 |
-| 运维 | 手工管密钥 | 统一账号与授权 |
+| 密钥登录 | 防口令爆破 | 单人单机能配公钥 |
+| TOTP 双因素 | 密钥被盗后再拦一层 | 人员登录、高权限账号 |
+| 证书认证 | 统一签发与吊销 | 多机器、账号规模较大 |
+| 口令登录 | 兼容性最好 | 公网暴露应尽量关闭 |
 
-**中间方案：SSH 跳板 + 强制日志**
+TOTP 接入 PAM 后要保存好用户的绑定密钥，避免锁定后无法恢复。证书认证需要一套签发和分发流程，小规模机器未必划算。高权限账号优先上双因素，普通服务账号用密钥即可。不要同时保留多种宽松通道，加固一项就把对应的旧方式关掉。方案选型结合人数、机器规模和现有身份体系，不必在小环境堆砌复杂机制。
 
-```conf
-# 跳板机上：所有会话录制
-# 用 script 或 tlog（terminal session recording）
+双因素落地要考虑备用恢复手段：用户手机丢失或换设备时，能否凭预生成的恢复码或管理员重置重新绑定，避免把人挡在门外。证书认证适合已有内部 CA、需要统一吊销和短期凭据的环境，日常运维账号通过证书登录后仍可叠加操作审计。两种机制都不替代基础加固，密钥登录、白名单和算法收紧先到位，再在高权限账号上叠加第二因素。选型时和团队现有身份流程对齐，避免引入一套无人维护的认证体系。
+
+### fail2ban 与 Match 段分用户策略
+
+`fail2ban` 监控登录失败日志，达到阈值后临时封禁来源 IP，减慢自动化爆破。sshd 侧也可用 `Match` 段对特定用户、来源地址套用不同配置：例如某组用户只允许从内网登录，或某账号强制密钥。Match 段按条件匹配，段内配置覆盖全局项，适合做差异化策略而不是改一整份全局配置。
+
+```text
+# Match 段示例：内网用户策略
+# Match Address 10.0.0.0/8
+#  AllowUsers deploy ops
+# Match Group admins
+#  ForceCommand internal-sftp
 ```
 
-**`tlog`（RHEL 自带）能录制会话并存到中央**：
+fail2ban 阈值和封禁时长按暴露程度定，公网机器更严，内网可宽松。注意不要把自己的办公 IP 误封，配置白名单排除固定来源。Match 段顺序和条件要清晰，避免多条规则互相覆盖。分段策略仍要遵循最小权限：能免密登录的账号范围尽量小。防爆破是缓解措施，不能替代强认证；关闭口令登录后，爆破面已经大幅缩小。
+
+### 审计：sshd 日志与 last、lastb
+
+登录审计依赖系统日志。sshd 登录成功、失败和密钥认证事件写入认证日志，`last` 查看历史成功登录记录，`lastb` 查看失败登录尝试。定期回看异常来源、异常账号和集中失败记录，及时发现爆破和可疑登录。日志应转发到集中日志平台，限制本机篡改权限。
 
 ```bash
-yum install tlog
-# /etc/tlog/tlog-rec-session.conf
-tlog-play -r journal -M TLOG_REC=<rec_id>
+# 查看登录记录（示例）
+# last -20
+# lastb -20
+# grep sshd /var/log/auth.log | less
 ```
 
-**2026 年的推荐**：
+审计字段包括时间、来源 IP、账号、认证方式和端口。成功记录里排查非常用账号和陌生地址；失败记录统计爆破来源和尝试账号。日志留存周期按合规要求设定，账号离职或密钥轮换后核对仍无残留登录。审计不只看 SSH，sudo、su 和关键文件改动也要纳入。发现异常登录先隔离账号和来源，再按应急流程固定证据，不要直接删日志。
 
-```
-规模 < 50 台 → 跳板机 + 密钥集中管理 + 会话录制
-规模 > 50 台 → 堡垒机（JumpServer/Teleport）
-```
+定期把成功和失败登录记录导出到集中日志平台，本机只保留有限周期，既防入侵方清理痕迹，也便于跨主机关联同一来源。结合账号清单核对：离职账号、长期未用账号是否仍有登录，密钥是否随人员变动同步回收。认证方式也应纳入审计，确认所有登录都走密钥或双因素，没有回退到口令通道。异常来源先临时封禁再研判，保留当时的会话和日志作为证据，后续复盘加固项时回看审计数据能否提前发现问题。
 
-**Teleport 是开源的，值得一看**：它把"证书 + 短期凭证 + 审计"做在一起，比手管 SSH 密钥省事。
+### 本章要点
 
-### "禁了密码还用不了"的三个原因
-
-**① 密钥权限不对**
-
-```bash
-# 服务端要求 .ssh 与私钥权限严格
-chmod 700 ~/.ssh
-chmod 600 ~/.ssh/authorized_keys
-chmod 700 ~/.ssh/id_ed25519      # 客户端私钥
-```
-
-**权限太松（如 644）会被 sshd 拒绝**，日志里写 `Authentication refused: bad ownership or modes`。
-
-**② SELinux 上下文不对**
-
-```bash
-restorecon -R -v ~/.ssh
-ls -Z ~/.ssh/authorized_keys
-# 应为 ssh_home_t
-```
-
-**手工 `cp` 的密钥文件常常上下文错误**。
-
-**③ 家目录权限太松**
-
-```bash
-# 家目录不能是 777 或组可写
-chmod 755 /home/user
-```
-
-**排查命令**：
-
-```bash
-sshd -T | grep -E "permitrootlogin|passwordauthentication|pubkeyauthentication"
-tail -f /var/log/auth.log       # 或 /var/log/secure
-```
-
-`sshd -T` 打印**实际生效的配置**（比看配置文件可靠，因为 include 与默认值会影响）。
-
-### 上线前的自查
-
-```bash
-# 1. 确认配置生效（不是改了文件就以为生效）
-sshd -T
-
-# 2. 在新终端测试（别关掉当前会话！）
-ssh -o PreferredAuthentications=publickey user@host
-
-# 3. 确认密码登录真的被拒
-ssh -o PreferredAuthentications=password user@host     # 应失败
-
-# 4. 确认 root 不能直登
-ssh root@host       # 应失败
-```
-
-**"改完 sshd 配置直接 `systemctl restart` 并关掉终端"是最经典的自锁操作**。
-
-**永远在保留一个已登录会话的情况下测试新配置**。
-
-### 检查清单
-
-```
-□ PermitRootLogin no
-□ PasswordAuthentication no（且已验证密钥可用）
-□ AllowUsers/AllowGroups 限定
-□ 22 端口来源受防火墙限制
-□ 关闭不必要的转发（按需）
-□ MaxAuthTries 3 / LoginGraceTime 30
-□ 弱算法已禁（只看 ssh-ed25519 / aes-gcm）
-□ ClientAliveInterval 已设
-□ LogLevel VERBOSE
-□ 关键机器有双因素
-□ authorized_keys 有 from/command 限制
-□ 密钥集中管理 + 离职移除
-□ 改配置先 sshd -T 验证 + 保留会话测试
-```
+- 禁 root 直登、关口令登录、用 AllowUsers 白名单、限制 MaxAuthTries，改动前先备好密钥和回退会话
+- 按当前支持清单收紧 KexAlgorithms、Ciphers、MACs，兼顾老客户端兼容，公网机器更严
+- TOTP 双因素防凭据盗用，证书认证解决批量签发吊销，按账号权限和规模选型
+- fail2ban 按阈值封爆破 IP，Match 段按来源、用户、组做差异化策略并配白名单
+- 审计看 sshd 日志、last 成功记录、lastb 失败尝试，日志集中留存并限制本机篡改
+- 加固一项就关闭对应旧通道，最小开放范围，防爆破不替代强认证

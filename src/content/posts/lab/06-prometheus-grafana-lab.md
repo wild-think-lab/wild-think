@@ -1,39 +1,26 @@
 ---
 title: 实验报告：Prometheus + Grafana + node_exporter 全家桶
-description: 目的/环境/步骤/验证完整走一遍：装 node_exporter、配 Prometheus 抓取、加告警规则、接 Grafana 出图、接 Alertmanager 发通知，最后附排障清单。
+description: 按执行、期望、失败排查的体例，部署主机采集器、配抓取与告警、接可视化看板和告警路由，停采验证告警触发与恢复。
 date: 2022-07-18
 tags: [监控,Prometheus,实验]
 ---
 
-### 实验目的
+### 起因：把采集、存储、展示、告警跑成一个可验证的闭环
 
-在一台 4C8G 的 Linux 主机上搭起"采集 → 存储 → 展示 → 告警"的最小闭环，并验证四个关键指标：主机资源、服务存活、接口 QPS、接口 P99。
+组件都装了却不知道每步该看到什么，是监控栈搭不起来的常见原因。本实验在监控机和被监控机上，按执行命令、期望输出、失败看哪里的体例，依次部署 node_exporter、配 Prometheus 抓取与规则、接 Alertmanager、Grafana 加数据源并导入看板，最后停采集器验证告警触发与恢复。本篇只写步骤与验证点，参数解释另篇；先确认时钟同步、端口未占用。
 
-### 实验环境
+### 部署 node_exporter：执行、期望与失败排查
 
-| 角色 | 地址 | 组件 |
-| --- | --- | --- |
-| 监控机 | 192.168.1.30 | Prometheus、Grafana、Alertmanager |
-| 被监控机 | 192.168.1.31 | node_exporter、demo 服务 |
-| 系统 | Ubuntu 24.04 | 时钟同步已开启 |
-
-前置检查：
-
-```bash
-timedatectl | grep synchronized        # 必须是 yes，时间不同步会导致图表错位
-ss -lntp                               # 确认 9090/9100/3000/9093 没被占
-```
-
-### 步骤一：装 node_exporter
+被监控机上下载二进制、建专用用户、装到 `/usr/local/bin`，再用 systemd 单元托管，监听 9100 端口。执行安装命令后，启动服务并访问本机 metrics 端点，期望能看到一堆 `node_` 开头的指标文本；拿不到输出就先查进程状态、端口监听和防火墙。
 
 ```bash
 useradd --no-create-home --shell /usr/sbin/nologin node_exporter
 curl -LO https://github.com/prometheus/node_exporter/releases/download/v1.9.0/node_exporter-1.9.0.linux-amd64.tar.gz
 tar xf node_exporter-1.9.0.linux-amd64.tar.gz
 install -m 0755 node_exporter-1.9.0.linux-amd64/node_exporter /usr/local/bin/
+systemctl daemon-reload && systemctl enable --now node_exporter
+curl -s localhost:9100/metrics | head -5
 ```
-
-systemd：
 
 ```ini
 # /etc/systemd/system/node_exporter.service
@@ -43,35 +30,18 @@ After=network.target
 
 [Service]
 User=node_exporter
-ExecStart=/usr/local/bin/node_exporter \
-  --collector.systemd \
-  --collector.processes \
-  --web.listen-address=:9100
+ExecStart=/usr/local/bin/node_exporter --collector.systemd --collector.processes --web.listen-address=:9100
 Restart=on-failure
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-```bash
-systemctl daemon-reload && systemctl enable --now node_exporter
-curl -s localhost:9100/metrics | head -5
-```
+期望：`curl localhost:9100/metrics` 返回 200 和指标文本，systemd 状态为 active。失败时看哪里：进程没起来查单元日志；端口不通用 `ss -lntp` 确认监听地址；端点非 200 检查监听参数和防火墙。`--collector.systemd` 能采到服务单元状态，对"机器还在但服务挂了"的判断有用。前置先跑 `timedatectl` 确认时钟同步，时间偏差过大会导致抓取和图表异常。
 
-`--collector.systemd` 能采到 systemd unit 状态，对"服务挂了但机器还在"的告警很有用。
+### Prometheus 抓取配置与规则校验
 
-### 步骤二：装 Prometheus
-
-```bash
-curl -LO https://github.com/prometheus/prometheus/releases/download/v3.0.1/prometheus-3.0.1.linux-amd64.tar.gz
-tar xf prometheus-3.0.1.linux-amd64.tar.gz -C /opt/
-mv /opt/prometheus-3.0.1.linux-amd64 /opt/prometheus
-mkdir -p /var/lib/prometheus
-useradd --no-create-home --shell /usr/sbin/nologin prometheus
-chown -R prometheus: /var/lib/prometheus
-```
-
-配置 `/opt/prometheus/prometheus.yml`：
+监控机上解压 Prometheus，建数据目录和专用用户，在 `prometheus.yml` 里配全局抓取间隔、规则文件、Alertmanager 地址和各抓取任务。被监控机 node_exporter 作为一个 job，demo 服务作为另一个 job。改完配置先用官方校验工具分别检查配置与规则语法，再启动或 reload。
 
 ```yaml
 global:
@@ -87,34 +57,15 @@ alerting:
     - targets: ['127.0.0.1:9093']
 
 scrape_configs:
-  - job_name: prometheus
-    static_configs:
-      - targets: ['localhost:9090']
-
   - job_name: node
     static_configs:
       - targets: ['192.168.1.31:9100']
         labels: { env: lab }
-
   - job_name: demo-api
     metrics_path: /metrics
     static_configs:
       - targets: ['192.168.1.31:8080']
 ```
-
-启动参数：
-
-```bash
-/opt/prometheus/prometheus \
-  --config.file=/opt/prometheus/prometheus.yml \
-  --storage.tsdb.path=/var/lib/prometheus \
-  --storage.tsdb.retention.time=15d \
-  --web.enable-lifecycle
-```
-
-`--web.enable-lifecycle` 让改配置后能 `curl -X POST localhost:9090/-/reload`，不必重启。
-
-### 步骤三：告警规则
 
 ```yaml
 # /opt/prometheus/rules/node.yml
@@ -127,29 +78,18 @@ groups:
     labels: { severity: page }
     annotations:
       summary: "主机 {{ $labels.instance }} 失联"
-
-  - alert: DiskWillFull
-    expr: |
-      (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} 
-       / node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}) < 0.15
-    for: 10m
-    labels: { severity: warning }
-    annotations:
-      summary: "{{ $labels.instance }} {{ $labels.mountpoint }} 剩余不足 15%"
-
-  - alert: HighLoad
-    expr: node_load5 / count by (instance) (node_cpu_seconds_total{mode="idle"}) > 1.5
-    for: 10m
-    labels: { severity: ticket }
 ```
 
-校验：
-
 ```bash
+promtool check config /opt/prometheus/prometheus.yml
 promtool check rules /opt/prometheus/rules/node.yml
 ```
 
-### 步骤四：Alertmanager
+期望：两条校验都报成功，无语法和类型错误；启动后 targets 页面对应实例为 UP。失败时看哪里：校验报错按提示改缩进或表达式；target DOWN 先测端口连通和 metrics 路径，再查时间同步。带 `--web.enable-lifecycle` 启动后，改配置可 `curl -X POST localhost:9090/-/reload` 热加载，不必重启进程。
+
+### Alertmanager 最小路由
+
+Alertmanager 负责把 Prometheus 发来的告警分组、等待、重复发送和去重。最小配置定义一个默认 receiver，按告警名和实例分组，设置分组等待、分组间隔和重复间隔，实验环境用 webhook 接一个本地接收器把告警打进日志，生产再换企业微信、飞书或邮件通道。
 
 ```yaml
 # /etc/alertmanager/alertmanager.yml
@@ -167,43 +107,31 @@ receivers:
     send_resolved: true
 ```
 
-实验环境用 webhook 接一个本地接收器最简单（生产换成企业微信/飞书/邮件）。
+期望：Prometheus 规则触发后，告警能推到 Alertmanager 并被接收器收到，恢复时能收到 resolved 通知。失败时看哪里：Alertmanager 地址在 Prometheus 配置里是否可达，webhook 端口是否监听，路由 receiver 名称是否对得上。分组和重复间隔只影响通知节奏，不决定告警是否产生。
 
-```bash
-# 极简接收器，把收到的告警打进日志
-python3 -m http.server 8060
-```
+### Grafana 数据源与看板导入
 
-### 步骤五：Grafana 出图
-
-```bash
-docker run -d --name grafana -p 3000:3000 \
-  -e GF_SECURITY_ADMIN_PASSWORD=admin123 \
-  grafana/grafana:11.3.0
-```
-
-配置：
-
-1. 添加数据源：`http://127.0.0.1:9090`，类型 Prometheus。
-2. 导入 Node Exporter Full 面板（ID `1860`）。
-3. 自建一个"业务"面板，放四条查询：
+Grafana 可用容器启动，开放 3000 端口。登录后添加 Prometheus 类型数据源，地址指向监控机的 9090；再导入 node_exporter 官方看板。自建业务面板时写 PromQL 查询请求量、P99 延迟、错误率和可用性。
 
 ```promql
 sum by (path) (rate(http_requests_total[5m]))
 histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))
-sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))
-sum(up{job="demo-api"}) / count(up{job="demo-api"})
+node_load1
 ```
 
-### 验证清单
+期望：数据源测试通过，导入的看板能出主机 CPU、内存、磁盘曲线；控制台查 `node_load1` 有非空结果。失败时看哪里：容器里的 Grafana 访问宿主机不能写 localhost，要用宿主机 IP 或容器到宿主的别名；图为空先核对时间范围和时区，再确认数据源地址可达。导入看板后选对节点实例变量，避免多个实例混在一起。
 
-| 验证项 | 方法 | 期望 |
+### 故障注入验证与排障
+
+闭环最后一步故意制造故障：停掉 node_exporter，等规则 `for` 时长过后看告警是否触发，再重新启动验证告警恢复。把每个验证项、命令和期望结果对应起来，判断监控栈是否真正可用，而不只是组件在跑。
+
+| 验证项 | 操作方法 | 期望结果 |
 | --- | --- | --- |
-| 抓取正常 | `curl -s localhost:9090/api/v1/targets` | 三个 target 都是 `up` |
-| 指标有值 | 控制台查 `node_load1` | 有曲线，非空 |
-| 规则生效 | 控制台 Alerts 页 | 规则列在 `Inactive/Pending/Firing` |
-| 告警能发 | 手动停 node_exporter | 2 分钟后 Alertmanager 收到 |
-| 告警能恢复 | 重新启动 | 收到 resolved |
+| 抓取正常 | 查 targets 接口或页面 | 各实例 target 为 UP |
+| 指标有值 | 控制台查 `node_load1` | 返回序列且有曲线 |
+| 规则生效 | Alerts 页面查看 | 规则处于 Pending 或 Firing |
+| 告警触发 | 停掉 node_exporter 等待 | 2 分钟后 Alertmanager 收到告警 |
+| 告警恢复 | 重新启动采集器 | 收到 resolved 通知 |
 
 ```bash
 systemctl stop node_exporter
@@ -211,34 +139,13 @@ sleep 130
 curl -s localhost:9093/api/v2/alerts | jq '.[].labels.alertname'
 ```
 
-### 常见故障
+常见排障：target DOWN 先 `nc -vz` 测端口、`curl` 看 metrics 路径、`timedatectl` 对时钟；图为空查数据源地址、时间范围和时区；告警不触发检查 `for` 是否过长、`expr` 是否恒为假、路由是否匹配。Prometheus 内存随序列基数增长，高基数指标会拖垮存储，不要把 user_id、request_id 这类高基 Cardinality 值放进 label。
 
-**target 显示 DOWN**：
+### 本章要点
 
-- 端口不通 → `nc -vz 192.168.1.31 9100`
-- 路径不对 → `curl 192.168.1.31:9100/metrics` 是否 200
-- 时间不同步 → `timedatectl`，偏差超过 2 分钟抓取会失败
-
-**Grafana 图是空的**：
-
-- 数据源 URL 写成了 `localhost` 但 Grafana 在容器里 → 用宿主机 IP 或 `host.docker.internal`
-- 时间范围选错了（比如选了"最近 5 分钟"，但数据是 1 小时前的）
-- 时区：Grafana 默认 UTC，面板显示与本地差 8 小时
-
-**内存持续上涨**：Prometheus 的 TSDB 内存与序列基数成正比。检查高基数指标：
-
-```bash
-curl -s localhost:9090/api/v1/status/tsdb | jq '.data.seriesCountByMetricName[0:10]'
-```
-
-超过 10 万条的指标，考虑减少 label 维度（别把 `user_id`、`request_id` 放进 label）。
-
-**告警不触发**：`for` 设置太长、`expr` 恒为 false（用 `promtool query` 验证）、Alertmanager 路由没匹配。
-
-```bash
-promtool query instant http://localhost:9090 'up{job="node"} == 0'
-```
-
-### 实验结论
-
-一套最小可用的监控闭环只需要四个组件，但真正决定它"有用"的是三件事：**指标选得对（能反映用户体验）、告警带 runbook（收到就知道做什么）、有恢复通知（知道结束了）**。
+- 实验体例按执行命令、期望输出、失败看哪里推进，每步可独立验证
+- node_exporter 用二进制加 systemd 托管，端点返回指标文本即正常，失败查进程、端口、路径和时钟
+- Prometheus 配抓取任务和规则，上线前分别校验配置文件与规则文件语法，热加载靠 reload 接口
+- Alertmanager 负责分组、等待和重复通知，最小配置接一个 webhook 接收器，生产再换正式通道
+- Grafana 加 Prometheus 数据源并导入 node_exporter 看板，容器内访问宿主机用 IP 或宿主别名
+- 停采集器验证告警触发与恢复，排障依次查端口、路径、时钟、表达式和路由，控制 label 基数避免内存上涨

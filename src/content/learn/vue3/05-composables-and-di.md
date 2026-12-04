@@ -7,209 +7,186 @@ minutes: 50
 
 ## 一、先弄懂它是什么
 
-**composable 不是框架注入的新魔法，它就是一个普通函数：内部建响应式状态、注册副作用，再把状态和方法返回给调用方。**
+把 composable 想成可复用的功能套件：把一段带状态与副作用的逻辑从组件里抽出来，像搭积木一样在多个组件里拼装；套件要用完拆干净，留下的定时器、监听、订阅都要回收。依赖注入则是跨层级传递共享上下文，避免一层一层 props 透传。
 
-```
-组件 setup
-  └─ const { x, y } = useMouse()
-        ├─ 内部 ref(x) / ref(y)
-        ├─ addEventListener 注册监听
-        ├─ onUnmounted 注册清理
-        └─ return { x, y }
-组件卸载 → onUnmounted 回调统一执行，监听被移除
-```
+一句话定义：本章讲 composable 抽离判据与返回约定、`onScopeDispose`/`onUnmounted` 清理副作用、`provide/inject` 的 key 设计与默认值、`shallowRef` 与响应式开销、composable 内异步与取消、测试方式。边界：不讲响应式系统底层实现。
 
-每次调用 composable 都会得到一份独立状态，这是它和选项式 mixin 的根本区别：mixin 把选项混入同一个组件实例，命名容易冲突；composable 是函数调用，状态隔离、来源可追溯。
+### composable 的本质与抽离判据
 
-### ref 解构为什么会丢响应式
+composable 是一个函数，内部用响应式状态与生命周期钩子封装可复用逻辑，返回状态与操作方法。抽离判据：同一逻辑在两个以上组件出现，或组件内状态与副作用复杂到影响可读性；只是单次使用的局部变量不必硬抽。命名以 `use` 开头，函数内建立的状态随调用独立，多次调用互不串扰。抽离后组件只负责视图与调用，逻辑集中在 composable 里便于测试与复用。
 
-```
-ref(0)  →  { value: 0 }            包装对象，更新靠 .value
-const n = ref(0)
-const a = n                        // a 拿到包装对象，仍响应式
-const { value } = n                // 解构出当时的原始值 0，断开联系
-```
+### 返回约定与响应式保持
 
-- `ref` 是带 `.value` 的包装对象；模板里自动解包只对 setup 作用域顶层的 ref 生效。
-- 把 ref 直接解构出去，拿到的是那一刻的原始值，后续 `.value` 再变，解构出来的变量不会跟着变。
-- `reactive` 对象同理：解构出的属性是普通副本。要保留响应式，用 `toRefs` 把对象每个属性转成 ref 再解构。
+composable 返回响应式引用或方法，不要把 ref 直接解构出去——解构会丢掉响应式，需要保持响应式时返回 ref 本身，或用 `toRefs` 拆包。返回值命名清晰：状态用名词，操作用动词。内部状态不对外暴露可变引用让外部随意改，暴露必要的方法封装变更。组合多个 composable 时，依赖关系在函数内组装，组件只调顶层入口。
 
-### 副作用由谁创建，就由谁清理
+### 副作用清理时机
 
-| 副作用 | 注册方式 | 清理方式 |
-| --- | --- | --- |
-| 定时器 | `setInterval` / `setTimeout` | `clearInterval` / `clearTimeout` |
-| 事件监听 | `addEventListener` | `removeEventListener` |
-| 订阅 | `store.subscribe` / 总线订阅 | 调用返回的 unsubscribe |
-| watch | `watch(...)` | 调用返回的 stop 句柄 |
-| 请求 | fetch / XHR | `AbortController` 取消 |
+定时器、事件监听、订阅、连接这类副作用必须在作用域结束时回收。`onUnmounted` 在组件卸载时清理；`onScopeDispose` 在 effect scope 结束时触发，适用于独立 composable 与被多次调用的场景。清理动作要幂等：重复解绑、停止定时不会报错。监听窗口大小、鼠标位置这类全局事件，组件销毁后不摘除会持续触发回调，造成内存泄漏与逻辑串扰。
 
-`onMounted`、`onUnmounted` 这类钩子必须在 setup 的同步执行期调用，此时组件实例上下文是绑定好的。在 `setTimeout`、Promise 回调里再调用钩子，会拿到空实例上下文并报警告。
+### provide/inject 的 key 与默认值
 
-**清理责任的划分原则：谁在 composable 内部创建了副作用，谁就在同一个 composable 里注册 `onUnmounted` 清理**，调用方不用重复清理；嵌套调用的多个 composable 共享当前组件实例上下文，卸载时各自的清理钩子依次执行。
+`provide` 把依赖提供给后代，`inject` 跨层级取用，省去 props 逐层透传。key 用独立常量或符号定义，避免字符串重名冲突；inject 给默认值与类型约定，缺提供者时回退到默认实现。provide 的值若需响应式，提供 ref 或 computed，不要提供普通对象后指望深层响应。依赖注入适合主题、配置、服务实例这类跨层共享；强耦合的显式 props 仍比隐式 inject 更易追踪。
 
-不清理的直接后果：组件反复挂载卸载后，监听器和定时器只增不减（内存泄漏）；组件已经卸载，回调还在改已销毁实例上的状态，出现幽灵回调和控制台告警。
+### shallowRef 与响应式开销
 
-### provide/inject 解决逐层透传
+`ref` 对对象做深度响应式代理，`shallowRef` 只在 `.value` 替换时触发，内部属性变化不触发。大对象、表格数据、外部库实例用 `shallowRef` 可避免深度代理的开销；需要改内部属性时手动触发 `.value` 替换。响应式不是越深越好：深层代理在大对象上有遍历与代理成本，按数据规模选择 ref 与 shallowRef。`reactive` 适合对象整体，`shallowRef` 适合大块只读或外部管理的数据。
 
-```
-App ── theme ──> Page ──> Layout ──> Header ──> Button
-props 方案：每一层都要声明、转发，中间层只是过路管道
-provide/inject：App 直接 provide，Button 直接 inject
-```
+### 异步、取消与测试方式
 
-- 适合跨层级稳定共享的配置：主题、语言、尺寸、当前登录用户的只读信息。
-- key 用 `Symbol` 生成，避免不同模块字符串撞名；`inject` 第二个参数给默认值，防止上层没 provide 时拿到 `undefined`。
-- 注入响应式数据时，建议在 provide 侧用 `readonly` 包一层暴露，深层组件只通过暴露的方法修改，避免子层直接改坏上层状态。
-- 频繁变化、需要派生计算或持久化的业务数据，不该走依赖注入，用 Pinia。
-
-### 几种共享手段的边界
-
-| 手段 | 适用场景 | 边界 |
-| --- | --- | --- |
-| props / emit | 直接父子、数据契约显式 | 层级深了就变成逐层透传 |
-| provide / inject | 跨层配置、主题类静态信息 | 隐式依赖，追溯链路不直观 |
-| Pinia | 跨页面业务状态、需要缓存与持久化 | 不要把临时表单状态塞进去 |
-| composable 内 ref | 组件本地逻辑复用 | 模块级变量会变成全局单例 |
-
-**三条判据**：第一，composable 里需要共享给所有实例的数据，不能写成模块级 ref，那会变成全局单例；第二，`inject` 拿到 ref 后在脚本里取值仍要写 `.value`，只有模板自动解包；第三，composable 在普通工具函数（非组件 setup 上下文）里调用生命周期钩子，不会自动绑定组件，必须确认调用位置在 setup 同步期内。
+composable 内的异步要处理取消：组件卸载后回调不应再写状态，用取消标记或 AbortController 在清理时中止。异步竞态按最新一次结果处理，过期响应丢弃。测试 composable 时在独立作用域调用，断言返回状态与方法行为，模拟定时器与事件；清理钩子在测试结束触发，验证无残留监听。可复用逻辑脱离组件后，测试面更集中，不必挂载完整组件。
 
 ## 二、动手：useMouse、useInterval 与一个故意泄漏的对照版
 
+1. 写一个鼠标位置 composable：
+
+监听全局 mousemove，返回坐标，卸载时摘除监听。
+
 ```js
-// composables/useMouse.js
-import { ref, onUnmounted } from 'vue'
+import { ref, onScopeDispose } from 'vue'
 
 export function useMouse() {
   const x = ref(0)
   const y = ref(0)
   function onMove(e) { x.value = e.clientX; y.value = e.clientY }
   window.addEventListener('mousemove', onMove)
-  onUnmounted(() => window.removeEventListener('mousemove', onMove))
+  onScopeDispose(() => window.removeEventListener('mousemove', onMove))
   return { x, y }
 }
 ```
 
+```vue
+<script setup>
+const { x, y } = useMouse()
+</script>
+```
+
+监听在作用域结束时摘除；多次调用各自独立，坐标不串扰。
+
+2. 写一个定时计数 composable：
+
+用 interval 周期更新计数，清理时停止定时器。
+
 ```js
-// composables/useInterval.js
-import { ref, onUnmounted } from 'vue'
-export function useInterval(callback, delay) {
-  const tick = ref(0)
-  const timer = setInterval(() => {
-    tick.value += 1
-    callback(tick.value)
-  }, delay)
-  onUnmounted(() => clearInterval(timer))
-  return { tick }
+import { ref, onScopeDispose } from 'vue'
+
+export function useInterval(step = 1000) {
+  const count = ref(0)
+  const timer = setInterval(() => { count.value++ }, step)
+  onScopeDispose(() => clearInterval(timer))
+  return { count }
 }
 ```
 
-```vue
-<!-- components/MouseLeak.vue：故意不清理，用于对照演示 -->
-<script setup>
-import { ref, onMounted } from 'vue'
+清理动作幂等；组件卸载后定时器不再触发回调。
 
-const x = ref(0)
-const y = ref(0)
+3. 对照一个故意泄漏的版本：
 
-onMounted(() => {
-  function onMove(e) { x.value = e.clientX; y.value = e.clientY }
-  window.addEventListener('mousemove', onMove)
-  // 故意不注册 onUnmounted，也不 removeEventListener
-})
-</script>
+只加监听不清理，观察反复挂载卸载后回调累积。
 
-<template>
-  <p>泄漏版坐标：{{ x }}, {{ y }}</p>
-</template>
+```js
+// 反例：缺少 onScopeDispose 清理
+export function useLeak() {
+  const log = ref(0)
+  window.addEventListener('resize', () => { log.value++ })
+  return { log }
+}
 ```
 
-```vue
-<!-- components/MountToggle.vue：安全版直接用 useMouse，反复挂载/卸载对照 -->
-<script setup>
-import { ref } from 'vue'
-import { useMouse } from '@/composables/useMouse'
-import MouseLeak from '@/components/MouseLeak.vue'
-const safe = useMouse()
-const showSafe = ref(true)
-const showLeak = ref(true)
-</script>
+```text
+# 对照现象
+# 反复挂载卸载后，resize 回调数量累积，log 增长异常快
+# 补上 removeEventListener 后回调随卸载回收
+```
 
-<template>
-  <button type="button" @click="showSafe = !showSafe">安全版 挂载/卸载</button>
-  <p v-if="showSafe">安全版：{{ safe.x }}, {{ safe.y }}</p>
-  <button type="button" @click="showLeak = !showLeak">泄漏版 挂载/卸载</button>
-  <MouseLeak v-if="showLeak" />
-</template>
+泄漏多发生在全局事件、定时器与订阅未在结束时回收。
+
+4. 用 provide/inject 传主题配置：
+
+key 用独立常量，inject 给默认值，提供响应式引用。
+
+```js
+// keys.js
+export const themeKey = Symbol('theme')
 ```
 
 ```js
-// keys/theme.js —— Symbol key 避免跨模块撞名
-export const ThemeKey = Symbol('theme')
-```
-
-```vue
-<!-- App.vue：provide 主题，方法暴露修改入口 -->
-<script setup>
+// 祖先组件
 import { provide, ref } from 'vue'
-import { ThemeKey } from '@/keys/theme'
+import { themeKey } from './keys'
 const theme = ref('dark')
-provide(ThemeKey, {
-  theme,
-  toggle: () => { theme.value = theme.value === 'dark' ? 'light' : 'dark' },
-})
-</script>
+provide(themeKey, theme)
 ```
 
-```vue
-<!-- Header.vue：inject 主题，给默认值兜底 -->
-<script setup>
+```js
+// 后代组件
 import { inject } from 'vue'
-import { ThemeKey } from '@/keys/theme'
-
-const injected = inject(ThemeKey, { theme: { value: 'light' }, toggle: () => {} })
-</script>
-
-<template>
-  <p>当前主题：{{ injected.theme.value }}</p>
-  <button type="button" @click="injected.toggle()">切换主题</button>
-</template>
+import { themeKey } from './keys'
+const theme = inject(themeKey, ref('light'))
 ```
 
-```bash
-npm install
-npm run dev
-```
+提供 ref 保持响应式；缺提供者时回退默认值，key 用符号避免重名。
 
-**观察点**：在浏览器控制台用 `getEventListeners(window)` 查看 `mousemove` 监听；反复挂载/卸载安全版后监听数始终是 1，泄漏版每卸载一次再挂载就多出一个，只增不减。
+5. 给 composable 写独立测试：
+
+在作用域内调用，断言状态变化与清理行为。
+
+```text
+# 测试要点
+# 调用 useMouse/useInterval，模拟事件或快进时间，断言 count 与坐标
+# 结束作用域后触发清理，断言监听与定时器已回收
+# 异步 composable 模拟卸载，断言过期回调不再写状态
+```
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 组件卸载后回调还在改状态并告警 | 定时器/监听未清理 | composable 内是否注册了 `onUnmounted` |
-| 解构出来的值在模板里不更新 | ref 或 reactive 被直接解构 | 是否需要 `toRefs` 保留包装对象 |
-| inject 拿到 `undefined` | key 拼写不一致、层级中断、未给默认值 | provide 与 inject 的 Symbol 是否同一个 |
-| 报 “onUnmounted is called when there is no active component” | 在异步回调或普通函数里调钩子 | 钩子是否在 setup 同步期调用 |
-| 两个实例改一个，另一个跟着变 | composable 内用了模块级 ref | 状态是否写在函数外部 |
-| 组件卸载后 watch 还在触发 | 未保存 watch 返回的 stop 句柄 | 是否调用了返回的 stop |
-| 深层组件把 provide 的对象改坏 | 暴露时没包 readonly | provide 侧是否限制了写入入口 |
+| 解构后状态不更新 | ref 被解构丢了响应式 | 返回 ref 或用 toRefs，核对返回约定 |
+| 卸载后回调仍触发 | 事件/定时器/订阅未清理 | 查 onScopeDispose/onUnmounted 是否回收副作用 |
+| 多次调用状态互相串扰 | 状态建在函数外部或共享单例 | 确认状态在函数内部建立，每次调用独立 |
+| 大对象更新卡顿 | 深度响应式代理开销过大 | 评估改用 shallowRef，手动替换 .value 触发 |
+| 后代拿不到注入值 | key 不一致或缺默认值 | 核对 provide/inject 的 key 与 inject 默认值 |
+| 卸载后异步回调写状态 | 异步未处理取消 | 用取消标记或 AbortController，清理时中止 |
+| composable 难以测试 | 逻辑与组件视图耦合 | 抽离后在独立作用域断言状态与方法行为 |
 
 ## 四、五个坑
 
-1. **把 composable 当 mixin 复制粘贴进组件**：逻辑散落在多个组件里，副作用清理点各不相同，泄漏排查找不到源头。
-2. **解构 ref/reactive 当普通变量用**：丢掉包装对象，模板和脚本里的值都不再联动，且现象隐蔽难查。
-3. **只注册监听和定时器，不注册清理**：反复进出页面后内存持续上涨，回调操作已销毁的实例。
-4. **provide 直接传可变对象，深层随手改**：状态写入路径不可追溯，问题定位要翻整条组件链。
-5. **在 Promise 或 setTimeout 回调里调生命周期钩子**：当前没有组件实例上下文，钩子静默失效或报警告。
+1. **把 ref 解构出去丢响应式**
+   现象：模板里值不变，状态更新不反映到视图。
+   原因：返回时直接解构 ref，丢失引用绑定。
+   怎么避免：返回 ref 本身，或用 toRefs 拆包后再使用。
+
+2. **全局事件不做清理**
+   现象：反复挂载卸载后回调累积，内存占用上升。
+   原因：监听只加不摘，缺少作用域结束回收。
+   怎么避免：在 onScopeDispose/onUnmounted 里解绑，清理动作幂等。
+
+3. **provide 普通对象指望深层响应**
+   现象：后代改配置不触发更新。
+   原因：提供的是普通对象，不是 ref/computed。
+   怎么避免：provide 响应式引用，inject 取 ref 并给默认值。
+
+4. **大对象一律用深度 ref**
+   现象：表格或大块数据更新时代理遍历卡顿。
+   原因：深度响应式在大对象上代理成本过高。
+   怎么避免：大块数据用 shallowRef，改属性后手动替换 .value。
+
+5. **composable 内异步不取消**
+   现象：组件卸载后晚到的响应继续写已销毁状态。
+   原因：缺少取消标记或控制器，过期回调照常执行。
+   怎么避免：清理时中止异步，过期结果丢弃，不写已卸载状态。
 
 ## 五、检查清单
 
 ```text
-[ ] composable 内部的副作用都在 onUnmounted 里注册了清理
-[ ] 解构 reactive 对象前先用 toRefs 保留响应式
-[ ] watch 保存返回的 stop 句柄并在卸载时调用
-[ ] provide 的跨层数据用 Symbol 作 key，inject 给了默认值
-[ ] 暴露给下层的响应式数据按需包 readonly，修改走暴露的方法
-[ ] 模块级变量只用于真正的全局单例，实例状态写在函数内部
+[ ] 抽离判据清晰：复用两次以上或逻辑复杂影响可读性才抽 composable
+[ ] composable 以 use 命名，状态在函数内建立，多次调用互不串扰
+[ ] 返回 ref 或方法，解构不丢响应式，对外变更走封装方法
+[ ] 定时器、事件监听、订阅在 onScopeDispose/onUnmounted 回收
+[ ] 清理动作幂等，重复解绑与停止定时不报错
+[ ] provide/inject 用独立 key 或符号，inject 给默认值与类型约定
+[ ] provide 响应式引用，后代更新能触发视图
+[ ] 大对象与外部库实例评估 shallowRef，控制深度代理开销
+[ ] 异步 composable 有取消机制，卸载后过期回调不再写状态
+[ ] composable 可在独立作用域测试，断言状态、方法与清理行为
 ```

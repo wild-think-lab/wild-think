@@ -1,134 +1,94 @@
 ---
 title: BGP 路由策略：route-map、prefix-list 与 AS-PATH 过滤怎么配
-description: 从 in/out 方向讲清 route-map 的 match/set、prefix-list 精确宣告自有 /24、AS-PATH 过滤与 prepend 对回程的影响，附 Cisco IOS 与 FRR 语法对照和 soft reset 验证口径。
+description: 讲前缀列与策略表匹配顺序、匹配前缀与动作、路径正则过滤、邻居进出方向语义，只发默认路由与验证命令。
 date: 2023-10-16
 tags: [路由交换,网络,排障]
 ---
 
 ### 起因：配完宣告，对端却收到了不该有的网段
 
-一次双线割接，出口路由器只在出方向挂了策略，把自有 /24 宣告给上游；入方向没做任何过滤。几天后 looking glass 上看到，这台设备把从另一条线学到的明细也往外送，同时把上游发来的更具体前缀全盘收下，路由表越攒越杂，个别用户回程绕到了异常链路。这类问题不是 BGP 邻居没起来，而是策略方向配反、过滤只做了一半。这篇只讲运维侧的策略配置：怎么用 prefix-list 圈定宣告范围，用 route-map 做 match/set，用 AS-PATH 过滤和 prepend 影响选路，以及改完配置怎么用 soft reset 验证，不重复选路规则的科普。
+BGP 邻居能建立，但策略没收紧：自己网段发多了，或从对端收进不该接受的前缀。本篇只讲过滤策略配置，不重复邻居报文建立，也不展开选路优先级与高可用。核心工具是 prefix-list 匹配前缀、route-map 按顺序匹配动作、AS-PATH 正则按途经 AS 过滤，挂到邻居入或出方向；另讲只发默认路由与验证命令。命令以 IOS 风格为例。
 
-### 方向先分清：in 管收，out 管发
+### prefix-list 与 route-map 匹配顺序
 
-BGP 策略最容易栽在方向上。`in` 作用于从邻居收到的路由，决定哪些前缀被本机接受、哪些直接丢弃；`out` 作用于向邻居发出的路由，决定本机把哪些前缀宣告出去。一条 route-map 挂在 in 还是 out，语义完全不同，挂反了等于没配。
+prefix-list 按前缀和掩码长度匹配路由条目，适合精确控制哪些网段允许或拒绝。route-map 由一组序号条目组成，从上往下逐条匹配，命中一条就执行对应动作并结束；都不命中则按末尾隐式拒绝。序号决定顺序，插入新条目用中间序号，便于调整策略位置。prefix-list 可以被 route-map 引用，也能直接用于过滤。
 
-企业里最常见的疏漏就是"只配了 out 没配 in"：出方向限制了自己宣告什么，入方向却来者不拒。上游如果推送了更具体的前缀、或者一条被泄露的默认路由，本机照单全收，轻则路由表膨胀，重则流量被引到错误路径。稳妥做法是两侧都配：out 只宣告注册在自己名下的前缀，in 只接受对等方应当发来的前缀范围。
-
-### prefix-list：把"只宣告自己的 /24"写死
-
-前缀过滤比 distribute-list 精确，能同时匹配地址和掩码长度。只宣告自有网段时，先写一条精确匹配的 prefix-list，再挂到出方向。
-
-Cisco IOS：
-
-```
-ip prefix-list OWN-PREFIX seq 5 permit 203.0.113.0/24
-! 其余前缀默认拒绝，不必再写 deny
-router bgp 65001
- neighbor 203.0.113.1 remote-as 65002
- neighbor 203.0.113.1 prefix-list OWN-PREFIX out
+```text
+# 前缀列表示例（只允许自有 /24）
+# ip prefix-list OWN-24 seq 10 permit 203.0.113.0/24
+# ip prefix-list OWN-24 seq 20 permit 198.51.100.0/24
+# route-map 条目按序号顺序匹配
+# route-map TO-ISP permit 10
+# route-map TO-ISP permit 20
+# route-map TO-ISP deny 30
 ```
 
-FRR（vtysh 配置）：
+写过滤先理清允许哪些、拒绝哪些，避免末尾隐式拒绝把该放行的也挡掉。prefix-list 可匹配掩码范围（le/ge），区分精确 /24 和一段掩码长度。route-map 的 permit 是匹配后执行 set 动作并放行，deny 是匹配后拒绝该路由。策略条目调整后核对顺序，匹配提前命中会让后面的规则失效。多条 list 用途分开：自有前缀、对端前缀、默认路由各建一条，便于维护。
 
-```
-ip prefix-list OWN-PREFIX seq 5 permit 203.0.113.0/24
-router bgp 65001
- neighbor 203.0.113.1 remote-as 65002
- neighbor 203.0.113.1 prefix-list OWN-PREFIX out
-```
+前缀列表的匹配比访问控制列表更适合路由过滤，因为它同时比对网络号和掩码长度，能精确区分同一段地址是 /24 还是更长掩码。规划时把自有可宣告网段、需要保留的内网段、只接收不宣告的段分别建表，引用到对应 route-map 条目。策略上线前先在测试邻居或影子配置上核对匹配结果，确认放行列没有遗漏、拒绝列没有误伤合法前缀。序号留出间隔，方便日后在两条规则之间插入新条目而不必整体重排。
 
-需要放通一段地址范围时，prefix-list 可以用 `ge`、`le` 限定掩码区间；只写地址不带长度则精确匹配该 /24。配完先在本地看 advertised-routes，确认出去的只有目标网段，再去对端或 looking glass 核对。
+### match ip address prefix-list 与 set 动作
 
-### route-map：match 挑路由，set 改属性
+route-map 条目里用 `match` 指定匹配条件，可以匹配前缀列表、AS-PATH、社区属性等；`set` 指定匹配后修改的属性，例如修改本地优先级、团体属性、下一跳或聚合动作。一条条目可组合多个 match，条件同时满足才命中。没有 match 的条目匹配所有路由，常作为兜底动作。
 
-prefix-list 负责"哪些前缀"，route-map 负责"挑出来之后做什么"。route-map 由序号从小到大逐条匹配，命中一条就按该条的动作执行；末尾隐含一条 deny。match 可以挂前缀列表、AS-PATH 列表、度量值等，set 用来改 local-pref、metric、AS-PATH、团体属性等。
-
-Cisco IOS 出方向示例，给发给上游的路由打上度量：
-
-```
-route-map TO-ISP permit 10
- match ip address prefix-list OWN-PREFIX
- set metric 100
-router bgp 65001
- neighbor 203.0.113.1 route-map TO-ISP out
+```text
+# 匹配前缀列表并设置动作（示例）
+# route-map TO-ISP permit 10
+#  match ip address prefix-list OWN-24
+#  set community no-export
+# route-map TO-ISP permit 20
+#  set metric 100
 ```
 
-FRR 对应写法：
+`match ip address prefix-list` 把前缀筛选交给 prefix-list，route-map 负责动作编排。set 只在匹配成功的条目生效，deny 条目不做属性修改。需要重写属性时确认动作方向：是在发给对端前改，还是在接收后改。组合条件过多会让策略难维护，先按前缀大类拆分条目。改完策略用命令看实际匹配计数，确认条目被命中而不是空转。
 
-```
-route-map TO-ISP permit 10
- match ip address prefix-list OWN-PREFIX
- set metric 100
-router bgp 65001
- neighbor 203.0.113.1 route-map TO-ISP out
-```
+### AS-PATH 正则过滤
 
-判断取舍：一条 route-map 里 permit 才会继续处理 set；被 deny 的路由不进入策略。新增策略条目时注意序号间隔，方便以后插规则，不要把序号写死成连续的 1、2、3。
+AS-PATH 记录路由途经的自治系统号，正则可按路径特征过滤。`^$` 表示路径为空，即本地起源；`_65001_` 表示路径中经过 AS 65001；开头结尾锚定和下划线分隔避免部分匹配误判。用 AS-PATH 过滤可以拒绝经过特定 AS 的路由，或只接受来自特定上游的路径。
 
-### AS-PATH 过滤与 prepend：管得住别人，也调得动回程
-
-AS-PATH 是路由经过的 AS 序列。入方向可以用 AS-PATH 访问列表只接受来自指定对等 AS 的路由，挡住来路不明的前缀；出方向则常用 prepend 把自己的 AS 号在路径前多叠几层，让这条路径在外部看来更长，从而引导回程流量优先走另一条线。
-
-要分清两类策略的作用域：影响本机出去走哪条路，靠 local-pref、weight 这类本机属性；影响别人回来走哪条路，才靠 prepend、MED、团体属性这类对外宣告的信息。prepend 叠几层、叠哪条线，是为了让外部选路偏向预期链路，不是越多越好，叠得过长可能让路径在某些对等方那里直接被丢弃。
-
-Cisco IOS AS-PATH 过滤：
-
-```
-ip as-path access-list 1 permit ^65002$
-route-map FROM-ISP permit 10
- match as-path 1
-router bgp 65001
- neighbor 203.0.113.1 route-map FROM-ISP in
+```text
+# AS-PATH 正则示例
+# ip as-path access-list LOCAL-RT permit ^$
+# ip as-path access-list VIA-65001 permit _65001_
+# route-map FROM-UP permit 10
+#  match as-path access-list LOCAL-RT
 ```
 
-prepend 示例（Cisco IOS）：
+正则里 AS 号两侧的下划线是 AS 分隔符，匹配整号而不是数字片段。锚定 `^` 和 `$` 区分路径开头、结尾和中间。AS-PATH 过滤影响路由接受与否，配错可能收不到合法上游路由。调试时先看实际收到的路径再写正则，不要凭猜。前缀过滤解决"哪些网段"，AS-PATH 过滤解决"从谁来的路径"，两者按需要组合。
 
-```
-route-map PREPEND permit 10
- match ip address prefix-list OWN-PREFIX
- set as-path prepend 65001 65001
-```
+### neighbor route-map in/out 方向语义
 
-FRR 的 AS-PATH 列表与 route-map 语法与上面接近，具体关键字以 vtysh 帮助和官方文档为准。
+route-map 挂到邻居时有方向：`in` 作用于从该邻居收到的路由，在入库前过滤或改属性；`out` 作用于发给该邻居的路由，在宣告前过滤或改属性。同一条策略不能两个方向混用，入方向收什么、出方向发什么要分开配置。方向搞反是最常见的错误：想限制发出的网段却挂到了 in。
 
-### 改完怎么验证：soft reset 与路由刷新
-
-策略改完不会自动重新协商已有路由。硬重置（clear 整条邻居）会中断会话、触发全量重收，生产上尽量避免。soft reset 让设备在不断邻接的前提下，按新策略重新应用路由：入方向如果邻居协商了 route-refresh 能力，设备可以请求对端重发路由；否则部分平台需要预先配置 inbound soft-reconfiguration 缓存收到的路由。
-
-Cisco IOS：
-
-```
-clear ip bgp 203.0.113.1 soft out
-clear ip bgp * soft in
-```
-
-FRR（vtysh）：
-
-```
-clear bgp * soft
-show bgp summary
-show bgp neighbors 203.0.113.1 advertised-routes
-show bgp neighbors 203.0.113.1 received-routes
-```
-
-验证顺序：先看邻居状态仍是 Established，再核对本机 RIB 里的入向前缀是否符合过滤预期，最后看 advertised-routes 和外部 looking glass。策略没生效时，先查 route-map 挂在哪个方向、序号有没有被前面的条目拦截，再查 prefix-list 本身是不是写错了掩码。
-
-### 两种语法对照
-
-| 用途 | Cisco IOS | FRR |
+| 方向 | 作用对象 | 典型用途 |
 | --- | --- | --- |
-| 前缀列表 | `ip prefix-list OWN seq 5 permit 203.0.113.0/24` | `ip prefix-list OWN seq 5 permit 203.0.113.0/24` |
-| 挂出方向 | `neighbor x prefix-list OWN out` | `neighbor x prefix-list OWN out` |
-| 策略挂接 | `neighbor x route-map TO-ISP out` | `neighbor x route-map TO-ISP out` |
-| AS-PATH 过滤 | `ip as-path access-list 1 permit ^65002$` | `ip as-path access-list 1 permit ^65002$` |
-| 软重置 | `clear ip bgp * soft` | `clear bgp * soft` |
+| neighbor ... route-map in | 收到的路由 | 过滤非法前缀、调本地优先级 |
+| neighbor ... route-map out | 发出的路由 | 只宣告自有网段、改团体属性 |
+| prefix-list 调用 | 路由条目匹配 | 精确允许或拒绝前缀 |
+| as-path 调用 | 路径特征匹配 | 按途经 AS 过滤 |
+
+一条邻居可有独立的入站和出站 route-map。修改出方向策略影响发给对端的可达性，修改入方向影响自己选路。排查路由收发时先确认策略挂在哪个方向，再看匹配的是哪条条目。策略变更后要让 BGP 刷新重算，软重置即可应用新策略，不必硬断邻居。多个邻居共用策略时抽出同名 route-map，差异部分单独挂。
+
+### 只发默认路由的做法与验证
+
+向对端只发默认路由时，出站 route-map 只匹配 0.0.0.0/0 并放行，其余前缀在条目末尾拒绝。这样自己仍有完整路由表，但通告给该邻居的只有默认路由，常用于末梢出口或简化解对端路由表的场景。前提是本地默认路由或聚合路由存在且有效。
+
+```text
+# 出站只发默认路由（示例）
+# ip prefix-list DEFAULT only permit 0.0.0.0/0
+# route-map OUT-DEFAULT permit 10
+#  match ip address prefix-list DEFAULT
+# router bgp 65000
+#  neighbor 203.0.113.1 route-map OUT-DEFAULT out
+```
+
+验证看两类命令：`show ip bgp` 看本地路由表是否完整，`show ip bgp neighbors <addr> advertised-routes` 看实际发给该邻居的条目是否只剩默认路由；`show route-map` 看各条目匹配计数，确认策略被命中。接收侧用 `received-routes` 核对收进的前缀。若 advertised-routes 仍出现多余网段，检查出站 route-map 顺序和末尾兜底是否放行。策略生效后观察邻居路由表和流量走向，确认默认路由可达。
 
 ### 本章要点
 
-- 先分清 in 管收、out 管发，两侧都要过滤，只配出方向等于把入向敞开
-- prefix-list 同时匹配地址与掩码，宣告自有网段用精确 /24，避免更具体前缀外泄
-- route-map 按序号逐条匹配，match 挑路由、set 改属性，末尾隐含 deny
-- prepend 只影响回程选路，本机出向选路要靠 local-pref 这类本机属性，二者不要混用
-- 改策略后用 soft reset 重应用路由，优先核对 advertised-routes 与 received-routes，而不是直接硬重置邻居
-- 语法差异主要在平台命令入口，前缀列表与 AS-PATH 列表的语义两边基本一致
+- prefix-list 按前缀和掩码长度匹配，route-map 序号自上而下逐条命中，末尾隐式拒绝
+- match 筛前缀、AS-PATH 等条件，set 在命中后改属性，无 match 条目作为兜底
+- AS-PATH 正则用 `^$` 匹配本地起源、`_AS号_` 匹配途经 AS，下划线分隔避免片段误判
+- in 过滤接收路由，out 过滤发出路由，方向不能混用，挂反是最常见错误
+- 只发默认路由在出站匹配 0.0.0.0/0 放行、其余拒绝，本地表仍保留完整路由
+- 用 advertised/received-routes 和 route-map 计数验证策略，软重置应用新策略不断邻居

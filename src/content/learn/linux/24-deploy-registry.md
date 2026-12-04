@@ -7,182 +7,159 @@ minutes: 45
 
 ## 一、先弄懂它是什么
 
-把镜像仓库想成公司内部的物流中心：每个容器镜像都是一件贴了标签的包裹，构建流水线把包裹送进来，各台机器按地址来取；Harbor 在裸仓库之上加了门禁（权限）、安检（漏洞扫描）、分仓（项目）和跨城调拨（复制）。
+Harbor 是带权限、扫描、复制与治理的私有镜像仓库，在原生 registry 之上加了项目隔离、机器人账号、保留策略与垃圾回收。本章讲 Harbor 组件与端口、`harbor.yml` 关键项、登录与 insecure-registry、项目与机器人账号权限、保留策略与垃圾回收，以及复制到远端与镜像签名入口。
 
-一句话定义：Harbor 是部署在内网的容器镜像仓库，在开源 registry 之上提供项目级权限、机器人账号、漏洞扫描、多站点复制与配额管理。边界：本章讲离线安装、HTTPS、项目与账号治理、复制扫描、GC 与备份，不讲 Harbor 高可用集群、镜像签名验证与第三方 LDAP 对接。
+### Harbor 组件与端口
 
-这张表是本节的字典，卡住时回来查一行就行。
+核心组件：core 提供 Web 与 API，registry 存镜像层，database 存元数据，redis 做缓存与任务队列，jobservice 跑复制与扫描任务。Web/API 端口 80/443，registry 由 core 代理。部署以 compose 起一套容器，数据落 `data_volume` 目录，升级与备份围绕该目录。
+
+### harbor.yml 关键项
+
+`harbor.yml` 定部署基线：`hostname` 是仓库访问域名或 IP，`data_volume` 是镜像与元数据落盘目录，`https` 配证书与端口，`http` 可临时用于测试。改完执行 `install.sh` 或 `prepare` 重新生成配置。hostname 与客户端 `docker login`、镜像 tag 前缀必须一致。
+
+### 登录与 insecure-registry
+
+客户端 `docker login <hostname>` 用项目账号或机器人账号登录。自签证书或 HTTP 仓库需在 daemon 配 `insecure-registries`，否则客户端拒绝连接；正式环境用受信证书走 HTTPS，不长期依赖 insecure。登录凭证按项目隔离，不共用管理员账号推业务镜像。
+
+### 项目与机器人账号
+
+项目是权限与可见性边界：私有项目需授权才能拉取，公开项目可匿名拉。机器人账号（robot account）为 CI/CD 推送生成专用凭证，限定项目与动作（push/pull），过期可轮换，不把个人管理员密码写进流水线。成员角色按开发、维护、访客区分。
+
+### 保留策略与垃圾回收
+
+保留策略按规则清理旧镜像（按天数、标签数、是否打标签），减少冗余层。垃圾回收（GC）删除无引用的层释放磁盘；GC 期间 registry 需暂停写入或按维护窗口执行。先跑保留策略清标签，再 GC 收层；配额限制项目占用容量，防止单项目写满。
+
+### 复制与签名入口
+
+复制（replication）把项目镜像同步到远端仓库或另一套 Harbor，用于多地域容灾与分发。镜像签名在项目与策略层配置入口，配合扫描结果决定准入。备份围绕 data_volume 与 database，不在本章展开快照流程。
+
+这张表是本节字典：
 
 | 词 | 一句话解释 |
 | --- | --- |
-| registry | 镜像仓库服务端，存放镜像清单与分层数据，docker push、docker pull 都和它打交道 |
-| manifest | 镜像清单文件，记录某一版本镜像由哪些层组成、配置是什么；删 tag 先删的就是它 |
-| blob 层 | 镜像的分层数据块，多个镜像共享同一基础层；只删清单不会删掉层 |
-| digest | 镜像内容的 sha256 不可变标识，形如 sha256:xxx，比 tag 更适合锁定版本 |
-| 项目 Project | 仓库内的命名空间兼权限边界，完整镜像名是 仓库地址/项目名/仓库名 |
-| 机器人账号 | 给 CI 流水线用的专用凭据，只能被授予 push、pull 等最小权限，不绑真人 |
-| 复制 Replication | 把一个项目的镜像按规则同步到另一个 registry，用于灾备与多集群分发 |
-| 漏洞扫描 | 推送或定时对镜像层做漏洞比对，输出高危清单，可配置阻断高危上线 |
-| GC 垃圾回收 | 扫描仓库里没有任何清单引用的孤立层并删除，释放磁盘空间 |
-| 配额 Quota | 给项目设置存储上限，超过后禁止 push，防止单个团队吃满整盘 |
+| Harbor core | 提供 Web 界面与 API 的核心组件 |
+| data_volume | 镜像层与元数据落盘的宿主目录 |
+| insecure-registry | 客户端允许连接非受信/HTTP 仓库的配置 |
+| 机器人账号 | 为 CI 推送生成的限定项目与动作的专用凭证 |
+| 保留策略 | 按规则清理旧镜像标签与版本 |
+| 垃圾回收 GC | 删除无引用镜像层释放磁盘的任务 |
+| 复制 | 把项目镜像同步到远端仓库的策略 |
+
+合格仓库部署与裸 registry 的差别在域名证书一致、凭证按项目收窄、策略清旧、GC 收层、复制可容灾：
+
+- 合格：HTTPS 与 hostname 一致，机器人账号推 CI，保留策略清旧，维护窗口 GC，配额与复制就位。
+- 不合格：长期 insecure 连接，管理员密码进流水线，不清理旧镜像，GC 与配额缺失，磁盘被层写满。
+
+**底线：hostname 与登录/tag 前缀一致；正式走受信 HTTPS；CI 用机器人账号；先保留策略清标签再 GC 收层；配项目配额；复制用于多地域分发。**
 
 ## 二、动手：从离线安装到 push 一个镜像
 
-**Step 1｜确认前提：端口、磁盘、证书目录先查清**
-
-为什么：Harbor 依赖 80、443 与内部数据库、缓存组件，先把端口和数据盘核对清楚，避免装完端口冲突或数据盘写满。
-
-```bash
-ss -lntu | grep -E ':80|:443'
-# 预期：无输出，80、443 没被别的服务占住
-df -h /data
-# 预期：数据盘剩余空间充足，建议独立挂载并预留水位告警
-mkdir -p /opt/harbor/certs /data/harbor
-# 预期：证书目录与数据目录建好，证书文件后续放入 certs 目录
-```
-
-偏差排查：端口被占先停掉占用服务或改 Harbor 监听端口；磁盘不足先扩容，不要把数据目录放在系统盘。
-
-**Step 2｜解压离线包，改 harbor.yml 配 HTTPS 与主机名**
-
-为什么：docker 默认拒绝访问非安全 registry，内网仓库必须走 HTTPS；`hostname` 必须和证书里的域名、客户端访问地址三者一致，否则登录与 push 都会报证书错误。安装包在本机已下载，按离线包解压。
-
-```bash
-tar -xzf harbor-offline-installer-版本.tgz -C /opt
-cd /opt/harbor
-cp harbor.yml.tmpl harbor.yml
-```
+1. 准备 harbor.yml 关键项：
 
 ```yaml
-# /opt/harbor/harbor.yml
-hostname: registry.example.com
-http:
-  port: 80
+hostname: harbor.internal.example.com
+data_volume: /data/harbor
 https:
   port: 443
-  certificate: /opt/harbor/certs/registry.crt
-  private_key: /opt/harbor/certs/registry.key
-harbor_admin_password: 换成强密码
-data_volume: /data/harbor
-trivy:
-  ignore_unfixed: false
+  certificate: /etc/harbor/ssl/harbor.crt
+  private_key: /etc/harbor/ssl/harbor.key
 ```
+
+执行 `./install.sh` 生成并启动 compose 组件。
+
+2. 客户端登录仓库：
 
 ```bash
-sudo ./install.sh --with-trivy
-# 预期：输出各组件拉起过程，结尾显示 Harbor 启动成功；浏览器访问 https://registry.example.com 可登录
+docker login harbor.internal.example.com
+# 预期：Login Succeeded；自签证书需先导入受信或配 insecure-registries
 ```
 
-偏差排查：页面证书报错，先核对 hostname、证书 CN 与客户端访问域名是否一致；内部 CA 签发的证书需要把根证书分发到各台 docker 主机的受信目录。
+镜像 tag 前缀与 hostname 一致：`harbor.internal.example.com/app/web:v1`。
 
-**Step 3｜建私有项目、机器人账号与配额，跑一次漏洞扫描**
+3. 建项目并生成机器人账号：
 
-为什么：真人账号不应该出现在流水线里；机器人账号按项目授予最小权限，CI 只拿得到 push、pull。配额防止单个项目吃满磁盘，扫描在推送侧先拦住高危镜像。
+在 Web 项目里新建私有项目，生成机器人账号，限定 push 权限与有效期；流水线用该账号登录推送，不写管理员密码。
 
-```text
-# 在 Web 控制台操作路径
-# 1. 新建项目 team-a，访问级别设为私有
-# 2. 项目 → 机器人账号 → 新建 robot-ci，只勾 push、pull
-# 3. 项目 → 配额 → 设置存储上限，如 100GiB
-# 4. 镜像 → 扫描 → 立即扫描，等待漏洞报告生成
-```
+4. 配置保留策略并跑垃圾回收：
 
 ```bash
-docker login registry.example.com -u robot-ci -p 机器人密码
-# 预期：输出 Login Succeeded；登录凭据写入本机 docker 配置
-docker tag app:1.0 registry.example.com/team-a/app:1.0
-docker push registry.example.com/team-a/app:1.0
-# 预期：推送完成，控制台 team-a 项目下出现 app 仓库与 1.0 tag
+# 保留策略：在项目策略页按天数/标签数清理旧版本
+# GC：在维护窗口触发垃圾回收，删除无引用层
+docker-compose -f docker-compose.yml stop registry
+./garbage-collect.sh
+docker-compose -f docker-compose.yml start registry
 ```
 
-偏差排查：push 返回 403，先查机器人账号有没有该项目的 push 权限；返回配额超限提示，先清理旧 tag 或上调项目配额；扫描一直 Pending，先看 trivy 组件日志与漏洞库是否更新成功。
+GC 前确认保留策略已清掉待删标签；配额在项目设置里限制容量。
 
-**Step 4｜配一条复制规则，把镜像同步到备用仓库**
-
-为什么：单仓库所在机器故障时，备用站点要有一份可用镜像；复制规则按项目同步，支持手动、定时与推送事件触发，用于灾备和多集群分发。
-
-```text
-# 控制台操作路径
-# 1. 仓库管理 → 目标 → 新建备用 registry，填备用站点地址与凭据
-# 2. 复制管理 → 新建规则：源项目 team-a，目标站点备用 registry
-# 3. 触发方式选事件触发：push 后自动复制；先手动执行一次验证
-```
+5. 推送并核对复制与签名入口：
 
 ```bash
-# 手动触发后，在复制记录里查看该镜像的复制状态
-# 预期：源项目镜像在目标站点同名项目下可见，状态为成功
+docker push harbor.internal.example.com/app/web:v1
+# 预期：项目仓库出现该镜像；复制策略把它同步到远端，签名/扫描在项目策略配置
 ```
 
-偏差排查：复制一直失败，先查目标站点地址、凭据与网络连通性，再看目标项目是否已提前建好；事件触发不生效，核对规则是否绑定了正确的源项目。
+6. 核对项目配额、账号权限与复制目标：
 
-**Step 5｜验收、回滚与备份**
-
-为什么：部署是否成功不能只看容器在跑，要端到端推一个镜像再从另一台机器拉下来；GC 必须在停机或只读窗口做，因为边写边回收可能删掉正在引用的层；备份要同时覆盖数据目录、配置文件与内部数据库。
-
-端到端验收：
+私有项目设容量配额，机器人账号只授推送或拉取，复制策略填对远端地址与凭证。
 
 ```bash
-# 在另一台已受信证书的机器上拉取
-docker pull registry.example.com/team-a/app:1.0
-# 预期：拉取成功，镜像 digest 与源仓库一致
+# Web 项目设置：配额限制存储容量；机器人账号勾选 push/pull 与有效期
+# 复制规则：源项目 -> 远端 Harbor，方向为推送，失败重试可配
 ```
 
-GC 与停机窗口：
-
-```bash
-# 维护窗口内：先把 Harbor 置为只读或停掉核心服务，再触发 GC
-cd /opt/harbor
-docker-compose -f docker-compose.yml stop core jobservice
-# 控制台 → 系统管理 → 垃圾回收 → 立即执行；跑完再启动服务
-# 预期：GC 报告列出回收的孤立层数量，磁盘占用下降
-```
-
-备份（数据 + 配置 + 元数据）：
-
-```bash
-# 1. 打包配置文件
-sudo tar -czf harbor-config-日期.tar.gz /opt/harbor/harbor.yml /opt/harbor/certs
-# 2. 备份数据目录（含镜像层与项目元数据）
-sudo rsync -a /data/harbor/ /backup/harbor/data-日期/
-# 3. 备份 Harbor 内部数据库（容器内 pg_dump 导出）
-# 预期：备份目录下有配置包、数据副本与数据库导出文件三件套
-```
-
-回滚：升级或改配置失败时，先停 Harbor，用同版本离线包重装，还原配置包与数据目录，再启动；镜像层面误推新版本，先在控制台删 tag，再在停机窗口跑 GC 回收层；复制到备用站点的旧镜像同样按项目清理。回滚后重新登录、push、pull 各验证一次。
-
-偏差排查：恢复后登录密码不对，多半是只还原了数据目录、没还原 harbor.yml；镜像层丢了但清单还在，说明备份时数据目录没拷完整。
+复制任务在 jobservice 执行，失败看任务日志核对远端连通与凭证；签名在项目策略层开启，配合扫描结果决定镜像准入。备份围绕 data_volume 与 database 定期做，不在本章展开快照流程。
 
 ## 三、判据表
 
-这张表左边是屏幕上真实会出现的现象，中间是最可能的根因，右边是先敲的命令或先查的检查点。
-
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| docker login 报证书不受信 | 内部 CA 根证书没分发，或 hostname 与证书域名不一致 | 核对 harbor.yml 的 hostname 与证书 CN，把根证书拷到 docker 主机受信目录 |
-| push 返回 403 Forbidden | 机器人账号无该项目权限，或项目为私有而账号未授权 | 控制台核对项目成员与机器人账号的 push 权限 |
-| push 返回配额不足 | 项目配额打满，或磁盘水位超限 | 项目配额页看已用与上限，`df -h /data/harbor` 查磁盘 |
-| 删了 tag 磁盘空间没降 | 只删了清单，孤立层还在，没跑 GC | 维护窗口触发 GC，观察回收层数量 |
-| 复制任务一直失败 | 目标站点地址或凭据错误，网络不通 | 复制记录看报错，先从本机能连通目标 443 端口 |
-| 扫描结果一直 Pending | trivy 漏洞库未更新或组件异常 | 看 trivy 容器日志，手动触发一次漏洞库更新 |
-| 升级后页面 502 | 数据目录与配置版本不匹配，或组件未拉起 | `docker-compose ps` 看组件状态，核对 harbor.yml 与数据目录备份 |
+| docker login 被拒绝证书错误 | 自签证书未受信或未配 insecure | 导入受信证书，或临时配 insecure-registries |
+| push 报 repository 不存在 | 项目未建或 tag 前缀与 hostname 不符 | 核对项目名、hostname 与镜像 tag 前缀 |
+| 机器人账号推不上去 | 账号未授 push 权限或已过期 | 核对机器人账号项目、动作与有效期 |
+| 磁盘被镜像层占满 | 无保留策略与 GC，配额未设 | 配保留策略清旧标签，维护窗口 GC，设项目配额 |
+| GC 后层仍占用 | 保留标签仍引用该层 | 先确认待删镜像无引用，再跑 GC |
+| 远端仓库收不到镜像 | 复制策略或目标地址/凭证错 | 查 replication 任务状态、远端地址与凭证 |
+| 客户端访问域名解析不到 | hostname 与实际访问地址不一致 | 统一 DNS、/etc/hosts 与 harbor.yml hostname |
 
 ## 四、五个坑
 
-1. **全用 latest 浮动 tag**：觉得打个 latest 最省事，一覆盖就不知道线上是哪一版。后果是回滚时拿不出确定版本，出问题无法指回旧镜像；版本 tag 应按提交号或语义版本固定，构建产物以 digest 锁定。
-2. **只删 tag 从不跑 GC**：在控制台删了旧镜像就以为空间释放了。后果是孤立层一直占盘，仓库越用越满，最终 push 全线失败；GC 必须安排在停机或只读窗口，边写边回收有破坏引用的风险。
-3. **真人账号密码写进 CI 配置**：图省事把 admin 或个人账号密码填进流水线脚本。后果是凭据随代码外泄，任何人拿到都能推镜像投毒；流水线一律用机器人账号，按项目授最小权限并定期轮换。
-4. **扫描只看报告不拦高危**：推完镜像扫一遍，高危清单放着不管。后果是带漏洞的镜像照样上线，安检等于没做；应在项目或部署侧配置高危阻断，未修复的镜像不允许进入生产集群。
-5. **备份只拷数据目录**：rsync 了 /data/harbor 就认为备份完整。后果是恢复后 harbor.yml、证书与内部数据库元数据缺失，登录不了、项目对不上；备份必须是配置包、数据副本、数据库导出三件套，并做过一次恢复演练。
+1. **长期用 insecure-registry 跑生产**
+   现象：连接不加密，凭证与镜像可被中间人截获。
+   原因：自签或 HTTP 图省事一直放开。
+   怎么避免：正式环境部署受信证书走 HTTPS，insecure 仅限测试。
+
+2. **管理员密码写进 CI 流水线**
+   现象：凭证泄露后可动所有项目。
+   原因：没建专用机器人账号。
+   怎么避免：按项目生成机器人账号，限定 push/pull 与有效期，定期轮换。
+
+3. **只堆镜像不清旧版本**
+   现象：项目塞满历史 tag，冗余层占满磁盘。
+   原因：缺保留策略与配额。
+   怎么避免：按天数/标签数配保留策略，设项目配额，定期 GC。
+
+4. **在业务高峰直接跑 GC**
+   现象：registry 暂停写入，推送与拉取受影响。
+   原因：GC 需要停 registry，未选维护窗口。
+   怎么避免：低峰窗口执行，先停 registry 再 GC，完成后启动。
+
+5. **hostname 与客户端 tag 前缀不一致**
+   现象：push 到错误地址或解析失败。
+   原因：部署域名、登录地址、镜像 tag 前缀各写各的。
+   怎么避免：三处统一为同一 hostname，DNS 与 hosts 对齐。
 
 ## 五、检查清单
 
 ```text
-[ ] Harbor 走 HTTPS，hostname、证书域名与客户端访问地址一致，根证书已分发
-[ ] 每个团队一个私有项目，CI 用机器人账号，只授 push、pull 最小权限
-[ ] 项目配了存储配额，磁盘水位有告警，旧 tag 有保留策略
-[ ] 漏洞扫描可用，高危镜像有阻断规则，不只出报告
-[ ] 复制规则已配并手动验证过一次，备用站点能拉到镜像
-[ ] 端到端验过：另一台机器能 login、pull，digest 与源仓库一致
-[ ] 备份含配置包、数据目录副本与数据库导出，做过一次恢复演练
-[ ] 知道回滚路径：同版本重装加还原配置与数据，误推镜像先删 tag 再停机跑 GC
+[ ] 说得出 core/registry/database/redis/jobservice 职责与主要端口
+[ ] 会配 harbor.yml 的 hostname、data_volume 与 https 证书
+[ ] 理解 docker login 地址与镜像 tag 前缀必须一致
+[ ] 知道自签/HTTP 仓库的 insecure-registries 配置与正式替代
+[ ] 会建私有项目并生成限定动作与有效期的机器人账号
+[ ] 理解保留策略清理旧标签、GC 回收无引用层的先后关系
+[ ] 会在维护窗口执行 GC，并配项目容量配额
+[ ] 理解复制策略用于多地域同步与容灾分发
+[ ] 知道镜像签名与扫描在项目策略层配置入口
+[ ] 在练习目录保留 harbor.yml、登录与推送命令示例
 ```

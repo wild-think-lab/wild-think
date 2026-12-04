@@ -1,318 +1,142 @@
 ---
 title: Bash 脚本里那些"看着对却会炸"的写法
-description: set -euo pipefail 的边界、管道与子 shell、数组与空格、退出码陷阱，以及十个高频错误。
+description: Bash 严格模式失效场景、引号缺失的危险删除、错误遍历文件方式、条件判断差异、退出码吞没与临时文件清理。
 date: 2026-03-11
 tags: [Shell,命令行,日志]
 ---
 
-### 先立三行"地基"
+### 起因：脚本本地跑没问题，一进自动化就接连出错
+
+手动在终端调试时，路径、变量、退出码似乎都正常；放进定时任务或流水线后，却出现变量被切碎、目录为空时删错位置、命令失败脚本继续往下跑。Bash 的很多写法"看着对"，边界条件下才会炸：引号缺失导致按空格拆词，严格模式在特定位置失效，命令替换把退出码吞掉。本文挑出高频且后果严重的几类写法，说明失效原因与安全替代，写脚本时逐条对照。
+
+### set -e 的失效场景：管道、子 shell 与条件位置
+
+脚本开头常配 `set -euo pipefail`：`-e` 命令失败即退出，`-u` 未定义变量报错，`pipefail` 管道任一命令失败则整条失败。但 `set -e` 并非处处生效：命令位于 `if`、`while`、`&&`、`||` 条件中时失败不会退出；处于子 shell 或未加 pipefail 的管道里，只看最后一条命令的退出码；`!` 取反后的命令也不触发退出。这是设计行为，不是 bug，不能以为开了 `-e` 就万无一失。
 
 ```bash
-#!/usr/bin/env bash
 set -euo pipefail
-IFS=$'\n\t'
-```
 
-**作用**：
-
-```
-set -e        ：命令失败即退出
-set -u        ：未定义变量报错
-pipefail      ：管道中任一命令失败，整个管道失败
-IFS           ：避免按空格拆词（路径带空格不再被切碎）
-```
-
-**但 `set -e` 有大量例外**，不了解反而更容易炸。
-
-### `set -e` 失效的六个场景
-
-**① 命令在 `if` / `while` / `&&` / `||` 里**
-
-```bash
-set -e
-if grep -q foo file; then   # grep 失败不会退出（在 if 里）
-    echo found
+if grep -q foo file; then
+  echo found
 fi
 
-false || echo "ok"          # false 不会退出（在 || 里）
-```
+false || echo "ok"
 
-**这是设计如此**，不是 bug。
-
-**② 命令是函数调用的最后一条、且返回值被判断**
-
-```bash
-f() { false; }
-if f; then echo yes; fi;    # 不退出（f 在 if 里）
-```
-
-**③ 命令在子 shell / 管道中**
-
-```bash
 set -e
-echo hi | grep nothing      # 只有 pipefail 才会失败
+echo hi | grep nothing
 ```
 
-**④ 命令在 `$(...)` 里且外层没检查**
+管道要靠 `pipefail` 才能让中段失败被捕获；条件判断中的命令失败是预期行为，需要在分支内自行处理返回值。排查"命令失败却继续跑"时，先看它是否处在条件、管道或子 shell 这些 `-e` 不生效的位置。
+
+### 未加引号的变量与危险的 rm -rf
+
+变量不加双引号，会经过单词拆分与通配符展开，路径带空格就被切成几段；更危险的是目录变量为空时，`rm -rf $dir/` 可能落到根目录。安全做法是变量始终加引号，对必须存在的路径用 `${var:?}` 在为空时直接报错退出，而不是继续执行到删除步骤。
 
 ```bash
-set -e
-x=$(false)                  # 会退出（在现代 bash 中）
-```
+# 危险：变量未引用，目录为空时后果严重
+rm -rf $dir/
+cp $file $dst
 
-**⑤ 命令在 `!` 取反中**
-
-```bash
-! false                     # 不退出
-```
-
-**⑥ `local` 掩盖了退出码**
-
-```bash
-f() {
-    local x=$(false)        # local 的退出码是 0，false 的失败被吞掉
-}
-```
-
-**修法**：
-
-```bash
-f() {
-    local x
-    x=$(false)
-}
-```
-
-**这六个场景是真的会坑人的**，尤其第 ⑥ 条。
-
-### 十个高频错误
-
-**① 变量不加引号**
-
-```bash
-# 错
-rm -rf $dir/          # dir 为空时，等于 rm -rf /（灾难）
-cp $file $dst         # 路径带空格就断
-
-# 对
-rm -rf "${dir:?}/"    # :? 为空时直接报错退出
+# 安全：加引号，缺失即报错
+rm -rf "${dir:?}/"
 cp "$file" "$dst"
-```
-
-**`${var:?消息}` 是很强的保护**：
-
-```bash
 target="${1:?usage: $0 <target>}"
 ```
 
-**② 用 `[ ]` 而不是 `[[ ]]`**
+`${var:?消息}` 在变量为空或未设置时打印消息并退出，适合把入参校验挡在脚本开头。`cd` 失败后紧跟删除也很危险，必须写成 `cd /some/dir || exit 1`，避免在错误目录里执行后续命令。
+
+### for f in $(ls) 与读文件的正确方式
+
+用 `for f in $(ls *.log)` 遍历输出，文件名带空格、换行或特殊字符时会被拆断，解析 `ls` 输出本身就不可靠。目录遍历优先用通配符 `for f in *.log`；需要逐行处理命令输出时，用 `while IFS= read -r line` 配合进程替换，保留行内空格与特殊字符。
 
 ```bash
-# 错
-if [ $str = "a b" ]; then   # 会报 unary operator expected
-# 对
-if [[ $str == "a b" ]]; then
-```
+# 危险：按空格拆词，特殊文件名断裂
+for f in $(ls *.log); do
+  echo "$f"
+done
 
-**`[[ ]]` 里可以不加引号**，也不会被 word split。
-
-**③ `for` 遍历命令输出**
-
-```bash
-# 错
-for f in $(ls *.log); do   # 文件名带空格会断
-# 对
+# 安全：通配符遍历
 for f in *.log; do
-```
+  echo "$f"
+done
 
-**更好的**：
-
-```bash
+# 安全：逐行读取
 while IFS= read -r line; do
-    echo "$line"
+  echo "$line"
 done < <(find . -name '*.log')
 ```
 
-**④ 用 `cat` 做无意义拼接**
+读入带分隔符的数据时，显式设置 IFS，避免默认按空格、制表、换行拆分。循环内批量发起请求要控制并发数，避免一次性把目标服务打挂。
+
+### [ ] 与 [[ ]] 差异、local 丢退出码
+
+条件判断里 `[ ]` 是普通命令，变量未加引号容易报运算符错误；`[[ ]]` 是 shell 内置结构，支持模式匹配，内部可以不加引号，不会被单词拆分。字符串比较与数字比较也要分清：`[ "$a" \> "$b" ]` 是字典序比较，`10` 会排在 `9` 前面；数字大小用 `(( a > b ))`。
+
+`local` 与命令替换组合会吞掉退出码：`local x=$(false)` 中，`local` 的退出码是零，内层命令失败被掩盖。正确写法是先声明 local，再单独赋值，让失败返回值保留下来。
+
+| 危险写法 | 问题 | 安全替代 |
+| --- | --- | --- |
+| 变量不加引号 | 空格拆词、通配符展开 | 变量双引号，关键路径用 `${var:?}` |
+| `for f in $(ls)` | 特殊文件名断裂 | 通配符遍历或 `while IFS= read -r` |
+| `local x=$(false)` | 退出码被 local 吞掉 | 先声明 local，再单独赋值 |
+| `[ "$a" \> "$b" ]` | 按字典序比较 | 数字大小用 `(( a > b ))` |
+| `cd` 后直接删除 | 目录失败时删错位置 | `cd ... || exit 1` |
 
 ```bash
-# 错
-cat file | grep foo
-# 对
-grep foo file
+# 危险：local 吞掉 false 的退出码
+f() {
+  local x=$(false)
+}
+
+# 安全：分开声明与赋值
+f() {
+  local x
+  x=$(false)
+}
 ```
 
-**这是"UUOC"（useless use of cat），除了浪费一个进程没别的问题，但确实没意义。**
-
-**⑤ 循环里启动大量进程**
-
 ```bash
-# 慢
-for i in $(seq 1 1000); do curl -s url/$i; done
-
-# 快
-seq 1 1000 | xargs -P 20 -I{} curl -s url/{}
-```
-
-**`-P` 是并行数**，注意别把目标打挂。
-
-**⑥ 忽视 `cd` 失败**
-
-```bash
-# 危险
-cd /some/dir
-rm -rf *            # cd 失败时，在错误的目录里执行了 rm
-# 安全
-cd /some/dir || exit 1
-```
-
-**这个事故现实中非常常见**。
-
-**⑦ 临时文件不清理**
-
-```bash
-# 用 trap 保证清理
-tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT
-```
-
-**`mktemp` 比 `/tmp/$$` 安全**（防符号链接攻击）。
-
-**⑧ `$?` 被覆盖**
-
-```bash
-cmd
-echo "done"
-if [ $? -ne 0 ]; then   # 此时 $? 是 echo 的退出码
-```
-
-**修法**：
-
-```bash
-if ! cmd; then
-    echo failed
+if [[ $str == "a b" ]]; then
+  echo match
+fi
+if (( a > b )); then
+  echo greater
 fi
 ```
 
-**⑨ 数字比较用字符串语法**
+### trap 清理顺序与脚本收尾
+
+临时文件用 `mktemp` 创建，避免 `/tmp/$$` 的符号链接风险；清理动作通过 `trap` 在退出时执行，无论正常结束还是中断都能删掉临时产物。trap 注册在临时文件创建之后，清理函数先删临时文件，再释放其他占用；多个信号共用同一个 EXIT 陷阱时，注意清理顺序不互相依赖。
 
 ```bash
-# 错
-if [ "$a" > "$b" ]      # 这是字符串比较！10 > 9 为假
-# 对
-if (( a > b )); then
-```
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
 
-**字符串比较 `>` 是按字典序**，"10" < "9"。
-
-**⑩ 忽略 `IFS` 导致的 split**
-
-```bash
-data="a:b:c"
-IFS=: read -r x y z <<< "$data"
-```
-
-**默认 IFS 是空格/制表/换行，冒号要显式设**。
-
-### 函数与参数处理
-
-```bash
-usage() { echo "usage: $0 [-n num] [-f file]"; exit 1; }
-
-num=10
-file=""
-
-while getopts ":n:f:h" opt; do
-  case $opt in
-    n) num=$OPTARG ;;
-    f) file=$OPTARG ;;
-    h) usage ;;
-    :) echo "missing arg for -$OPTARG"; exit 1 ;;
-    \?) echo "invalid option -$OPTARG"; exit 1 ;;
-  esac
-done
-```
-
-**`getopts` 的坑**：
-
-```
-① 以冒号开头（":n:f:h"）→ 静默模式，错误通过 opt 变量返回
-② 必须 while，每轮 getopts 处理一个参数
-③ 长的选项（--foo）getopts 不支持，要用 getopt 或手写
-```
-
-### 日志与输出规范
-
-```bash
-log() { printf '%s [%s] %s\n' "$(date +%F' '%T)" "$1" "$2" >&2; }
-log INFO "starting"
-log ERROR "failed"
-
-# 全部输出重定向
-exec > >(tee -a "$LOG_FILE") 2>&1
-```
-
-**注意**：
-
-```
-① 日志写 stderr（不污染 stdout 的管道数据）
-② 带时间戳（排查时至关重要）
-③ 用 tee 同时保留到文件
-```
-
-**`exec > >(...)` 的坑**：进程替换在某些环境下（如 cron）不可用。cron 里建议直接 `>> file 2>&1`。
-
-### 幂等性
-
-```bash
-# 保证可重复执行
-mkdir -p /data/app
-ln -sf /opt/app/current /data/app/link
-grep -q "line" file || echo "line" >> file
-```
-
-**"跑两次不炸"是脚本的基本素养**，尤其在自动化里。
-
-### 一个"安全模板"
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-IFS=$'\n\t'
-
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly LOG="${LOG:-/tmp/$(basename "$0").log}"
-
-log()  { printf '%s %-5s %s\n' "$(date +%F' '%T)" "$1" "$2" | tee -a "$LOG" >&2; }
-die()  { log ERROR "$*"; exit 1; }
-
-main() {
-    local target="${1:?usage: $0 <target>}"
-    [[ -e $target ]] || die "not found: $target"
-    log INFO "processing $target"
-    # ...
+cleanup() {
+  rm -f "$tmp"
+  # 释放其他占用
 }
-
-main "$@"
+trap cleanup EXIT INT TERM
 ```
 
-**它能覆盖 90% 的脚本场景**。
+`$?` 会被紧邻的下一条命令覆盖，判断失败要在命令后立即取值，或用 `if ! cmd; then` 结构捕获。日志写到 stderr 并带时间戳，不污染 stdout 的管道数据；脚本结束前保留开始与结束标记，便于判断是否卡住。
 
-### 检查清单
+脚本开头固定严格模式：`set -euo pipefail`，IFS 收窄为换行与制表，减少默认空格拆词。但严格模式只是底线，命令返回值仍要在关键位置显式判断；依赖外部命令的脚本，先确认命令存在与退出码含义，不能把假设写进流程。
 
-```
-□ 四行地基（-euo pipefail + IFS）
-□ 所有变量加双引号
-□ 路径/参数用 ${var:?}
-□ 用 [[ ]] 不用 [ ]
-□ 不用 for $(ls)
-□ cd 后加 || exit
-□ mktemp + trap 清理
-□ 数字比较用 (( ))
-□ 读文件用 while IFS= read -r
-□ 日志带时间戳且写 stderr
-□ 脚本可重复执行（幂等）
-□ shellcheck 跑一遍
-```
+路径变量在使用前校验非空，可执行文件优先用绝对路径或命令查找；入参缺失时打印用法并退出，而不是带着空值继续跑。配置目录先判断存在再进入，临时目录用 mktemp 生成，避免固定路径被占用或符号链接欺骗。
 
-**`shellcheck script.sh` 是免费的代码审查**，几乎能发现上面 80% 的问题。
+读文本按行处理时保留原始行内容，不做二次拆分；需要按字段切分再显式设置 IFS。批量处理文件名时用数组或通配符，避免命令输出进入 for 循环。无意义的 cat 管道可以直接去掉，命令直接读文件，减少多余进程。
+
+函数返回最后一条命令的状态，需要特定退出码时显式 return；命令替换捕获输出后单独判断状态，不用 local 一把包住。trap 注册在资源创建之后，清理函数幂等可重复调用；脚本被信号中断时也能走到 EXIT 清理，不留临时文件。
+
+写完脚本跑一遍 shellcheck，把引号、条件、路径与退出码问题在提交前拦截；涉及删除与目录切换的步骤单独评审，确认变量来源可控再进入自动化。脚本可重复执行，第二次运行不产生重复写入或残留临时产物。
+
+条件判断优先用内置结构，路径展开前确认变量来源，关键删除步骤保留人工确认入口；脚本参数、路径与临时产物都在开头集中定义，便于审阅与复用。
+
+### 本章要点
+
+- `set -e` 在条件、管道、子 shell 与取反位置可能失效，配合 `pipefail` 并在分支内自行判断返回值。
+- 变量始终加引号，关键路径用 `${var:?}` 防空，`cd` 失败立即退出，避免危险删除落错目录。
+- 不用 `for $(ls)` 遍历文件名，目录用通配符，逐行读用 `while IFS= read -r`。
+- `[[ ]]` 优于 `[ ]`，数字比较用 `(( ))`；`local` 与命令替换分开写，防止退出码被吞。
+- 临时文件用 mktemp，trap 注册清理收尾，`$?` 及时取值，日志带时间戳走 stderr。

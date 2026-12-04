@@ -1,219 +1,124 @@
 ---
 title: Linux 启动故障：从"开不了机"到"能进系统"
-description: GRUB 与 initramfs 的作用、四种启动失败的定位、救援模式实操、以及"改配置把自己锁死"的恢复路径。
+description: Linux 启动故障：救援入口选择，只读根目录重挂载可写，挂载错误自救，引导镜像重建，日志定位失败单元。
 date: 2022-11-05
 tags: [Linux,应急,排障]
 ---
 
-### 启动的四个阶段
+### 起因：开机停在菜单、emergency 或根目录只读，先判断卡在加载、挂载还是服务阶段
 
+启动故障现场通常只有屏幕提示和有限终端入口，目标是先拿到可写的最小环境，再定位配置或引导镜像问题。处理顺序是先分辨失败阶段，再通过 grub 编辑进入单用户或救援模式，把只读根目录重挂载为可写，检查挂载配置与引导镜像，最后从上一轮日志找失败单元。过程以保守修改为原则，能备份配置再改，修复一项验证一项。
+
+### 先判断卡在哪一阶段
+
+观察引导过程停留的位置：停在 grub 菜单或引导错误，问题在引导加载与内核选择；进入挂载阶段报 fstab 或设备缺失，问题在磁盘与挂载配置；内核起来但服务卡住，问题在 systemd 单元。不同阶段对应不同入口，不要一上来就重建引导镜像。
+
+屏幕提示会给出进入维护模式的说明，记下报错里的设备名、挂载点与单元名。若能进入只读终端，先确认根目录与关键挂载点状态，再决定下一步操作。
+
+### grub 菜单进单用户与 rescue
+
+在 grub 启动菜单选中当前内核项，按编辑键进入引导参数行，在内核参数末尾追加单用户或救援参数，启动后进入权限受限的维护环境。单用户可直接获得 root 提示符；救援模式加载最小系统，便于挂载目标磁盘。
+
+```text
+# linux 行末尾追加：
+systemd.unit=rescue.target
+# 或传统单用户：
+single
 ```
-① 固件（BIOS/UEFI）→ 找启动设备
-② GRUB → 加载内核与 initramfs
-③ 内核 → 挂载根文件系统、启动 init
-④ systemd → 按 target 启动服务
-```
 
-每一阶段失败的表现不同，**先判断停在哪一阶段**，再针对性修。
+进入后先确认当前根文件系统是否可写。维护环境里工具集有限，必要时切换到磁盘上的真实系统再完成修复。编辑引导参数只对本次启动生效，修复后回到正常引导验证。
 
-| 现象 | 停在 | 典型原因 |
-| --- | --- | --- |
-| 黑屏无输出、找不到设备 | ① | 启动顺序错、硬盘掉线、UEFI 引导项丢失 |
-| `grub rescue>` 提示 | ② | GRUB 配置找不到、分区号变了 |
-| 卡在 `Loading initial ramdisk` 或 kernel panic | ③ | initramfs 缺驱动、根分区找不到、fstab 错 |
-| 卡在 `Reached target Basic System` | ④ | systemd 单元失败、服务 hang |
+### emergency 模式只读重挂载
 
-### 阶段二：GRUB rescue
-
-看到 `grub rescue>` 说明 GRUB 本体在，但找不到配置文件或 `/boot`。
+emergency 模式下根目录默认以只读挂载，直接改文件会报只读文件系统。需要先把根目录重新挂载为可写，才能编辑配置。
 
 ```bash
-grub rescue> ls                       # 列出磁盘
-grub rescue> ls (hd0,1)/              # 看分区内容
-grub rescue> ls (hd0,msdos1)/boot/grub   # 找 grub.cfg
-
-grub rescue> set root=(hd0,msdos1)
-grub rescue> set prefix=(hd0,msdos1)/boot/grub
-grub rescue> insmod normal
-grub rescue> normal
+mount -o remount,rw /
 ```
 
-进系统后立刻修：
+重挂载后再检查 `/etc/fstab`、挂载点与磁盘状态。可写状态只用于修复，不要在只读环境里假设配置能保存。若根文件系统本身损坏，先做文件系统检查再重挂载，避免在损坏状态下写入。
+
+### fstab 写错导致卡住的修复
+
+挂载项写错设备、UUID 或挂载选项时，系统启动到该挂载点就卡在 emergency。修复时打开 fstab，核对每一行的设备标识、挂载点、文件系统类型与选项，临时注释有问题的条目，让系统先能启动。
 
 ```bash
-sudo grub-install /dev/sda
-sudo update-grub          # Debian/Ubuntu
-sudo grub2-mkconfig -o /boot/grub2/grub.cfg   # RHEL
-```
-
-**最常见原因**：换过硬盘、调整过分区、克隆后 UUID 变了。
-
-### 阶段三：内核 panic 与根分区找不到
-
-提示：
-
-```
-VFS: Unable to mount root fs on unknown-block(0,0)
-```
-
-三种原因：
-
-1. **initramfs 缺存储驱动**（换了 RAID 卡/虚拟化平台后常见）。
-2. **fstab 里的 UUID 不存在**（磁盘换了）。
-3. **根分区损坏**（需要 fsck）。
-
-在 GRUB 菜单按 `e` 编辑启动项，临时加参数：
-
-```
-root=/dev/sda1            # 用设备名替代 UUID
-ro                        # 只读挂载，便于 fsck
-break=init                # 进入 initramfs shell（Debian 系）
-rd.break                  # RHEL 系进入 initramfs shell
-```
-
-进去后：
-
-```bash
-# 看有哪些盘
-ls /dev/sd*
 blkid
-# 尝试挂载
-mount /dev/sda1 /mnt
-cat /mnt/etc/fstab
+cat /etc/fstab
 ```
 
-### 阶段四：systemd 卡住
+```ini
+# 临时注释存疑条目，验证启动后再按正确 UUID 恢复
+# /dev/sdb1  /data  xfs  defaults  0 0
+```
+
+设备标识优先用 UUID 或卷标，避免设备名变化导致下次启动再次找不到。修复一条后重启验证，确认该挂载点能正常加载，再处理下一处。
+
+### initramfs 重建与上次启动日志
+
+引导镜像（initramfs）缺少驱动或模块时，内核无法识别根盘或关键设备，表现为找不到根文件系统。在内核能进入的环境里按发行版工具重建引导镜像，把当前内核对应模块打包进去。
 
 ```bash
-systemctl --failed
-journalctl -b -p err
-journalctl -b -u <service>
+# RHEL/CentOS 系列
+dracut -f
+# Debian/Ubuntu 系列
+update-initramfs -u
 ```
 
-常见卡点：
-
-| 单元 | 典型问题 |
-| --- | --- |
-| `systemd-remount-fs` | fstab 有错行 |
-| `local-fs.target` | 挂载超时（NFS 不可达） |
-| `network-online.target` | 网络配置错，等待超时 |
-| 某个 service | 启动脚本 hang（无超时） |
-
-快速绕过：GRUB 加 `systemd.unit=multi-user.target` 或 `emergency`，或者 `systemd.mask=xxx.service`。
-
-### 救援模式：最实用的三条路径
-
-**① GRUB 加 `single` 或 `S`**
-
-```
-linux ... ro single
-```
-
-进入单用户（root shell，无网络），适合改 fstab、改 sshd 配置。
-
-**② 发行版救援模式**
-
-- RHEL/CentOS：安装盘 → Troubleshooting → Rescue a ... system
-- Ubuntu：Live CD/USB 启动 → `chroot`
+看上一轮启动失败原因，用 journal 读取上次引导记录，定位失败单元与报错信息：
 
 ```bash
-# chroot 修复流程
-mount /dev/sda2 /mnt
-mount --bind /dev /mnt/dev
-mount --bind /proc /mnt/proc
-mount --bind /sys /mnt/sys
-chroot /mnt
-# 现在可以重装 grub、改配置、修 fstab
+journalctl -b -1 -p err
 ```
 
-**③ initramfs shell**（`rd.break`）
+`-b -1` 指向上一次启动，结合报错里的单元名、设备与路径回溯配置。日志能区分是挂载失败、服务启动超时还是模块缺失，避免凭猜测重建引导。
 
-适合修"根分区找不到"与"忘记 root 密码"。
+### 恢复后的校验步骤
 
-### 忘记 root 密码
+修复后先以正常方式引导，确认能登录、根目录可写、关键挂载点齐全。再复查 fstab 条目是否都生效，引导镜像与当前内核匹配，上次启动日志里不再有同类错误。把临时注释的挂载项按正确标识恢复，验证数据盘能挂载。
 
-```
-GRUB 编辑 → 内核行末尾加 rd.break → Ctrl-x 启动
-```
+| 故障现象 | 进入方式 | 处理方向 |
+| --- | --- | --- |
+| 引导菜单停留或选错内核 | grub 编辑加救援参数 | 核对内核参数与引导入口 |
+| emergency 只读提示 | 维护终端 remount,rw | 先取得可写环境再改配置 |
+| 挂载点缺失卡住 | emergency 或救援 | 核对 fstab 的 UUID 与选项 |
+| 找不到根盘 | 可进入环境后重建镜像 | dracut 或 update-initramfs |
+| 服务启动阶段报错 | 正常或救援环境 | journalctl -b -1 定位失败单元 |
 
-```bash
-mount -o remount,rw /sysroot
-chroot /sysroot
-passwd root
-# SELinux 系统必须做下面这步，否则重启后登不上
-touch /.autorelabel
-exit; exit
-```
+恢复过程中保留改动记录，修完一轮再进系统验证，不在维护环境里同时改多处配置。
 
-`.autorelabel` 这一步漏掉，SELinux 会因上下文不对而拒绝登录——这是最经典的"改了密码还是进不去"。
+进入维护环境前先记下屏幕提示的设备名与报错单元，修复时对照这些线索。单用户模式权限高但工具不完整，复杂操作可能需要切换到磁盘上的真实系统。编辑引导参数只对本次启动生效，不要把临时参数写进永久配置，修复后回到正常引导验证。
 
-### fstab 写错导致起不来
+只读重挂载是进入 emergency 后的第一步：根目录只读时任何配置修改都会失败，先重挂载为可写再动手。若提示文件系统错误，先做检查再写入，避免在损坏状态下加重问题。修改挂载配置前备份原文件，注释存疑条目而不是直接删除，便于恢复。
 
-这是最高频的"自己搞自己"。
+挂载条目用 UUID 或卷标标识设备，磁盘顺序变化时不至于找不到。核对挂载点是否存在、文件系统类型与选项是否匹配。临时注释后重启验证能进入系统，再按正确标识恢复条目；数据盘挂载失败通常不阻塞根系统，可在进入系统后单独处理。
 
-预防：
+引导镜像缺少根盘或磁盘驱动模块时，内核找不到根文件系统。重建镜像后确认生成的文件对应当前内核版本。上一轮日志保留了上次启动的失败单元与报错，结合设备路径回溯配置。恢复后逐项验证挂载、网络与关键服务，确认没有遗留只读或未挂载点。
 
-```bash
-mount -a          # 改完 fstab 先验证，不报错再重启
-```
+进入维护环境后先确认根目录与关键磁盘能否访问，设备名与报错提示对应。配置修改保持最小范围，能注释的先注释，能备份的先备份。引导参数、挂载配置与服务单元分别排查，不要混在一起改。恢复正常启动后回看日志，确认上一轮报错单元已不再出现，关键服务都处于运行状态。
 
-修复：救援模式进去，把错的那行注释掉（行首 `#`）。
+修复过程中不要同时改动多处配置，每改一项重启验证一次，缩小问题范围。能进入系统后再完整检查挂载表、引导项与服务状态，确认根因已消除。把故障现象、进入方式、修改步骤与验证结果记录下来，形成可复用的应急处理笔记。
 
-**NFS 挂载一定要加选项**：
+常见根因集中在挂载配置、引导镜像与关键服务单元三类，排查时按阶段归入对应类别。进入系统后用日志核对上次失败记录，确认不是新问题。应急修复优先让系统可启动，再逐步恢复数据盘与附加服务，分阶段验证。
 
-```
-server:/export /mnt nfs defaults,soft,timeo=10,retrans=3 0 0
-```
+若能进入系统，优先检查挂载表中的异常条目与设备标识，再回看引导配置是否引用了缺失的内核模块。服务启动失败单独看待，先定位是配置、依赖还是资源问题，不要把启动慢与启动失败混为一谈。修复后保留本次的报错记录与处理步骤，遇到同类故障时先对照历史案例，再逐项验证当前环境状态。
 
-`hard` 默认会在 NFS 不可达时永久 hang，导致开机卡死。
+维护环境工具不全时，可从磁盘系统挂载额外工具或切换到真实系统再操作。修复过程中注意根目录可写状态，重启后回到只读或正常挂载模式。记录每个修改对应的故障现象，便于后续复盘同类启动问题。
 
-### 改 sshd_config 把自己锁外面
+恢复后逐项确认挂载点、网络与关键服务状态，确认启动流程完整走通。把本次故障阶段、入口与修改记录归档，作为后续同类应急的参考案例。
 
-```bash
-sshd -t                      # 先测语法
-# 如果有错，先修好再 reload
-systemctl reload sshd
-```
+若修复后仍反复进入维护模式，回到日志继续定位残留配置问题。
 
-已经锁外面时的补救：
+修复完成后再次进入系统核对关键服务，确认启动恢复完整。
 
-1. 云主机：用控制台的 VNC/串口。
-2. 物理机：本地键盘，或救援模式。
-3. 有 IPMI/iDRAC：远程 KVM。
+启动修复按阶段推进，先保证可登录，再逐项恢复附加服务与数据盘挂载。
 
-预防：改 sshd 前保留当前会话，用另一个窗口测试新连接，成功了再退出旧会话。
+修复后确认引导项指向正确内核版本，镜像与内核相互匹配。
 
-### 一次真实的启动事故复盘
+### 本章要点
 
-现象：虚拟化平台迁移后，VM 卡在 `Loading initial ramdisk` 之后 kernel panic。
-
-排查：
-
-1. 平台从 VMware 迁到 KVM，磁盘控制器从 `LSI Logic` 变成 `virtio`。
-2. 原机的 initramfs 只包含 `mptspi` 驱动，没有 `virtio_blk`。
-3. 内核启动后找不到根盘 → panic。
-
-修法：
-
-```bash
-# 救援模式 chroot 进去，重建 initramfs 并加入 virtio
-chroot /mnt
-# Debian 系
-echo "virtio_blk" >> /etc/initramfs-tools/modules
-update-initramfs -u -k all
-# RHEL 系
-dracut --force --add-drivers "virtio_blk virtio_scsi"
-```
-
-教训：**换虚拟化平台/主板/RAID 卡之前，先确认 initramfs 包含新硬件驱动**。这个坑每次迁移都会有人踩。
-
-### 检查清单（重要变更前）
-
-```
-□ /boot 有至少 200MB 空闲（内核更新会占满）
-□ 保留至少一个可用的旧内核启动项
-□ fstab 改完执行过 mount -a
-□ sshd/config 改完执行过语法检查
-□ 有控制台访问方式（VNC/IPMI/云控制台）
-□ 最近一次可用的备份时间明确
-```
+- 先分辨失败在引导、挂载还是服务阶段，再选救援入口，避免盲目重建引导镜像。
+- grub 编辑追加 rescue 或 single 参数进入维护环境，本次引导生效，修复后回正常引导验证。
+- emergency 根目录只读，先 `mount -o remount,rw /` 再改配置；文件系统损坏先检查再写入。
+- fstab 用 UUID 核对设备与选项，存疑条目临时注释，启动验证后再恢复。
+- 缺模块时按发行版重建 initramfs，用 `journalctl -b -1` 看上一轮错误，修复后逐项校验挂载与引导。

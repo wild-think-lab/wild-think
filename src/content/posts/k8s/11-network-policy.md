@@ -1,199 +1,116 @@
 ---
 title: NetworkPolicy 与 CNI：K8s 网络隔离到底怎么落地
-description: 默认全通的风险、NetworkPolicy 的四类规则写法、常见"写了不生效"的原因、CNI 的支持差异，以及分阶段落地的顺序。
+description: 默认全通风险与白名单写法，三类选择器语义，CNI 实现差异，DNS 放行规则与命令行连通性验证方法。
 date: 2023-08-27
 tags: [Kubernetes,安全,网络]
 ---
 
-### 默认状态：全通
+### 起因：同一个集群里，应用之间默认可以互访
 
-K8s 默认**没有任何网络隔离**：任意 Pod 可以访问任意 Pod、任意端口。
+K8s 默认网络模型下，同集群 Pod 之间基本全通：前端能直连数据库 Pod，测试 Pod 也能访问管理服务，知道 IP 或域名就能互通。这种默认在内网看似方便，但某个工作负载被攻破后，横向移动没有网络层阻拦。NetworkPolicy 是声明式网络隔离规则，按标签、命名空间、网段放通进出流量。这篇讲默认全通风险、白名单写法、三类选择器语义、CNI 差异、DNS 放行与连通性验证。
 
-这意味着：
+### 默认全通与"默认拒绝"白名单
 
-- 一个被拿下的前端 Pod，可以直接扫内网的数据库。
-- 开发环境的 Pod 能访问生产（如果同集群）。
-
-NetworkPolicy 是唯一的解决方式。
-
-### 四类规则
-
-**① 默认拒绝所有入向**
+K8s 不写任何 NetworkPolicy 时，所有 Pod 互相可达，网络层不做限制。隔离的正确思路是默认拒绝、按需放通：先给某组 Pod 加一个默认拒绝所有入站（必要时出站）的策略，再逐条放开需要的访问。而不是反过来先全通、再去封危险端口。白名单方式下，未被规则命中的流量默认被拒，新增服务必须显式授权才能通信。
 
 ```yaml
+# 先默认拒绝某命名空间所有入站流量，再单独放行
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
-metadata: { name: default-deny-ingress, namespace: prod }
+metadata:
+  name: default-deny-ingress
+  namespace: app
 spec:
   podSelector: {}
-  policyTypes: [Ingress]
+  policyTypes: ["Ingress"]
 ```
 
-**② 只允许来自某服务的流量**
+`podSelector: {}` 选中命名空间内所有 Pod，`policyTypes` 声明管控入站还是出站。默认拒绝策略本身不依赖具体端口，先把底线封住，再加放行规则。出站隔离同理用 `Egress`，但出站规则容易影响 DNS 与外部访问，落地时要谨慎。
+
+白名单落地建议分批：先对无状态、可隔离的服务试点，验证业务连通后再推广。规则先记录"谁应该访问谁"，再翻译成策略。默认拒绝后排查问题从策略规则入手，而不是临时回退成全通。策略变更纳入版本管理，便于审计与回滚。
+
+### 三类选择器：pod、namespace、ipBlock
+
+放行规则通过选择器指定流量来源或目的地。`podSelector` 按标签选中同命名空间内的 Pod；`namespaceSelector` 按标签选中整个命名空间；`ipBlock` 按网段放行，用于集群外固定地址或节点网段。三者可在一条规则里组合，取交集。
 
 ```yaml
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: { name: api-allow-gateway, namespace: prod }
 spec:
   podSelector:
-    matchLabels: { app: api }
-  policyTypes: [Ingress]
+    matchLabels: { app: db }
+  policyTypes: ["Ingress"]
   ingress:
-  - from:
-    - podSelector: { matchLabels: { app: gateway } }
-    ports:
-    - protocol: TCP
-      port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels: { team: backend }
+          podSelector:
+            matchLabels: { app: api }
+      ports:
+        - protocol: TCP
+          port: 5432
 ```
 
-**③ 允许来自某命名空间**
+`podSelector` 在 `from` 里限定来源 Pod 标签，只放通匹配的工作负载。`namespaceSelector` 放通某命名空间全部 Pod，适合按团队划分信任域。`ipBlock` 处理集群外部来源，可 `except` 排除其中小段网段。注意同一 `from` 条目中两个选择器是与关系，分属不同 `- from` 条目才是或关系。
 
-```yaml
-  ingress:
-  - from:
-    - namespaceSelector: { matchLabels: { team: platform } }
-```
+端口必须显式列出：策略不是只控来源，端口未放通同样不通。标签规划要配合隔离：服务标签稳定、可作为选择依据，避免频繁改动导致策略失配。跨命名空间访问同时用 namespace 与 pod 标签收紧，不轻易整命名空间全开。
 
-**④ 限制出向（更彻底）**
+### CNI 支持度与实现差异
 
-```yaml
-  policyTypes: [Ingress, Egress]
-  egress:
-  - to:
-    - podSelector: { matchLabels: { app: db } }
-    ports: [{ protocol: TCP, port: 3306 }]
-  - to:                      # 允许 DNS
-    - namespaceSelector: {}
-      podSelector: { matchLabels: { k8s-app: kube-dns } }
-    ports: [{ protocol: UDP, port: 53 }]
-```
+NetworkPolicy 是 Kubernetes 标准接口，但实际是否生效取决于 CNI 插件实现。部分 CNI 默认支持策略，部分需要开启特定模式；不同实现对高级规则（如多层选择器、出站策略、ipBlock）支持程度不一。写策略前先确认所用 CNI 是否支持，避免规则配了却不生效。
 
-**出向规则必须放通 DNS**，否则域名解析全部失败——这是最常见的"加了策略后全挂"原因。
-
-### 五个"写了不生效"的原因
-
-**① CNI 不支持**
-
-| CNI | NetworkPolicy 支持 |
-| --- | --- |
-| Calico | 完整 |
-| Cilium | 完整（eBPF 实现，性能好） |
-| Flannel | **默认不支持**（需要配合 Calico 或使用 flannel 的 network policy 分支） |
-| Antrea | 支持 |
-
-排查：
-
-```bash
-kubectl -n kube-system get pod | grep -E 'calico|cilium|antrea'
-```
-
-如果只有 flannel，你的策略是"写了但没执行者"。
-
-**② 命名空间不对**
-
-NetworkPolicy 是 namespace 级的。策略写在 `prod`，但 Pod 在 `prod-api`。
-
-**③ podSelector 是"且"关系**
-
-```yaml
-podSelector:
-  matchLabels: { app: api, tier: backend }
-```
-
-要求两个标签**同时**满足。只写一个标签而 Pod 有两个，就不匹配。
-
-**④ 出向默认允许（未被限制）**
-
-只加 Ingress 规则时，出向仍然全通。要限制横向移动，必须同时配 Egress。
-
-**⑤ 策略叠加是"并集"**
-
-多条 Ingress 规则之间是 OR 关系。加一条宽松规则，等于把所有限制废掉。
-
-**检查方式**：
-
-```bash
-kubectl get networkpolicy -n prod
-kubectl describe networkpolicy api-allow-gateway -n prod
-```
-
-### 验证隔离是否真的生效
-
-```bash
-# 从 gateway Pod 访问 api（应成功）
-kubectl exec -n prod deploy/gateway -- curl -s api:8080/health
-
-# 从其他 Pod 访问 api（应失败）
-kubectl exec -n prod deploy/other -- curl -m 2 -s api:8080/health
-# 期望：超时
-
-# 从 api 访问外网（如果没配 Egress 放通，应失败）
-kubectl exec -n prod deploy/api -- curl -m 2 -s https://example.com
-```
-
-**用超时而不是"拒绝"判断**：NetworkPolicy 通常表现为丢包（超时），而不是 connection refused。
-
-### 分阶段落地
-
-不要一次全拒绝，会立刻全站瘫痪。
-
-```
-阶段 1：只做"默认拒绝入向" + 逐个服务放通（预发先跑）
-阶段 2：生产灰度一个 namespace，观察 1 周
-阶段 3：全量 Ingress 策略
-阶段 4：加 Egress 策略（先放通 DNS 与必要外网）
-阶段 5：正则化——把策略纳入 Git，CI 校验（每个 Deployment 必须有对应策略）
-```
-
-每阶段都要有"回滚开关"：删掉策略即恢复全通。
-
-### 编写时的模板化
-
-给每个服务固定一套模板：
-
-```yaml
-# 每个服务三份策略：
-# 1) 允许来自 ingress-controller
-# 2) 允许来自 api-gateway / 同团队调用方
-# 3) 允许出向 DNS + 自己的依赖
-```
-
-用 Helm/Kustomize 生成，避免手写漏项。
-
-### 与 Service Mesh 的分工
-
-| | NetworkPolicy | Istio AuthorizationPolicy |
+| CNI 类别 | 策略支持特点 | 落地注意 |
 | --- | --- | --- |
-| 层 | L3/L4（IP/端口） | L7（路径、方法、JWT） |
-| 粒度 | Pod/命名空间 | 请求级 |
-| 场景 | 隔离网段、限制横向 | 服务间鉴权、按 API 授权 |
+| Calico | 规则表达能力强，支持细粒度与网络策略扩展 | 确认策略模式启用，规则按语义下发 |
+| Cilium | 基于 eBPF，可结合 L3/L4 与身份策略 | 注意版本能力，监控策略命中状态 |
+| 基础桥接 CNI | 部分仅支持基础隔离或不支持 NetworkPolicy | 先核实能力，不要假设标准接口必然生效 |
+| 云厂商 CNI | 随云网络实现，策略支持度因平台而异 | 查对应平台文档确认出站与网段规则 |
 
-两者互补：NetworkPolicy 管"能不能连到"，Istio 管"能不能调用这个接口"。
+策略不生效先排查 CNI：是否支持、是否开启策略驱动、节点上规则是否下发。跨节点流量与同节点流量实现路径不同，分别验证。升级 CNI 版本时关注策略行为变化。集群混用不同网络方案前，先确认隔离能力一致。
 
-### 一个真实的收敛案例
+### DNS 出口必须放行
 
-某集群被扫描后做了隔离：
+应用解析域名要访问集群 DNS（kube-dnscored/CoreDNS），出站策略一旦默认拒绝，不放行 DNS 就会出现域名解析失败：服务能连 IP 却解析不出域名，现象容易被误判成应用故障。配置出站规则时，先放行到 DNS 服务的 UDP/TCP 53 端口，再放其他外部访问。
 
+```yaml
+# 出站先放行集群 DNS 解析
+egress:
+  - to:
+      - namespaceSelector:
+          matchLabels: { k8s-app: kube-dns }
+    ports:
+      - protocol: UDP
+        port: 53
+      - protocol: TCP
+        port: 53
 ```
-改造前：任意 Pod 可访问 3306（数据库）
-改造后：
-- 只有 order-service / user-service 能访问 db:3306
-- 只有 ingress-controller 能访问各服务的 8080
-- 所有 Pod 出向只允许 DNS + 明确的外部依赖
+
+DNS 服务标签按实际组件确认，不同部署标签名可能不同。放通 DNS 后再逐批加数据库、外部接口等出站规则。出站隔离影响面大，先观察默认拒绝出站后哪些域名被访问，再补规则。定时任务、健康检查、拉镜像等流量也要纳入考虑。
+
+### 验证：kubectl exec 加 nc 测连通
+
+策略是否生效要实测，不能只看资源创建成功。在源 Pod 内用 `nc` 或 curl 访问目标 Pod 的端口与域名，被拒与放通分别验证。测试覆盖：允许的来源能通、未授权来源被拒、DNS 解析正常、跨命名空间与跨节点场景。
+
+```bash
+# 进入源 Pod，测试到目标服务的端口连通性
+kubectl exec -it <source-pod> -- nc -vz <target-svc> 5432
+# 验证 DNS 解析
+kubectl exec -it <source-pod> -- nslookup <target-svc>
 ```
 
-收益：即使某个前端服务被拿下，也拿不到数据库。
+连通失败先分清是网络策略拦截、服务未起，还是标签选择器不匹配。对照策略 `from` 条件与实际 Pod 标签，确认选择器命中。策略命中情况可借助 CNI 提供的状态或日志查看。测试用临时 Pod 验证未授权访问被拒，再清理。
 
-代价：新增服务必须同时提交 NetworkPolicy，否则 CI 报错。这个"强制"是长期有效的关键。
+验证清单按规则逐条过：每条放行规则对应一个可通场景，每个默认拒绝对应一个被拒场景。变更策略后回归测试，避免改一条规则影响其他访问。把连通性验证写进上线检查项，防止策略配了但业务没验证。
 
-### 检查清单
+### 落地顺序与判断
 
-```
-□ CNI 确认支持（Calico/Cilium/Antrea）
-□ 每个 namespace 有 default-deny
-□ 每个服务有明确的 ingress 放通规则
-□ Egress 规则放通了 DNS
-□ 用 curl + 超时验证过隔离生效
-□ 策略在 Git 里，CI 校验"每个 Deployment 都有策略"
-```
+网络隔离按风险与依赖分批推进：先盘点服务间调用关系，形成谁访问谁的清单；从边界清晰、风险高的服务开始加默认拒绝；逐步补全出站与跨命名空间规则；最后验证遗留的全通访问。不要一次性给整个集群上严格策略，容易大面积断连。
+
+判断隔离需求：内部多团队共用集群、有敏感数据、存在不可信工作负载时，网络隔离价值高；单团队封闭环境可放宽。策略与其他安全手段配合：网络隔离是一层，服务认证、密钥管理、最小权限不依赖网络层单独解决。规则持续随架构演进维护，新增服务默认纳入白名单流程。
+
+### 本章要点
+
+- K8s 默认 Pod 全通；隔离用默认拒绝加白名单放通，未命中规则的流量默认被拒
+- 选择器分三类：`podSelector` 选同命名空间 Pod，`namespaceSelector` 选整命名空间，`ipBlock` 按网段；同条目内取交集，端口必须显式列出
+- 策略生效依赖 CNI 实现，Calico、Cilium 与云厂商 CNI 支持度不同，配前先核实并排查规则是否下发
+- 出站隔离务必先放行 DNS 53 端口，否则域名解析失败；再逐批加其他出站规则
+- 用 `kubectl exec` 加 `nc`/`nslookup` 实测允许与拒绝场景，核对选择器标签命中
+- 落地先盘点调用关系、从高风险服务分批试点，策略纳入版本管理；网络隔离与认证、密钥等手段配合使用

@@ -1,235 +1,145 @@
 ---
 title: Argo Workflows：把"一堆脚本"变成可重跑的流水线
-description: DAG 与步骤式两种模板、artifacts 传递、与 CI 的分工，以及五个把工作流用成"定时脚本"的误区。
+description: Argo 流水线：工作流与模板复用，DAG 与 steps 编排，参数与产物传递，重试与失败放行，失败节点定位。
 date: 2025-10-22
 tags: [Kubernetes,自动化,CI/CD]
 ---
 
-### 与 CI 的分工
+### 起因：脚本靠 cron 人工串联，失败要手动重跑，改成流水线后要看清依赖、产物与重试
 
-```
-CI（GitHub Actions/GitLab CI）：代码提交触发，构建与测试
-Argo Workflows              ：数据处理/批任务/复杂 DAG（在 K8s 里跑）
-```
+把 shell 脚本组织成可重跑的流水线，核心是把每一步声明成节点，明确节点间依赖、输入输出与失败策略。Argo 在 K8s 上按工作流定义拉起 Pod 执行步骤，支持模板复用、参数传递、产物存储与失败重试。实践中先选对编排方式表达依赖，再把小数据走参数、大文件走产物，最后约定重试与忽略失败的边界，避免一个节点卡住整条链路。
 
-**"每天凌晨跑 20 个有依赖的批任务"** 是它的主战场（不是替代 CI）。
+### Workflow 与 WorkflowTemplate
 
-### 两种模板风格
-
-**① steps（顺序 + 可并行）**
+`Workflow` 是一次具体运行实例，包含参数、步骤定义与运行状态。`WorkflowTemplate` 是可复用的步骤模板，被多个工作流引用，类似函数定义。公共步骤（比如构建镜像、跑测试、推送产物）沉淀成模板，调用时传入参数，减少重复 YAML 与口径不一致。
 
 ```yaml
 apiVersion: argoproj.io/v1alpha1
 kind: Workflow
 metadata:
-  generateName: etl-
+  generateName: data-pipeline-
 spec:
   entrypoint: main
   templates:
-  - name: main
-    steps:
-    - - name: extract
-        template: run
-        arguments:
-          parameters: [{name: cmd, value: "python extract.py"}]
-    - - name: transform
-        template: run
-        arguments:
-          parameters: [{name: cmd, value: "python transform.py"}]
-    - - name: load
-        template: run
-        arguments:
-          parameters: [{name: cmd, value: "python load.py"}]
-  - name: run
-    inputs:
-      parameters:
-      - name: cmd
-    container:
-      image: registry.example.com/etl:1.0
-      command: [sh, -c]
-      args: ["{{inputs.parameters.cmd}}"]
+    - name: main
+      steps:
+        - - name: prep
+            template: prepare
 ```
 
-**② dag（显式依赖）**
+模板内部定义容器镜像、命令、参数与产物；工作流实例负责传参和触发。模板变更会影响后续引用它的运行，因此公共模板要版本化评审，修改前确认调用方依赖的输入输出契约。
+
+### DAG 与 steps 两种编排
+
+`steps` 按列表顺序执行，同层条目可并行，适合线性流程与简单分支。`dag` 用任务依赖声明关系，通过 `dependencies` 表达谁先谁后，适合网状依赖、多分支汇聚的流程。选择方式取决于流程是线性串联还是需要显式依赖图。
 
 ```yaml
+templates:
   - name: main
     dag:
       tasks:
-      - name: a
-        template: run
-      - name: b
-        dependencies: [a]
-        template: run
-      - name: c
-        dependencies: [a]
-        template: run
-      - name: d
-        dependencies: [b, c]
-        template: run
-```
-
-**"b 与 c 并行，d 等两者都完成"** —— DAG 的价值。
-
-### artifacts（步骤间传数据）
-
-```yaml
-    - name: extract
-      template: run
-      outputs:
-        artifacts:
-        - name: data
-          path: /work/data.parquet
-    - name: transform
-      template: run
-      arguments:
-        artifacts:
-        - name: data
-          from: "{{tasks.extract.outputs.artifacts.data}}"
-```
-
-**要点**：
-
-```
-① artifacts 默认存在 artifactRepository（S3/MinIO）
-② 大文件要配 artifactGC（否则存储爆炸）
-③ 优先"传路径 + 共享 PVC"，大文件别走 artifacts
-```
-
-### 重试与超时
-
-```yaml
-      retryStrategy:
-        limit: 3
-        retryPolicy: OnFailure
-        backoff:
-          duration: "1m"
-          factor: 2
-          maxDuration: "10m"
-      activeDeadlineSeconds: 3600
-```
-
-**"没有 activeDeadlineSeconds 的任务可能永远卡着"**。
-
-### 五个把工作流用成"定时脚本"的误区
-
-**① 只当 cron 用**
-
-```
-用 CronWorkflow 跑"单脚本" → 其实 systemd timer 更轻
-工作流的价值在"DAG + 重试 + 可视化 + 产物追踪"
-```
-
-**② 不设资源限制**
-
-```
-容器不设 limits → 一个任务打爆节点
-```
-
-```yaml
-      resources:
-        requests: {cpu: 500m, memory: 512Mi}
-        limits: {cpu: "2", memory: 2Gi}
-```
-
-**③ artifacts 不清理**
-
-```
-每天 10GB artifacts，一年 = 3.6TB
-→ 必须配 artifactGCStrategy
-```
-
-**④ 把业务逻辑塞进 YAML**
-
-```
-几百行 if/else 写在 workflow 里 → 无法测试
-→ YAML 只做"编排"，逻辑放镜像里
-```
-
-**⑤ 没有"幂等"设计**
-
-```
-任务失败重试 → 重复写入数据
-→ 每个步骤要能"重跑安全"（幂等）
-```
-
-### 与 CronJob 的选择
-
-| 需求 | 选择 |
-| --- | --- |
-| 单脚本定时 | CronJob / systemd timer |
-| 多步骤有依赖 | Argo Workflows |
-| 需要产物与可视化 | Argo Workflows |
-| 需要人工审批节点 | Argo Workflows（suspend） |
-| 数据管道（长任务） | Argo Workflows |
-
-### 可观测与治理
-
-```
-① 每个 workflow 有 owner 标签（谁维护）
-② 失败告警（推荐接 Alertmanager）
-③ 保留历史（成功的留 7 天，失败的留 30 天）
-④ 限制并发（防止同时跑 100 个）
-```
-
-**"并发限制"很关键**：
-
-```
-每天触发的 workflow 如果上次没跑完 → 叠加成风暴
-→ 用 concurrencyPolicy: Replace/Forbid
-```
-
-### 一个"实用"的模板骨架
-
-```yaml
-apiVersion: argoproj.io/v1alpha1
-kind: CronWorkflow
-metadata:
-  name: daily-etl
-spec:
-  schedule: "0 2 * * *"
-  concurrencyPolicy: Forbid
-  startingDeadlineSeconds: 600
-  workflowSpec:
-    entrypoint: main
-    podGC: {strategy: OnWorkflowCompletion}
-    ttlStrategy: {secondsAfterCompletion: 604800}
-    templates:
-    - name: main
-      dag:
-        tasks:
         - name: extract
-          template: step
-          arguments: {parameters: [{name: c, value: extract}]}
+          template: extract
         - name: transform
+          template: transform
           dependencies: [extract]
-          template: step
-          arguments: {parameters: [{name: c, value: transform}]}
-    - name: step
-      inputs: {parameters: [{name: c}]}
-      retryStrategy: {limit: 2}
-      activeDeadlineSeconds: 1800
-      container:
-        image: registry.example.com/etl:1.0
-        command: [sh, -c]
-        args: ["python {{inputs.parameters.c}}.py"]
-        resources:
-          requests: {cpu: 500m, memory: 512Mi}
-          limits: {cpu: "2", memory: 2Gi}
+        - name: load
+          template: load
+          dependencies: [transform]
 ```
 
-### 检查清单
+DAG 里注意不要形成循环依赖，否则工作流无法调度。步骤命名要稳定，节点状态与日志都按名字检索。复杂流程可分层：主 DAG 描述高层依赖，模板内部再细分小步骤。
 
+### arguments 与 outputs.parameters 传值
+
+小体量的结果（文件名、记录数、ID）走参数传递。上游节点把结果声明为 `outputs.parameters`，下游通过参数引用读取。参数在 Pod 结束后由工作流控制器收集，再注入下游容器。
+
+```yaml
+- name: extract
+  template: extract
+  outputs:
+    parameters:
+      - name: file
+        valueFrom:
+          path: /tmp/result.txt
+
+- name: transform
+  dependencies: [extract]
+  template: transform
+  arguments:
+    parameters:
+      - name: input-file
+        value: "{{tasks.extract.outputs.parameters.file}}"
 ```
-□ 明确与 CI 的分工（不混用）
-□ 多步骤用 DAG（显式依赖）
-□ 每步设 activeDeadlineSeconds
-□ 有 retryStrategy（幂等前提下）
-□ artifacts 有 GC 策略
-□ 大文件走 PVC 而非 artifacts
-□ 容器设 requests/limits
-□ 逻辑在镜像里，YAML 只编排
-□ 有并发策略（Forbid/Replace）
-□ 失败告警接入
-□ 有 owner 标签与保留策略
+
+参数只适合短文本与数值，不要把大文件塞进参数。路径类结果在产物里保留，参数只传标识。参数缺失或上游失败时下游应能明确报错，而不是拿到空值继续跑。
+
+### artifact 传递（S3/MinIO）
+
+大文件、数据集与构建产物走 artifact，存储在 S3 兼容对象存储或 MinIO。上游把目录或文件声明为输出 artifact，下游作为输入 artifact 挂载到容器指定路径。artifact 与参数分工清楚：数据块存对象存储，元数据走参数。
+
+```yaml
+outputs:
+  artifacts:
+    - name: dataset
+      path: /data/output
+      archive:
+        none: {}
 ```
+
+artifact 路径在容器内是挂载目录，步骤读写按文件系统操作。存储连接信息通过相应配置引用，不在模板里硬编码密钥。流程结束后按策略清理中间产物，避免对象存储长期堆积。
+
+### 重试与 continueOn
+
+节点可配重试策略，限定重试次数、退避时间与可重试的失败类型。`continueOn` 用于声明即使该节点失败也继续后续流程，适用于非关键步骤。两者边界要分清：重试是同一节点再次尝试，continueOn 是把失败当作可接受结果放行。
+
+```yaml
+retryStrategy:
+  limit: "3"
+  backoff:
+    duration: "5s"
+    factor: 2
+continueOn:
+  failed: true
+```
+
+关键步骤不应随意 continueOn，否则失败被掩盖、下游拿到不完整输入。重试只用于幂等或可安全重跑的动作；非幂等写入要靠事务或去重保障。每个节点标注失败是否阻断流程，便于运行时判断。
+
+### UI 看失败节点与日志
+
+运行失败时先在 UI 或命令行看工作流状态，定位红色失败节点，再进入节点查看容器日志与退出码。节点输入参数、输出产物与重试记录都在详情里。常见问题是镜像拉取失败、命令退出码非零、参数路径错误或产物缺失。
+
+| 编排方式 | 依赖表达 | 适用流程 |
+| --- | --- | --- |
+| steps | 列表顺序，同层并行 | 线性串联、简单分支流程 |
+| DAG | dependencies 显式声明 | 多分支汇聚、网状依赖 |
+| 参数传递 | outputs.parameters 引用 | 短文本、ID、计数等小数据 |
+| artifact | 对象存储挂载传递 | 大文件、数据集、构建产物 |
+
+命令行可查看工作流列表、节点状态与日志，配合 UI 做现场排查。失败节点保留 Pod 便于复现，修正后从失败节点重跑，而不是整条流水线从头再来。
+
+工作流运行记录与模板版本对应，重跑时可指定模板版本，避免历史实例被后续模板改动影响。参数默认值在模板内声明，调用方只覆盖必要项。节点命名稳定可读，日志与产物都按节点名检索，便于在界面与命令行之间对照。
+
+产物在节点间传递时关注大文件清理与存储占用。中间产物用完可设置保留策略，只留存最终交付物。失败节点保留容器与日志便于复现，定位后修正模板或参数，从失败节点续跑，减少整条链路重复执行的成本。
+
+模板复用把公共步骤固化，参数与产物在模板边界声明清楚，调用方不关心内部实现。DAG 依赖避免循环，步骤失败默认阻断下游，非关键步骤才声明继续放行。流水线命名、标签与注释完整，便于在界面上检索历史运行与失败原因。
+
+流水线接入版本控制，模板与工作流定义随代码一起评审。参数默认值与产物路径在模板文档里说明，方便新成员接入。运行历史保留必要的日志与产物周期，过期清理，避免存储被中间数据占满。
+
+节点失败时先看是重试耗尽还是输入产物缺失，区分平台问题与流程定义问题。
+
+参数与产物命名保持一致风格，便于模板复用与排障。失败重试只用于幂等步骤，非幂等动作要在模板里标明不能随意重跑。工作流版本与代码版本对应，方便回溯某次运行使用的定义。
+
+流程定义评审时确认每个节点的输入产物与下游消费关系，避免悬空引用。
+
+运行失败后优先查看节点状态与输入产物，再回溯模板定义。
+
+节点命名清晰可读，便于在界面上快速定位失败步骤。
+
+### 本章要点
+
+- Workflow 是运行实例，WorkflowTemplate 沉淀可复用步骤，公共模板要稳定输入输出契约并版本化。
+- steps 表达线性顺序，DAG 用 dependencies 表达网状依赖，避免循环依赖。
+- 小数据走 outputs.parameters 与 arguments 引用，大文件与数据集走 artifact 存对象存储。
+- retryStrategy 控制次数与退避，continueOn 决定失败是否放行，关键步骤不能默认放行。
+- 排障从失败节点入手，结合日志、退出码、参数与产物定位，修正后支持从失败节点续跑。

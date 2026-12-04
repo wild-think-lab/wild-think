@@ -1,231 +1,125 @@
 ---
 title: 实验报告：用 Ansible 批量部署 10 台 Web 节点
-description: 目的/环境/原理/步骤/验证/注意/总结/附录，一份可以直接照着做完的实验。
+description: Ansible 批量部署实验：清单配置、角色拆解、检查与限定灰度、连通性与页面验证及失败复盘记录。
 date: 2025-03-20
 tags: [实验,自动化,配置管理]
 ---
 
-### 一、实验目的
+### 起因：十台 Web 节点逐台登录装配置，重复劳动本身就是故障来源
 
-```
-① 掌握 inventory 分组与变量
-② 掌握 role 结构（tasks/handlers/templates/defaults）
-③ 验证"幂等"：第二次执行不应产生变更
-④ 掌握"分批执行"与"失败容忍"
-```
+手工逐台部署十台业务节点不仅耗时，每一步还可能遗漏：这台装了包、那台漏了配置，启动参数不一致，排障要逐台比对。配置管理工具把重复操作写成可复用剧本，一次编写、批量执行、结果可验证。本实验用 Ansible 完成十台 Web 节点批量部署，覆盖清单、配置、角色拆解、预演灰度、连通性与页面验证，以及失败复盘。报告按目标、环境、步骤、验证、复盘组织，可作同类实验模板。
 
-### 二、实验环境
+### 实验目标与环境
 
-| 项 | 值 |
-| --- | --- |
-| 控制节点 | 1 台（Rocky 9，2C4G） |
-| 被控节点 | 10 台（Rocky 9，2C2G） |
-| 网络 | 10.0.1.0/24 |
-| 版本 | ansible-core 2.15 |
+实验目标：在一批规格一致的节点上批量安装 Web 服务、下发站点配置、启动服务并验证页面可访问，保证各节点环境一致。环境由控制端与十台业务节点组成，节点操作系统版本一致，控制端已安装 Ansible 并与节点之间配置好免密 SSH。
 
-**前置**：
-
-```bash
-dnf install -y ansible-core
-ansible --version
-```
-
-**免密**：
-
-```bash
-ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519
-for i in $(seq 1 10); do ssh-copy-id root@10.0.1.$i; done
-```
-
-### 三、原理
-
-```
-① ansible 通过 SSH 推送"模块"到远端执行
-② 模块返回 JSON（changed/failed）→ 控制端判断
-③ 幂等：模块自己判断"是否已是目标状态"
-④ handler：只有 changed 才触发（如重启服务）
-```
-
-**"幂等"是 Ansible 与"一堆 shell 脚本"的核心差别**。
-
-### 四、实验步骤
-
-**1）目录结构**
-
-```
-ansible-lab/
-├── ansible.cfg
-├── inventory/hosts
-├── site.yml
-└── roles/web/
-    ├── tasks/main.yml
-    ├── handlers/main.yml
-    ├── templates/vhost.conf.j2
-    └── defaults/main.yml
-```
-
-**2）ansible.cfg**
+实验前先确认节点清单与连通性：控制端能解析各节点地址，SSH 免密可用，节点之间不需要互相登录。规划上把十台节点编入同一清单组，便于按组执行；后续若需要分批灰度，可在组内再划分子组。
 
 ```ini
+# inventory.ini：节点清单
+[web_nodes]
+web-01 ansible_host=10.0.1.11
+web-02 ansible_host=10.0.1.12
+web-03 ansible_host=10.0.1.13
+web-04 ansible_host=10.0.1.14
+web-05 ansible_host=10.0.1.15
+web-06 ansible_host=10.0.1.16
+web-07 ansible_host=10.0.1.17
+web-08 ansible_host=10.0.1.18
+web-09 ansible_host=10.0.1.19
+web-10 ansible_host=10.0.1.20
+```
+
+### 清单与 ansible.cfg 配置
+
+Ansible 行为由配置文件与清单共同控制。`ansible.cfg` 设定默认清单路径、远程用户、连接超时、主机密钥检查等项；清单把节点按角色分组，便于剧本按组匹配。
+
+```ini
+# ansible.cfg
 [defaults]
-inventory = ./inventory/hosts
+inventory = ./inventory.ini
+remote_user = deploy
 host_key_checking = False
 forks = 10
-stdout_callback = yaml
+timeout = 20
+retry_files_enabled = False
 ```
 
-**3）inventory**
+配置要点：`forks` 控制并发数，节点多时适当调大，但要避免压垮控制端或触发节点连接限制；`remote_user` 与免密账户保持一致；关闭主机密钥检查仅用于实验环境，生产环境应按安全策略管理 known_hosts。
 
-```ini
-[web]
-web[01:10].lab ansible_host=10.0.1.[1:10]
+### 角色拆解：包、配置、服务、站点
 
-[web:vars]
-ansible_user=root
-http_port=8080
-```
-
-**4）role 的 tasks**
+把部署动作拆成职责清晰的角色，便于复用与排错。包角色负责安装 Web 服务及依赖；配置角色下发主配置与站点模板；服务角色负责启动并设置开机自启；站点角色放置页面内容与虚拟主机定义。
 
 ```yaml
-# roles/web/tasks/main.yml
-- name: install packages
-  ansible.builtin.dnf:
-    name: [httpd, firewalld]
-    state: present
-
-- name: start services
-  ansible.builtin.service:
-    name: "{{ item }}"
-    state: started
-    enabled: true
-  loop: [httpd, firewalld]
-
-- name: open port
-  ansible.posix.firewalld:
-    port: "{{ http_port }}/tcp"
-    permanent: true
-    state: enabled
-    immediate: true
-
-- name: render vhost
-  ansible.builtin.template:
-    src: vhost.conf.j2
-    dest: /etc/httpd/conf.d/vhost.conf
-    mode: "0644"
-  notify: restart httpd
-```
-
-**5）模板**
-
-```jinja
-Listen {{ http_port }}
-<VirtualHost *:{{ http_port }}>
-    DocumentRoot /var/www/html
-    ServerName {{ inventory_hostname }}
-</VirtualHost>
-```
-
-**6）handlers**
-
-```yaml
-- name: restart httpd
-  ansible.builtin.service:
-    name: httpd
-    state: restarted
-```
-
-**7）defaults**
-
-```yaml
-http_port: 8080
-```
-
-**8）site.yml**
-
-```yaml
-- name: deploy web
-  hosts: web
+# playbook.yml：批量部署剧本
+- hosts: web_nodes
   become: true
   roles:
-  - web
+    - web_packages
+    - web_config
+    - web_service
+    - web_site
 ```
 
-**9）执行**
+角色内部按顺序执行：先装包，再写配置，最后起服务。配置模板用变量承接站点名、端口等差异，避免在多份文件里硬写相同参数。每个角色的任务保持单一职责，出问题时能快速定位是哪一层失败。
+
+角色之间通过变量传递信息，例如包角色确认服务版本后，配置角色据此选择对应模板。任务里尽量使用幂等模块：改动才执行，重复运行不产生副作用。对需要重启或重载服务的动作，用配置变更触发的处理器（handler）承接，只在配置确实变化时才重载，避免每次执行都扰动服务。
+
+### 预演与灰度执行
+
+正式批量执行前，先用 `--check` 做预演，检查剧本在各节点上会做哪些改动、是否满足前置条件，不真正落地。预演通过后，用 `--limit` 先在一两台节点上灰度执行，确认服务与页面正常，再推广到全组。
 
 ```bash
-ansible all -m ping
-ansible-playbook site.yml --check
-ansible-playbook site.yml
+# 预演：只检查不改动
+ansible-playbook -i inventory.ini playbook.yml --check
+# 灰度：先在两台节点执行
+ansible-playbook -i inventory.ini playbook.yml --limit web-01,web-02
+# 全量执行
+ansible-playbook -i inventory.ini playbook.yml
 ```
 
-### 五、验证
+灰度的意义是把批量失败的影响面限制在小范围。若首批节点出现配置错误，先修正剧本再继续，避免十台同时进入异常状态。执行时关注返回结果：哪些节点成功、哪些失败、失败原因是连通性、权限还是配置语法。
 
-**1）幂等验证（关键）**
+### 验证：连通性与页面访问
 
-```bash
-ansible-playbook site.yml
-# 第二次执行应显示 changed=0
-```
+部署完成后分两层验证。先用 `ping` 模块确认控制端到各节点的连通性与认证正常；再在控制端逐台请求站点页面，检查返回内容与状态码，确认服务真正对外提供页面，而不只是进程存在。两层验证分开记录结果，便于定位是连通问题还是服务问题。
 
-**2）端口验证**
+批量部署前先在清单里确认节点分组与别名无误，避免任务打到未预期的主机。执行命令时优先用限定范围的方式，确认首批行为符合预期后再放开全组。
 
 ```bash
-for i in $(seq 1 10); do
-  curl -s -o /dev/null -w "10.0.1.$i → %{http_code}\n" http://10.0.1.$i:8080/
+# 连通性验证
+ansible -i inventory.ini web_nodes -m ping
+# 页面验证：逐台请求并查看状态码与内容
+for h in 10.0.1.11 10.0.1.12 10.0.1.13 10.0.1.14 10.0.1.15 \
+         10.0.1.16 10.0.1.17 10.0.1.18 10.0.1.19 10.0.1.20; do
+  curl -s -o /dev/null -w "$h %{http_code}\n" http://$h/
 done
 ```
 
-**3）防火墙验证**
+| 验证层级 | 命令/手段 | 通过标准 |
+| --- | --- | --- |
+| 主机连通 | ping 模块 | 十台全部返回 pong |
+| 服务进程 | 服务状态查询 | Web 服务常驻且开机自启 |
+| 端口监听 | 端口检查 | 业务端口正常监听 |
+| 页面访问 | curl 请求 | 返回预期状态码与页面内容 |
+| 配置一致 | 模板参数比对 | 各节点关键配置无差异 |
 
-```bash
-ansible web -m shell -a "firewall-cmd --list-ports"
-```
+### 失败复盘
 
-**4）handler 验证**
+实验过程中常见的失败类型有几类。一是连通性问题：节点 SSH 端口不通或免密未配置，表现为连接超时或认证失败，需先修网络与密钥再重跑。二是权限问题：普通用户无权限装包或写配置目录，需要通过 `become` 提权并核对 sudo 规则。三是配置语法错误：模板渲染后配置文件不合法，服务启动失败，应在节点上查看服务日志定位具体行。
 
-```bash
-# 改模板里的 ServerName，再跑一次
-# 观察 httpd 是否重启（且只重启一次）
-ansible web -m shell -a "systemctl show httpd -p ActiveEnterTimestamp"
-```
+复盘时把每个失败的现象、原因、修正动作记录下来，补充到剧本注释或实验报告里。批量部署的可靠性来自反复验证与沉淀：预演发现前置问题，灰度控制影响面，验证确认结果，复盘把经验固化成下次可复用的做法。
 
-### 六、注意
+实验报告还应记录环境假设：节点操作系统版本、包管理器、服务默认路径与端口，这些前提变了剧本就可能失效。复现脚本要能从干净节点走到部署完成，避免依赖手工遗留状态。对失败案例区分环境问题与剧本问题：连通性、权限属于环境准备，配置语法、任务顺序属于剧本设计，两类问题的改进方向不同。
 
-```
-① 第一次跑之前用 --check 预演
-② 改模板后要确认 handler 被触发（且不重复触发）
-③ forks 不要超过被控节点数太多（避免 SSH 风暴）
-④ 失败容忍：serial + max_fail_percentage
-```
+批量执行后留存各节点返回结果，核对成功与失败数量，失败节点单独重跑而不是盲目全量再来一次。长期看，把常用部署沉淀为可复用角色，新项目只调整变量与站点配置，能显著减少重复编写与环境不一致。
 
-**分批执行**：
+### 本章要点
 
-```yaml
-- hosts: web
-  serial: 2
-  max_fail_percentage: 50
-```
-
-**"一次全量执行 100 台"** 出错时影响面巨大。
-
-### 七、总结
-
-```
-① role 结构让配置可复用
-② 幂等是"可反复执行"的前提
-③ handler 让"只在必要时重启"
-④ serial 让失败可控
-```
-
-**"第二次执行 changed=0"** 是 role 写对了的标志。
-
-### 八、附录：常见报错
-
-| 报错 | 原因 |
-| --- | --- |
-| MODULE FAILURE | 被控端没有 python3 |
-| UNREACHABLE | SSH 不通/密钥未分发 |
-| Permission denied | 未加 become |
-| "has no attribute" | 模块参数写错（拼写/缩进） |
-| handler 没触发 | 模板内容未变（幂等正确行为） |
+- 批量部署把重复操作写成可复用剧本，目标是保证多节点环境一致、结果可验证。
+- 清单按角色分组，ansible.cfg 设定并发、用户与超时，配置与清单分离维护。
+- 角色按包、配置、服务、站点拆解，单一职责便于定位失败与复用。
+- 先用 `--check` 预演，再用 `--limit` 灰度，最后全量执行，限制批量失败影响面。
+- 验证分连通性、进程、端口、页面多层进行，逐台确认返回状态码与内容。
+- 复盘记录连通性、权限、配置语法三类常见失败及修正动作，沉淀为可复用经验。

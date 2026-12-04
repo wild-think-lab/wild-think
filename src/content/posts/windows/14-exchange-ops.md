@@ -1,229 +1,94 @@
 ---
 title: Exchange 运维：邮件不通的七个断点与三条常用命令
-description: 从 DNS 到队列、从证书到反垃圾，把"发不出/收不到"拆成可检查的七段。
+description: 邮件不通拆成七段断点，队列堆积、跟踪日志、服务健康三条常见命令判读，双向收发测试与逐段定位排查。
 date: 2025-10-07
 tags: [Windows,邮件,排障]
 ---
 
-### 邮件流动的七段
+### 起因：邮件发不出也收不到，先把"不通"拆成七段逐段检查
 
-```
-① 发件方 MUA → 提交到发件服务器（SMTP 587/465）
-② 发件服务器反垃圾/防伪造检查（SPF 有时也看）
-③ 发件服务器 → 收件域名的 MX（SMTP 25）
-④ 收件服务器反垃圾/灰名单/SPF-DKIM-DMARC 检查
-⑤ 收件服务器投递到邮箱存储
-⑥ 用户 MUA 通过 MAPI/IMAP/POP 或 OWA 拉取
-⑦ 客户端展示
-```
+企业邮件故障常被笼统说成"邮件挂了"，但发不出与收不到卡在完全不同的环节：域名解析、端口可达、反垃圾策略、邮箱容量、连接器配置、队列堆积、证书过期都可能表现为邮件不到达。本篇把故障拆成七个断点分段定位，讲三条常用判读命令与收发测试序列；自建 MTA 与 SPF/DKIM/DMARC 全景另文展开，本篇聚焦 Exchange 排障。
 
-**"邮件不通"必须定位在哪一段**，否则会瞎改。
+### 网络与域名层：DNS/MX 与入站 25
 
-### 七个断点与检查
-
-**① 发件端提交失败（客户端报错）**
-
-```
-检查：587/465 是否开放、是否要求认证、证书是否有效
-日志：Client Submission 日志（%ExchangeInstallPath%TransportRoles\Logs\FrontEnd\ProtocolLog\SmtpSend）
-```
-
-**② 发件服务器的出站连接被拒**
+第一段是域名与网络。外部来信先查 MX 记录是否指向本环境，A 记录与反向解析是否匹配；入站 25 端口是否开放、被防火墙或云安全组拦截。出站发信还要看本环境能否连到对方 25 端口，运营商封锁或中继配置错误都会导致外发失败。解析错误常表现为对方退信或本地队列积压，端口不通则连接直接被拒。
 
 ```powershell
-# 测试到对方 MX 的连通
-Test-NetConnection -ComputerName mx.example.com -Port 25
-
-# 查看队列
-Get-Queue | Format-Table Identity, Status, MessageCount, NextHopDomain
+# 查 MX 与 A 记录
+Resolve-DnsName contoso.com -Type MX
+Test-NetConnection mail.contoso.com -Port 25
 ```
 
-**`Get-Queue` 是最常用的命令**：队列积压说明"出不去"。
+验证顺序先 DNS 再端口：记录错了改解析，记录对了再查防火墙、安全组与邮件网关。多站点环境注意外部 MX 是否指向正确的入口站点，内部连接器与外部入口不要混淆。反向 DNS 不匹配可能被对方反垃圾判为可疑，虽不阻断本地投递，却影响送达率。
 
-**③ MX 解析错误 / 多 MX 优先级问题**
+发信方也要核对自身域名声誉：SPF、DKIM、DMARC 记录齐全且正确，邮件才不容易进对方垃圾箱；这些记录配置问题在自建 MTA 与认证体系篇目展开，本篇只判断它是否影响送达。入站链路还要看边缘反垃圾网关与 Exchange 之间的转发是否保留原始发件人，网关误拦时在隔离区查信。端口不通区分本地防火墙、云安全组与对端策略，逐层用连通性测试排除。
+
+外部来信先经 MX 指向的入口，再按收件域路由到邮箱数据库；域名解析在本地缓存与公网 DNS 都要核对，避免内部解析残留旧记录。多域名环境为每个接收域检查 MX 与接受域配置，不存在的域会被拒绝中继。邮件主题、附件类型与发件频率都可能触发反垃圾规则，排障时拿测试邮件与被拦邮件对照特征差异。
+
+### 内容层：反垃圾策略与邮箱容量
+
+第二段在内容与收件箱。反垃圾、反钓鱼、发件人过滤可能把正常邮件判为垃圾或直接拒绝；邮箱配额满了，新邮件无法投递进数据库，退信提示存储已满。这类问题连接正常、队列不堵，表现为特定发件人或特定邮箱收不到。先确认是全员还是个别用户，范围决定排查方向。
 
 ```powershell
-nslookup -type=mx example.com
-Resolve-DnsName example.com -Type MX
+# 查看邮箱配额与使用情况
+Get-MailboxStatistics -Identity user | Select-Object DisplayName,TotalItemSize,StorageLimitStatus
 ```
 
-**检查**：
+反垃圾策略按发件人、域名、内容规则逐条核对，误杀邮件在隔离区找回并加白名单。容量问题清理旧邮件或调高配额，数据库存储也要有余量。群发通知、自动报表类邮件容易触发频率限制，单独看其收发记录。内容层问题不影响服务本身在线，却最容易被误报成"邮件系统坏了"。
 
-```
-① MX 指向的地址是否正确（尤其换服务商后）
-② 有没有残留的旧 MX（导致半数邮件走旧服务器）
-③ MX 记录的优先级（数字小的优先）
-```
+邮箱配额满是常见静默故障：新邮件投递失败并退回，但用户看到旧邮件仍在，容易以为系统正常。检查邮箱大小、配额状态与数据库白空间，清理后确认新邮件能进入。共享邮箱、会议室邮箱同样受配额约束，批量来信场景要单独看其容量。反垃圾误杀有迹可循：被拦邮件在隔离列表可见，发件人在白名单或策略例外里；确认是误杀再放行，不要为了收信整体关闭反垃圾。
 
-**④ 反垃圾把邮件拒了**
+判断范围先缩到单点：是某一个收件人、某个部门还是全员不通。个别用户多为容量、规则或订阅组问题；全员问题多在网络、连接器、队列或证书层。收件人地址拼写、外部域名是否在接受域内，也会导致邮件被拒。把测试账号的收发轨迹作为基线，故障时对照基线定位差异环节。
 
-```
-现象：发件方收到 550 5.7.x
-常见原因：
-① SPF 不通过（发送 IP 不在 SPF 记录里）
-② DKIM 签名缺失/验证失败
-③ DMARC 要求对齐（From 域与 SPF/DKIM 域不一致）
-④ IP 声誉差（进过黑名单）
-```
+### 传输层：连接器、队列与证书
 
-**查 SPF/DKIM/DMARC**：
-
-```bash
-# 用工具或手工查
-dig TXT example.com | grep spf
-dig TXT _dmarc.example.com
-dig TXT selector._domainkey.example.com
-```
-
-**自测工具**：mail-tester.com（免费，给出完整检查清单）。
-
-**⑤ 收件服务器投递失败**
+第三段在内部传输。发送/接收连接器配置错误会让邮件找不到路由；队列积压表示邮件停在本地等待重试；证书过期导致 TLS 协商失败，加密会话建立不起来。这一段看队列长度、超时重试与证书有效期，连接器要区分入站、出站与内部场景，不要互相套用。
 
 ```powershell
-# 查看传输队列与投递状态
-Get-TransportService | Get-Queue
-Get-MessageTrackingLog -Start (Get-Date).AddHours(-1) -ResultSize Unlimited |
-  Where-Object {$_.EventId -in "FAIL","DROP"} | Format-Table Timestamp,Sender,Recipients,EventId
+# 查看队列状态与积压
+Get-Queue | Format-Table Identity,Status,MessageCount,NextRetryTime
+# 检查证书有效期
+Get-ExchangeCertificate | Select-Object Subject,NotAfter,Status
 ```
 
-**`Get-MessageTrackingLog` 是 Exchange 的"全链路追踪"**：
+队列持续增长先看目标域名是否可达、连接器路由是否正确；单队列堵塞不影响其他域投递。证书过期在客户端与中继之间表现为 TLS 报错，提前按到期时间轮换。内部邮件走默认路由，跨站点邮件按站点连接器传递，排障时分清邮件当前停在哪一跳。
 
-```
-一次邮件在 Exchange 内部的每一次处理都有记录
-→ 定位到"卡在哪一步"非常准
-```
+连接器分发送与接收：接收连接器监听入站连接并限定来源网段，发送连接器决定出站路由与智能主机。配置错误会表现为找不到路由、中继被拒或邮件绕错站点。队列里的邮件按状态分类：等待重试、排队提交、已暂停，NextRetryTime 反映下次尝试时间；长时间停滞的队列要单独查目标连通性与权限。证书覆盖各服务命名空间，链不完整同样会让 TLS 协商失败。
 
-**⑥ 邮箱存储问题（收件人侧）**
+传输层排查结合消息跟踪日志：一封邮件从提交、路由、排队到投递，每一跳都有事件记录，缺哪段就卡在哪段。连接器与队列问题常由配置变更、站点调整或证书到期引入，对照变更时间线更容易定位。修复后清空或观察滞留队列，确认邮件逐步出队，而不是只看服务状态恢复。
 
-```
-现象：邮件到了服务器但用户收不到
-检查：
-① 邮箱是否禁用/配额满
-② 是否被规则/垃圾邮件隔离
-③ 客户端连接是否正常（MAPI/OWA）
-```
+### 三条常用命令判读
 
-**⑦ 客户端问题**
-
-```
-能 OWA 看到但客户端收不到 → 客户端缓存/配置
-OWA 也看不到 → 服务器侧问题
-```
-
-**"先开 OWA 对比"是最快的分流手段**。
-
-### 三条最常用命令
+`Get-Queue` 看各队列状态与消息数，积压队列指向路由或下游问题；`Get-MessageTrackingLog` 按发件人、收件人、时间追踪邮件走过的每一跳，是定位"邮件到底卡在哪"的主命令；`Test-ServiceHealth` 汇总各服务运行状态，先确认基础服务在线再深挖传输细节。三条命令配合：服务健康排除平台故障，队列看堵塞位置，跟踪日志还原投递链路。
 
 ```powershell
-# 1. 追踪一封邮件
-Get-MessageTrackingLog -Sender a@corp.com -Recipients b@corp.com `
-  -Start (Get-Date).AddDays(-1) -ResultSize Unlimited |
-  Select Timestamp, EventId, Source, MessageSubject | Format-Table -AutoSize
-
-# 2. 看队列
-Get-Queue | FT Identity, DeliveryType, Status, MessageCount, NextHopDomain
-
-# 3. 看邮件流连接器
-Get-SendConnector | FT Name, AddressSpaces, Enabled
-Get-ReceiveConnector | FT Name, Bindings, Enabled, RemoteIPRanges
+# 按收件人追踪最近邮件轨迹
+Get-MessageTrackingLog -Recipient user@contoso.com -Start (Get-Date).AddHours(2) |
+  Format-Table Timestamp,EventId,Sender,Recipients,Source
+# 服务健康概览
+Test-ServiceHealth
 ```
 
-**"连接器配置"是 Exchange 最容易配错的地方**（尤其是多站点与混合部署）。
+跟踪日志重点看事件 ID：提交、路由、排队、投递、失败各阶段，缺哪一段就说明卡在哪一跳。时间范围从故障前后各扩一段时间，避免漏掉重试记录。队列与日志对照：消息数对应日志里停滞的阶段，判断是连接器、对方接收还是策略拦截。
 
-### 常见故障对照表
+### 收发测试序列
 
-| 现象 | 最可能原因 | 命令/检查 |
+定位按双向序列走：先发一封内部邮件验证本地投递闭环，再发外部邮件测出站可达；从外部地址发进来验证入站与反垃圾。每一步用跟踪日志确认邮件到达预期节点，而不是只看界面提示。测试邮件带唯一主题便于在日志里检索，分别测普通用户、满配额邮箱与被策略拦截的发件人。
+
+| 断点 | 看什么 | 典型现象 |
 | --- | --- | --- |
-| 外发邮件全部卡在队列 | 出站连接器/防火墙 25 端口 | `Get-Queue` + `Test-NetConnection` |
-| 只有发给某域失败 | 对方反垃圾拒收 | 看 NDR 的 5.7.x 代码 |
-| 内部邮件正常、外部不通 | 连接器或 MX 问题 | `Get-SendConnector` |
-| 大量邮件进垃圾箱 | SPF/DKIM/DMARC | mail-tester |
-| 收到大量"退信" | 被用作中继（开放中继） | `Get-ReceiveConnector` 的权限 |
-| OWA 正常客户端异常 | 客户端缓存/自动配置 | Outlook 测试连接 |
+| DNS/MX 与 25 端口 | 解析记录、端口连通性 | 退信、连接被拒、队列积压 |
+| 反垃圾与配额 | 策略隔离、邮箱容量 | 个别收件人收不到、存储已满 |
+| 连接器与队列 | 路由配置、消息积压 | 邮件停在本地等待重试 |
+| 证书 | TLS 有效期与协商 | 加密会话失败、中继报错 |
 
-**"被用作开放中继"是严重安全事件**：
+测试结论要落到具体断点：是解析、端口、策略、容量、路由、队列还是证书。修复后重跑双向测试并在跟踪日志确认送达。日常保留队列长度、服务健康与证书到期基线，故障时对照基线判断是新增问题还是长期隐患。
 
-```
-检查：匿名中继是否被允许
-Get-ReceiveConnector | FL Name, PermissionGroups
-```
+### 本章要点
 
-**只应允许"Exchange 服务器"组与"ExchangeLegacyInterop"**，不能有 "Anonymous"。
-
-### 数据库与日志
-
-```powershell
-# 邮箱数据库状态
-Get-MailboxDatabase -Status | FT Name, Mounted, DatabaseSize, AvailableNewMailboxSpace
-
-# 副本状态（DAG）
-Get-MailboxDatabaseCopyStatus * | FT Name, Status, ContentIndexState, CopyQueueLength
-
-# 日志文件清理（会吃满磁盘）
-Get-ChildItem "$env:ExchangeInstallPath\TransportRoles\Logs" -Recurse |
-  Where-Object {$_.LastWriteTime -lt (Get-Date).AddDays(-7)} | Remove-Item -Force
-```
-
-**Transport 日志吃满系统盘是 Exchange 的经典事故**：
-
-```
-建议：日志目录与数据库分盘，且定期清理（保留 7 天）
-```
-
-### 证书（非常常见）
-
-```powershell
-# 查看证书
-Get-ExchangeCertificate | FT Thumbprint, Subject, Services, NotAfter
-
-# 给服务分配证书
-Enable-ExchangeCertificate -Thumbprint <thumbprint> -Services SMTP,IIS
-```
-
-**证书要点**：
-
-```
-① SMTP 需要证书（用于 TLS）
-② IIS 需要证书（OWA/ECP）
-③ 多域名用 SAN 证书
-④ 到期前 30 天必须续（否则全站 TLS 失败）
-```
-
-**"证书过期导致全公司邮件客户端报错"是最常见的年度事故**。
-
-### 反垃圾配置基线
-
-```powershell
-# 查看反垃圾相关
-Get-ContentFilterConfig
-Get-SenderReputationConfig
-Get-IPBlockListProvider
-
-# SPF/DKIM/DMARC 由 DNS 与传输代理负责
-Get-TransportAgent
-```
-
-**建议**：
-
-```
-① 开启 SPF 校验（不通过则拒绝或标记）
-② 配置 DKIM 签名（能显著提升送达率）
-③ DMARC 先 p=none 观察，再 p=quarantine
-④ IP 声誉维护（不要用共享 IP 发信）
-```
-
-### 检查清单
-
-```
-□ 定位到七段中的哪一段（不瞎改）
-□ Get-Queue 看积压
-□ Get-MessageTrackingLog 全链路追踪
-□ Test-NetConnection 测 25 端口
-□ MX 解析正确且无残留
-□ SPF/DKIM/DMARC 用工具实测
-□ 连接器权限正确（禁止匿名中继）
-□ Transport 日志定期清理
-□ 证书到期监控（30 天预警）
-□ DAG 副本与内容索引状态监控
-□ OWA 与客户端双路验证
-```
+- 邮件不通先分七段：DNS/MX、入站 25、反垃圾、邮箱容量、连接器、队列、证书，范围先判全员还是个别用户。
+- 网络层先 DNS 后端口，核对防火墙安全组与反向解析；内容层查隔离区与配额，不把误杀和满箱误报成系统故障。
+- 传输层看连接器路由、队列积压与证书有效期，分清入站、出站与内部连接器。
+- `Get-Queue` 看堵塞位置，`Get-MessageTrackingLog` 还原每一跳，`Test-ServiceHealth` 先确认服务在线。
+- 双向测试：内部闭环 → 外部出站 → 外部入站，唯一主题便于日志检索，修复后重跑确认送达。
+- 日常监控队列长度、服务健康与证书到期，故障对照基线区分新增问题与长期隐患。

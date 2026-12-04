@@ -1,228 +1,97 @@
 ---
 title: 从 VMware 迁到 KVM：一份能照着做的迁移方案
-description: 为什么要迁、三种迁移方式（在线/离线/在线热迁）、磁盘格式转换、驱动与网络适配、以及迁移后的验证清单。
+description: virt-v2v 前置，磁盘转换与 virtio 注入，网桥适配，agent 校时，迁移验证清单与回退窗口。
 date: 2025-04-17
 tags: [虚拟化,KVM,迁移]
 ---
 
-### 为什么迁
+### 起因：要把一批 VMware 虚机搬到 KVM，磁盘格式、驱动与网络都要重新适配
 
-```
-① 授权成本（vSphere 按 CPU/核 收费，且逐年涨）
-② 国产化/信创要求
-③ 想统一到开源栈（Proxmox/KubeVirt/OpenStack）
-```
+虚拟化平台迁移不只是复制磁盘：VMware 虚拟硬件、半虚拟化驱动、虚拟网络交换机在 KVM 下都要换成对应实现。直接搬磁盘常出现网卡不认、磁盘控制器不匹配、时间不准等问题。本篇给一份能照着做的迁移方案：迁移方式与前置、磁盘格式转换与 virtio 驱动注入、网络从 vSwitch 到桥接、guest-agent 与时间同步，以及迁移后验证清单和回退窗口；不展开各平台商业迁移工具细节。
 
-**但也有不该迁的**：
+### 迁移方式与前置条件
 
-```
-① 用了 vSphere 独有能力（DRS/FT/vMotion 跨机房）
-② 有大量 Windows 老系统（驱动兼容麻烦）
-③ 团队只熟 VMware
-```
-
-### 三种迁移方式
-
-| 方式 | 停机 | 复杂度 | 适用 |
-| --- | --- | --- | --- |
-| 离线（关机拷贝磁盘） | 长（分钟到小时） | 低 | 小规模、可停机 |
-| 在线（增量同步后切换） | 短（分钟） | 中 | 大多数场景 |
-| 在线热迁（vMotion 类似） | 几乎为零 | 高 | 关键业务 |
-
-**推荐顺序**：先离线迁几台验证流程 → 再做在线迁移。
-
-### 离线迁移（最可控）
-
-**步骤**：
+迁移分离线与在线两类：离线先关机导出磁盘再转换导入，简单可靠但有停机窗口；在线热迁在源机运行中复制块，停机短但对网络与源负载要求高。前置先盘点：虚机配置（CPU、内存、磁盘数与大小）、操作系统版本、静态 IP 与依赖服务、许可证绑定。源机做快照或备份，迁移期间保留回退能力；目标 KVM 宿主机预留足够存储与网络桥接。
 
 ```bash
-# 1. 在 VMware 里关机
-# 2. 导出磁盘（vmdk）
-# 3. 转成 qcow2（KVM 常用格式）
-qemu-img convert -p -O qcow2 disk.vmdk disk.qcow2
-
-# 4. 检查信息
-qemu-img info disk.qcow2
+# 查看源虚机磁盘与配置（VMX 或 libvirt 清单）
+virt-inspector -a /vm/guest.vmdk
+# 列出目标宿主机可用存储与网络
+virsh pool-list
+virsh net-list
 ```
 
-**注意 vmdk 的两种形态**：
+前置检查还包括源机是否装了 VMware 专用工具，迁移后需要替换为 KVM 对应组件。磁盘分区、卷组与 LVM 配置随镜像带走，注意磁盘顺序与设备名变化。先选一台非关键业务做试点，跑通流程再批量，避免直接在生产机上摸索。
 
-```
-单文件（-flat.vmdk + 描述文件）
-多文件（-s001.vmdk, -s002.vmdk...）
-→ 多文件要先合并：vmware-vdiskmanager -r disk.vmdk -t 0 merged.vmdk
-```
+迁移前盘点网络依赖：静态 IP、网关、DNS、主机名与防火墙规则，以及对外部服务的固定地址绑定。许可证按软件类型确认能否随虚拟机迁移，绑定硬件指纹的授权需要重新激活。源机上的定时任务、服务自启动、挂载点与共享配置一并记录，避免迁过去只剩系统。目标宿主机确认 CPU 架构兼容、内存与存储余量、网桥与虚拟网络可用，必要的 virtio 驱动镜像就位。
 
-### 在线迁移（用 virt-v2v）
+离线迁移停机窗口明确：关机、导出、转换、导入、启动验证各阶段耗时要估算，数据库类业务先做一致性快照或备份。在线热迁要求源与目标网络带宽充足、源负载可控，迁移过程持续同步块变化，最后短暂停机切流。无论哪种方式，源机在观察期内保留不销毁，作为回退基础。试点机记录完整流程与踩坑，形成批量迁移清单与检查项。
 
-**`virt-v2v` 是官方工具，专门做"VMware → KVM"**：
+### 磁盘转换与驱动注入
+
+磁盘格式在 VMware 多为 vmdk，KVM/qemu 常用 qcow2 或 raw。`qemu-img convert` 完成格式转换，可同时调整预分配方式；转换后核对磁盘大小、分区表与可引导性。驱动是迁移关键：Linux 一般自带 virtio 驱动，Windows 需要注入 `virtio-win` 镜像里的磁盘与网卡驱动，否则转换后找不到系统盘或网卡。
 
 ```bash
-# 从 vCenter 直接拉（无需关机）
-virt-v2v -i vmx -it vddk \
-  -o libvirt -os /var/lib/libvirt/images \
-  -op /var/lib/libvirt/images \
-  "vpx://user@vcenter.example.com/Datacenter/esxi1/VMName"
-
-# 或从导出的 vmx 目录
-virt-v2v -i vmx -o libvirt -os /var/lib/libvirt/images /path/to/vm.vmx
+# vmdk 转 qcow2，按需指定预分配
+qemu-img convert -f vmdk -O qcow2 -p source.vmdk dest.qcow2
+# 核对镜像信息与分区
+qemu-img info dest.qcow2
+virt-filesystems -a dest.qcow2 --all --long -h
 ```
 
-**`virt-v2v` 自动做的事（这是它最大的价值）**：
+virtio 驱动提升磁盘与网卡性能，但要在系统内可见驱动才能挂 virtio 控制器。Windows 迁移常见做法：先以兼容驱动启动注入 virtio-win 驱动，再切换到 virtio 磁盘与网卡。转换过程不要压缩损坏元数据，引导扇区与 EFI 分区按源机类型保留。磁盘多块时逐块转换并核对顺序，避免系统盘与数据盘错位。
 
-```
-① 转换磁盘格式（vmdk → qcow2/raw）
-② 移除 VMware Tools，安装 virtio 驱动
-③ 改网卡配置（从 e1000 改成 virtio）
-④ 改 grub/内核参数（适配 virtio 磁盘）
-⑤ 改 Windows 的注册表（关键！否则蓝屏）
-```
+磁盘格式选择影响性能与空间：raw 直接映射、开销小但占满预分配空间；qcow2 支持稀疏与快照，适合按需分配。`qemu-img convert` 可在格式间转换，`qemu-img info` 核对虚拟大小、实际占用与簇状态。预分配方式按业务 IO 要求选，数据库类低延迟负载避免过度稀疏带来的写放大。转换后用 `virt-filesystems` 或挂载检查分区表、文件系统与卷组完整，确认 LVM 物理卷与逻辑卷随镜像保留。
 
-**如果没有 `virt-v2v` 手工迁移，Windows 大概率蓝屏**（INACCESSIBLE_BOOT_DEVICE），因为启动时加载的是 LSI 控制器驱动。
+引导方式要匹配：BIOS 与 EFI 分区表类型不同，转换后启动失败先查固件类型与引导分区。Windows 迁移后设备管理器里旧存储、网卡驱动可能残留，清理后再装 virtio 驱动。Linux 一般自带 virtio，核对内核模块与磁盘/网卡识别即可。镜像校验比对源与目标的文件清单、磁盘用量，发现缺分区或卷组异常先回退，不强行启动。
 
-### 手工迁移 Windows 的关键步骤
+### 网络适配与时间同步
 
-**必须提前装 virtio 驱动**：
-
-```
-① 在 VMware 里给 Windows 装 virtio-win 驱动（Red Hat 提供 ISO）
-② 关键：把 viostor（磁盘）与 netvios（网卡）设为"启动时加载"
-   sc config viostor start= boot
-③ 关机 → 迁磁盘 → KVM 里用 virtio 磁盘启动
-```
-
-**如果已经蓝屏了**：
-
-```
-进恢复模式 → 用 DISM 注入驱动
-或挂载磁盘到另一台 VM，用离线注册表修改
-```
-
-**建议：先在测试环境迁一台 Windows，验证流程再批量做。**
-
-### KVM 侧的定义
+网络从 VMware vSwitch 对应到 KVM 网桥（如 br0），虚机网卡模型改为 virtio 或 e1000e 兼容模式。静态 IP、网关、DNS 配置在系统内保留，迁移后核对网卡名与路由；若源机网卡名与新驱动不一致，调整系统网络配置。时间同步方面，KVM 虚机装 `qemu-guest-agent` 并由宿主机或 NTP 校正时钟，避免虚机时钟漂移影响证书、日志与认证。
 
 ```xml
-<domain type='kvm'>
-  <name>app01</name>
-  <memory unit='GiB'>8</memory>
-  <vcpu>4</vcpu>
-  <os>
-    <type arch='x86_64'>hvm</type>
-    <boot dev='hd'/>
-  </os>
-  <features>
-    <acpi/><apic/>
-  </features>
-  <cpu mode='host-passthrough'/>     <!-- 性能最好 -->
-  <devices>
-    <disk type='file' device='disk'>
-      <driver name='qemu' type='qcow2' cache='none' io='native'/>
-      <source file='/var/lib/libvirt/images/app01.qcow2'/>
-      <target dev='vda' bus='virtio'/>
-    </disk>
-    <interface type='bridge'>
-      <source bridge='br0'/>
-      <model type='virtio'/>
-    </interface>
-    <graphics type='vnc' port='-1' listen='0.0.0.0'/>
-  </devices>
-</domain>
-```
-
-**`cache='none'` + `io='native'`** 是性能最佳组合（直通到宿主 page cache 与 Linux AIO）。
-
-**`cpu mode='host-passthrough'`** 让 VM 看到宿主的完整 CPU 特性（性能最好，但不能热迁移到不同 CPU 的宿主）。
-
-### 网络适配
-
-```
-VMware：分布式交换机 / 标准交换机（vSwitch）
-KVM：Linux bridge / OVS / macvtap
-```
-
-**最简做法（Linux bridge）**：
-
-```bash
-# 建桥（用 nmcli，比手写配置安全）
-nmcli con add type bridge ifname br0
-nmcli con add type bridge-slave ifname eth0 master br0
-nmcli con mod br0 ipv4.addresses 10.0.0.5/24
-nmcli con mod br0 ipv4.gateway 10.0.0.1
-nmcli con mod br0 ipv4.dns 10.0.0.1
-nmcli con mod br0 ipv4.method manual
-nmcli con up br0
-```
-
-**注意**：桥接后宿主 IP 要配在 `br0` 上，不能留在 `eth0`（否则断网）。
-
-**远程操作时**：改网络前先准备好 IPMI/带外，或用 `nmcli` 的"自动回滚"（60 秒内没确认就恢复）。
-
-### 迁移后的验证清单
-
-```bash
-# 1. VM 能启动
-virsh list --all
-virsh start app01
-
-# 2. 控制台能进（VNC）
-virsh vncdisplay app01
-
-# 3. 网络通
-virsh domiflist app01
-# 在 VM 内：ip addr / ping 网关
-
-# 4. 磁盘正常
-# 在 VM 内：df -h / mount / dmesg | grep -i virtio
-
-# 5. 性能对比（关键）
-# 迁移前在 VMware 里跑一次基准，迁移后跑同样的一次
-fio --name=rw --rw=randread --size=1G --bs=4k --iodepth=32 --numjobs=4 --runtime=60
-```
-
-**性能对比是必须的**：虚拟化层换了，磁盘/网络性能可能有 10%–30% 的差异。
-
-**如果性能下降明显，检查**：
-
-```
-① 磁盘是否用了 virtio（而不是 ide/sata）
-② cache 模式（none/writeback/unsafe）
-③ CPU 是否 host-passthrough
-④ 网卡是否 virtio（e1000 性能差很多）
-⑤ 宿主是否开了 CPU 节能（影响性能）
-```
-
-### 常见问题
-
-| 问题 | 原因 | 处理 |
-| --- | --- | --- |
-| Windows 蓝屏（INACCESSIBLE_BOOT_DEVICE） | 缺 virtio 磁盘驱动 | 提前装驱动并设为 boot 加载 |
-| Linux 起不来（找不到根分区） | 内核没 virtio_blk | 用 initramfs 加 virtio 模块 |
-| 网络不通 | 网卡型号变了（MAC 变了） | 更新 udev 规则 / 配置文件 |
-| IP 变了 | DHCP 按 MAC 分配 | 保留原 MAC（`<mac address=...>`） |
-| 时间不准 | kvm-clock 未启用 | `<timer name='hpet'/>` + 装 chrony |
-| 性能差 | 用了 ide/sata 或 e1000 | 改 virtio |
-
-**"保留原 MAC"很重要**：否则 DHCP/交换机 ACL/授权都可能失效。
-
-```xml
+<!-- 网卡挂到目标网桥，驱动用 virtio -->
 <interface type='bridge'>
-  <mac address='00:50:56:aa:bb:cc'/>
-  ...
+  <source bridge='br0'/>
+  <model type='virtio'/>
 </interface>
 ```
 
-### 检查清单
+```bash
+# 安装并启用 guest-agent（客户机内）
+# Debian/Ubuntu: apt install qemu-guest-agent
+systemctl enable --now qemu-guest-agent
+```
 
-```
-□ 先迁 1–2 台验证完整流程
-□ Windows 提前装 virtio 驱动并设 boot 加载
-□ Linux 确认 initramfs 含 virtio_blk
-□ 磁盘用 virtio + cache=none + io=native
-□ 网卡用 virtio + 保留原 MAC
-□ 桥接后宿主 IP 配在 br0
-□ 远程改网络有回滚机制
-□ 迁移前后跑同一基准对比性能
-□ 验证：启动/控制台/网络/磁盘/dmesg
-□ 保留原 VM 快照至少一周（可回退）
-```
+网络验证分两层：虚机内部能网关互通，外部能按预期访问；防火墙与安全组规则在目标平台重放。网卡模型先用兼容模式保证启动，再切性能模型。时间同步检查时区、NTP 状态与时钟偏差，域环境与 HTTPS 对时钟敏感，漂移要在迁移窗口内修正。
+
+`qemu-guest-agent` 提供宿主机获取客户机信息、优雅关机与文件系统冻结的能力，迁移后安装并启用，配合 NTP 校正时钟。旧平台专用工具卸载干净，避免与 KVM 驱动冲突造成设备异常。网卡名在新驱动下可能变化，系统网络配置按新接口名调整，避免启动后拿不到地址。桥接 br0 对应物理网络，确认 VLAN、网关与源环境一致，跨网段路由在目标平台补齐。
+
+服务验收按清单逐项过：系统引导、磁盘数据、网络地址、业务进程、监听端口、定时任务与应用功能。对比源机文件清单、数据库记录与配置项，核对无遗漏。性能上观察 CPU、内存、磁盘 IO 与网络延迟是否与源机相当，驱动未装全会表现为磁盘或网卡性能偏低。应用层由业务确认功能与交易正常，不只看虚机能开机。
+
+### 迁移后验证清单与回退窗口
+
+导入启动后逐项验证：系统正常引导、磁盘与数据完整、网卡拿到预期地址、服务按清单启动、应用功能与端口可用、时间准确。对比源机磁盘用量与文件清单，核对数据库、配置与定时任务。预留回退窗口：源虚机与磁盘在观察期内保留不销毁，发现问题可切回；观察期过了再清理源端。
+
+| 环节 | 动作 | 验证点 |
+| --- | --- | --- |
+| 前置盘点 | 记录配置、IP、依赖与备份 | 源机有快照，目标存储网络就绪 |
+| 磁盘转换 | vmdk→qcow2/raw，注入驱动 | 镜像可引导，分区与盘序正确 |
+| 网络迁移 | vSwitch→br0，改网卡模型 | 内部互通，外部访问与预期一致 |
+| 时间同步 | 装 guest-agent，校 NTP | 时区正确，时钟偏差在范围内 |
+| 回退 | 观察期保留源机 | 问题可切回，稳定后再清理源端 |
+
+批量迁移按试点结果固化清单与脚本，记录每台的驱动、网卡模型与特殊配置。迁移失败常见于驱动缺失、盘序错位、网络配置残留与时钟漂移，验证清单逐项排除。应用层验收由业务确认功能与性能，不只看虚机能开机。回退窗口长度按业务容忍度定，关键系统保留更长观察期。
+
+回退方案在迁移前就定好：源虚机关机保留还是镜像留档，切换路由与 DNS 怎么切回，回退判定标准是什么。观察期内监控新虚机稳定性、资源占用与业务错误率，出现无法在窗口内修复的问题即按预案切回。稳定期满后再清理源端，避免误删唯一可用副本。批量推进按分组灰度，每组验证通过再下一组，问题集中时先暂停后续迁移，不积压风险。
+
+迁移收尾更新配置文档：虚机归属、网络、备份策略与运维联系人随新平台登记。旧平台遗留的快照、镜像与账号按计划回收，不在两端长期并存造成混淆。整批迁移结束后复盘耗时分布与高频问题，沉淀成标准流程，供后续同类迁移复用。
+
+### 本章要点
+
+- 迁移先盘点配置、IP、依赖并备份源机；离线可靠有停机，在线短停机但要求网络与负载，先试点再批量。
+- `qemu-img convert` 转格式并核对大小分区；Linux 自带 virtio，Windows 需注入 virtio-win 驱动再切控制器与网卡。
+- 网络对应到 KVM 网桥，静态配置保留，先兼容模型启动再切 virtio；装 guest-agent 并校 NTP 时钟。
+- 验证覆盖引导、数据、网络、服务、应用与时间，对比源机文件清单与磁盘用量。
+- 观察期保留源机与磁盘作回退，稳定后再清理；批量迁移固化清单并记录特殊配置。
+- 失败多因驱动缺失、盘序错位、网络残留、时钟漂移，清单逐项排除，业务层验收功能性能。

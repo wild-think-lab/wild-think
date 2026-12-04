@@ -1,162 +1,94 @@
 ---
 title: Hyper-V 实战：Windows 上的虚拟化怎么配才不踩坑
-description: 启用条件、虚拟交换机三种模式、与 VMware 的冲突、动态内存与检查点、以及"虚拟机网络不通"的排查顺序。
+description: Hyper-V 实战：三种交换机，内存与启动内存，标准生产检查点差异，CPU 兼容迁移，排障与共存冲突。
 date: 2024-11-22
 tags: [Windows,虚拟化,网络]
 ---
 
-### 启用条件
+### 起因：想在 Windows 上开虚拟机，交换机和内存怎么配都不顺手
 
-```
-① CPU 支持 VT-x/AMD-V，且 BIOS 里开启
-② 系统为 Windows 10/11 专业版、企业版或 Server（家庭版无 Hyper-V 管理器）
-③ 内存 ≥ 8G（跑两台以上建议 16G+）
-```
+在 Windows 上跑虚拟机，新手常卡在：网络怎么连出去、内存给多少、快照能否当备份、换机器迁移注意什么，以及和 WSL2、容器或其他虚拟化软件会不会打架。Hyper-V 配置项不少，多数问题来自交换机选错、内存模式不匹配负载、检查点误用。本篇按实战顺序讲：启用条件与共存冲突、三种交换机、动态内存与启动内存、标准与生产检查点差异、CPU 兼容迁移，最后是排障命令。
 
-检查：
+### 启用条件与共存冲突
+
+Hyper-V 需要 CPU 支持硬件虚拟化并在 BIOS 开启，系统为专业版、企业版或服务器版本，内存满足多机运行需求。启用后宿主机会被 Hypervisor 接管，这会影响其他虚拟化方案：老版本 VMware Workstation、VirtualBox 可能变慢或无法启动，新版虽能运行但性能下降。WSL2 与 Windows 容器底层也依赖同一套虚拟化机制，和 Hyper-V 共存时注意资源争抢与版本兼容。
 
 ```powershell
+# 检查虚拟化支持与 Hyper-V 可选功能状态
 systeminfo | Select-String "Hyper-V"
-# 需要看到 "已检测到虚拟机监控程序" 或 四项均为 是
 Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All
 ```
 
-启用：
+启用 Hyper-V 功能后需要重启生效。同一台机器上不要同时指望两套 Type-2 虚拟化软件都满性能运行，按主用方案取舍。内存不足时多台虚拟机同时启动会互相挤压，规划好宿主内存总量。启用前确认 CPU 虚拟化开关已在固件打开，否则功能装上也无法启动虚拟机。
 
-```powershell
-Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -All
-# 重启后
-Get-VM
-```
+### 虚拟交换机三种类型
 
-**注意**：启用 Hyper-V 后，宿主机会被 Hypervisor 接管，**VMware Workstation 老版本、VirtualBox 会变慢或无法启动**（新版能用但性能下降）。装 WSL2 也会启用 Hyper-V。
+虚拟交换机决定虚拟机网络怎么连通，分外部、内部、私有三种。外部绑定物理网卡，虚拟机与局域网同网段，可被局域网访问；内部只在宿主与虚拟机之间互通，不连外网；私有只在虚拟机之间互通，宿主也不接入。
 
-### 虚拟交换机三种模式
-
-| 类型 | 行为 | 适用 |
+| 交换机类型 | 行为 | 适用场景 |
 | --- | --- | --- |
-| 外部（External） | 绑定物理网卡，VM 与局域网同网段 | 需要被局域网访问的 VM |
-| 内部（Internal） | 宿主机与 VM 互通，不连外网 | 纯内网实验 |
-| 私有（Private） | 只有 VM 之间互通，宿主机也不行 | 隔离测试 |
+| 外部 External | 绑定物理网卡，VM 与局域网同网段 | 需要被局域网访问的虚拟机 |
+| 内部 Internal | 宿主与 VM 互通，不连外网 | 纯内网实验，可再配 NAT 出网 |
+| 私有 Private | 仅 VM 之间互通，宿主也不接入 | 完全隔离的测试环境 |
+| 内部加 NAT | 内部交换机加地址与 NAT 规则 | 内网实验虚拟机共享宿主出口 |
 
-创建外部交换机：
+创建外部交换机时要保留宿主管理系统接入，否则建完交换机宿主可能断网。内部网络需要出网时，在宿主给内部虚拟网卡配地址并建 NAT，虚拟机把该地址当网关。
 
 ```powershell
 New-VMSwitch -Name "ExtNet" -NetAdapterName "以太网" -AllowManagementOS $true
-```
-
-**`-AllowManagementOS $true` 是关键**：否则创建交换机后宿主机会失去网络（远程连不上）。
-
-内部网络做 NAT：
-
-```powershell
 New-VMSwitch -Name "LabNet" -SwitchType Internal
-New-NetIPAddress -IPAddress 192.168.100.1 -PrefixLength 24 -InterfaceAlias "vEthernet (LabNet)"
-New-NetNat -Name "LabNat" -InternalIPInterfaceAddressPrefix 192.168.100.0/24
 ```
 
-VM 内设 192.168.100.10/24，网关 192.168.100.1。
+交换机绑错物理网卡、公司网络限制虚拟机 MAC、虚拟机内防火墙拦截，都是网络不通的常见来源。交换机类型按实验目的选，不要为了省事把内网实验也绑到外部网卡。
 
-### "虚拟机网络不通"的排查顺序
+### 内存：动态内存与启动内存
 
-```powershell
-# 1. VM 连的是哪个交换机
-Get-VMNetworkAdapter -VMName "vm1" | Select SwitchName, IPAddresses
-
-# 2. 交换机类型对不对（外部交换机绑的是哪块网卡）
-Get-VMSwitch | Select Name, SwitchType, NetAdapterInterfaceDescription
-
-# 3. 宿主机上的 vEthernet 适配器状态
-Get-NetAdapter | Where Name -like "vEthernet*" | Select Name, Status
-
-# 4. VM 内是否拿到 IP（DHCP 或静态）
-```
-
-四个常见原因：
-
-| 原因 | 表现 |
-| --- | --- |
-| 交换机绑定错网卡 | 宿主机能上网，VM 不能 |
-| 忘记 `-AllowManagementOS` | 建交换机后宿主机断网 |
-| 公司网络限制 MAC | VM 无法获取 DHCP |
-| VM 内防火墙 | 能被 ping 但不能访问端口 |
-
-### 动态内存与静态内存
+内存配置分静态与动态。启动内存是虚拟机开机时拿到的内存；动态内存在此基础上设最小与最大范围，运行时按负载在区间内伸缩。静态内存固定分配，不随负载调整。
 
 ```powershell
-# 动态内存（适合测试环境）
+# 动态内存：启动 4GB，最小 2GB，最大 8GB
 Set-VM -Name "vm1" -DynamicMemory -MemoryMinimumBytes 2GB -MemoryStartupBytes 4GB -MemoryMaximumBytes 8GB
-
-# 静态内存（适合数据库等稳定负载）
+# 静态内存：固定 8GB
 Set-VM -Name "vm2" -StaticMemory -MemoryStartupBytes 8GB
 ```
 
-**动态内存不适合**：数据库（缓存会被压缩）、需要预留大页的应用、对延迟敏感的服务。
+动态内存适合测试环境与波动负载，能在多台虚拟机间弹性调剂；但数据库、需要预留大页的应用、对延迟敏感的服务不适合动态内存，缓存可能被压缩回收，性能波动明显。启动内存要保证系统与应用启动阶段够用，不能压到最低值导致开机卡住。内存上限结合宿主总量设定，避免多台同时跑到上限挤占宿主。静态内存给稳定的生产型负载，换来可预期的内存表现。
 
-### 检查点（快照）
+### 检查点：标准与生产差异
+
+检查点是虚拟机在某一时刻的状态快照，分标准与生产两种。标准检查点保存虚拟机内存状态、磁盘与设备状态，可回到当时运行中的现场；生产检查点只静默数据、保证应用一致性，不保留活动内存状态，更接近真实备份点。
 
 ```powershell
 Checkpoint-VM -Name "vm1" -SnapshotName "before-upgrade"
 Get-VMSnapshot -VMName "vm1"
 Restore-VMSnapshot -VMName "vm1" -Name "before-upgrade" -Confirm:$false
-Remove-VMSnapshot -VMName "vm1" -Name "old"
 ```
 
-**检查点不是备份**：它存在同一块磁盘上，磁盘坏了全丢。生产 VM 做检查点会显著增加 IO（AVHDX 链）。
+检查点不是备份：它存在同一块虚拟磁盘上，磁盘损坏则全部丢失，多个检查点还会形成差异盘链增加 IO。关键操作前打一个检查点做回退保险，确认稳定后及时合并删除，不要长期堆叠。需要长期保留的状态，应导出虚拟机或备份到其他介质，而不是依赖检查点。生产负载优先用生产检查点，避免标准检查点的内存状态与应用一致性风险。
 
-建议：
+### CPU 兼容模式与迁移
 
-- 做完关键操作前打一个检查点。
-- 确认没问题后**合并（删除）检查点**，别留一堆。
-- 需要长期保留 → 导出或备份到其他介质。
+虚拟机在不同物理宿主间迁移时，CPU 指令集特性可能不一致：目标宿主缺少源宿主用过的特性，虚拟机迁移后可能无法启动或异常。CPU 兼容模式向虚拟机暴露一套通用的 CPU 特性集合，屏蔽宿主间差异，便于在不同型号宿主之间迁移。
 
-### 磁盘：动态扩展 vs 固定
+开启兼容模式后，虚拟机不使用宿主特有的高阶指令集，换取跨主机迁移的兼容性。计划做实时迁移或离线迁移到 CPU 型号不同的宿主前，提前在源虚拟机上开启该模式并验证运行正常。迁移前核对双方 Hyper-V 版本、虚拟磁盘格式与网络配置。CPU 兼容模式会牺牲一部分依赖特定指令集的性能，按是否需要跨型号迁移决定开关。本地单机使用、不迁移的虚拟机不必为兼容额外牺牲性能。
+
+### 排障：Get-VM 与 Get-VMSwitch
+
+虚拟机问题先从命令行核对对象与网络配置，而不是在管理器里反复点。`Get-VM` 看虚拟机状态、内存与 CPU 分配；`Get-VMSwitch` 看交换机类型与绑定网卡；网络适配器命令看虚拟机连到哪个交换机、拿到什么地址。
 
 ```powershell
-New-VHD -Path D:\vhd\vm1.vhdx -SizeBytes 50GB -Dynamic
-New-VHD -Path D:\vhd\vm2.vhdx -SizeBytes 50GB -Fixed
+Get-VM | Select Name, State, MemoryAssigned
+Get-VMSwitch | Select Name, SwitchType, NetAdapterInterfaceDescription
+Get-VMNetworkAdapter -VMName "vm1" | Select SwitchName, IPAddresses
 ```
 
-| | 动态扩展 | 固定 |
-| --- | --- | --- |
-| 初始占用 | 小 | 等于设定大小 |
-| 性能 | 略低（有扩展开销） | 高 |
-| 空间回收 | 需手动 `Optimize-VHD` | 不需要 |
+网络不通按层排查：先看虚拟机连的交换机类型对不对，外部交换机绑的是哪块物理网卡；再看宿主上虚拟网卡状态；最后进虚拟机确认是否拿到地址、防火墙是否拦截。状态异常的虚拟机先看是否被暂停或保存，再核对资源配额。命令输出先确认对象存在，避免在错误的虚拟机或交换机上排查。与 WSL2、容器共存出现资源或网络冲突时，检查虚拟化组件版本与虚拟交换机是否被多方占用。
 
-数据库类 VM 用固定盘。动态盘用完删除数据后**空间不会自动回收**，需要：
+### 本章要点
 
-```powershell
-Optimize-VHD -Path D:\vhd\vm1.vhdx -Mode Full
-```
-
-（需要先关机）
-
-### 一个可用的内网实验配置
-
-```powershell
-# 1. 内网交换机 + NAT
-New-VMSwitch -Name LabNet -SwitchType Internal
-New-NetIPAddress -IPAddress 192.168.100.1 -PrefixLength 24 -InterfaceAlias "vEthernet (LabNet)"
-New-NetNat -Name LabNat -InternalIPInterfaceAddressPrefix 192.168.100.0/24
-
-# 2. 建两台 VM（示例，实际可用 ISO 安装）
-New-VM -Name node1 -MemoryStartupBytes 4GB -NewVHDSizeBytes 40GB -NewVHDPath D:\vhd\node1.vhdx -SwitchName LabNet
-New-VM -Name node2 -MemoryStartupBytes 4GB -NewVHDSizeBytes 40GB -NewVHDPath D:\vhd\node2.vhdx -SwitchName LabNet
-
-# 3. 启动并安装系统（挂 ISO）
-Add-VMDvdDrive -VMName node1 -Path D:\iso\ubuntu-22.04.iso
-Start-VM node1
-```
-
-VM 内设置静态 IP 192.168.100.11/12，网关 192.168.100.1，DNS 8.8.8.8 → 能上网且互相能通。
-
-### 检查清单
-
-```
-□ BIOS 开了虚拟化，系统是专业版及以上
-□ 外部交换机创建时加了 -AllowManagementOS
-□ 内网实验用 Internal + NAT，不要乱绑物理网卡
-□ 数据库类 VM 用静态内存 + 固定盘
-□ 检查点用完就合并，别当备份
-□ 与 VMware/VirtualBox 共存时注意性能下降
-```
+- 启用需 CPU 虚拟化开启、系统版本与内存满足；Hypervisor 接管后其他虚拟化软件与 WSL2、容器共存要注意性能与资源争抢
+- 交换机分外部、内部、私有：外部接局域网，内部通宿主，私有仅 VM 间；内部出网靠 NAT，外部交换机要保留宿主接入
+- 动态内存按负载在最小最大间伸缩，适合测试波动负载；数据库与低延迟服务用静态内存，启动内存保证开机够用
+- 检查点分标准与生产，标准存内存状态、生产保应用一致性；检查点不是备份，用完及时合并，长期保留要导出到其他介质
+- 跨 CPU 型号迁移前开 CPU 兼容模式屏蔽指令集差异，兼容模式牺牲部分特性性能；迁移前核对版本、磁盘与网络
+- 排障用 Get-VM、Get-VMSwitch 与网络适配器命令逐层核对状态、交换机与地址，共存冲突先查虚拟化版本与交换机占用

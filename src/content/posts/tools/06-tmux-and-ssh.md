@@ -1,190 +1,109 @@
 ---
 title: tmux 与 SSH 效率清单：把"一天敲 300 次"的活省掉
-description: tmux 的会话分离与窗口布局、SSH 的 config 与跳板复用、免密与 agent 转发、以及几条能立刻提速的操作习惯。
+description: tmux 与 SSH：会话窗口面板键位，配置别名与跳板跳转，连接复用，本地远程动态三类端口转发。
 date: 2022-10-09
 tags: [工程化,工具,SSH,命令行]
 ---
 
-### tmux：断线不掉任务的底线保障
+### 起因：一天重复敲长命令，断线后会话还全丢
 
-装好就用三件事：
+远程运维反复输入长 IP、用户名与跳板路径，SSH 断一下正在跑的进程就没了，多终端还要手动整理。tmux 把会话留在服务器上，断线重连后继续；SSH 配置把别名、跳板与连接复用固化下来。本篇聚焦终端复用与 SSH 效率：tmux 会话窗口面板键位、配置别名与 ProxyJump、连接复用，以及三类端口转发。容器远程开发另篇讨论。
+
+### tmux：会话、窗口与面板最小键位
+
+tmux 会话跑在服务器上，SSH 断开不影响会话内进程。会话是顶层容器，窗口类似标签页，面板把一个窗口切成多块。常用命令：`tmux new -s 名字` 新建会话，`tmux ls` 列会话，`tmux a -t 名字` 附着回去。前缀键默认 `Ctrl-b`，之后按命令键：`c` 开窗口、`"` 横切、`%` 竖切、方向键切面板、`d` 脱离会话。
 
 ```bash
-tmux new -s work          # 新建会话
-# Ctrl-b d                # 分离（detach），进程继续跑
-tmux ls                   # 列出会话
-tmux a -t work            # 重新接入
+# 新建、列出、附着会话
+tmux new -s work
+tmux ls
+tmux a -t work
 ```
 
-**为什么必要**：任何一次 SSH 断线，跑了两小时的 `rsync`、正在执行的数据库迁移、`apt upgrade`，都会随连接一起死。tmux 让进程挂在服务端，与你的连接解耦。
-
-`~/.tmux.conf`：
-
-```conf
-set -g prefix C-a
-unbind C-b
-bind C-a send-prefix
-
-set -g mouse on
-set -g history-limit 50000
-set -g base-index 1
-setw -g pane-base-index 1
-
-# 用 | 和 - 分屏，更符合直觉
-bind | split-window -h -c "#{pane_current_path}"
-bind - split-window -v -c "#{pane_current_path}"
-
-# 状态栏
-set -g status-left "#[fg=#ff8a3d,bold] #S "
-set -g status-right "#[fg=#888] %H:%M "
+```text
+前缀 Ctrl-b 后：
+c  新建窗口      "  横向切面板
+%  竖向切面板    方向键 切换面板
+d  脱离会话      [  进入复制滚动模式
 ```
 
-常用操作：
+脱离后进程继续在后台跑，重连服务器再 `tmux a` 回到原会话。面板切分适合并排看日志与执行命令；窗口用来区分不同项目。滚动历史用复制模式翻页，选中内容后复制。会话命名按项目区分，避免多个 work 会话混淆。
 
-```
-Ctrl-a c      新建窗口        Ctrl-a ,  重命名窗口
-Ctrl-a |      竖分屏          Ctrl-a -  横分屏
-Ctrl-a z      当前窗格放大     Ctrl-a { / }  交换窗格
-Ctrl-a [      进入复制模式（可翻历史，q 退出）
-Ctrl-a :resize-pane -D 10     下移 10 行
-```
+会话挂在服务器侧运行，SSH 断开后进程继续存活，重新连回服务器再附着会话即可恢复现场。窗口对应一块终端工作区，面板把窗口再拆成多个并排终端，三层结构先分清再记键位。退出面板不等于结束会话，误关终端后用会话列表找回归属。常用操作固定成少量快捷键，长期使用形成习惯后不必反复查手册。
 
-**会话持久化**：重启机器后会话丢失，用 `tmux-resurrect` 或 `tmux-continuum` 恢复布局。
+### ssh config：主机别名与 ProxyJump
 
-### SSH config：把长命令变成别名
+`~/.ssh/config` 给每台主机起别名，固化用户名、地址、端口与身份密钥，命令行只敲别名。跳板场景用 `ProxyJump` 让 SSH 经中转机连到目标，不必手工先登跳板再 ssh。别名配置可读可维护，新增主机只加一段，团队可同步配置模板。
 
-`~/.ssh/config`：
-
-```sshconfig
-Host lab
-  HostName 10.0.0.21
-  User ops
-  Port 22
-  IdentityFile ~/.ssh/id_ed25519
-  ServerAliveInterval 30
-  ServerAliveCountMax 3
-
-Host bastion
-  HostName jump.example.com
-  User ops
+```ssh-config
+# ~/.ssh/config
+Host web-prod
+  HostName 203.0.113.10
+  User deploy
+  Port 2222
   IdentityFile ~/.ssh/id_ed25519
 
-# 通过跳板机访问内网机器
-Host db1
-  HostName 10.1.0.5
-  User dba
-  ProxyJump bastion
+Host internal-app
+  ProxyJump web-prod
+  HostName 10.0.5.20
+  User ops
+```
 
-# 多台机器共用跳板，连接复用减少握手
-Host 10.1.*
-  ProxyJump bastion
+`HostName` 是实际地址，别名只在本地配置；`ProxyJump` 链路按顺序经过跳板。多台同网段主机可用通配别名统一选项，再逐台覆盖特殊值。配置文件权限要受控，避免私钥与别名信息外泄。连接排障先用别名 verbose 模式看走的是哪条链路。
+
+配置文件把主机名、地址、用户、端口与密钥固化成别名，一次登录不用再拼长参数。跳板机用 ProxyJump 逐级跳转，本地只写最终目标与中间跳板，无需手动先登跳板再登内网。不同环境分组管理，测试与生产条目分开，避免连错目标。代理参数与身份按主机分别指定，共享配置只保留通用默认项。
+
+### ControlMaster：连接复用
+
+ControlMaster 让到同一主机的多个 SSH 连接复用已建立的主连接，第二次登录跳过握手与认证，连接建立更快。主连接常驻，子连接共享通道，退出最后一个连接时关闭主控。配置开启后新开终端连同一主机几乎瞬时完成，减少重复认证开销。
+
+```ssh-config
+Host *
   ControlMaster auto
   ControlPath ~/.ssh/cm-%r@%h:%p
   ControlPersist 10m
 ```
 
-收益：
+`ControlPath` 套接字路径按用户、主机、端口区分，避免冲突；`ControlPersist` 设定主连接空闲保留时长。复用连接在跳板与内网场景收益明显，多次开终端执行命令时不必反复握手。主连接异常断开后子连接受影响，必要时清理残留套接字。不熟悉的环境可逐主机开启，避免全局复用带来排障困扰。
 
-- `ssh lab` 替代 `ssh -i ~/.ssh/id_ed25519 -p 22 ops@10.0.0.21`。
-- `ProxyJump` 替代"先登跳板再登内网"的两步操作。
-- `ControlMaster` 让同一目标的第二个连接直接复用已有 TCP，**从 1 秒降到 20 毫秒**。批量执行 `for h in ...; do ssh $h cmd; done` 时差别巨大。
+连接复用把第一次建立的主连接保留下来，后续子连接走同一通道，省去重复握手与认证，登录内网跳板时提速明显。主连接有存活与过期时限，异常断开后自动重建。复用目录权限要收紧，避免被其他用户冒用。频繁打开多终端时复用收益最明显，单次长连接场景差别不大。
 
-### 免密登录：一条命令搞定
+### 端口转发：三种类型
 
-```bash
-ssh-keygen -t ed25519 -C "ops@example.com"     # 比 RSA 更短更安全
-ssh-copy-id -i ~/.ssh/id_ed25519.pub lab
-```
+SSH 端口转发分三类。本地转发：把本地端口映射到远端可达地址，访问本地端口等于连到远端目标；远程转发：把远端端口映射回本地或内网，用于外部访问内网服务；动态转发：建立 SOCKS 代理，本地程序走代理经 SSH 出口访问。转发常用于临时暴露调试端口、跨跳板访问内部服务。
 
-验证：
-
-```bash
-ssh -o BatchMode=yes lab true && echo ok
-```
-
-`BatchMode=yes` 保证"如果需要密码就直接失败"，适合写脚本时判断免密是否配好。
-
-### Agent 转发与安全
-
-```sshconfig
-Host lab
-  ForwardAgent yes
-```
-
-用 `ssh-agent` 转发后，本地私钥不必复制到服务器。但要注意：**在跳板机上有 root 的人可以借用你的 agent 认证**。
-
-更安全的替代：
-
-```sshconfig
-Host lab
-  ForwardAgent no
-  # 用 ProxyJump 代替 agent 转发
-```
-
-原则：**能 ProxyJump 就不 ForwardAgent**。
-
-### 一个能省大量时间的习惯
-
-**用 `ssh host 'cmd'` 做远程单命令，而不是登录后手敲**：
+| 类型 | 命令方向 | 典型用途 |
+| --- | --- | --- |
+| 本地转发 | 本地端口 → 远端目标 | 本地访问内网数据库/服务 |
+| 远程转发 | 远端端口 → 本地侧 | 临时把本地服务暴露出去 |
+| 动态转发 | SOCKS 代理出口 | 浏览器/程序经 SSH 代理出网 |
+| 连接复用 | 主连接共享子连接 | 减少握手与重复认证 |
 
 ```bash
-# 检查 10 台机器的磁盘
-for h in web{01..10}; do
-  printf '%-8s ' "$h"
-  ssh -o BatchMode=yes "$h" "df -h / | awk 'NR==2{print \$5}'"
-done
+# 本地转发：本地 8080 转到远端内网 10.0.5.20:80
+ssh -L 8080:10.0.5.20:80 web-prod
+# 远程转发：远端 9000 转回本地 3000
+ssh -R 9000:localhost:3000 web-prod
+# 动态 SOCKS 代理
+ssh -D 1080 web-prod
 ```
 
-配合 `GNU parallel`：
+转发地址要分清绑定的是哪一侧接口，`localhost` 只对本机可达，需要共享时绑定对应地址。用完及时关闭转发，避免临时端口长期暴露。转发链路同样经过 ProxyJump 配置，多跳场景先保证基础连通。端口冲突时换本地端口，不必占用常用端口。
 
-```bash
-printf '%s\n' web{01..10} | parallel -j 5 'ssh {} "uptime | awk -F\"load average:\" \"{print \\\$2}\""'
-```
+### 常见配置与效率边界
 
-### scp / rsync 的正确选择
+效率优化建立在安全前提下：密钥认证替代密码，私钥加口令代理管理；转发与跳板权限按最小授权。ssh config 别名不要把生产与测试写混，注释标明用途。tmux 会话内进程注意工作目录与日志位置，脱离前确认任务已落盘。远程开发的容器化环境、编辑器远程连接不在本篇范围，本篇只覆盖终端复用与 SSH 连接本身。
 
-| 需求 | 工具 |
-| --- | --- |
-| 单个小文件 | `scp` |
-| 目录、需要增量、断点续传 | `rsync -avz --partial --progress` |
-| 大量小文件 | `rsync` + `--delete`，或打包后传 |
+本地转发把远端可达的端口映射到本地，适合在本地浏览器访问内网服务；远程转发把本地侧端口暴露到远端，适合临时给外部调试提供入口；动态转发建立 SOCKS 代理，由客户端程序选择走代理的流量。转发绑定地址决定谁能访问该端口，按需收紧到本机回环，避免把内网服务直接暴露到网络。转发随 SSH 会话结束而关闭，需要长期暴露应改为专门服务，不依赖临时隧道。
 
-```bash
-rsync -avz --partial --progress --exclude='.git' ./src/ lab:/srv/app/src/
-```
+效率优化的边界在于：键位与配置解决重复操作，不替代远程环境本身的稳定性；会话保留与连接复用减少断线和重复认证。多人协作时避免在共享会话里直接操作生产目标，记录操作人。配置文件按环境分组，跳板与别名集中维护，换机器时复制配置即可延续习惯。终端与 SSH 工具链保持精简，远程开发环境与容器编排另篇讨论，本篇不展开。
 
-`--partial` 让中断后能续传，`--exclude` 避免传无关文件——**没有 exclude 的 rsync 常常把 node_modules 传上去**。
+日常远程场景把常用主机写入配置别名，登录与跳转命令缩到最短；会话命名按环境与用途区分，多人或多任务同时保留时便于查找。面板布局在排查多台机器时使用，一个窗口内并排看日志与命令。密钥登录配合代理减少反复输入口令，跳板权限按目标范围收紧。端口转发用完即关，不长期占用本地或远端端口。这些习惯积累下来，重复命令次数明显下降，断线与重连造成的中断也更少。
 
-### 端口转发：三种场景
+### 本章要点
 
-```bash
-# 本地访问远端内网服务（最常见）
-ssh -L 8080:internal-svc:80 bastion
-# 现在 localhost:8080 → internal-svc:80
-
-# 远端访问本地服务（临时给外部调试）
-ssh -R 9000:localhost:8000 lab
-
-# 把远端端口当 SOCKS 代理（浏览内网面板）
-ssh -D 1080 bastion
-```
-
-`-D` 配合浏览器代理设置，可以在不装 VPN 的情况下访问内网 Web 面板。但**只用于临时排障**，长期用要走正式 VPN/零信任。
-
-### 三条纪律
-
-1. **不要在服务器上留私钥**（很多人为了免密把私钥拷上去，等于把钥匙留在锁上）。
-2. **禁用密码登录**，只留公钥：
-
-```conf
-# /etc/ssh/sshd_config
-PasswordAuthentication no
-PermitRootLogin no
-MaxAuthTries 3
-```
-
-3. **改端口不等于安全**，但能减少 90% 的自动扫描噪音。
-
-```bash
-sshd -t && systemctl reload sshd     # 改完先测配置，别把自己锁外面
-```
+- tmux 会话留在服务端，断线不丢进程：`new -s`、`ls`、`a -t` 加前缀键开窗切面板。
+- ssh config 用别名固化地址、用户、端口与密钥，`ProxyJump` 经跳板连目标，配置权限受控。
+- ControlMaster 复用主连接减少握手认证，套接字按主机端口区分，设空闲保留时长。
+- 本地、远程、动态三类转发分清方向与绑定接口，用完及时关闭临时端口。
+- 效率配置配合密钥认证与最小授权，生产测试别名分开，容器远程开发另篇处理。

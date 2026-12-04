@@ -1,244 +1,94 @@
 ---
 title: Linux 内核参数调优：八个真有用的参数与一堆没用的
-description: 网络、文件句柄、内存、TIME_WAIT，每个参数的实际作用、默认值、推荐值与"调错了会怎样"。
+description: 八个常用内核参数的作用与副作用，队列端口内存句柄连接复用，sysctl 持久化与改后验证，无证据不调默认值。
 date: 2024-07-05
 tags: [Linux,内核,性能]
 ---
 
-### 先立个规矩
+### 起因：一上来照搬网上"高性能内核参数清单"，改完性能没涨，行为反而变怪
 
-```
-不要抄"网上的一百项内核优化"
-每一项都要能回答：解决什么问题、代价是什么、如何验证
-```
+内核参数调优最常见的误区是套模板：不管业务模型，把一堆网络、内存、句柄参数按推荐值写上，出问题时分不清哪个改动引入。真正有用的参数不多，且每个都有适用前提与副作用。本篇挑八个常被问到、确有实际作用的参数，讲清各自作用、副作用与调错风险，再讲持久化方式、改完必做的验证，以及"没有证据就不要改"的那一类；网络协议细节与基准测试方法另文展开。
 
-**大多数"优化清单"是把别人的场景硬套到你的场景**。
+### 网络连接队列与端口范围
 
-### 网络：连接队列（最重要）
+`net.core.somaxconn` 是监听队列上限，应用 backlog 超过该值时多余连接被丢弃；高并发短连接服务要把它调到与应用 backlog 匹配，否则队列溢出表现为连接拒绝或重置。`net.ipv4.tcp_max_syn_backlog` 是半连接队列上限，SYN 洪泛或突发新建连接时保护握手队列。两者都是队列容量，调大只在确有队列溢出证据时有意义，单纯抬高数值不会提升吞吐。
 
-```bash
-# 全连接队列（accept queue）
-net.core.somaxconn = 65535          # 默认 4096（较新内核）
-# listen backlog 要跟上（应用侧）
-
-# 半连接队列（SYN queue）
-net.ipv4.tcp_max_syn_backlog = 8192  # 默认 128/1024
-
-# SYN cookies（极端情况下防 SYN Flood）
-net.ipv4.tcp_syncookies = 1
-```
-
-**为什么重要**：
-
-```
-高并发下队列满 → 内核丢 SYN → 客户端重试 → 表现为"连不上/超时"
-```
-
-**验证**：
+`net.ipv4.ip_local_port_range` 决定本机主动外连可用的临时端口范围，作为客户端发起大量短连接时，端口耗尽会导致无法新建出站连接；调宽范围要与系统端口规划一起看，避免与监听端口冲突。出站连接密集的服务（代理、爬虫、微服务调用）才需要关注，纯入站服务一般不用动。
 
 ```bash
-netstat -s | grep -E "listen|overflow|SYNs to LISTEN"
-ss -lnt   # 看 Send-Q 与 Recv-Q（Recv-Q 是 backlog 里的等待数）
+# 查看当前队列与端口范围
+sysctl net.core.somaxconn net.ipv4.tcp_max_syn_backlog net.ipv4.ip_local_port_range
+# 查看监听队列溢出计数（证据优先）
+ss -lnt
 ```
 
-**`ss -lnt` 的 Recv-Q 持续 > 0** → backlog 不够。
+判断是否真的溢出：看 `ss -lnt` 的 Send-Q 与连接拒绝、重置统计，队列满了内核计数会增长。没有溢出证据就把队列拉到很大，只会让积压连接在队列里排队，延迟反而升高。端口范围调整后确认不占用业务监听端口，避免新端口范围与现有服务打架。
 
-### 网络：TIME_WAIT
+队列参数要和应用 backlog 配套：Nginx、数据库等服务自身的等待队列也要调大，否则内核队列放开了，应用侧仍按默认丢弃。参数之间相互影响，只改一项观察不到全貌时，结合连接建立失败与队列计数综合判断。
+
+### 内存与交换倾向
+
+`vm.swappiness` 控制内核倾向使用交换分区的程度，取值 0–100：数值高更积极换出冷页，低则尽量留内存。数据库等要求低延迟的机器通常调低 swappiness，减少被换出后访问换页的停顿；但完全禁用交换并不等于更安全，内存超限时没有缓冲反而更容易 OOM。`vm.overcommit_memory` 决定内存分配策略：0 启发式判断，1 允许超额分配，2 只在不超过上限时分配；不同服务对分配失败的容忍度不同，不能一刀切。
 
 ```bash
-net.ipv4.tcp_tw_reuse = 1           # 允许复用 TIME_WAIT（作为客户端）
-net.ipv4.tcp_fin_timeout = 30       # 默认 60
-net.ipv4.ip_local_port_range = "1024 65535"   # 临时端口范围
+# 数据库类主机示例：降低交换倾向
+sysctl -w vm.swappiness=10
+# 查看当前分配策略
+sysctl vm.overcommit_memory
 ```
 
-**TIME_WAIT 为什么存在**：
+副作用要清楚：swappiness 过低，内存紧张时冷页挤占热页；overcommit 放开，大内存申请可能在真正写入时才失败。调整前先看业务是内存敏感的数据库，还是缓存、批处理这类可接受换页的负载。内存参数跟着实际内存压力曲线走，不凭感觉设成极值。
 
-```
-保证最后一个 ACK 能到达（防旧连接的数据混入新连接）
-```
+### 文件句柄与进程数上限
 
-**不要做的事**：
+`fs.file-max` 是系统级打开文件句柄上限，配合进程级 `ulimit -n`（或 `limits.conf`）生效；只改系统级、不改进程限制，应用仍受软上限约束。句柄耗尽表现为打开文件、建连接失败，报 "too many open files"。`kernel.pid_max` 是系统可分配进程/线程 ID 上限，线程数极多的服务才可能触及；默认值对多数业务足够，不必随手抬高。
 
-```
-① 不要设 tcp_tw_recycle（Linux 4.12 已移除，NAT 下会出错）
-② 不要为了"减少 TIME_WAIT"缩短 fin_timeout 到 1
-③ 不要无脑开 tcp_tw_reuse 在服务端（它主要对客户端有用）
+```text
+# /etc/security/limits.conf 进程级句柄上限
+appuser  soft  nofile  65535
+appuser  hard  nofile  65535
 ```
 
-**TIME_WAIT 太多的真正解法**：
+句柄调整要同时看系统级、进程级与应用配置三层：`file-max` 抬高后，`ulimit -n` 与服务单元里的 LimitNOFILE 也要对应。pid_max 调大占用的是 ID 空间而非内存，线程模型以协程为主的服务一般碰不到上限。改完用已运行进程对照 `/proc/<pid>/limits`，确认限制真正生效，而不是只改了配置文件。
 
-```
-① 用长连接（keepalive）而不是短连接
-② 客户端换端口范围（多 IP）
-③ 服务端用 SO_REUSEPORT
-```
+### TIME_WAIT 复用与参数副作用
+
+`net.ipv4.tcp_tw_reuse` 允许把处于 TIME_WAIT 的连接端口复用于新的出站连接，缓解短连接端口回收压力；它只对出站连接生效，不能替代连接池。需要注意：复用前内核会做时间戳校验，依赖 tcp timestamps；盲目开启在某些 NAT、代理场景下可能造成连接串扰。网上常被提到的 `tcp_tw_recycle` 已在新内核移除，不要再写进配置。
 
 ```bash
-# 统计
-ss -s | grep TIME-WAIT
-ss -tan state time-wait | wc -l
+# 查看 TIME_WAIT 连接数量与复用状态
+ss -ant state time-wait | wc -l
+sysctl net.ipv4.tcp_tw_reuse net.ipv4.tcp_timestamps
 ```
 
-### 网络：缓冲区
+短连接过多的根因往往是上层没做连接复用：该上连接池、长连接、keepalive 的地方没做，靠内核参数回收端口只能治标。TIME_WAIT 数量高本身不是故障信号，配合端口耗尽、新建连接失败才需要处理。判断端口与连接瓶颈要结合 ss 统计：TIME_WAIT 居高不下伴随新建连接失败，才说明端口回收紧张；单纯 TIME_WAIT 数量高是正常状态，不必为降低数字改内核。参数开启后观察出站连接成功率与异常重置，确认没有串扰再保留。
 
-```bash
-net.core.rmem_max = 16777216        # 接收缓冲上限
-net.core.wmem_max = 16777216        # 发送缓冲上限
-net.ipv4.tcp_rmem = "4096 87380 16777216"
-net.ipv4.tcp_wmem = "4096 65536 16777216"
-```
+### 持久化、验证与没证据就别改
 
-**什么时候需要调大**：
-
-```
-① 高带宽 × 高延迟链路（BDP 大）
-② 大文件传输
-```
-
-**代价**：内存占用上升（每个连接都可能用满）。
-
-**验证**：
-
-```bash
-ss -tmn    # 看每个连接的 rcv/snd buffer
-```
-
-**"带宽跑不满"常见原因就是缓冲不够**（尤其跨国链路）。
-
-### 文件句柄
-
-```bash
-fs.file-max = 2097152                     # 系统级
-# 进程级用 ulimit / limits.conf
-```
-
-```bash
-# /etc/security/limits.conf
-*  soft nofile 65535
-*  hard nofile 65535
-```
-
-**注意"systemd 服务不受 limits.conf 约束"**：
+临时用 `sysctl -w` 改当前运行值验证效果，确认合适后写进 `/etc/sysctl.d/` 下的持久化文件，`sysctl --system` 重载。参数分组存放：网络一组、内存一组、句柄一组，注释写清业务依据。改完必做验证：重读 `/proc/sys/` 对应值确认生效；跑一段业务观察队列、句柄、内存与连接指标；必要时对照变更前后曲线。没有监控数据支撑的改动，默认保留默认值——默认参数是内核在通用场景下的折中，不是等待被优化的缺陷。
 
 ```ini
-# 在 unit 里写
-[Service]
-LimitNOFILE=65535
-```
-
-**这是"改了 limits.conf 但服务还是 too many open files"的原因**。
-
-### 内存
-
-```bash
-vm.swappiness = 1                    # 尽量不用 swap（数据库/中间件机器）
-vm.overcommit_memory = 1             # Redis 官方建议（避免 fork 失败）
-vm.max_map_count = 262144            # Elasticsearch 必需
-```
-
-**逐个说清**：
-
-```
-swappiness         ：0 是最"不换出"，但 1 更安全（保留一点应急 swap）
-overcommit_memory  ：1 = 总是允许超额分配（Redis bgsave fork 需要）
-max_map_count      ：mmap 区域上限（ES/Lucene 需要大量 mmap）
-```
-
-**`vm.overcommit_memory=1` 的风险**：
-
-```
-可能 OOM killer 突然杀进程（因为允许超额）
-→ 只在对的应用上开，且保证有足够物理内存
-```
-
-### 脏页回写
-
-```bash
-vm.dirty_ratio = 10                  # 默认 20（脏页占比上限，超过就同步写）
-vm.dirty_background_ratio = 5        # 默认 10（后台开始回写）
-vm.dirty_expire_centisecs = 3000     # 脏页存活时间
-```
-
-**调小的影响**：
-
-```
-写延迟更平稳（不会出现"突然卡住几十秒"）
-写吞吐略降
-```
-
-**"磁盘 IO 周期性卡顿"往往与脏页回写有关**。
-
-### 要谨慎/不要动的
-
-```
-① net.ipv4.tcp_timestamps = 0  → 一般不要关（影响 RTT 测量与 PAWS）
-② kernel.pid_max  → 一般不需要改
-③ vm.min_free_kbytes  → 除非明确知道，不要改
-④ net.ipv4.tcp_slow_start_after_idle = 0 → 长连接场景有益，但要验证
-```
-
-**"tcp_timestamps=0" 的传说来自老内核**，现代内核不需要关。
-
-### 怎么"正确"地调
-
-**四步法**：
-
-```
-① 建立基线（压测 + 监控，记录当前指标）
-② 只改一个参数
-③ 再压测，对比指标
-④ 有改善才保留，否则回滚
-```
-
-**没有基线的调优是玄学**。
-
-### 一个可直接用的"Web 服务"配置
-
-```bash
-# /etc/sysctl.d/99-web.conf
+# /etc/sysctl.d/99-app-tuning.conf
 net.core.somaxconn = 65535
-net.ipv4.tcp_max_syn_backlog = 8192
-net.ipv4.tcp_syncookies = 1
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.ip_local_port_range = "1024 65535"
-net.ipv4.tcp_fin_timeout = 30
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.ipv4.tcp_rmem = "4096 87380 16777216"
-net.ipv4.tcp_wmem = "4096 65536 16777216"
-net.ipv4.tcp_keepalive_time = 600
-net.ipv4.tcp_keepalive_intvl = 30
-net.ipv4.tcp_keepalive_probes = 3
-fs.file-max = 2097152
-vm.swappiness = 1
-vm.dirty_ratio = 10
-vm.dirty_background_ratio = 5
+net.ipv4.ip_local_port_range = 1024 65535
+vm.swappiness = 10
+fs.file-max = 1048576
 ```
 
-```bash
-sysctl --system
-```
+| 参数 | 真实作用 | 调错风险 |
+| --- | --- | --- |
+| somaxconn / syn_backlog | 监听与半连接队列容量 | 无证据抬高只增排队延迟，不升吞吐 |
+| ip_local_port_range | 出站临时端口范围 | 范围过宽与监听端口冲突 |
+| swappiness | 交换分区使用倾向 | 过低内存紧张时无缓冲，易 OOM |
+| overcommit_memory | 内存超额分配策略 | 放开后大申请可能写入期才失败 |
+| file-max + ulimit | 系统/进程句柄上限 | 只改一层，应用仍受软限约束 |
+| tcp_tw_reuse | 出站 TIME_WAIT 端口复用 | 依赖时间戳，NAT 场景可能串扰 |
 
-**注意**：
+### 本章要点
 
-```
-① 不要直接在生产 apply（先在测试压测）
-② 记录变更（哪个参数、为什么、验证结果）
-③ 不同角色（Web/DB/缓存）用不同文件（99-web.conf / 99-db.conf）
-```
-
-### 检查清单
-
-```
-□ 有压测基线再谈调优
-□ somaxconn 与 listen backlog 对齐
-□ 用 ss 看 backlog 与 TIME_WAIT
-□ 高带宽链路调大 tcp_rmem/wmem
-□ systemd 服务的 LimitNOFILE 单独设
-□ 数据库机器 swappiness 调低
-□ ES 机器 max_map_count 调大
-□ 脏页回写参数按"延迟稳定性"取舍
-□ 不抄网上的百项优化
-□ 每次只改一个参数并复测
-□ 参数按角色分文件，有变更记录
-```
+- 队列参数（somaxconn、syn_backlog）按溢出证据调整，没有队列满的计数不抬高，避免积压连接排队。
+- 端口范围为出站短连接服务关注，调宽后避开业务监听端口；纯入站服务一般不动。
+- swappiness 按内存敏感程度调低，overcommit 看服务对分配失败的容忍度，不设极值。
+- 句柄要系统级、进程级、应用配置三层对齐，pid_max 默认通常够用，改完读 `/proc/<pid>/limits` 核对。
+- tw_reuse 只缓解出站端口回收，根因仍在上层连接复用；废弃的 tw_recycle 不要再写进配置。
+- 临时 `sysctl -w` 验证后写入 sysctl.d 持久化，改完重读值并对照指标曲线；无证据不改默认参数。

@@ -7,80 +7,91 @@ minutes: 45
 
 ## 一、先弄懂它是什么
 
-把弹性伸缩想成奶茶店按排队人数调吧台：排队变长就加一个工位，队伍变短就撤工位。调工位的依据是"人均负荷"，而人均负荷要先知道每个工位预留了多大操作面（requests）；预留面写大了，利用率永远偏低，预留面写小了，人一进来就挤。自动扩缩器每隔一段周期看一次指标，算一遍该有多少工位，再决定加还是撤。
+把弹性伸缩想成奶茶店按排队人数调吧台：先测清一个吧台（单副本）能承接多少单，再按高峰排队量算该开几个工位；指标选错、预留失真或下游有瓶颈，加再多工位也排不动。本章从容量模型出发讲指标选型、事件驱动缩零与扩容无效排查，上线十项判定另有章节。
 
-一句话定义：HPA（HorizontalPodAutoscaler）按资源或自定义指标在最小与最大副本之间自动增减工作负载副本；KEDA 在 HPA 之上接事件源，按队列积压、消息数等触发扩缩，支持缩到零。边界：弹性只调副本数，不解决下游瓶颈、慢启动和容量碎片；扩不上去时先看前提与下游，不要只怪算法保守。
+一句话定义：本章讲单副本承载量怎么测、HPA 指标选型（CPU/QPS/队列深度）、KEDA scaler 与缩零代价、扩容没用的五因（requests 失真、就绪慢、节点无余量、下游瓶颈、连接池上限）、容量评审输入清单。边界：不重复上线清单式判定与探针配置细节。
 
-这张表是本节的字典，卡住时回来查一行就行。
+### 容量模型与单副本承载量
 
-| 词 | 一句话解释 |
-| --- | --- |
-| HPA | 水平 Pod 自动扩缩器，按指标在 minReplicas 与 maxReplicas 之间增减副本 |
-| 副本 | 同一工作负载同时运行的 Pod 数量，多副本分散流量并提供冗余 |
-| requests | 容器向调度器预留的资源量，HPA 算 CPU 利用率时分母取它 |
-| 利用率 | 当前实际用量除以 requests 的比值，不是除以 limits |
-| 指标同步周期 | HPA 从指标源拉取最新数值并决策的间隔，默认约 15 秒 |
-| 稳定窗口 | 扩缩决策前回看一段历史指标的时长，用来滤掉瞬时毛刺 |
-| 自定义指标 | CPU、内存之外的业务指标，如 QPS、队列积压、延迟 |
-| autoscaling/v2 | HPA 当前稳定 API 版本，支持资源、Pods、外部三类指标 |
-| KEDA | 事件驱动自动扩缩器，把队列、消息流等事件源接到扩缩决策上 |
-| scale-to-zero | 无负载时副本缩到 0，有新请求或新消息再从 0 拉起 |
-| 冷启动 | 从 0 拉起容器到能接流量的全过程，含拉镜像、起进程、建连接 |
-| maxReplicas | 副本数上限，超过它即使指标再高也不会继续扩容 |
+容量规划先回答"一个副本扛多少"：在压测中逐步加压，找到单副本 CPU、内存、延迟错误率同时逼近阈值的承载上限。单副本承载量乘以目标副本数，再留冗余得到集群容量基线。承载量要按真实业务混合压，而不是只跑空请求；记录不同并发下的 P99 延迟与错误率，找到拐点。单副本上限测不清，HPA 目标利用率与副本数都缺乏依据。
+
+压测要覆盖读写下比例、接口组合与依赖数据量，单独压一个热门接口得到的上限不能代表整体。拐点之后继续加压，延迟与错误率会非线性恶化，这个边界就是副本承载量的天花板。容量基线还要结合业务高峰曲线与增长预期，留出季度增长余量，而不是只按当前均值拍副本数；基线每季度或大促后回看一次，随业务结构变化修正。
+
+### HPA 指标选型
+
+CPU 指标反映计算密集负载；QPS/请求率反映入口吞吐；队列深度反映积压型消费。等待下游、I/O 密集、排队类服务 CPU 往往空闲，用 CPU 会判错瓶颈，应换业务指标。选型先定位瓶颈类型：CPU 打满用 CPU，接口吞吐受限用 QPS，消息积压用队列长度。指标要能被 HPA 采集到，自定义指标经适配器暴露；目标值按容量基线与可接受延迟设定，不是越低越好。
+
+### KEDA 事件驱动与缩零代价
+
+KEDA 在 HPA 之上接事件源（队列、消息流、定时器等），按积压量触发扩缩，支持缩到零。无负载时副本为零，新消息进来从冷启动拉起，经历拉镜像、起进程、建连接；积压消息不丢，但消费延迟在新副本就绪前升高。缩零省下闲置资源，代价是首请求与积压期延迟。在线延迟敏感服务保留最小副本，离线任务才考虑缩零；KEDA scaler 的阈值与轮询间隔按事件量调。
+
+### 扩容没用的五类原因
+
+一、requests 失真：没写 requests 或预留过大，HPA 算不出利用率，调度也按错误分母预留。二、就绪慢：扩容完成后探针未通过，新副本迟迟不接流量，看起来没扩上去。三、节点无余量：新副本 Pending，节点资源或亲和不满足。四、下游瓶颈：数据库、缓存、下游接口先被压垮，加上游副本只是加压。五、连接池上限：副本增多打满下游连接池，新副本拿不到连接。五类要逐项排除，不能只怪算法保守。每一类对应的症状不同：requests 失真表现为指标列 unknown 或利用率算不出；就绪慢表现为副本数涨了但 Endpoints 后端不增；节点无余量表现为新副本 Pending；下游瓶颈表现为上游 CPU 不高但延迟堆积；连接池上限表现为新副本拿不到连接、报获取连接超时。排查顺序先看 HPA 事件与 Pod 状态，再向下游与节点资源逐层核对。
+
+### 容量评审输入清单
+
+容量评审需要的输入：单副本压测拐点（CPU、内存、P99、错误率）、业务高峰与增长曲线、上下游连接上限与承载、当前 requests/limits 与实际用量、节点可分配余量、事件源积压规模。基于这些定副本区间、指标目标、最小/最大副本与是否允许缩零。评审结论落到 HPA/KEDA 配置与预留参数，而不是凭感觉拍副本数；上线后用实际指标回看基线是否合理。
+
+### 预留分母与防抖口径
+
+HPA 算利用率分母是 requests 不是 limits，requests 按实测预留，写大会让利用率长期偏低、该扩不扩。扩缩决策看一段历史指标，稳定窗口滤掉毛刺；缩容侧窗口一般长于扩容，避免刚缩完又来流量。指标采样周期、目标利用率、稳定窗口三处口径要和容量基线对齐。扩容抖动本身消耗容量，毛刺下反复扩缩比保守决策代价更高。
 
 ## 二、动手：配一套口径正确、不抖动的弹性
 
-**Step 1｜先核对弹性的三个前提**
+1. 先测单副本承载量：
 
-为什么：指标链路、requests、指标口径缺一件，HPA 拿到的就是 unknown 或算错的利用率，后面调阈值都白搭。
+压测找到单副本 CPU、延迟与错误率拐点，作为容量基线。
+
+```bash
+# 压测工具按混合业务请求逐步加压，记录并发、P99、错误率
+# 观察单副本 CPU/内存逼近阈值时的吞吐拐点
+```
+
+```text
+# 容量记录示例
+# 单副本上限：X QPS，P99 < 200ms，错误率 < 0.1%，CPU 约 70%
+# 高峰 Y QPS -> 理论副本 ceil(Y/X)，再加冗余
+```
+
+2. 核对指标链路与 requests：
+
+确认指标可取数，容器写了 requests，利用率分母正确。
 
 ```bash
 kubectl top pod -n app
-# 预期：列出各 Pod 实际 CPU、内存用量；取不到数说明 metrics-server 链路未通
-kubectl describe deployment order-api -n app | grep -A4 "resources"
-# 预期：容器段有 requests 与 limits；缺 requests 的容器无法算 CPU 利用率
-kubectl get hpa -n app
-# 预期：已有 HPA 时看 REFERENCE、副本数与指标列；TARGETS 为 unknown 先查前两项
-```
-
-偏差排查：`top` 没输出先修 metrics-server；有 top 但 describe 里没有 requests，先补资源预留，再谈 HPA。注意利用率分母是 requests，把 limits 当分母会得到偏低的利用率，扩容判断整体失真。
-
-**Step 2｜写一个 autoscaling/v2 的 CPU 型 HPA，并读口径**
-
-为什么：副本数由公式算出，理解公式才能判断"该扩几个"是否合理，而不是凭感觉调阈值。
-
-```yaml
-# hpa-order-api.yaml
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata: { name: order-api, namespace: app }
-spec:
-  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: order-api }
-  minReplicas: 3
-  maxReplicas: 10
-  metrics:
-  - type: Resource
-    resource:
-      name: cpu
-      target: { type: Utilization, averageUtilization: 60 }
+kubectl describe deployment order-api -n app | grep -A4 resources
+# 预期：top 出数；requests 与 limits 都在，requests 按实测预留
 ```
 
 ```bash
-kubectl apply -f hpa-order-api.yaml
-kubectl describe hpa order-api -n app
-# 预期：Events 与 Current Metrics 段显示当前利用率、目标利用率与计算出的副本数
+kubectl get hpa -n app
+# 预期：TARGETS 不是 unknown；指标名与瓶颈类型匹配
 ```
 
-口径：期望副本 = 向上取整（当前副本 × 当前指标值 / 目标值）。例如当前 3 副本、CPU 用量合计对应利用率 90%、目标 60%，期望副本为 ceil(3 × 90 / 60) = 5。利用率 = 当前用量 / requests，requests 写错，整个比例都错。
+3. 按瓶颈类型选指标：
 
-偏差排查：副本数一直贴在 minReplicas，先看当前利用率是不是真没到阈值；贴着 maxReplicas 且指标仍高，说明上限或节点容量不够，不是算法没扩。
-
-**Step 3｜加防抖行为，压住指标毛刺带来的反复扩缩**
-
-为什么：流量短时冲高、采集毛刺都会让指标上下跳；没有稳定窗口时副本跟着来回变，刚缩完又扩，抖动本身就消耗容量。
+计算密集用 CPU，吞吐受限用 QPS，积压消费用队列深度。
 
 ```yaml
-# hpa-order-api-behavior.yaml
+# HPA 自定义指标片段（Pods 类型，队列深度示例）
+metrics:
+- type: Pods
+  pods:
+    metric: { name: queue_depth }
+    target: { type: AverageValue, averageValue: 20 }
+```
+
+```bash
+kubectl describe hpa order-api -n app | grep -A4 "Current Metrics"
+# 预期：当前业务指标与目标值可见
+```
+
+4. 配防抖行为与副本区间：
+
+稳定窗口压住毛刺，最小最大副本按容量区间定。
+
+```yaml
 behavior:
   scaleUp:
     stabilizationWindowSeconds: 30
@@ -92,104 +103,68 @@ behavior:
     - { type: Pods, value: 1, periodSeconds: 60 }
 ```
 
-```bash
-kubectl apply -f hpa-order-api-behavior.yaml
-kubectl describe hpa order-api -n app | grep -A6 "Behavior"
-# 预期：看到扩容与缩容各自的稳定窗口与扩容速率策略
-```
+5. 逐项排查扩容无效：
 
-抖动机制：HPA 默认约 15 秒同步一次指标；扩容后缩容侧有一段稳定窗口（默认约 300 秒，可在 `behavior.scaleDown.stabilizationWindowSeconds` 调整），窗口内指标即使回落也不立刻缩，避免"刚缩完又来流量"。毛刺表现为副本数短时间内上下跳、Pod 反复拉起销毁；对策是拉长缩容稳定窗口、限制单次缩容数量，并核对指标采样是否平滑。
-
-偏差排查：缩容过于激进就把 scaleDown 窗口调长、单次只缩 1 个；扩容过于迟钝才调 scaleUp 窗口，不要把两侧窗口都压到很短。
-
-**Step 4｜把瓶颈对不上的服务换成自定义指标**
-
-为什么：CPU 不高但用户感到慢，常见于等待下游、排队、I/O 密集；这时 CPU 指标反映不出瓶颈，要换成 QPS、队列长度或延迟这类业务指标。
-
-```yaml
-# hpa-order-api-custom.yaml
-metrics:
-- type: Pods
-  pods:
-    metric: { name: http_requests_per_second }
-    target: { type: AverageValue, averageValue: 100 }
-```
-
-偏差排查：`kubectl get hpa` 的指标列应显示业务指标名与平均值；自定义指标要由指标适配器暴露到 HPA，取不到时 describe Events 会写 metric 缺失，先确认指标源在线、指标名与标签对得上。
-
-**Step 5｜用 KEDA 接事件源，并评估缩到零的代价**
-
-为什么：队列积压、任务消费这类场景有明确的"待处理量"，比 CPU 更适合做扩缩依据；KEDA 按事件源触发，可把副本缩到零。
-
-```yaml
-# scaled-worker.yaml
-# keda.sh 是 KEDA 的 API 组，不是网址
-apiVersion: keda.sh/v1alpha1
-kind: ScaledObject
-metadata: { name: mq-worker, namespace: app }
-spec:
-  scaleTargetRef: { name: worker }
-  minReplicaCount: 0
-  maxReplicaCount: 30
-  triggers:
-  - type: rabbitmq
-    metadata:
-      queueName: orders
-      mode: QueueLength
-      value: "20"
-```
-
-```bash
-kubectl get scaledobject -n app
-# 预期：看到 worker 的当前副本与触发指标；无积压时副本逐步降到 0
-```
-
-scale-to-zero 的代价：缩到零后，新消息进来要从 0 拉起，经历冷启动；队列里积压的消息不会丢（仍持久化在队列），但在新副本就绪前消费延迟会升高。对延迟敏感的在线服务应保留最小副本或预热实例，不要盲目缩零。
-
-偏差排查：事件源连不上时 ScaledObject 事件会报鉴权或连接失败；积压很高却不扩容，核对阈值 `value`、maxReplicaCount 与下游消费者能力。
-
-**Step 6｜按五个原因走一遍"扩了没效果"排查**
-
-为什么：扩容无效大多不是 HPA 不工作，而是前提、上限、下游或冷启动问题，逐项排除最快。
+按 requests、就绪、节点、下游、连接池五因核对。
 
 ```bash
 kubectl describe hpa order-api -n app
-# 预期：Events 写明指标缺失、已达上限或目标副本无法落地
 kubectl get pods -n app | grep Pending
-# 预期：有 Pending 说明新副本调度不上去；再 describe 看资源或亲和事件
+# 预期：Events 写指标缺失、达上限或副本无法落地；Pending 再查节点余量
 ```
 
-五个原因依次核对：容器没写 requests，利用率算不出；maxReplicas 太小或节点资源不足，新副本 Pending；瓶颈在下游数据库连接池、缓存或第三方接口，加副本只是加压力；冷启动太长，扩容完成时高峰已过；指标滞后或指标与真实瓶颈不相关，扩错了方向。
+下游连接池与接口上限单独核算；瓶颈在下游时先扩或限流下游，再加上游副本。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| HPA 指标列一直 unknown | metrics-server 链路未通，或容器没写 requests | `kubectl top pod` 是否出数；describe Deployment 查 resources.requests |
-| 利用率偏高却迟迟不扩容 | 指标口径错把 limits 当分母，或已达 maxReplicas | 核对 requests 与 limits；`get hpa` 看副本是否贴在上限 |
-| 副本短时间内上下反复跳 | 指标毛刺，缩容稳定窗口太短 | describe HPA 的 Behavior；调大 scaleDown 稳定窗口与单次缩容数 |
-| CPU 很低但用户仍喊慢 | 瓶颈在等待下游或排队，CPU 指标对不上 | 查下游连接池、延迟与队列长度；换 QPS/积压等自定义指标 |
-| 副本数涨了但 Pod 一直 Pending | 节点资源不足、亲和不满足或配额打满 | `describe pod` 看 Events；`describe node` 看 Allocated resources |
-| 缩到零后首批请求很慢 | 从 0 拉起的冷启动，含拉镜像、起进程、建连接 | 看冷启动时长；评估保留最小副本或预热实例 |
-| 队列积压很高却不加副本 | KEDA 事件源鉴权失败、阈值过高或上限卡住 | 查 ScaledObject 事件、trigger 阈值与 maxReplicaCount |
+| 指标列一直 unknown | 指标链路不通或缺 requests | `kubectl top pod` 取数，describe 查 resources.requests |
+| 利用率偏高却不扩容 | 分母错把 limits 当 requests，或已达上限 | 核对 requests，get hpa 看副本是否贴 maxReplicas |
+| CPU 空闲但用户喊慢 | 瓶颈在等待下游或排队，CPU 指标对不上 | 查下游连接池、延迟与队列，换业务指标 |
+| 副本涨了但 Pod Pending | 节点不足、亲和不满足或配额打满 | describe pod Events，describe node 看分配余量 |
+| 新副本长时间不接流量 | 就绪慢或探针未通过 | 看就绪条件与探针输出，核对启动时长 |
+| 加副本后下游先垮 | 下游连接池/接口承载不足 | 核算下游上限，先扩或限流下游再加副本 |
+| 缩零后首批请求很慢 | 从 0 拉起的冷启动 | 评估保留最小副本或预热实例 |
 
 ## 四、五个坑
 
-1. **把利用率分母当成 limits**：HPA 算 CPU 利用率时除以的是 requests，不是 limits。错了会怎样：按 limits 算出来的利用率整体偏低，该扩容时不扩，流量打满后限流或超时。写资源预留时先确认 requests 是按历史实测留的，再把 limits 设成突发上限。
-2. **只配扩容不配缩容防抖**：默认策略在毛刺下会跟着短时冲高扩、跟着短时回落缩。错了会怎样：副本反复拉起销毁，刚缩完又扩，容量被抖动白白消耗，日志里全是启停事件。用 `behavior` 给缩容侧留稳定窗口、限制单次缩容数量，让扩缩都看一段历史再决策。
-3. **用 CPU 指标治理 CPU 不高的慢服务**：I/O 等待、排队等下游阻塞时 CPU 往往空闲。错了会怎样：HPA 看着 CPU 正常就不扩容，用户侧延迟却持续恶化。先定位瓶颈类型，等待类、队列类服务换 QPS、积压长度或延迟指标。
-4. **以为缩到零只省钱没代价**：scale-to-zero 省下闲置副本，但从 0 拉起有冷启动，积压消息虽不丢，消费延迟在新副本就绪前会升高。错了会怎样：在线接口首请求超时，或消息队列在大促瞬间堆积。延迟敏感场景保留最小副本，离线任务才考虑缩零。
-5. **扩容前不评估下游容量**：HPA 加的是副本，数据库连接池、缓存、下游接口不会跟着扩。错了会怎样：副本越多打到下游的连接越多，下游先被压垮，上游加副本反而让故障更早爆发。扩容前先算下游连接上限与承载，必要时同步扩下游或限流。
+1. **不测单副本上限就定副本数**
+   现象：容量基线凭感觉，扩容目标与利用率缺少依据。
+   原因：没在压测中找到单副本拐点。
+   怎么避免：先压测记录 CPU、延迟、错误率拐点，再算副本区间。
+
+2. **用 CPU 治理 CPU 不高的慢服务**
+   现象：CPU 正常不扩容，用户侧延迟持续恶化。
+   原因：等待类、排队类瓶颈与 CPU 不相关。
+   怎么避免：按瓶颈换 QPS、积压长度等业务指标。
+
+3. **requests 写得过大**
+   现象：利用率长期偏低，该扩不扩，调度预留虚高。
+   原因：预留未按实测，分母失真。
+   怎么避免：requests 按历史用量留余量，定期对照实际用量调整。
+
+4. **扩容不评估下游容量**
+   现象：上游副本越多，下游连接池与接口越早被压垮。
+   原因：HPA 只加上游副本，下游不会跟着扩。
+   怎么避免：扩容前算下游连接与承载，必要时同步扩下游或限流。
+
+5. **盲目缩零省资源**
+   现象：在线接口首请求超时，大促瞬间积压。
+   原因：忽略冷启动代价，缩到零无预热。
+   怎么避免：延迟敏感服务留最小副本，离线任务才考虑缩零。
 
 ## 五、检查清单
 
 ```text
-[ ] 会跑 kubectl top 与 describe HPA，先确认 metrics-server、requests、指标口径三个前提
-[ ] 能写出期望副本公式，并说清利用率分母是 requests 不是 limits
-[ ] 会在 autoscaling/v2 里配 CPU 利用率指标，读懂 Current Metrics 与 Events
-[ ] 知道默认约 15 秒同步一次指标，会用 behavior 稳定窗口压住毛刺抖动
-[ ] 能为等待下游或排队类服务换成 QPS、积压长度等自定义指标
-[ ] 会用 KEDA 接事件源，说清 scale-to-zero 省下什么、付出什么冷启动代价
-[ ] 扩容无效时能按五个原因逐项核对：requests、上限与节点、下游瓶颈、冷启动、指标相关性
-[ ] 练习目录里保留 CPU 型与自定义型两份 HPA YAML，敢调阈值复现扩缩判断
+[ ] 压测得到单副本 CPU、内存、P99 与错误率拐点
+[ ] 容量基线按高峰业务量与冗余推算副本区间
+[ ] HPA 指标类型匹配瓶颈：CPU/QPS/队列深度选型正确
+[ ] 自定义指标能被采集，describe 可见当前值与目标值
+[ ] requests 按实测预留，利用率分母不是 limits
+[ ] 扩缩稳定窗口配好，缩容侧窗口长于扩容，压住毛刺
+[ ] KEDA 事件源阈值与轮询间隔明确，缩零代价已评估
+[ ] 扩容无效按 requests、就绪、节点、下游、连接池逐项排除
+[ ] 容量评审输入含上下游承载、节点余量与积压规模
+[ ] 上线后用实际指标回看容量基线与目标利用率是否合理
 ```

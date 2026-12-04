@@ -1,132 +1,94 @@
 ---
 title: Windows Server 的 DNS 与 DHCP 角色：域环境里的隐形地基
-description: 域控自带 DNS 怎么用、DHCP 授权机制、作用域与保留、以及"域内机器加不进域"的七成原因在这里。
+description: Windows DNS 与 DHCP：AD 区域与动态更新，命令查记录，授权与作用域选项，注册配合与排查顺序。
 date: 2022-12-19
 tags: [Windows,DNS,网络,域控]
 ---
 
-### 为什么单独讲这两个角色
+### 起因：域里机器名解析不到、地址乱分配，先查这两个角色
 
-AD 域的三根柱子是：**DNS、时间同步、Kerberos**。DNS 错了，域就不成立——不是"偶尔出问题"，是根本加不进域。
+域环境里 DNS 与 DHCP 是不显眼的地基：机器加入域、互访靠名字解析，终端地址由 DHCP 下发。DNS 区域配置不当会导致解析失败、记录不更新；DHCP 作用域或选项配错会让机器拿不到地址、网关或 DNS 不对。本篇梳理 AD 集成 DNS 区域与安全动态更新、常用检查命令、DHCP 授权与作用域选项、DHCP 与 DNS 动态注册的配合，以及出故障时的排查顺序。
 
-而且 Windows 的 DHCP 有个 Linux 没有的机制：**授权（Authorization）**，不解开这个，DHCP 服务看着在跑，客户端拿不到地址。
+### AD 集成 DNS 区域与安全动态更新
 
-### 域控上的 DNS 要点
-
-域控安装时如果勾了"DNS 服务器"，会自动建区域，并写入 AD 相关记录：
-
-```
-_ldap._tcp.dc._msdcs.example.com
-_msdcs.example.com
-example.com（正向区域，含域控 A 记录）
-```
-
-三条必须记住：
-
-1. **域控自己解析自己**：DNS 客户端首选填本机或另一台域控 IP。
-2. **不要给域控加公网 DNS 作为首选**：会导致 SRV 记录查不到，加入域失败。
-3. **`_msdcs` 区域不能删**：删了域内机器找不到域控。
-
-验证：
+域环境 DNS 通常与 AD 集成，区域数据存于活动目录，多台域控 DNS 间复制，区域可按安全策略限制更新权限。动态更新允许机器把自己的主机名与 IP 注册进 DNS；安全动态更新只允许认证对象更新对应记录，比开放动态更新更可控。区域过期清理与 scavenging 及时回收已下线机器的陈旧记录。
 
 ```powershell
-# 解析是否正常
-Resolve-DnsName dc01.example.com
-Resolve-DnsName example.com -Type SRV | Select Name, Target
-nltest /dsgetdc:example.com
-
-# DNS 客户端配置
-Get-DnsClientServerAddress -AddressFamily IPv4 | Select InterfaceAlias, ServerAddresses
+# 查看 DNS 区域与动态更新设置
+Get-DnsServerZone -Name "corp.local"
+dnscmd /zoneinfo corp.local
 ```
 
-`nltest /dsgetdc` 能直接告诉你"这台机器认为哪个是域控"，是诊断加入域问题的第一命令。
+区域复制范围、授权动态更新的账号与安全组在 DNS 管理里核对。AD 集成区域依赖域控复制健康，域控同步异常时 DNS 记录也会不一致。辅助区域与转发器按拓扑规划，内部域名走内部 DNS，外部解析转发到公网递归。记录冲突时先看是谁注册的、权限是否正确。
 
-### DHCP 角色安装与授权
+AD 集成区域把 DNS 数据存进活动目录，多台域控可同时读写，区域复制跟随 AD 复制拓扑。安全动态更新只允许已认证主机更新自身记录，避免匿名机器随意改写解析条目。区域转发与条件转发负责解析外部或独立网段，内部名称优先在本区域解析。区域老化清理回收失效记录，防止陈旧条目占用或误解析。
+
+### dnscmd 与 PowerShell 检查手段
+
+排查解析问题先用命令看区域与记录：`Get-DnsServerZone` 列区域状态，`Get-DnsServerResourceRecord` 查具体主机记录，`dnscmd` 可查看区域信息与清缓存。客户端侧用 `nslookup` 指定 DNS 服务器解析，区分是客户端缓存、本机配置还是服务端区域问题。DNS 服务器自身缓存定期清理，改动后观察记录是否生效。
 
 ```powershell
-Install-WindowsFeature DHCP -IncludeManagementTools
-
-# 关键：授权（否则服务不响应请求）
-Add-DhcpServerInDC -DnsName dhcp01.example.com -IPAddress 10.10.10.15
-
-# 创建作用域
-Add-DhcpServerv4Scope -Name "Office" -StartRange 10.10.10.100 `
-  -EndRange 10.10.10.200 -SubnetMask 255.255.255.0 -LeaseDuration (New-TimeSpan -Hours 10)
-
-# 作用域选项：网关、DNS、域
-Set-DhcpServerv4OptionValue -ScopeId 10.10.10.0 -Router 10.10.10.1
-Set-DhcpServerv4OptionValue -ScopeId 10.10.10.0 -DnsServer 10.10.10.13,10.10.10.14
-Set-DhcpServerv4OptionValue -ScopeId 10.10.10.0 -DnsDomain example.com
+# 查询某主机记录
+Get-DnsServerResourceRecord -ZoneName "corp.local" -Name "app01"
+# 清 DNS 服务器缓存
+Clear-DnsServerCache
 ```
 
-授权状态检查：
+`nslookup` 切换服务器对比多台 DNS 结果，判断复制是否一致。记录不存在时查动态更新是否写入、区域是否允许更新。DNS 服务状态与监听地址在服务管理器或 `Get-Service Dns` 核对。转发器解析外部域名失败时，检查出口与递归配置。
+
+检查时先看区域是否已加载、记录是否齐全，再从客户端方向反向解析验证。命令行查询区域与单条记录，PowerShell 适合批量导出与对比。反向查找区域保证由地址反查名称，排查机器归属时常用。DNS 服务器上的缓存与转发状态影响所有依赖它的客户端，改动前先记录当前配置。多台 DNS 服务器之间记录不一致时，比对区域复制是否完成。
+
+### DHCP 授权与作用域选项
+
+DHCP 服务在域环境需要先授权才能对外发地址，未授权的 DHCP 不响应请求。作用域定义地址池、租期与排除范围；作用域选项统一下发网关（选项 003）、DNS 服务器（选项 006）、域名后缀（选项 015）等参数。选项可在服务器级、作用域级或保留地址级设置，优先级从细到粗。
 
 ```powershell
-Get-DhcpServerInDC
+# 查看 DHCP 作用域与选项
 Get-DhcpServerv4Scope
-Get-DhcpServerv4Lease -ScopeId 10.10.10.0 | Select -First 5
+Get-DhcpServerv4OptionValue -ScopeId 192.168.10.0
 ```
 
-### 保留与排除
+地址池耗尽会导致客户端拿不到地址，核对作用域地址余量与排除范围。保留地址把特定设备绑定固定 IP，配合 MAC 识别。租期长短按网络规模调整，移动设备多的网络租期不宜过长。DHCP 服务器本身地址应静态配置，避免自身地址漂移。
 
-- **保留（Reservation）**：按 MAC 绑定固定 IP，适合打印机、投影、门禁。
-- **排除（Exclusion）**：把静态 IP 段从池里排除，避免冲突。
+### DHCP 与 DNS 动态注册的配合
 
-```powershell
-Add-DhcpServerv4ExclusionRange -ScopeId 10.10.10.0 -StartRange 10.10.10.100 -EndRange 10.10.10.120
-Add-DhcpServerv4Reservation -ScopeId 10.10.10.0 -IPAddress 10.10.10.150 `
-  -ClientId 00-11-22-33-44-55 -Description "printer-3f"
-```
+DHCP 可以代客户端把租约地址注册到 DNS：客户端直接注册或由 DHCP 代理注册，按网络环境配置。DHCP 与 DNS 配合时要保证 DHCP 服务有权限更新对应 DNS 区域，避免地址变了但 DNS 记录仍指向旧 IP。多 DHCP 服务器时避免重复注册产生冲突记录，设置凭据与更新策略一致。
 
-### 七成"加不进域"的原因
+| 故障现象 | 先查项 | 常见原因 |
+| --- | --- | --- |
+| 名字解析失败 | DNS 区域、记录、转发 | 记录缺失、区域未复制 |
+| 多台 DNS 结果不一致 | 域控复制状态 | AD 同步异常 |
+| 客户端拿不到地址 | DHCP 授权、作用域余量 | 未授权或地址池耗尽 |
+| 拿到地址但上不了网 | 网关与 DNS 选项 | 作用域选项配错 |
+| IP 变了名字仍指向旧地址 | DHCP 代注册策略 | 无权限更新 DNS 记录 |
 
-排查顺序（按命中率）：
+DNS 后缀选项配错会让客户端拼出错误域名；互访短名称依赖后缀与搜索列表。DHCP 日志与 DNS 审计日志对照，定位是地址分配问题还是注册问题。冗余 DHCP 通过多服务器拆分地址池，单台故障时另一台可接续。
 
-1. **客户端 DNS 指向公网**：`ipconfig /all` 看 DNS 服务器。指向 114.114.114.114 必失败。
-2. **时间偏差 > 5 分钟**：`w32tm /query /status`，Kerberos 对时间极敏感。
-3. **域控 DNS 里没有客户端记录**：DHCP 没配 DNS，或客户端手工设了错误 DNS。
-4. **网络不通 389/88/445 端口**：`Test-NetConnection dc01 -Port 389`。
-5. **计算机账号已存在但密码错**：`Reset-ComputerMachinePassword`。
-6. **OU 权限不足**：普通用户默认只能把机器加入默认 Computers 容器。
+DHCP 服务在域环境中必须经过授权才能对外发地址，未授权服务器启动后不会正常提供作用域。作用域选项把网关、DNS 地址、域名后缀等统一下发给客户端，客户端拿到地址后按选项配置自身网络。地址池预留与排除段按设备用途划分，静态设备用保留地址绑定 MAC，避免地址漂移。租约期限按网络规模调整，过短增加续包流量，过长导致地址回收慢。
 
-对应命令：
+### 故障排查顺序
+
+排查从客户端向上：先看本机 IP 地址与网关、DNS 配置，再查 DHCP 分配结果，然后查 DNS 区域记录与服务器解析，最后看域控复制与网络连通。客户端能拿地址但解析失败，问题在 DNS；拿不到地址，问题在 DHCP 或网络链路。分层定位避免在两个角色间来回跳。
 
 ```powershell
+# 客户端核对本机配置
 ipconfig /all
-w32tm /query /status
-Test-NetConnection dc01.example.com -Port 389
-Test-NetConnection dc01.example.com -Port 88
-nltest /dsgetdc:example.com
-dcdiag /test:dns /v
+# 释放并重新获取租约
+ipconfig /release; ipconfig /renew
 ```
 
-`dcdiag /test:dns` 是域控侧最全面的 DNS 自检，值得跑一次存档。
+记录每一层的验证结果：地址是否拿到、网关是否正确、DNS 是否可达、指定服务器解析是否成功。常见配置改动后需要刷新客户端缓存，`ipconfig /flushdns` 排除旧记录干扰。环境变更（新网段、新域控）后核对作用域、转发与区域复制是否同步调整。
 
-### 高可用
+排查时先分清是解析问题还是地址分配问题：客户端拿不到地址查 DHCP 作用域、授权与地址池；拿到地址但名称解析不到再查 DNS 区域、记录与转发。两条角色链路分开定位，避免在 DNS 里找地址分配的原因。逐台验证客户端获得的网关、DNS 与后缀是否符合作用域选项，再对比服务器侧记录是否对应。地址冲突、租约过期与区域复制异常是常见根因，按线索顺着日志与状态逐项排除。
 
-- DNS：**至少两台域控都装 DNS**，区域随 AD 复制；客户端首选/备用分别指向两台。
-- DHCP：Windows Server 2012+ 支持 **DHCP 故障转移**（成对模式），或拆分作用域（80/20）。
+域环境中 DNS 与 AD 紧密耦合，域控定位、域内主机注册都依赖 DNS 正常工作，区域记录缺失会影响成员加域与名称解析。DHCP 为客户端分配地址并把地址与名称登记到 DNS，让新入网机器可被其他主机按名称访问。两角色配合异常时，客户端可能拿到地址却无法加入域，或名称解析到陈旧地址。维护时把区域复制、动态更新与作用域选项作为整体检查，而不是孤立看待。
 
-```powershell
-Add-DhcpServerv4Failover -ComputerName dhcp01 -PartnerServerName dhcp02 `
-  -ScopeId 10.10.10.0 -ServerRole Active -SharedSecret (Read-Host -AsSecureString)
-```
+客户端排障可先看本机获取到的地址、网关与 DNS 后缀，再决定往 DHCP 还是 DNS 方向深入。
 
-### 运维清单
+### 本章要点
 
-```powershell
-# 每日
-Get-DhcpServerv4Statistics
-Get-DhcpServerv4Scope | Select Name, StartRange, EndRange, SubnetMask
-
-# 每周
-Get-DhcpServerv4Lease -ScopeId 10.10.10.0 | Measure-Object | Select Count
-dcdiag /test:dns
-
-# 变更后
-Get-DhcpServerv4OptionValue -ScopeId 10.10.10.0
-```
-
-### 一句总结
-
-域环境里的故障，**先看 DNS，再看时间，最后看权限**。这三条按顺序查，能省掉 80% 的盲目试错。
+- AD 集成 DNS 区域随域控复制，安全动态更新限制更新权限，陈旧记录定期清理。
+- 用 `Get-DnsServerResourceRecord`、`dnscmd` 与 `nslookup` 分层查区域、记录与多服务器一致性。
+- DHCP 先授权再服务，作用域地址池与选项 003/006/015 按层级设置，服务器自身静态寻址。
+- DHCP 代注册 DNS 要有区域更新权限，多服务器避免冲突注册，地址变更后记录同步刷新。
+- 排查从客户端 IP/网关/DNS 向上逐层验证，拿不到地址查 DHCP，解析失败查 DNS 与复制。

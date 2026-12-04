@@ -1,186 +1,88 @@
 ---
 title: PostgreSQL 备份与 PITR：能回到"删库前一秒"吗
-description: 逻辑备份与物理备份的差别、WAL 归档怎么配、PITR 完整步骤与验证、以及备份策略的成本与恢复目标。
+description: 逻辑备份只导对象数据，物理备份配 WAL 归档回到指定时间，讲 PITR 回放、恢复新实例与误删行数验证。
 date: 2023-03-15
 tags: [PostgreSQL,备份,数据库]
 ---
 
-### 两种备份
+### 起因：一句误删，能不能把数据捞回来
 
-| | 逻辑（pg_dump） | 物理（pg_basebackup + WAL） |
+数据库最怕人为误操作：一条不带过滤的 `DELETE`、误 `DROP TABLE`、改错数据。问题不是有没有备份，而是能不能回到误删前一刻。日常 `pg_dump` 逻辑备份只能回到上次导出的快照，两次备份之间的变更会丢；要精确回到某个时间点，必须靠物理基础备份加 WAL 归档做时间点恢复。本篇理清逻辑与物理备份边界、WAL 归档配置、PITR 回放步骤、恢复到独立新实例不覆盖生产，以及怎么验证回到删库之前。
+
+### 逻辑备份：pg_dump 与 pg_dumpall 的边界
+
+`pg_dump` 导出单个数据库的对象定义和数据，生成 SQL 脚本或归档文件；`pg_dumpall` 导出整个实例的全局对象（角色、表空间）和所有数据库。逻辑备份是一致性快照，导出时刻的数据状态被固化，不包含快照之后产生的变更。它的优点是跨版本、跨平台容易迁移，文件可读性好，能选择性恢复单表；缺点是恢复速度随数据量下降，且两次导出之间的事务无法找回。
+
+```bash
+# 单库逻辑备份（示例）
+pg_dump -h db-host -U backup -d order_db -Fc -f order_db.dump
+# 恢复到新库（示例）
+createdb restore_db
+pg_restore -h db-host -U restore -d restore_db order_db.dump
+```
+
+逻辑备份适合定期留存、迁移和单表抢救。备份文件要离开数据库主机存放，并定期做恢复演练，否则备份能不能用是未知数。`pg_dump` 导出的是逻辑对象，不记录块级变更，因此不能把数据库回退到导出之后的某个时间点。恢复逻辑备份前先在新库验证，不要直接在生产库上重放。大库逻辑导出耗时长、占用服务资源，通常安排在低峰，并配合一致性快照参数保证导出过程中数据不被读写打断。归档格式比纯 SQL 脚本恢复更快，也支持并行恢复。
+
+### 物理备份：基础备份加 WAL 归档
+
+PITR 的基础是物理基础备份加上持续归档的 WAL 日志。`pg_basebackup` 复制整个数据目录的物理文件作为基线，之后数据库产生的 WAL（写前日志）不断被归档保存。恢复时先还原基础备份，再按顺序重放归档 WAL，把数据库推进到指定时间点。没有归档 WAL，基础备份只能回到备份那一刻，和逻辑快照没有本质区别。
+
+```bash
+# 基础物理备份（示例，目标目录保留空目录）
+pg_basebackup -h db-host -U repl -D /backup/base-2026-12-04 -Fp -Xs -P
+
+# postgresql.conf 关键归档参数（示例）
+# archive_mode = on
+# archive_command = 'test ! -f /wal-archive/%f && cp %p /wal-archive/%f'
+# wal_level = replica
+```
+
+归档命令要判断目标文件是否已存在，避免重复归档覆盖。WAL 目录要保证容量能容纳两次备份之间的日志量，并定期清理已不需要的旧 WAL。基础备份和归档 WAL 要时间连续、配套存放，缺一段日志，后面的回放就会中断。物理备份体量大、恢复比逻辑备份彻底，但前提是归档链路长期可靠：归档失败要告警，不能等出事才发现 WAL 没存下来。基础备份本身也应定期验证可启动，归档日志定期抽样可读取。
+
+### PITR 回放：恢复目标与 recovery.signal
+
+时间点恢复在一个独立的数据目录上操作。先还原基础备份，在数据目录中放置 `recovery.signal`（旧版本为 `recovery.conf`），并配置恢复目标：`recovery_target_time` 指定要回到的时间，`recovery_target_name` 对应命名恢复点，`recovery_target_xid` 回到指定事务。`recovery_target_inclusive` 决定是否包含目标时刻那笔事务，误删场景通常希望停在误删事务之前一刻。
+
+```text
+# 恢复配置（放在还原后的数据目录内，示例）
+# restore_command = 'cp /wal-archive/%f %p'
+# recovery_target_time = '2026-12-04 10:03:00'
+# recovery_target_inclusive = false
+# recovery_target_action = promote
+```
+
+回放过程中数据库先进入恢复模式，逐段重放 WAL，到达目标点后按配置提升为正常实例。`recovery_target_action` 可以是 pause、promote 或 shutdown，演练时先 pause 检查再提升更稳妥。时间要注意时区：配置时间和数据库日志时间使用同一时区口径，否则目标点会偏移。回放期间不要对原生产库做任何写操作，恢复出来的是一套独立副本。恢复目标可选时间、事务 ID 或还原点，能精确到哪个级别取决于归档保留了哪些信息。
+
+### 恢复到新实例，不覆盖生产
+
+PITR 最大的禁忌是直接在生产数据目录上回滚。正确做法是把基础备份还原到另一台主机或另一个目录，在副本上完成回放和校验，确认数据正确后再决定如何把需要的数据导回生产。这样即使恢复参数选错、归档不完整，也不会破坏现有生产数据。新实例要使用独立端口、独立日志目录，避免和原实例冲突。
+
+| 恢复场景 | 操作位置 | 是否影响生产 |
 | --- | --- | --- |
-| 产物 | SQL 文本/自定义格式 | 数据目录的副本 + WAL |
-| 大小 | 小（压缩后） | 大（等于数据目录） |
-| 恢复速度 | 慢（要重放 SQL、重建索引） | 快 |
-| 能否 PITR | **不能**（只能恢复到备份时点） | **能**（恢复到任意时刻） |
-| 跨版本 | 能（小版本/大版本） | 只能同版本 |
-| 适用 | 小库、迁移、单表恢复 | 生产库灾难恢复 |
+| 整库回退到某时刻 | 独立新实例回放 | 不覆盖，先校验 |
+| 误删单表抢救 | 副本恢复后导回该表 | 仅回导选中对象 |
+| 逻辑备份单表恢复 | 新库恢复后导出表 | 不影响运行库 |
+| 基础备份冷还原 | 备用环境启动 | 隔离验证用途 |
 
-**生产标配**：物理全备（每周）+ WAL 连续归档 + 逻辑备份（每日，用于单表恢复）。
+副本启动后核对关键表的行数、最近业务时间和指定订单状态，确认停点正确。需要回导时，用逻辑工具从副本导出目标表，再导入生产做比对，避免整库覆盖。恢复演练要在隔离环境反复跑通，记录耗时和卡点，真正事故时才不会手忙脚乱。演练同时检验备份完整性：基础备份能否启动、WAL 能否连续回放。
 
-### 逻辑备份
+### 验证：确实回到了删库之前
 
-```bash
-# 单库（自定义格式，支持并行恢复与选择性恢复）
-pg_dump -Fc -Z6 -f /backup/db.dump -h 10.0.0.10 -U postgres mydb
-
-# 全库（所有库 + 角色）
-pg_dumpall -f /backup/all.sql
-
-# 恢复
-pg_restore -d mydb_new -j 4 /backup/db.dump        # 并行 4
-
-# 只恢复某张表
-pg_restore -d mydb -t orders /backup/db.dump
-```
-
-**注意**：`pg_dump` 是"一致性快照"（靠 MVCC），不需要停库，但**大库会跑很久**，且会占用 IO。
-
-### 物理备份 + WAL 归档
-
-**① 开启 WAL 归档** `postgresql.conf`：
-
-```ini
-wal_level = replica                 # 或 logical（需要逻辑复制时）
-archive_mode = on
-archive_command = 'test ! -f /archive/%f && cp %p /archive/%f'
-# 生产建议用 pgBackRest / wal-g 而不是裸 cp
-max_wal_senders = 5
-```
-
-`archive_command` 的要点：**返回 0 才算成功**，失败会重试（`test ! -f` 避免重复）。
-
-**② 基础备份**
+恢复结果不能凭感觉判断，要有可核对的证据。先定位误删操作的时间：从应用日志、数据库审计日志或 WAL 里找到误删语句的时刻和影响范围。副本恢复到该时刻之前后，对照被误删表的行数、关键记录和业务时间戳，确认数据仍在。再抽查几笔删除前存在的订单或用户，状态与内容应与删除前一致。
 
 ```bash
-pg_basebackup -h 10.0.0.10 -U replicator \
-  -D /backup/base -Ft -z -P -X stream
+# 在恢复副本上核对（示例）
+# SELECT count(*) FROM orders WHERE created_at < '2026-12-04 10:03:00';
+# 对比误删前记录数与副本行数，抽查关键订单状态
 ```
 
-`-X stream` 表示把备份期间的 WAL 一起打包（否则要另外拷）。
+验证项包括：被删表行数是否恢复、关联表数据是否一致、自增序列和依赖对象是否正常。回放停点偏差、归档缺段、恢复目标时区错误都会导致数据不完整或多放一笔事务，必须逐项排除。恢复完成后留存副本一段时间，等核对和回导全部结束再清理。日常把备份保留周期、归档策略和恢复目标写进方案，明确能恢复到什么粒度、多久能恢复，避免把"有备份"误当成"能恢复"。归档 WAL 的保留期限要覆盖最长的恢复窗口，过期清理前确认没有仍需回放到的历史时点；基础备份与归档日志要配套存放，单独留存一份基础备份而缺少后续 WAL，只能回到备份那一刻。
 
-**③ PITR 恢复**
+### 本章要点
 
-```
-① 停库
-② 清空数据目录（或恢复到新目录）
-③ 解压基础备份
-④ 配置 recovery（PG 12+ 用 recovery.signal 文件）
-⑤ 指定恢复目标时间
-⑥ 启动，等待恢复完成
-```
-
-PG 12+ 的做法：
-
-```bash
-# 1. 清空
-mv $PGDATA $PGDATA.old && mkdir $PGDATA && chown postgres:postgres $PGDATA
-
-# 2. 解压基础备份
-tar -xzf /backup/base.tar.gz -C $PGDATA
-tar -xzf /backup/pg_wal.tar.gz -C $PGDATA/pg_wal
-
-# 3. 恢复配置
-cat > $PGDATA/postgresql.auto.conf <<'EOF'
-restore_command = 'cp /archive/%f %p'
-recovery_target_time = '2026-11-27 10:29:00+08'
-recovery_target_action = 'promote'
-EOF
-touch $PGDATA/recovery.signal
-
-# 4. 启动
-pg_ctl -D $PGDATA start
-# 观察日志："recovery stopping before ..." / "database system is ready to accept connections"
-```
-
-**关键：恢复到"删库前一秒"** —— 需要知道删除操作的确切时间点。这就是为什么**审计日志与操作记录**和备份同样重要。
-
-### 三种典型的恢复场景
-
-**① 误删表**
-
-```
-用逻辑备份恢复单表：
-pg_restore -d mydb -t orders --data-only /backup/db.dump
-（需要先建表或先 drop 现有表）
-```
-
-**② 误 UPDATE（改错数据）**
-
-```
-PITR 到 UPDATE 之前的时间点 → 导出该表 → 导回生产
-不要直接在生产上 PITR（会丢失之后的所有写入）
-```
-
-**③ 磁盘损坏/整库丢失**
-
-```
-PITR 到最新（recovery_target_time 设为最后一个 WAL 的时间）
-```
-
-### 备份策略与 RPO/RTO
-
-| 目标 | 策略 |
-| --- | --- |
-| RPO（最多丢多少数据） | WAL 连续归档 + 归档延迟 → 通常几分钟 |
-| RTO（多久恢复） | 物理备份恢复时间 ≈ 数据量 / 磁盘带宽 + WAL 重放 |
-
-示例：
-
-```
-数据 500G，恢复需要：
-- 解压 10 分钟
-- 启动 + WAL 重放 20 分钟
-→ RTO 约 30 分钟
-```
-
-**RPO 最短取决于 `archive_command` 的执行频率**（每条 WAL 16MB，写完就归档）。高写入场景 RPO 可达秒级。
-
-### 备份必须验证
-
-**没验证过的备份不算备份**。
-
-```bash
-#!/usr/bin/env bash
-# 每周自动验证：恢复到临时实例并查一行数据
-set -euo pipefail
-TMP=/tmp/pgverify && rm -rf $TMP && mkdir -p $TMP
-pg_basebackup -h 10.0.0.10 -U replicator -D $TMP/data -Ft -z -X stream
-tar -xzf $TMP/data/base.tar.gz -C $TMP/data
-echo "restore_command='cp /archive/%f %p'" >> $TMP/data/postgresql.auto.conf
-touch $TMP/data/recovery.signal
-pg_ctl -D $TMP/data -o "-p 55432" start
-sleep 30
-psql -p 55432 -c 'SELECT count(*) FROM public.orders;'
-pg_ctl -D $TMP/data stop
-echo "verify OK"
-```
-
-放到 cron 每周跑，失败就告警。
-
-### 工具推荐
-
-| 工具 | 特点 |
-| --- | --- |
-| pgBackRest | 增量、并行、压缩、校验，最成熟 |
-| wal-g | 云存储友好（S3/OSS） |
-| Barman | 多实例集中管理 |
-
-```bash
-# pgBackRest 示例
-pgbackrest --stanza=main backup --type=full
-pgbackrest --stanza=main check
-pgbackrest --stanza=main restore --target-time="2026-11-27 10:29:00+08"
-```
-
-### 检查清单
-
-```
-□ 每日逻辑备份 + 每周物理全备
-□ WAL 连续归档（archive_mode=on）
-□ 归档目录与数据目录不在同一磁盘
-□ 备份异地/对象存储保留一份
-□ 每周自动验证恢复（真的起一个实例查数据）
-□ 重要操作有审计日志（PITR 需要时间点）
-□ 知道自己的 RPO/RTO 是多少
-```
+- `pg_dump`/`pg_dumpall` 是快照级逻辑备份，能迁移和单表抢救，但找不回快照之后的变更
+- PITR 依赖 `pg_basebackup` 物理基线加连续归档 WAL，归档失败要及时告警
+- 还原副本后用 `recovery.signal` 配 `recovery_target_time` 等目标回放，注意时区与 inclusive
+- 恢复在独立新实例完成，校验无误后再选择性导回生产，绝不在生产目录直接回滚
+- 用误删时刻、行数和关键记录逐项核对，验证停点正确且关联数据一致
+- 定期在隔离环境演练基础备份启动与 WAL 连续回放，记录恢复耗时与卡点

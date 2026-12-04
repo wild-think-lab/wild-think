@@ -1,233 +1,107 @@
 ---
 title: CKS 备考笔记：Kubernetes 安全该会的那些事
-description: CKS 考什么、六个必考方向的实操命令、集群加固清单、以及从 CKA 到 CKS 的心态变化。
+description: 加固、供应链、运行时、隔离考点域，kube-bench 与 CIS，PSA 三档默认拒绝，镜像准入与运行时检测。
 date: 2025-03-04
 tags: [认证,Kubernetes,安全]
 ---
 
-### CKS 考什么
+### 起因：从 CKA 到 CKS，重心从"会部署"转向"会加固、会隔离、会检测"
 
-```
-CKS = Certified Kubernetes Security Specialist
-前提：必须先有 CKA
-时长：2 小时，实操，需 67% 及格
-```
+CKS 考 Kubernetes 安全落地：集群加固、供应链、运行时防护与微隔离。题目常给一个不安全配置，要求按基线收紧并验证。本篇按考点域拆解：kube-bench 与 CIS 基线、PSA 三档、默认拒绝网络策略、镜像扫描签名准入、SA 令牌收敛，以及 falco/sysdig 运行时检测和考场时间分配；命令以实操定位为主。
 
-**考试重点是"安全加固 + 检测 + 应急"**，不是"搭集群"。
+### 考点域与 CIS/kube-bench 基线
 
-### 六个必考方向
-
-**① 集群组件加固**
-
-```
-kube-apiserver：
-  --anonymous-auth=false
-  --authorization-mode=Node,RBAC
-  --enable-admission-plugins=NodeRestriction
-  --audit-log-path=/var/log/audit.log
-  --audit-policy-file=/etc/kubernetes/audit-policy.yaml
-
-kubelet：
-  --anonymous-auth=false
-  --authorization-mode=Webhook
-  --read-only-port=0
-  --protect-kernel-defaults=true
-```
-
-**审计策略**（考试常考）：
-
-```yaml
-apiVersion: audit.k8s.io/v1
-kind: Policy
-rules:
-- level: Metadata
-  resources:
-  - group: ""
-    resources: ["secrets", "configmaps"]
-- level: Request
-  verbs: ["create", "update", "patch", "delete"]
-  resources:
-  - group: ""
-    resources: ["pods"]
-- level: None
-  users: ["system:kube-proxy"]
-  verbs: ["watch"]
-```
-
-**`level: None`** 用于排除噪声（如 kube-proxy 的 watch）。
-
-**② RBAC 与 ServiceAccount**
+CKS 大致分四块：集群加固（控制面与节点配置）、供应链安全（镜像来源、扫描、签名准入）、运行时防护（容器权限、系统调用、异常行为）、微隔离（网络策略与访问控制）。CIS Benchmark 是对照基线，kube-bench 按基线扫描给出未达标项；备考要熟悉基线条目指向哪个配置文件、哪项设置，而不是只记工具输出。
 
 ```bash
-# 创建 SA
-kubectl create sa app-sa -n prod
-
-# 给它最小权限（只读 pods）
-kubectl create role pod-reader --verb=get,list,watch --resource=pods -n prod
-kubectl create rolebinding app-sa-read --role=pod-reader --serviceaccount=prod:app-sa -n prod
-
-# 检查谁能做什么
-kubectl auth can-i list pods --as=system:serviceaccount:prod:app-sa -n prod
+# 运行 kube-bench 扫描节点基线
+kube-bench run --targets node,master
 ```
 
-**高频考点**：`kubectl auth can-i --as=...` 用来验证权限。
+基线检查覆盖 kubelet、API Server、etcd、组件清单与权限等配置。题目常让找出特权开放、匿名访问、弱认证设置并改正。备考时把 CIS 条目与实际配置位置对应起来：哪条改 kubelet 配置，哪条改 API Server 启动参数，哪条改 RBAC。工具输出只是线索，最终要落到配置与验证。
 
-**③ 网络策略（NetworkPolicy）**
+### 集群加固与身份权限
+
+控制面加固看匿名访问关闭、认证授权齐备、传输加密与审计开启；节点加固看 kubelet 认证授权、禁止不安全端口。身份侧 ServiceAccount 按最小权限给，默认关闭令牌自动挂载；RBAC 只授必要 verbs 与资源，不用通配管理员角色。Pod 层面避免特权容器、hostPath、hostNetwork 与多余 capabilities。
 
 ```yaml
+# 关闭自动挂载 ServiceAccount 令牌
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app
+spec:
+  automountServiceAccountToken: false
+  containers:
+  - name: app
+    image: busybox
+```
+
+排查题目先看 Pod 是否用了默认 SA、是否挂了过大权限，再收窄 Role 与绑定。ServiceAccount 令牌一旦进容器，被攻破后可访问 API；非必要不挂载，需要时用最小权限 SA。集群加固还要核对静态令牌、客户端证书与 kubeconfig 权限，过期与遗留凭据及时清理。
+
+控制面加固检查 API Server 匿名访问、授权模式、传输加密与审计日志；etcd 访问受限、备份加密；kubelet 关闭不安全端口、配置认证授权。节点层面核对内核加固、容器运行时配置与镜像来源。CIS 基线按主控、工作节点、策略分组，kube-bench 输出的失败项对应到具体配置文件或启动参数，答题时先讲清风险面再给整改动作。
+
+凭据生命周期是高频考点：旧证书与静态令牌定期轮换，kubeconfig 按人员授权发放并可回收，不在镜像或环境变量里硬编码密钥。RBAC 排查用 `auth can-i` 验证某身份能否执行某操作，避免凭角色名猜权限。集群接入面收敛到必要接口，不需要的远程端口与调试端点关闭。
+
+### 供应链、镜像准入与运行时防护
+
+供应链安全确保镜像来自可信仓库、无已知漏洞、符合签名策略。镜像扫描在准入前或 CI 阶段跑，发现高危漏洞阻断部署；签名准入（如 Cosign 校验）只放行已签名镜像。准入控制器把这些策略变成集群强制规则，而不是靠人工自觉。运行时防护限制容器能力、只读根文件系统、禁止特权与危险挂载，并配合运行时检测识别异常进程与系统调用。
+
+```yaml
+# 准入侧思路：只允许可信仓库与已签名镜像（策略由准入控制器实现）
+# 容器安全基线：只读根文件系统、去掉特权
+securityContext:
+  privileged: false
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+```
+
+镜像相关排查看镜像 tag 是否固定、来源仓库是否在白名单、有无 latest 浮动。运行时配置对照 Pod Security 限制：特权、hostPID/hostIPC、capabilities 逐项核对。供应链与运行时两层互补：前者拦不可信镜像，后者限制容器拿到宿主能力。
+
+准入策略在部署前拦截：只允许可信仓库、阻断高危镜像、校验签名未通过的版本，策略由准入控制器强制，不靠人工自觉。运行时检测关注容器内异常 shell、可疑外联、写敏感目录与异常系统调用，规则命中产生告警并可联动处置。镜像扫描在 CI 与准入两处衔接，漏洞分级处理，阻断严重问题、跟踪中低风险。
+
+Pod Security Admission 按 privileged、baseline、restricted 三档命名空间限制工作负载，考试要能判断某个 YAML 落在哪一档、违反哪条规则。网络隔离默认拒绝后，按业务放通命名空间与端口，减少横向移动面。整体答题按身份、准入、隔离、检测串成链路，每层说清检查对象、工具与验证方式。
+
+### 网络隔离与运行时检测
+
+微隔离默认拒绝再放行：先建默认拒绝全部入站出站的 NetworkPolicy，再按业务放通必要端口与命名空间。没有策略的 Pod 默认全通，是常见风险点。运行时检测用 falco、sysdig 这类工具监控系统调用与行为，发现 shell 弹出、可疑联网、写敏感目录等异常并告警；它不替代准入控制，而是补运行期行为可见性。
+
+```yaml
+# 默认拒绝所有入站流量的 NetworkPolicy
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: allow-frontend-to-backend
-  namespace: prod
+  name: default-deny-ingress
 spec:
-  podSelector:
-    matchLabels: { app: backend }
+  podSelector: {}
   policyTypes: [Ingress]
-  ingress:
-  - from:
-    - podSelector:
-        matchLabels: { app: frontend }
-    ports:
-    - protocol: TCP
-      port: 8080
 ```
-
-**关键认知**：
-
-```
-① NetworkPolicy 需要 CNI 支持（Calico/Cilium 支持，flannel 不支持）
-② 一旦有策略选中某 Pod，该 Pod 的 ingress 默认变为"拒绝"
-③ 策略是"允许列表"语义，不是"拒绝列表"
-```
-
-**④ 容器运行时安全**
-
-```
-- 禁止 privileged
-- 禁止 hostPID/hostIPC/hostNetwork
-- 只读根文件系统 readOnlyRootFilesystem: true
-- 非 root 运行 runAsNonRoot: true
-- 去掉 capabilities（drop ALL，只加需要的）
-```
-
-```yaml
-securityContext:
-  runAsNonRoot: true
-  runAsUser: 1000
-  readOnlyRootFilesystem: true
-  allowPrivilegeEscalation: false
-  capabilities:
-    drop: ["ALL"]
-    add: ["NET_BIND_SERVICE"]
-  seccompProfile:
-    type: RuntimeDefault
-```
-
-**这是 CKS 里最高频的 YAML 片段**，必须背熟。
-
-**⑤ 准入控制（Admission）**
-
-```
-内置：NamespaceLifecycle、LimitRanger、ServiceAccount、NodeRestriction
-动态：OPA Gatekeeper / Kyverno（考试可能要求用其中之一）
-```
-
-Kyverno 例子（禁止 latest tag）：
-
-```yaml
-apiVersion: kyverno.io/v1
-kind: ClusterPolicy
-metadata:
-  name: disallow-latest-tag
-spec:
-  validationFailureAction: Enforce
-  rules:
-  - name: require-image-tag
-    match:
-      resources:
-        kinds: [Pod]
-    validate:
-      message: "Using 'latest' tag is not allowed."
-      pattern:
-        spec:
-          containers:
-          - image: "!*:latest"
-```
-
-**⑥ 供应链与镜像扫描**
 
 ```bash
-# 用 trivy 扫镜像
-trivy image --severity HIGH,CRITICAL nginx:1.25
-
-# 用 cosign 验签
-cosign verify --key cosign.pub registry.example.com/app:v1
+# falco 监听异常运行时行为
+falco
 ```
 
-考试会给一个"有漏洞的镜像"，要求你"找出来并换掉"。
+网络策略按命名空间与标签分组，放通规则写清来源、端口与协议。运行时检测规则聚焦高风险行为：容器内起 shell、访问元数据接口、异常 outbound。备考要知道检测工具部署在哪、规则怎么看、告警出口接哪里。隔离与检测结合，才能既限制横向移动又发现已发生的异常。
 
-### 应急排查（考试里的"事故题"）
+### 考场时间分配与备考要点
 
-**症状：一个 Pod 疑似被入侵，怎么查**
+CKS 题目按分值排优先级：先做配置明确、改动小、验证快的题，卡住的题标记后跳过，避免单题耗尽时间。每题先读清楚要求的目标状态，再动手改，改完用对应命令验证（配置描述、策略列表、扫描结果）。备考顺序：先过四大考点域与 CIS 基线，再练 RBAC、PSA、NetworkPolicy、准入与运行时检测的实操命令，最后按限时模考分配节奏。
 
-```bash
-# 1. 看 Pod 详情与镜像
-kubectl get pod suspicious -o yaml | grep -E "image|securityContext"
+| 考点域 | 关键工具/对象 | 高频检查点 |
+| --- | --- | --- |
+| 集群加固 | kube-bench、kubelet/API 配置 | 匿名访问、认证授权、审计、弱凭据 |
+| 身份权限 | ServiceAccount、RBAC | 令牌自动挂载、最小权限、通配角色 |
+| 供应链准入 | 镜像扫描、签名准入 | 可信仓库、固定 tag、已签名放行 |
+| 运行时隔离 | PSA、NetworkPolicy、falco | 特权/危险挂载、默认拒绝、异常行为 |
 
-# 2. 看进程
-kubectl exec suspicious -- ps aux
+心态上从 CKA 的"让它跑起来"转为"按基线收紧并证明合规"。每个改动都留验证依据：策略是否生效、限制是否被遵守、扫描是否转绿。安全配置常分散在组件参数、RBAC、Pod 安全上下文与网络策略多处，串成一条身份—准入—隔离—检测的链路来记，比孤立背条目更稳。
 
-# 3. 看网络连接
-kubectl exec suspicious -- netstat -tulpn
-# （可能没装 netstat → 用 /proc 或从 sidecar 看）
+### 本章要点
 
-# 4. 看容器内文件是否有篡改
-kubectl exec suspicious -- ls -la /tmp /dev/shm
-
-# 5. 看审计日志里这个 Pod 做了什么
-grep suspicious /var/log/kubernetes/audit.log
-
-# 6. 隔离：先打上 NetworkPolicy（拒绝全部出口）
-# 7. 取证：把容器文件系统导出（不要在容器内操作）
-docker export / crictl export
-```
-
-**核心思路**：**先隔离再取证**，不要在可能被控的环境里跑命令（攻击者可能改了 ps/netstat）。
-
-### 从 CKA 到 CKS 的三个心态变化
-
-```
-① CKA 求"跑起来" → CKS 求"跑得安全"
-② CKA 里 root 是默认 → CKS 里 root 是错误答案
-③ CKA 里 NetworkPolicy 是可选 → CKS 里是默认要加
-```
-
-**考试里最容易丢分的**：写了 `runAsUser: 1000` 但没写 `runAsNonRoot: true`（后者才真正阻止以 root 跑）。
-
-### 练习环境
-
-```
-① 用 kubeadm 起一个集群，手动加固 apiserver/kubelet
-② 装 Calico，练 NetworkPolicy（用 `kubectl run` 起测试 Pod）
-③ 装 Kyverno，写两条策略（禁止 latest、要求 resources）
-④ 用 trivy 扫常用镜像，看报告结构
-⑤ 用 `kubectl auth can-i` 验证 RBAC
-```
-
-**建议至少练 2 遍"从零加固"**，因为考试时间紧（2 小时 15–20 题）。
-
-### 检查清单
-
-```
-□ apiserver 关了匿名认证 + 开了 NodeRestriction
-□ kubelet 关了匿名认证 + read-only-port=0
-□ 有审计策略（关键资源 Metadata，写操作 Request）
-□ RBAC 最小权限（用 can-i 验证过）
-□ NetworkPolicy 默认拒绝 + 白名单
-□ Pod securityContext：非 root + 只读根 + drop ALL
-□ 有准入策略（禁 latest / 要求 resources）
-□ 会扫镜像（trivy）与验签（cosign）
-□ 应急流程：先隔离再取证
-□ 从零加固练过至少 2 遍
-```
+- CKS 分集群加固、供应链、运行时、微隔离四块，CIS 是基线，kube-bench 是扫描手段，条目要对应到具体配置位置。
+- 身份侧用最小权限 SA，非必要关闭令牌自动挂载；RBAC 不用通配管理员，清理遗留凭据。
+- 供应链拦不可信与有漏洞镜像，签名准入只放已签；运行时去特权、只读根文件系统、限制 capabilities。
+- NetworkPolicy 先默认拒绝再按需放行，falco/sysdig 补运行期异常行为检测，准入与检测两层互补。
+- 考场先做快题、跳过卡点，改完用命令验证目标状态；按限时模考练节奏。
+- 按身份—准入—隔离—检测链路串联记忆，每个改动留扫描与策略生效的验证依据。

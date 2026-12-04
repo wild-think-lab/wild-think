@@ -1,113 +1,107 @@
 ---
 title: Go 服务优雅重启：socket 交接与零丢请求
-description: socket 交接：REUSEPORT、fd 热升级，K8s preStop 时序与连接排空怎么验证。
+description: Go 优雅重启：Shutdown 停止顺序，端口复用新老并存，fd 交接，长连接断开策略，编排钩子与宽限期配合。
 date: 2024-06-22
 tags: [Go,部署,后端]
 ---
 
-### 起因：滚动发版那几十秒，客户端反复报 502 和连接重置
+### 起因：发布重启时存量请求被掐断，是停得太快，还是新老进程没衔接好端口与连接
 
-一次滚动发布后，监控里出现一小段 502 和"connection reset"。旧进程收到 TERM 后直接退出，还挂着的长连接被掐断，新进程要等端口释放、完成初始化才接流量，中间出现一个空窗。单进程的优雅关闭（`http.Server.Shutdown` 等待在途请求完成）在另一篇生产服务文章里已经讲过，它解决的是"退出时别硬砍请求"，但发布瞬间的连接中断还牵扯到端口和监听套接字怎么交接。本篇聚焦热升级场景：socket 怎么从父进程交给子进程，进程管理器和 K8s 分别怎么配合。
+服务滚动发布必然经历旧进程退出、新进程接管。一收到信号就直接终止，正在处理的请求、写到一半的响应和长连接都会被切断。优雅重启要解决两件事：旧进程先不再接收新流量，把存量请求处理完再退出；新进程平稳接管端口与连接，不出现端口冲突或请求落不到后端。不同形态衔接方式不同：裸机靠端口复用与描述符交接，容器编排靠钩子和宽限期。
 
-### 从优雅关闭到零丢请求：Shutdown 为什么还会断新连接
+### 优雅停止的顺序：先停接收再处理存量
 
-`Shutdown` 的行为是停止接受新连接，等在途请求跑完再退出。它仍然有两个空窗：旧进程退出后、新进程起来并监听成功之前，端口上没有进程接连接；长连接（WebSocket、gRPC stream）在旧进程退出时被关闭，客户端要重连。要做到发布期间尽量不丢请求，思路是让新旧进程在短时间内同时持有监听套接字，旧进程排空存量连接后再退，新进程直接接新连接。这依赖套接字交接，而不是重新 bind 一次端口。
-
-### SO_REUSEPORT：父子进程同端口监听
-
-`SO_REUSEPORT` 让多个进程绑定同一个端口，内核按连接做负载分发。父进程启动子进程时带上这个选项，父子就能同时监听同一个地址，新连接由内核分配到任一侧。Go 里通过 `net.ListenConfig` 设置底层 socket 选项：
+标准做法是监听终止信号，收到后调用 HTTP 服务的 `Shutdown`。它先停止监听新连接，让存量请求继续跑完，再在超时时间内等待完成；超时仍未结束的请求被强制中断。顺序很关键：先关闭接收，再等待处理，而不是先断开已有连接。
 
 ```go
-lc := net.ListenConfig{
-    Control: func(network, address string, c syscall.RawConn) error {
-        var opErr error
-        err := c.Control(func(fd uintptr) {
-            opErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET,
-                syscall.SO_REUSEPORT, 1)
-        })
-        if err != nil {
-            return err
-        }
-        return opErr
-    },
+srv := &http.Server{Addr: ":8080", Handler: handler}
+
+go func() {
+    if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+        log.Fatal(err)
+    }
+}()
+
+sig := make(chan os.Signal, 1)
+signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+<-sig
+
+ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+defer cancel()
+if err := srv.Shutdown(ctx); err != nil {
+    // 优雅退出阶段记录超时或中断原因
+    log.Printf("关闭超时: %v", err)
 }
-ln, err := lc.Listen(context.Background(), "tcp", ":8080")
 ```
 
-跨平台注意：`SO_REUSEPORT` 常量在不同系统上的可用性以官方文档为准；Windows 与 Linux 的行为有差异，热升级一般跑在 Linux 上。REUSEPORT 方案下新旧进程各自监听，连接不跨进程迁移，旧连接仍留在旧进程上排空。
+`Shutdown` 会等待活跃请求结束，但不会主动管理 WebSocket 这类长连接；需要在代码里维护连接集合，停止时逐个通知退出。超时设置要覆盖最慢的正常请求，同时避免无限等待拖住发布。退出前还要关闭数据库连接、队列消费者等持有的资源。
 
-### net.FileListener 与 exec 热升级：父进程把 fd 传给子进程
+### SO_REUSEPORT 与新老进程并存
 
-更传统的热升级是把监听套接字作为文件描述符传给子进程：父进程先拿到 listener，复制出 `*os.File`，再通过 `exec.Command` 的 `ExtraFiles` 交给子进程，子进程用 `net.FileListener` 还原成 listener，全程不重新 bind。
+裸机场景下做零停机重启，常让新老进程短暂同时监听同一端口。设置 `SO_REUSEPORT` 后，多个进程可以绑定同一端口，内核按连接分散到各进程。旧进程停止接收新连接，新进程承接后续请求，存量在旧进程里收尾。这种方式依赖操作系统端口复用能力，也要求启动脚本能拉起新进程再让旧进程退出。
+
+需要注意：复用端口只是让绑定不冲突，并不自动迁移已经建立的连接；旧连接仍留在旧进程，新连接进新进程。健康检查与负载均衡要能识别两个进程并存的窗口，避免把新旧实例都判成异常。端口复用的参数与平台相关，容器环境下通常由编排器重新调度实例，而不是在同一容器内双进程并存。
+
+### fd 交接原理（graceful 库）
+
+更彻底的方案是把监听套接字的文件描述符从旧进程传递给新进程，新进程继承同一个 fd 继续监听，避免重新 bind 带来的端口窗口。所谓 graceful 重启，本质是旧进程 fork 出子进程、通过环境变量或父子进程通道把 fd 编号传过去，子进程用该 fd 构造监听器，旧进程完成存量后退出。
 
 ```go
-// 父进程：把 listener 转成 file 传给子进程
-tcpLn := ln.(*net.TCPListener)
-f, err := tcpLn.File()
-if err != nil {
-    return err
-}
-cmd := exec.Command("./app-new")
-cmd.ExtraFiles = []*os.File{f}
-cmd.Start()
-
-// 子进程：从继承的 fd 还原 listener
-f := os.NewFile(3, "listener") // ExtraFiles 从 fd 3 起编号
-ln, err := net.FileListener(f)
+// 思路：父进程把监听 fd 编号写入环境，子进程继承后还原为监听器
+// 实际可使用成熟库处理 socket 继承、信号转发与状态交接
+listener, err := net.FileListener(os.NewFile(uintptr(fd), "listener"))
 ```
 
-要点：`TCPListener.File()` 会复制底层 fd，返回的文件描述符在子进程侧独立使用；编号从 3 开始（0、1、2 是标准输入输出错误）。这套机制实现起来要处理信号转发、父子握手确认子进程就绪、父进程排空后退出，生产上通常直接用成熟框架，而不是从零写交接逻辑。
+手写 fd 交接要处理进程血缘、信号转发、子进程失败回退等细节，生产上一般用成熟的优雅重启库而不是自行实现。交接期间要保证配置、路由与中间件在新进程里一致，子进程拿到的不只是端口，还有完整运行状态。
 
-### systemd ExecReload 与 KillSignal 配合
+### 长连接与 WebSocket 的断开策略
 
-用 systemd 托管时，热升级可以绑到 `ExecReload`：重载动作触发新二进制启动并交接套接字。service 单元里要明确信号行为：
+普通请求在 `Shutdown` 内可等待收尾，但长连接生命周期长、不会主动结束，不能一直挂着旧进程。常见策略是：停止接收新长连接，向存量连接发送关闭帧或业务侧心跳超时提示，给客户端有限时间重连到新实例，超过宽限期再强制断开。
 
-```ini
-[Service]
-ExecStart=/usr/local/bin/app
-ExecReload=/usr/local/bin/app reload
-KillSignal=SIGTERM
-# 给排空留足时间，超时后 systemd 才发 SIGKILL
-TimeoutStopSec=30
-```
+| 连接类型 | 停止时处理 | 关键注意点 |
+| --- | --- | --- |
+| 短连接 HTTP | Shutdown 等待请求跑完 | 超时覆盖最慢正常请求 |
+| 长轮询 | 主动结束悬挂请求并提示重连 | 避免旧实例一直占住连接 |
+| WebSocket | 发关闭帧，引导客户端重连 | 维护连接集合，按期强制清理 |
+| 队列消费者 | 提交在途消息后停止拉取 | 防止消息重复或丢失 |
 
-`KillSignal` 决定停止时先发哪个信号；`TimeoutStopSec` 内进程没退出才被强杀。配合应用内的排空超时，要让 systemd 的停止时限大于应用优雅关闭的超时，否则连接还没排空就被 SIGKILL。信号转发是否由 systemd 完成、子进程是否保持同一 cgroup，以对应 unit 配置为准。
+客户端要配合做重连与退避，服务端优雅断开不能假设所有客户端立刻感知。连接清理逻辑要记录残留长连接数量，便于判断断开是否彻底。
 
-### K8s 下：preStop 与 terminationGracePeriodSeconds 的时序
+### K8s 下 preStop 与宽限期配合
 
-容器场景的"交接"由控制器和探针完成，时序比裸机更重要：
-
-1. 端点控制器先把 Pod 从 readiness 后端列表摘除（依赖 `/readyz` 不通过或 preStop 延迟）。
-2. `preStop` 钩子执行：等待连接排空、关闭长连接。
-3. `terminationGracePeriodSeconds` 倒计时结束后，仍在的进程收到 SIGKILL。
+容器部署时，终止流程由编排器驱动：端点摘流量、执行 `preStop` 钩子、发送 SIGTERM，等待 `terminationGracePeriodSeconds` 后再发 SIGKILL。`preStop` 里先让实例从负载均衡摘除或短暂睡眠，避免收到 SIGTERM 后立刻退出但流量还没切走。
 
 ```yaml
 spec:
   containers:
-  - name: app
-    lifecycle:
-      preStop:
-        exec:
-          command: ["/bin/sh", "-c", "sleep 5"]
-    terminationGracePeriodSeconds: 30
+    - name: api
+      lifecycle:
+        preStop:
+          exec:
+            command: ["/bin/sh", "-c", "sleep 5"]
+      terminationGracePeriodSeconds: 20
 ```
 
-`preStop` 里的等待是为了给摘流量留传播时间——摘端点到所有代理感知到有延迟，立刻退出会有新连接打过来。验证排空是否生效，要看发布期间旧 Pod 的连接数是不是平滑归零、有没有连接重置；可以在旧进程退出前统计在途请求数和长连接数，日志里对照排空时长。
+宽限期必须大于应用内部停止超时：先摘流量、再处理存量、最后才被强杀。把应用 Shutdown 超时设得比宽限期短，留出强制清理余量。探针失败会触发摘流，要配合 `preStop` 时间窗口，避免健康检查先判死导致新流量继续打入。
 
-### 场景对照
+停止流程之外，还要处理进程持有的外部资源。数据库连接池在停止时关闭空闲连接，等待在途事务结束；消息消费者停止拉取，提交已收到的消息后再退出。文件句柄与临时资源同样在退出前释放，避免残留占用。这些收尾动作都要纳入 Shutdown 之后的清理阶段，不能依赖进程被强杀时由系统回收。
 
-| 场景 | 交接方式 | 关键配合 |
-| --- | --- | --- |
-| 单机滚动发版 | REUSEPORT 父子同端口 | 内核分发新连接，旧进程排空存量 |
-| 二进制热升级 | FileListener + ExtraFiles 传 fd | 子进程就绪握手，父进程再退出 |
-| systemd 托管 | ExecReload 触发重载 | TimeoutStopSec 大于应用排空超时 |
-| K8s 容器 | preStop + 摘端点 | grace period 覆盖排空与传播延迟 |
-| 长连接服务 | 旧进程优雅关闭 + 客户端重连 | 监控重置与重连成功率 |
+fd 交接在多实例裸机部署时才常见，容器环境通常由编排器重建 Pod，不做父子进程描述符传递。判断方案时先确认运行形态：单进程容器内不强行实现 socket 继承，多进程或虚拟机场景再评估库与交接协议。交接后的新进程要监听同一个描述符，旧进程退出前不再接受新连接，两端状态保持一致。
+
+发布前验证优雅路径：在测试环境触发一次重启，观察存量请求是否完成、长连接是否收到关闭提示、退出耗时是否在宽限期内。记录停止阶段各步骤耗时，找出卡在等待的连接或任务。反复出现超时的，检查是否有泄漏的连接或未退出的后台协程，而不是一味放大宽限期。
+
+除了 HTTP 服务，RPC、WebSocket 与后台任务各有停止节奏：RPC 等待在途调用结束，长连接主动通知退出，后台任务保存进度后再停。停止超时按最慢的在途任务设定，宽限期内未结束的连接与任务要被记录下来，便于判断是否有泄漏。
+
+容器编排下应用自身停止逻辑与平台钩子要配合好：preStop 先摘流量，应用再 Shutdown 存量，宽限期覆盖两者之和。探针配置避免在停止过程中误判不健康而提前摘流，钩子时间与探针周期相互对齐。
+
+停止阶段记录各连接与任务的清理结果，便于事后核对是否全部退出。
+
+部署脚本与编排配置要把停止超时、探针周期与宽限期配成一致的整体，避免应用还在收尾就被强杀。记录每次发布的停止耗时与残留连接数，作为调整超时与宽限期的依据。
 
 ### 本章要点
 
-- Shutdown 只解决退出时不硬砍请求，发布空窗和长连接中断要靠套接字交接，不能靠重新 bind 端口
-- SO_REUSEPORT 让父子进程同端口监听，内核分发新连接；跨平台常量与行为以官方文档为准
-- 热升级可用 FileListener 配合 exec.ExtraFiles 传 fd，子进程从 fd 3 起还原 listener，需做就绪握手
-- systemd 用 ExecReload 加重载，KillSignal 与 TimeoutStopSec 要给足排空时间
-- K8s 先摘端点再走 preStop，grace period 覆盖摘流量传播延迟；发布后要验证连接平滑归零、无重置
+- 优雅停止先停止接收新连接，再等待存量请求完成，超时仍未结束才强制中断。
+- 裸机零停机可借 `SO_REUSEPORT` 让新老进程并存，或通过 fd 交接继承监听套接字；已建立的连接不会自动迁移。
+- 长连接、WebSocket 需主动通知退出并引导重连，不能依赖 Shutdown 自然结束。
+- K8s 下用 preStop 先摘流量，宽限期要大于应用停止超时，最后才由 SIGKILL 兜底。
+- 退出前统一释放数据库、队列等持有的资源，并记录残留连接与在途任务数量。

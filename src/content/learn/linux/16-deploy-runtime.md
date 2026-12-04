@@ -7,172 +7,162 @@ minutes: 50
 
 ## 一、先弄懂它是什么
 
-把运行时想成车间里的机床与操作规程：代码是图纸，机床（JVM、Node、CPython）负责把图纸变成可执行的进程；车间主任（systemd）负责开机发车、坏了重新拉起、记录考勤日志。机床选什么型号、给多少工位空间，决定了应用能不能稳定跑满。
+把应用上线想成开店：先装好营业所需的设备（运行时），把工具和货物隔开放（依赖隔离），安排值班人员守店（进程守护），把营业记录和门口招牌管起来（日志与端口）。Java、Node、Python 语言不同，但上线要补齐的四件事是同一套：运行时版本与安装、依赖与环境隔离、崩溃后自动拉起、日志落位与端口监听。差异在各自的参数与进程模型：JVM 要把堆大小和容器或机器内存对齐，Node 靠环境变量与守护进程管理，Python 用虚拟环境加 WSGI/ASGI worker。本章讲三种运行时的上线基线、各自关键参数、句柄限制与优雅退出；网关反代与镜像打包另有章节，这里只落到主机进程。
 
-一句话定义：运行时是让代码在服务器上跑起来的那一层，包括语言虚拟机或解释器、依赖库与进程管理。边界：本章讲单机应用上线与托管，不涉及容器镜像、多副本调度与集群编排。
+### 上线四件共同基线
 
-这张表是本节的字典，卡住时回来查一行就行。
+无论哪种语言，上线前先核对四件。运行时：版本与架构符合应用要求，命令在固定路径可执行。依赖隔离：依赖装在独立目录或虚拟环境里，不污染系统 Python 或全局 Node 包，避免不同应用互相顶版本。进程守护：主机用 systemd 托管，崩溃退出后按策略自动拉起，开机自启。日志与端口：日志写到约定目录或标准输出，端口只绑需要的地址，启动后端口真正监听、健康检查能通过。四件缺一件，应用要么起不来，要么起来了没人管、日志无处查。
 
-| 词 | 一句话解释 |
-| --- | --- |
-| JDK | Java 开发与运行包，含编译器与 JVM；JAVA_HOME 指向其安装目录，服务器装 headless 无界面版 |
-| -Xmx | JVM 堆内存上限参数，必须小于机器或容器可用内存并留堆外余量 |
-| npm ci | 按锁文件干净安装依赖的命令，比 npm install 更适合上线环境 |
-| venv | Python 虚拟环境目录，把项目依赖隔离开，不污染系统 Python |
-| systemd unit | 描述服务如何启动、重启、限资源的配置文件；日志由 systemd 自带的 journald 收录 |
-| Environment= | unit 文件里注入环境变量的指令，把配置与代码分开 |
-| update-alternatives | Debian 系管理多版本可执行文件指向的工具，用于版本共存切换 |
+### JVM 堆与容器内存感知
+
+Java 应用最大内存去向是堆，`-Xmx` 设堆上限，堆外、元空间、线程栈与直接内存还要另占一部分。在虚拟机或容器里只给 `-Xmx` 而不算堆外开销，进程总内存可能超过限额被回收。较新 JDK 支持识别容器内存限制，自动按比例设堆；老版本或未开启时要手工算：机器或容器内存减去堆外预留，再定 `-Xmx`。启动参数里还要留 GC、元空间与直接内存余量，不能把全部内存都划给堆。上线后看实际驻留内存与 GC 情况，再回调堆大小，而不是一次配死。
+
+### Node 环境与进程守护
+
+Node 用 `NODE_ENV` 区分生产与开发，生产环境关掉调试信息、开启压缩与缓存；依赖装在项目本地，全局只放必要的 CLI。进程守护可选 pm2 或 systemd：pm2 自带集群、日志轮转与重载，systemd 是主机原生托管，二选一即可，不要两套守护叠加互相抢进程。Node 单线程靠 cluster 或多进程利用多核，worker 数按 CPU 核数与应用阻塞特征定。日志走标准输出或落文件，由守护进程或外部采集管理，进程退出码与重启次数纳入观测。
+
+### Python 虚拟环境与 worker
+
+Python 先用 venv 建独立虚拟环境，依赖锁定在 requirements 或锁文件里，解释器路径指向虚拟环境，不往系统 site-packages 装包。Web 应用由 gunicorn、uWSGI 等 WSGI 或 ASGI 服务器托管 worker，直接跑开发服务器只用于测试。worker 数按内存与 CPU 估算，常见为核数的倍数，过多 worker 会吃内存、互相争抢。worker 挂掉由托管进程重新拉起；应用代码与依赖在虚拟环境内隔离，系统 Python 保持干净。端口绑定、静态资源与反向代理在托管层配置。
+
+### 文件句柄与资源限制
+
+进程能打开的文件、套接字数量受 `LimitNOFILE` 等限制，默认上限偏低时，并发连接一多就报 too many open files。systemd 单元里可设 `LimitNOFILE`，主机 `ulimit` 与 `/etc/security/limits.conf` 是另一层，进程实际生效值要在进程内核对。除句柄外，内存、进程数、打开端口范围也按应用需要设限。限制过松等于没有基线，过紧又会在高峰报错；上线前压一压连接与句柄占用，确认余量充足。
+
+### 日志、端口与优雅退出
+
+日志要可查：标准输出交给采集，落文件要配轮转，避免写满磁盘。端口绑定明确地址，不绑错网卡或被其他服务占用。优雅退出指收到停止信号后，先拒接新请求，处理完在途请求再退出，而不是直接杀进程。systemd 的 `ExecStop` 与超时配合应用的信号处理：应用捕获 TERM、关闭监听、排空连接后退出；超时未退再由系统强制结束。上线要验证重启、发版时连接不被硬切断，而不是只看进程能起来。
 
 ## 二、动手：把三种运行时应用交给 systemd 上线
 
-**Step 1｜按应用要求选版本，核对运行时与版本共存**
+1. 准备运行时与隔离环境，先把应用跑起来：
 
-为什么：先按应用声明的版本选 JDK、Node、Python；多版本共存用 `update-alternatives` 切换，避免手改 PATH 造成版本漂移。
+先确认运行时版本，依赖装进独立环境，不污染系统包。
 
 ```bash
-# Java（按应用要求选 17 等版本；服务器用 headless 包，不带图形界面）
-sudo dnf install -y java-17-openjdk-headless
+# Java：核对版本，依赖随应用包自带
 java -version
-# 预期：打印 17 版本号；若已配置 JAVA_HOME，echo $JAVA_HOME 应指向 JDK 安装目录
-# Debian 系多版本切换：sudo update-alternatives --config java 选择默认指向
-```
 
-偏差排查：`java: command not found` 说明包没装或 PATH 未包含；版本号与应用要求不符，先核对应用声明的运行时版本，再切对应版本。
-
-**Step 2｜Java：打 jar 包，设堆内存并写 unit 托管**
-
-为什么：`-Xmx` 只控堆，还要给元空间、线程栈、直接内存留余量；unit 用专用用户跑，不用 root，崩溃由 systemd 拉起。
-
-```ini
-# /etc/systemd/system/app.service
-[Unit]
-Description=Java App
-After=network-online.target
-[Service]
-User=app
-WorkingDirectory=/opt/app
-Environment=JAVA_OPTS="-Xms512m -Xmx1g -XX:+UseG1GC"
-ExecStart=/usr/bin/java $JAVA_OPTS -jar /opt/app/app.jar
-Restart=on-failure
-RestartSec=5
-SuccessExitStatus=143
-[Install]
-WantedBy=multi-user.target
-```
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now app
-# 预期：active (running)；journalctl -u app -n 50 能看到启动日志
-```
-
-偏差排查：进程被 OOM 杀掉，说明 `-Xmx` 或堆外内存超过可用上限；启动报类找不到，先核对 `WorkingDirectory` 与 jar 路径；`SuccessExitStatus=143` 表示被 SIGTERM 正常终止，不算启动失败。
-
-**Step 3｜Node：按锁文件装依赖，用 systemd 托管而不是 nohup**
-
-为什么：上线用 `npm ci` 按锁文件安装，避免版本漂移；进程交给 systemd，不用 nohup 或 screen，否则会话一断进程就没、崩溃也没人拉。
-
-```bash
-cd /opt/app
-npm ci --omit=dev
-# 预期：按 package-lock.json 装完生产依赖；有构建步骤则接着跑对应的构建产物命令
-```
-
-```ini
-# /etc/systemd/system/nodeapp.service
-[Unit]
-Description=Node App
-After=network-online.target
-[Service]
-User=app
-WorkingDirectory=/opt/app
-Environment=NODE_ENV=production
-ExecStart=/usr/bin/node /opt/app/dist/server.js
-Restart=on-failure
-RestartSec=5
-[Install]
-WantedBy=multi-user.target
-```
-
-偏差排查：服务器缺本地全局包，说明依赖没进锁文件；进程退出后无人拉起，检查 unit 是否写了 `Restart=` 与 `[Install]` 段，并执行过 `daemon-reload`。
-
-**Step 4｜Python：venv 隔离依赖，gunicorn 或 uvicorn 接端口**
-
-为什么：每个项目独立 venv，依赖不污染系统 Python；Web 应用由 gunicorn 或 uvicorn 监听本机端口，再交给 systemd 托管。
-
-```bash
-sudo python3 -m venv /opt/app/venv
+# Python：建虚拟环境并装依赖
+python3 -m venv /opt/app/venv
 /opt/app/venv/bin/pip install -r requirements.txt
-# 预期：依赖装入 venv，系统 Python 环境不受影响
+
+# Node：本地装依赖，全局只留 CLI
+npm ci --production
 ```
 
+依赖安装成功后，先用前台方式手动启动一次，确认能监听端口、读到配置，再交给守护进程托管。
+
+2. 写 systemd 单元托管进程，设资源限制与自启：
+
+systemd 负责崩溃拉起与开机自启，workdir 与用户明确指定，日志走 journal 或约定目录。
+
 ```ini
-# /etc/systemd/system/pyapp.service
 [Unit]
-Description=Python App
-After=network-online.target
+Description=demo app
+After=network.target
+
 [Service]
 User=app
 WorkingDirectory=/opt/app
-ExecStart=/opt/app/venv/bin/gunicorn -w 4 -k gthread --threads 4 \
-  -b 127.0.0.1:8080 app:app
+ExecStart=/opt/app/venv/bin/gunicorn -w 4 -b 0.0.0.0:8000 app:app
 Restart=on-failure
-RestartSec=5
+LimitNOFILE=65535
+Environment=NODE_ENV=production
+
 [Install]
 WantedBy=multi-user.target
 ```
 
-偏差排查：报 `ModuleNotFoundError`，先确认 ExecStart 用的是 venv 里的解释器；8080 被占先 `ss -lntp | grep 8080` 找占用进程；worker 数按核数与内存估算，不是越多越好。
-
-**Step 5｜接 Nginx 反向代理，收口统一入口**
-
-为什么：应用只监听 `127.0.0.1:8080`，外部访问走 Nginx；TLS、限流、统一日志在网关层做，应用只管业务。
-
-```nginx
-location / {
-    proxy_pass http://127.0.0.1:8080;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-}
+```bash
+systemctl daemon-reload
+systemctl enable --now demo
+systemctl status demo
+# 预期：active running；failed 时看 journalctl -u demo 找退出原因
 ```
 
-改完 Nginx 配置执行 `sudo systemctl reload nginx`，预期网关把外部请求转发到本机 8080，应用日志经请求头透传可见真实来源。
+守护进程只选一层；已用 systemd 托管就不要再用 pm2 常驻同一个应用，避免两套重启策略打架。
 
-三种运行时的共同点：都交给 systemd 托管，环境变量走 unit 的 `Environment=`，日志直接进 journald；应用端口只对本机或内网开放，前面由 Nginx 统一对外。
+3. 按运行时调关键参数：
+
+JVM 对齐堆与内存，Node 设生产环境与 worker，Python 定 worker 数。
+
+```bash
+# JVM：堆外预留后再定 -Xmx，容器内确认是否识别 cgroup 内存
+java -Xmx1g -jar app.jar
+
+# Node：生产环境，cluster worker 数按核数
+NODE_ENV=production node server.js
+
+# Python：gunicorn worker 与绑定端口
+gunicorn -w 4 -b 0.0.0.0:8000 app:app
+```
+
+堆大小回调以实际驻留内存和 GC 日志为准；worker 数看内存余量与 CPU 占用，避免把内存全部分给 worker。
+
+4. 核对端口、句柄与优雅退出：
+
+启动后确认端口监听与句柄上限，再验证停止信号能排空在途连接。
+
+```bash
+ss -lntp | grep 8000
+# 预期：进程绑在 0.0.0.0:8000，地址与端口符合预期
+cat /proc/$(pidof gunicorn)/limits | grep 'Open files'
+# 预期：Open files 上限为配置的 65535
+systemctl stop demo
+# 预期：进程收到 TERM 后排空连接再退出；超时未退才被强制结束
+```
+
+日志在 `journalctl -u demo` 或约定目录可查；停止时若连接被硬切，回到应用信号处理与 systemd 超时配置上调整。
 
 ## 三、判据表
 
-这张表左边是屏幕上真实会出现的现象，中间是最可能的原因，右边是先查的命令或检查点。
-
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 进程退出后不再拉起 | 用了 nohup/screen，或 unit 没写 Restart | `systemctl status 服务名`，核对 unit 的 `Restart=` 与 `[Install]` 段 |
-| 应用被 OOM 杀掉退出 137 | 内存上限超过可用内存，堆外未留余量 | 看 `journalctl -u 服务名`，调小 -Xmx 或评估容器内存 |
-| 收到 SIGTERM 后被强杀、在途请求中断 | 没设优雅退出与停止超时 | unit 配 `KillSignal=SIGTERM`、`TimeoutStopSec=30`，应用要处理停止信号 |
-| Python 启动报 ModuleNotFoundError | 没用 venv 解释器，或依赖未装进 venv | 核对 ExecStart 路径是 `/opt/app/venv/bin/`，重跑 pip install |
-| Node 上线后缺本地全局包 | 依赖只装在全局、未进锁文件 | 提交 package-lock.json，服务器用 `npm ci --omit=dev` 安装 |
-| 连接 8080 被拒 | 应用只监听本机但反代地址错，或进程没起 | `ss -lntp \| grep 8080`，核对 proxy_pass 地址与服务状态 |
-| 日志时间差 8 小时或中文乱码 | 时区与编码未统一 | 核对系统时区与应用环境变量，unit 内补 `Environment=TZ=Asia/Shanghai` |
-| 高并发报 Too many open files | 文件描述符上限太低 | unit 加 `LimitNOFILE=65535`，daemon-reload 后重启服务 |
+| 进程启动即退出 | 依赖缺失、端口被占或配置读不到 | journalctl 看退出码与报错，核对依赖路径与端口 |
+| 内存超限被回收 | -Xmx 没算堆外开销或 worker 过多 | 看驻留内存与 GC，按容器内存回调堆与 worker |
+| too many open files | LimitNOFILE 偏低并发后句柄耗尽 | 查进程 limits 句柄上限，对照连接与文件占用 |
+| 崩溃后未自动拉起 | Restart 策略未配或守护进程重复叠加 | 查 systemd 单元与 pm2，只保留一层守护 |
+| Node 跑在开发模式 | NODE_ENV 未设为 production | 查进程环境变量，核对压缩调试开关 |
+| Python 用了系统包 | 没用 venv，依赖装进 site-packages | 查解释器路径与已装包，重建虚拟环境 |
+| 发版时连接被硬切断 | 应用未处理停止信号或超时过短 | 看退出日志与在途连接，补信号排空再退出 |
 
 ## 四、五个坑
 
-1. **nohup 裸跑，会话一断进程就没**：nohup 或 screen 里起的进程，依附在当前登录会话上；SSH 断开、机器重启后进程消失，崩溃了也不会自动拉起。后果是应用时有时无，出问题时日志还散落在终端。必须写成 systemd unit，由 `enable` 管开机自启、`Restart=` 管崩溃拉起。
-2. **JVM 堆给得过大，没留堆外余量**：`-Xmx` 只算堆，元空间、线程栈、直接内存、代码缓存都在堆外；把堆设成接近整机内存，堆外一涨就触发 OOM。后果是容器或整机里进程被内核杀掉，退出码 137。堆上限要按可用内存打折，给堆外留出余量。
-3. **用 root 跑应用与安装依赖**：以 root 启动进程，应用一旦被注入或漏洞利用，拿到的就是 root 权限；用 root 跑 pip/npm install，依赖装进系统环境，多项目互相污染。后果是权限过大、依赖冲突难排查。建专用非 root 用户跑服务，依赖装进 venv 或项目锁文件。
-4. **环境变量写死在代码或启动脚本里，不进 unit**：把数据库地址、密钥、环境名硬编码进代码，换环境要改包重新发布；散落在脚本里也无法集中审计。后果是配置与代码耦合，密钥随代码泄露。配置走 unit 的 `Environment=` 或受管配置文件，代码只读环境变量。
-5. **应用直接对外暴露 8080，前面不加反代**：应用端口直接挂公网，少了 TLS 终止、限流、统一日志与跨域收口，应用内置服务器也不擅长抗慢连接。后果是入口直接暴露业务服务，被扫描与压测时首当其冲。应用只监听本机端口，外部一律走 Nginx 反代。
+1. **把全部内存划给 JVM 堆**
+   现象：进程总内存超限额被回收，堆外与线程栈没有余量。
+   原因：只设 -Xmx，没算元空间、直接内存与线程栈开销。
+   怎么避免：按容器或机器内存减去堆外预留再定堆，上线后按 GC 与驻留内存回调。
+
+2. **两套守护进程同时托管**
+   现象：进程被反复拉起或端口冲突，状态对不上。
+   原因：systemd 与 pm2 各自管理同一个应用，重启策略互相抢。
+   怎么避免：选一层守护，其余作为前台或不用常驻，改托管方式前先停掉另一套。
+
+3. **Python 依赖装进系统环境**
+   现象：不同应用依赖版本互相顶掉，系统 Python 被污染。
+   原因：没用 venv，直接 pip 装到 site-packages。
+   怎么避免：每应用独立虚拟环境，依赖锁版本，解释器走 venv 路径。
+
+4. **句柄上限沿用默认低值**
+   现象：并发稍高就报打开文件或套接字失败。
+   原因：LimitNOFILE 与 ulimit 没按并发量调高。
+   怎么避免：单元里设 LimitNOFILE，在进程内核对实际生效值并留余量。
+
+5. **停止时不排空在途连接**
+   现象：发版或重启瞬间请求被中断，出现短暂报错。
+   原因：应用未捕获停止信号，systemd 超时后直接杀进程。
+   怎么避免：应用处理 TERM、关闭监听并排空连接，配合合理的停止超时。
 
 ## 五、检查清单
 
-```text
-[ ] 按应用要求选对运行时版本，java -version 等命令能读出版本，多版本切换走 update-alternatives
-[ ] 三种应用都写成 systemd unit 托管，enable 开机自启，Restart=on-failure 崩溃拉起
-[ ] 环境变量走 unit 的 Environment=，不硬编码进代码；日志能在 journalctl -u 服务名 里查到
-[ ] Java 设了 -Xmx 并留堆外余量，Node 用 npm ci 按锁文件装生产依赖，Python 用独立 venv
-[ ] 服务以专用非 root 用户运行，不用 root 启动进程或安装依赖
-[ ] 配了优雅退出：KillSignal=SIGTERM、TimeoutStopSec=30，收到停止信号能处理完在途请求
-[ ] 应用只监听 127.0.0.1 端口，前面接 Nginx 反代，透传 Host 与真实来源 IP
-[ ] 高并发前核对过文件描述符上限 LimitNOFILE，时区与编码在 unit 与系统层统一
-```
+1. [ ] 能说出上线四件基线：运行时、依赖隔离、进程守护、日志端口
+2. [ ] 核对过运行时版本与架构，依赖装进独立环境不污染系统包
+3. [ ] 会写 systemd 单元，配 Restart、工作目录、运行用户与自启
+4. [ ] JVM 堆大小按容器内存减去堆外预留配置，认识容器内存感知
+5. [ ] Node 设 NODE_ENV=production，worker 数按 CPU 与内存估算
+6. [ ] Python 用 venv 隔离，gunicorn worker 数按内存与核数定
+7. [ ] 会查并调高 LimitNOFILE，在进程内核对实际句柄上限
+8. [ ] 日志可查、端口绑定地址正确，日志有轮转或采集安排
+9. [ ] 验证过优雅退出：停止后排空在途连接再退出，而非硬杀
+10. [ ] 守护进程只保留一层，状态与重启次数纳入观测

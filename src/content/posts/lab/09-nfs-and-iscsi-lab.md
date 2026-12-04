@@ -1,183 +1,116 @@
 ---
 title: 实验报告：NFS 与 iSCSI 共享存储对比实验
-description: 目的、环境、两种协议的原理差异、搭建步骤与验证项、性能与故障表现对比，最后给出选型结论。
+description: NFS 与 iSCSI 双端配置，发现验证命令，并发写一致性对比，fstab 参数、故障注入与场景结论。
 date: 2023-07-19
 tags: [实验,存储,NFS]
 ---
 
-### 一、实验目的
+### 起因：要在两台机器之间共享一份数据，团队在 NFS 和 iSCSI 之间拿不准
 
-1. 分别用 NFS 与 iSCSI 提供共享存储，供多台计算节点使用。
-2. 验证"多客户端共享"的差异（文件级 vs 块级）。
-3. 测量顺序写、随机读写两种负载下的性能。
-4. 观察单点故障时两者的表现差异。
+实验目标是给一组业务机器提供共享存储，候选有文件级的 NFS 与块级的 iSCSI。两者都能跨主机访问远端存储，但抽象层级、并发模型与故障表现差别很大，仅凭文档选型容易踩并发写与掉线的坑。本篇按实验报告结构走一遍：环境与协议差异、双端配置、挂载验证、并发写对比、fstab 参数与故障注入，最后给适用场景结论。实验在隔离网段进行，服务端与客户端均为可重建的虚拟机。
 
-### 二、环境
+### 实验环境与两种协议的原理差异
 
-| 角色 | 主机 | IP | 说明 |
-| --- | --- | --- | --- |
-| 存储服务器 | storage | 10.0.0.50 | Ubuntu 22.04，/dev/sdb 100G |
-| 计算节点 1 | node1 | 10.0.0.61 | 挂载共享存储 |
-| 计算节点 2 | node2 | 10.0.0.62 | 同时挂载，验证并发 |
+NFS 是文件级协议，服务端导出目录，客户端挂载后看到的是远端文件系统，锁与权限由 NFS 协议协商；多客户端同时读写同一文件，依赖应用层协调，NFS 本身不提供强一致的块级锁。iSCSI 是块级协议，把 SCSI 命令封装在 TCP 上传输，客户端看到的是一块远端磁盘，需要自己分区、建文件系统，多机共享同一块盘时必须靠集群文件系统或分布式锁，否则并发写会损坏文件系统。
 
-网络：千兆（10.0.0.0/24），实测带宽约 940Mbps。
-
-### 三、原理差异
-
-```
-NFS（文件级）
-  客户端 → 文件操作（read/write/open） → NFS 服务器 → 本地文件系统
-  多客户端可同时挂载同一目录，由服务器协调锁与缓存
-
-iSCSI（块级）
-  客户端 → SCSI 块命令封装进 TCP/IP → 存储服务器 → 裸块设备
-  客户端看到的是 /dev/sdb，需要自己建文件系统
-  同一块设备通常只能一个客户端挂载（否则文件系统损坏）
+```text
+实验网段：10.0.0.0/24
+服务端：10.0.0.10（NFS 导出目录 /srv/nfs；iSCSI target /dev/sdb）
+客户端：10.0.0.11、10.0.0.12
+操作系统：CentOS 7.9，内核 3.10
 ```
 
-一句话：**NFS 共享的是"目录"，iSCSI 共享的是"硬盘"**。
+选型先想清楚共享的是"目录里的文件"还是"一块裸盘"。NFS 上手快、权限贴近文件系统，适合配置、日志、静态资源这类文件共享；iSCSI 给块设备，适合需要块设备语义、由上层数据库或集群文件系统管理的场景。协议层级决定了后面所有配置与故障行为，实验中分别按文件级与块级路径验证。
 
-### 四、NFS 搭建
+### NFS 服务端与客户端配置
 
-**服务端**：
+NFS 服务端在 `/etc/exports` 里声明导出目录、允许访问的网段与权限参数，`exportfs -ra` 重读配置。客户端安装 `nfs-utils`，用 `showmount -e` 查看服务端导出列表，再挂载到本地目录。导出参数里 `rw` 控制读写，`sync` 强制同步写回，`no_root_squash` 会把客户端 root 映射放开，安全上要谨慎使用。
 
 ```bash
-apt install -y nfs-kernel-server
-mkdir -p /srv/nfs/data && chown nobody:nogroup /srv/nfs/data
+# 服务端：/etc/exports
+/srv/nfs 10.0.0.0/24(rw,sync,no_subtree_check,root_squash)
 
-# /etc/exports
-echo '/srv/nfs/data 10.0.0.0/24(rw,sync,no_subtree_check,no_root_squash)' >> /etc/exports
+# 重读导出并查看本机导出
 exportfs -ra
-systemctl enable --now nfs-server
+exportfs -v
+
+# 客户端：查看导出并挂载
+showmount -e 10.0.0.10
+mount -t nfs4 10.0.0.10:/srv/nfs /mnt/nfs
 ```
 
-**客户端**：
+验证写入：客户端在挂载点建文件、写数据，另一台客户端读取对照。NFS 版本优先用 nfs4，租约与锁机制更稳；挂载时记录版本、读写参数与超时设置。服务端防火墙放行 NFS 端口与 rpc-bind，不然 showmount 能通但挂载卡住。实验中两台客户端都以普通用户身份操作，观察文件属主与权限是否按导出参数映射。
+
+### iSCSI target 与 initiator 配置
+
+iSCSI 服务端用 target 工具把后端块设备或文件映射成 target，分配给指定 initiator 节点；客户端安装 `iscsi-initiator-utils`，先设置 initiator 名，再 `discovery` 扫描门户、`login` 登录 target，登录后本地出现 `/dev/sdX` 块设备。块设备首次使用前要分区并创建文件系统，多机共享同一块盘时另行处理锁与一致性。
 
 ```bash
-apt install -y nfs-common
-mkdir -p /mnt/nfs
-mount -t nfs 10.0.0.50:/srv/nfs/data /mnt/nfs
-# 永久挂载（注意 soft 选项，防止硬挂起）
-echo '10.0.0.50:/srv/nfs/data /mnt/nfs nfs defaults,soft,timeo=30,retrans=3 0 0' >> /etc/fstab
+# 客户端：设置发起端名称并扫描、登录 target
+iscsiadm -m iface
+iscsiadm -m discovery -t sendtargets -p 10.0.0.10
+iscsiadm -m node --login
+# 查看已登录会话与块设备
+iscsiadm -m session
+lsblk
 ```
-
-**验证**：
 
 ```bash
-mount | grep nfs
-df -h /mnt/nfs
-touch /mnt/nfs/from-nfs-node1 && ls /mnt/nfs    # node1 写
-ls /mnt/nfs                                     # node2 应能立刻看到
+# 单客户端首次使用：分区、建文件系统
+parted /dev/sdb mklabel gpt
+mkfs.xfs /dev/sdb1
+mount /dev/sdb1 /mnt/iscsi
 ```
 
-### 五、iSCSI 搭建
+验证链路：登录会话保持、块设备大小与服务端一致、读写测速正常。iSCSI 依赖 TCP 连接质量，网络抖动会表现为设备超时；多台 initiator 登录同一 target 前，先明确上层是否有集群文件系统，直接并发写裸盘会导致文件系统不一致。实验中 iSCSI 场景按单客户端独占盘记录基线，再观察双机同时挂载的风险表现。
 
-**服务端（target）**：
+### 并发写表现与一致性对比
+
+并发测试让两台客户端同时向共享目录（NFS）或共享盘（iSCSI）写连续文件，统计吞吐、延迟与文件完整性。NFS 场景下不同文件互不干扰，写同一文件时需要应用侧加锁，未协调的并发写会出现交错覆盖；iSCSI 场景下双机同时挂载同一未做集群文件系统的盘，文件系统元数据各自修改，最直接的后果是目录损坏、inode 错乱。
 
 ```bash
-apt install -y targetcli-fb
-targetcli <<'EOF'
-/backstores/block create disk1 /dev/sdb
-/iscsi create iqn.2026-11.com.example:storage
-/iscsi/iqn.2026-11.com.example:storage/tpg1/luns create /backstores/block/disk1
-/iscsi/iqn.2026-11.com.example:storage/tpg1/portals create 10.0.0.50
-/iscsi/iqn.2026-11.com.example:storage/tpg1/acls create iqn.2026-11.com.example:node1
-/iscsi/iqn.2026-11.com.example:storage/tpg1/acls create iqn.2026-11.com.example:node2
-exit
-EOF
+# 并发写基准：两台客户端同时生成测试文件
+for i in $(seq 1 500); do
+  dd if=/dev/zero of=/mnt/share/file-$i bs=1M count=10 conv=fsync
+done
 ```
 
-**客户端（initiator）**：
+记录指标包括平均写吞吐、请求延迟、出错次数与写完后的校验结果。NFS 的一致性由协议租约与应用锁配合，适合"一人写、多人读"或文件级分工；iSCSI 的一致性责任完全在上层，块设备本身不帮你协调多主机。测试结束后对 NFS 目录做文件清单比对，对 iSCSI 盘检查文件系统是否一致，损坏样本保留作为风险对照。
+
+### fstab 挂载参数与故障注入
+
+持久化挂载写进 `/etc/fstab`，NFS 用 `nfs4` 类型并加 `_netdev` 表示依赖网络设备，避免开机在网络就绪前挂载失败；iSCSI 块设备同理，`_netdev` 配合会话自动登录。NFS 常用参数 `soft`/`hard`、`retry`、`timeo` 控制掉线重试行为，`hard` 挂载在服务端恢复前会阻塞访问。故障注入直接在服务端停服务或拔网，观察客户端表现。
+
+```text
+# /etc/fstab 示例（NFS）
+10.0.0.10:/srv/nfs /mnt/nfs nfs4 defaults,_netdev,hard,timeo=600,retry=10 0 0
+```
 
 ```bash
-apt install -y open-iscsi
-# /etc/iscsi/initiatorname.iscsi 里设为本机 iqn（与 acl 一致）
-iscsiadm -m discovery -t sendtargets -p 10.0.0.50
-iscsiadm -m node -p 10.0.0.50 -l
-lsblk                                   # 应出现新块设备（如 /dev/sdc）
-mkfs.xfs /dev/sdc
-mkdir -p /mnt/iscsi && mount /dev/sdc /mnt/iscsi
+# 故障注入：服务端停 NFS 服务，观察客户端读写阻塞
+systemctl stop nfs-server
+# 恢复后观察挂载是否自动可用
+systemctl start nfs-server
 ```
 
-**验证多客户端**：node2 也挂载同一 LUN 后，**同时写会损坏文件系统**（这是关键对比点）。
+注入现象：NFS `hard` 挂载在服务端不可用时，访问目录的进程阻塞等待，恢复后继续；iSCSI 会话掉线后块设备可能进入错误状态，重新登录后需确认设备恢复。`soft` 挂载会在超时后报错返回，避免进程无限阻塞，但可能留下不完整写入。故障恢复后必须重新校验数据完整性，不能只看挂载点又出现了。
 
-### 六、性能对比
+### 适用场景结论
 
-**顺序写（1GB）**：
-
-```bash
-dd if=/dev/zero of=/mnt/nfs/test.bin bs=1M count=1024 conv=fdatasync
-dd if=/dev/zero of=/mnt/iscsi/test.bin bs=1M count=1024 conv=fdatasync
-```
-
-| 存储 | 顺序写带宽 | 说明 |
+| 维度 | NFS | iSCSI |
 | --- | --- | --- |
-| NFS（sync） | ~85 MB/s | 每次写都要等服务器确认 |
-| NFS（async） | ~110 MB/s | 快，但断电可能丢数据 |
-| iSCSI | ~110 MB/s | 块级，开销小 |
+| 共享层级 | 文件级目录共享 | 块级裸盘共享 |
+| 多机一致性 | 协议租约 + 应用锁协调 | 上层集群文件系统/锁负责 |
+| 上手成本 | 配置导出目录即可用 | 需分区、建文件系统与会话管理 |
+| 典型场景 | 配置、日志、静态资源共享 | 数据库块盘、上层集群文件系统 |
 
-**随机读写（4K）**：
+结论：文件共享优先 NFS，部署快、权限贴近文件系统，配合应用锁避免同文件并发写；需要块设备语义或上层已有集群文件系统时选 iSCSI。两者都把 `_netdev` 写进 fstab，按掉线容忍度选 hard/soft。生产环境先做并发与故障注入验证，再决定协议与参数，不要只依据连通性测试下结论。
 
-```bash
-fio --name=randrw --ioengine=libaio --rw=randrw --bs=4k \
-    --size=2G --runtime=60 --numjobs=4 --iodepth=16 \
-    --filename=/mnt/iscsi/fio.bin
-```
+### 本章要点
 
-结论：千兆环境下两者都受网络限制，**差异主要在协议开销与缓存行为**，而不是磁盘本身。
-
-### 七、故障表现对比
-
-**① 断开网络**
-
-| | NFS | iSCSI |
-| --- | --- | --- |
-| 表现 | 挂载为 hard 时进程进入 D 状态（无法 kill） | IO 错误，进程报 EIO |
-| 恢复 | 恢复网络后自动继续 | 需要重新登录 target |
-| 风险 | **hard 挂载会导致整机 hang** | 相对可控 |
-
-结论：NFS 必备 `soft,timeo=30,retrans=3`，否则一次网络抖动就能让整个系统卡死。
-
-**② 服务端重启**
-
-| | NFS | iSCSI |
-| --- | --- | --- |
-| 表现 | 短暂不可用，恢复 | 会话重建，可能有 IO 错误 |
-| 文件系统 | 安全 | **可能损坏**（缓存未刷） |
-
-块级存储必须靠上层（集群文件系统或单挂载）保证一致性。
-
-### 八、注意事项
-
-1. **NFS 的 `no_root_squash` 有安全风险**（客户端 root 等于服务器 root）。生产上应使用 `root_squash` + 合适 UID 映射。
-2. **iSCSI 不要让两个节点同时挂载同一 LUN**，除非用集群文件系统（GFS2/OCFS2）。
-3. NFS 的 `sync` 与 `async` 是可靠性 vs 性能的取舍，数据库类负载必须 `sync`。
-4. 千兆网络下共享存储会成为瓶颈，虚拟机/数据库场景建议 10GbE。
-
-### 九、选型结论
-
-| 场景 | 选 |
-| --- | --- |
-| 多台机器共享文档/图片 | NFS |
-| K8s/虚拟机的块设备 | iSCSI（或 Ceph RBD） |
-| 需要高可用与横向扩展 | Ceph |
-| 多节点同时写同一份数据 | 集群文件系统（GFS2/OCFS2） |
-
-### 十、总结
-
-NFS 与 iSCSI 的差别不是"性能高低"，而是**语义不同**：文件级共享天然支持多客户端，块级共享性能好但一致性责任在客户端。
-
-选择前先问：**"几个人同时写同一份数据"**？
-- 是 → NFS（或集群文件系统）
-- 否 → iSCSI 更合适
-
-### 附录：一键清理
-
-```bash
-# 客户端
-umount /mnt/nfs /mnt/iscsi
-iscsiadm -m node -u
-# 服务端
-exportfs -ua
-targetcli clearconfig confirm=True
-```
+- NFS 文件级共享，锁与权限靠协议和应用协调；iSCSI 块级共享，一致性责任在上层，双机写裸盘会损坏文件系统。
+- NFS 服务端改 `/etc/exports` 后 `exportfs -ra`，客户端 `showmount -e` 验证导出，优先 nfs4。
+- iSCSI 客户端 `discovery` 扫描门户、`login` 登录，本地出现块设备后再分区建文件系统。
+- 并发写对比记录吞吐、延迟与完整性；NFS 同文件需应用锁，iSCSI 多机必须有集群文件系统或分布式锁。
+- fstab 加 `_netdev` 避免开机抢网络，hard 阻塞等待恢复、soft 超时返回但可能留残写。
+- 故障注入后必须重新校验数据，文件共享选 NFS，块盘场景再考虑 iSCSI，先验证再上线。

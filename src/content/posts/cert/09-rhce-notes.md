@@ -1,136 +1,51 @@
 ---
 title: RHCE 备考笔记：那些"考试要考、工作常用"的操作
-description: ansible 常用模块、playbook 结构、变量与模板、以及五个考试/实战都容易踩的坑。
+description: RHCE 考点命令与判定：防火墙富规则、Ansible、LVM、SELinux、定时任务、网络配置与失分点。
 date: 2026-04-25
 tags: [Linux,认证,自动化]
 ---
 
-### 考试范围的两块
+### 起因：备考按考点串命令，工作里也能直接复用
 
-```
-RHCSA：本机管理（用户、权限、存储、网络、服务、SELinux）
-RHCE ：Ansible 自动化（inventory、playbook、roles、变量、模板）
-```
+RHCE 备考容易陷入背模块名，真正上考场却是按任务操作：放行服务、编 Playbook、划存储盘、修 SELinux 上下文、配定时任务与网络连接。工作中接手服务器时，这些命令同样是高频操作。本文按考点分组给"命令加判定"骨架，每类写清执行什么、怎么确认结果生效，再附考试节奏与常见失分点。考点以当前考试大纲为准，动手前先在练习环境把每条命令跑通一遍。
 
-**"RHCE 不考 Ansible 之外的深水区"**，但基础必须扎实。
+### firewalld：service 放行与 rich rule 持久化
 
-### inventory 的最小写法
-
-```ini
-[web]
-web1.example.com
-web2.example.com
-
-[db]
-db1.example.com ansible_user=root
-
-[all:vars]
-ansible_python_interpreter=/usr/bin/python3
-```
-
-**YAML 格式**：
-
-```yaml
-all:
-  children:
-    web:
-      hosts:
-        web1:
-        web2:
-  vars:
-    ansible_user: root
-```
-
-**`ansible_python_interpreter`** 是老版本镜像必配项（Python 路径不一致会导致"什么都失败"）。
-
-### 三个必会的命令
+防火墙改动分两种：放行已知服务用 service，精细控制源地址、端口与协议用 rich rule。两类都要区分运行态与永久态：`--permanent` 写入配置，`--immediate` 或 reload 才在当前生效；只加 permanent 不加 immediate，重启后才生效，考试与排障时都容易漏判。
 
 ```bash
-ansible all -m ping                      # 连通性
-ansible-playbook site.yml --check        # 预演
-ansible-playbook site.yml -v             # 详细输出
+# 放行已知服务，永久生效并立即生效
+firewall-cmd --permanent --add-service=http
+firewall-cmd --reload
+
+# 富规则：仅允许指定网段访问某端口
+firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.10.0/24" port port="8080" protocol="tcp" accept'
+firewall-cmd --reload
+
+# 核对已生效规则
+firewall-cmd --list-all
+firewall-cmd --list-rich-rules
 ```
 
-**`--check`（dry run）** 是考试与实战都该先跑的一步。
+判定要点：`--list-all` 能看到服务或规则，`--permanent --list-rich-rules` 能看到永久配置；去掉某条规则时同时检查运行态与永久态。默认区域用 `--get-default-zone` 确认，规则加错区域等于没加。
 
-### 十个高频模块
+### Ansible：playbook 执行与 ansible-doc 查模块
 
-```yaml
-- name: 装包
-  ansible.builtin.dnf:
-    name: httpd
-    state: present
+Ansible 部分先确认 inventory 分组与连通性，再跑 Playbook。`ansible-playbook` 负责执行剧本，`--check` 预演不真正改动，`-v` 增加输出细节；记不清模块参数时用 `ansible-doc` 查用法，比凭印象写更稳。模块尽量用内置幂等模块，少用 command/shell，确需命令时用 creates 或 removes 保证可重复执行。
 
-- name: 起服务
-  ansible.builtin.service:
-    name: httpd
-    state: started
-    enabled: true
-
-- name: 复制文件
-  ansible.builtin.copy:
-    src: files/httpd.conf
-    dest: /etc/httpd/conf/httpd.conf
-    owner: root
-    mode: "0644"
-
-- name: 模板渲染
-  ansible.builtin.template:
-    src: templates/vhost.conf.j2
-    dest: /etc/httpd/conf.d/vhost.conf
-
-- name: 建用户
-  ansible.builtin.user:
-    name: deploy
-    shell: /bin/bash
-    groups: wheel
-
-- name: 目录
-  ansible.builtin.file:
-    path: /data/app
-    state: directory
-    mode: "0755"
-
-- name: 防火墙
-  ansible.posix.firewalld:
-    service: http
-    permanent: true
-    state: enabled
-    immediate: true
-
-- name: SELinux 布尔
-  ansible.posix.seboolean:
-    name: httpd_can_network_connect
-    state: true
-    persistent: true
-
-- name: 挂载
-  ansible.posix.mount:
-    path: /data
-    src: /dev/vg0/lv0
-    fstype: xfs
-    state: mounted
-
-- name: 执行命令（尽量少用）
-  ansible.builtin.command:
-    cmd: /usr/local/bin/setup.sh
-    creates: /var/lib/setup.done
+```bash
+ansible all -m ping
+ansible-doc ansible.posix.firewalld
+ansible-playbook site.yml --check
+ansible-playbook site.yml -v
 ```
-
-**`creates`** 让命令"幂等"（文件存在就跳过）。
-
-**"滥用 command/shell"** 是考试扣分点（不幂等）。
-
-### playbook 结构
 
 ```yaml
 - name: configure web
   hosts: web
   become: true
-  vars:
-    port: 8080
   tasks:
-  - name: install
+  - name: install httpd
     ansible.builtin.dnf:
       name: httpd
       state: present
@@ -141,163 +56,79 @@ ansible-playbook site.yml -v             # 详细输出
       state: restarted
 ```
 
-**handlers 的语义**：
+判定要点：剧本执行后回连目标机核对包、服务、配置文件是否就位；handlers 只有任务真的变更才触发，第二次幂等执行不会重复重启。变量优先级从高到低是命令行 `-e`、playbook vars、inventory 变量、role defaults。
 
-```
-只有 `notify` 且"任务真的改变了"才触发
-→ 幂等执行第二次不会重启服务（这是优点）
-```
+### storage 角色与 LVM 卷管理
 
-### 变量优先级（重点）
+存储考点围绕 LVM：先建物理卷，再组成卷组，最后切出逻辑卷并格式化挂载。Ansible 里可用存储角色把这套步骤收敛成可复用任务；手工环境下按 pvcreate、vgcreate、lvcreate、格式化、写 fstab 的顺序推进。扩容时先看卷组是否有空闲 PE，再扩展逻辑卷与文件系统。
 
-```
-命令行 -e  >  playbook vars  >  inventory 变量  >  role defaults
-```
-
-**考试技巧**：
-
-```
-用 -e 传"必须覆盖"的值（如目标端口）
-用 defaults 放"可被覆盖的默认值"
+```bash
+pvcreate /dev/vdb
+vgcreate vg0 /dev/vdb
+lvcreate -n lv0 -L 20G vg0
+mkfs.xfs /dev/vg0/lv0
+mkdir -p /data
+mount /dev/vg0/lv0 /data
 ```
 
-### 模板（Jinja2）
-
-```jinja
-Listen {{ http_port }}
-{% for vhost in vhosts %}
-<VirtualHost *:{{ http_port }}>
-    ServerName {{ vhost.name }}
-</VirtualHost>
-{% endfor %}
+```ini
+# /etc/fstab 持久挂载
+/dev/vg0/lv0 /data xfs defaults 0 0
 ```
 
-**常用过滤器**：
+判定要点：`pvs`、`vgs`、`lvs` 逐级查看物理卷、卷组、逻辑卷；挂载点能访问且重启后自动挂载。文件系统扩容要在逻辑卷扩展后再执行对应 `xfs_growfs` 或 `resize2fs`，只扩盘不扩文件系统空间不会变多。
 
-```jinja
-{{ users | default([]) | join(',') }}
-{{ path | basename }}
-{{ item | upper }}
+### SELinux：semanage 上下文与 restorecon 恢复
+
+SELinux 问题分布尔开关与文件上下文两类。布尔用 `setsebool` 调整服务许可，文件上下文用 `semanage` 定义默认规则，`restorecon` 把文件标签恢复到策略定义值。改完上下文用 `ls -Z` 核对安全标签，服务拒绝连接时先看布尔是否放行。
+
+```bash
+getsebool -a | grep httpd
+setsebool -P httpd_can_network_connect on
+
+semanage fcontext -a -t httpd_sys_content_t '/data/www(/.*)?'
+restorecon -Rv /data/www
+ls -Z /data/www
 ```
 
-### roles 目录结构
+判定要点：`ls -Z` 显示的类型与预期一致；`-P` 让布尔重启后保留。自定义目录不在标准 Web 路径下时，常因上下文类型不对导致页面或访问被拒，先补 fcontext 再 restorecon，而不是直接关 SELinux。
 
-```
-roles/
-└── web/
-    ├── tasks/main.yml
-    ├── handlers/main.yml
-    ├── templates/
-    ├── files/
-    ├── vars/main.yml
-    └── defaults/main.yml
-```
+### cron 与 at 定时任务、nmcli 网络连接
 
-```yaml
-- hosts: web
-  roles:
-  - web
-```
+定时任务分周期执行与一次性执行：cron 写周期条目，at 安排未来某时刻跑一次。网络配置用 nmcli 管理连接，避免直接改配置文件后不生效。cron 环境精简，脚本内显式设 PATH 与绝对路径；nmcli 改完用 `nmcli connection show` 核对，必要时激活连接。
 
-**`defaults` 与 `vars` 的区别**：
+```bash
+# 周期任务
+crontab -e
+0 2 * * * /opt/backup/run.sh >> /var/log/backup.log 2>&1
 
-```
-defaults：优先级最低（可被覆盖）
-vars    ：优先级很高（几乎覆盖一切，除了 -e）
+# 一次性任务
+echo '/opt/job.sh' | at 09:30 tomorrow
+
+# 网络连接配置
+nmcli connection show
+nmcli connection modify ens3 ipv4.addresses 192.168.1.20/24 ipv4.gateway 192.168.1.1 ipv4.method manual
+nmcli connection up ens3
 ```
 
-### 五个考试/实战都容易踩的坑
+| 考点 | 命令/配置骨架 | 判定要点 |
+| --- | --- | --- |
+| 防火墙放行 | `--add-service` / rich rule + reload | list-all 同时见运行态与永久态 |
+| Ansible 执行 | `ansible-playbook --check`、`ansible-doc` | ping 通，幂等第二次无变更 |
+| LVM 存储 | pvcreate、vgcreate、lvcreate、fstab | pvs/vgs/lvs 正常，重启自动挂载 |
+| SELinux | setsebool、semanage fcontext、restorecon | ls -Z 标签与策略类型一致 |
+| 定时任务 | crontab 周期、at 一次性 | 条目存在，脚本用绝对路径 |
+| 网络连接 | nmcli modify + up | connection show 地址与网关正确 |
 
-**① 忘了 become**
+### 考试节奏与常见失分点
 
-```
-改系统配置需要 root
-→ 加 `become: true`（或命令行 -b）
-```
+考场上按任务逐条推进，先通读题目列出要改的机器与服务，做完一条核对一条，不要等全部跑完再回头查。常见失分点包括：只加永久规则不 reload 导致当前不生效；改系统配置忘了 become；文件权限 mode 没加引号被 YAML 当作数字；老镜像未设 Python 解释器导致模块失败；存储只建了卷没写 fstab；SELinux 上下文没 restorecon。命令输出与题目要求对照，服务状态、端口、上下文、挂载点逐项确认。
 
-**② 模块名写简写**
+### 本章要点
 
-```
-yum: 能工作但会警告 → 写 ansible.builtin.dnf
-```
-
-**③ 引号与数字**
-
-```yaml
-mode: 0644        # YAML 会当八进制？
-mode: "0644"      # 正确（字符串）
-```
-
-**"mode 不加引号"可能导致权限不对**。
-
-**④ 没设 Python 解释器**
-
-```
-老镜像没装 python → "MODULE FAILURE"
-```
-
-**⑤ 忘了 firewalld 的 `immediate`**
-
-```
-permanent: true 但没有 immediate → 当前不生效（要 reload）
-```
-
-### 一个"完整"的练习 playbook
-
-```yaml
-- name: web server setup
-  hosts: web
-  become: true
-  vars:
-    http_port: 8080
-    vhosts:
-    - { name: app1, path: /var/www/app1 }
-    - { name: app2, path: /var/www/app2 }
-  tasks:
-  - name: install httpd
-    ansible.builtin.dnf: { name: [httpd, firewalld], state: present }
-
-  - name: start services
-    ansible.builtin.service: { name: "{{ item }}", state: started, enabled: true }
-    loop: [httpd, firewalld]
-
-  - name: open port
-    ansible.posix.firewalld:
-      port: "{{ http_port }}/tcp"
-      permanent: true
-      state: enabled
-      immediate: true
-
-  - name: create vhost dirs
-    ansible.builtin.file:
-      path: "{{ item.path }}"
-      state: directory
-      mode: "0755"
-    loop: "{{ vhosts }}"
-
-  - name: render vhost config
-    ansible.builtin.template:
-      src: vhosts.conf.j2
-      dest: /etc/httpd/conf.d/vhosts.conf
-    notify: restart httpd
-
-  handlers:
-  - name: restart httpd
-    ansible.builtin.service: { name: httpd, state: restarted }
-```
-
-### 检查清单
-
-```
-□ inventory 分好组 + 设 python 解释器
-□ 先 `-m ping` 验证连通
-□ 先 `--check` 预演
-□ 优先用模块（少用 command/shell）
-□ command 用 creates/removes 做幂等
-□ 用 handlers 触发重启（不硬写 restart）
-□ 变量优先级清楚（-e > vars > inventory > defaults）
-□ mode 用字符串加引号
-□ firewalld 用 permanent + immediate
-□ 配置好 become（或 -b）
-□ roles 结构规范（tasks/handlers/templates/defaults）
-```
+- 防火墙服务放行与 rich rule 都要区分永久态与运行态，reload 后用 list-all 核对。
+- Ansible 先 ping 连通性，playbook 先 check 预演，模块参数用 ansible-doc 查，优先幂等模块。
+- LVM 按物理卷、卷组、逻辑卷顺序创建，写 fstab 持久挂载，扩容同步扩展文件系统。
+- SELinux 布尔用 setsebool，文件上下文用 semanage fcontext 加 restorecon，ls -Z 核对标签。
+- cron 管周期、at 管一次性，nmcli 管网络连接；脚本显式 PATH 与绝对路径。
+- 考场逐条核对服务状态、端口、上下文、挂载点，避开永久态不生效、忘提权、权限引号等失分点。

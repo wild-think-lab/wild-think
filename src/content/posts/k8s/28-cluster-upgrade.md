@@ -1,85 +1,105 @@
 ---
 title: 滚动更新参数：maxSurge、maxUnavailable 怎么配
-description: maxSurge、maxUnavailable 怎么取舍，minReadySeconds 配探针，卡住怎么判定与回滚。
+description: 两个滚动参数的取值与取整规则，零不可用的可用性代价，配合就绪探针与就绪秒数，资源不足卡住的表现与回滚命令。
 date: 2026-09-15
 tags: [发布,Kubernetes,部署]
 ---
 
-### 起因：一次发布卡住，新副本起不来，旧副本被逐个换下
+### 起因：发布新版本时，到底同时多起几个、又允许坏几个
 
-傍晚发一个新版本，ReplicaSet 滚到一半卡住：新 Pod 一直 NotReady，旧副本被逐步替换，available 副本往下掉，监控开始报警。当时第一反应是回滚，但没人说得清滚动规则到底允许掉几个副本、卡住多久会被判失败。这类事故的根子不在应用，而在 Deployment 的滚动参数没配过——默认值在副本数少时很容易把发布变成缩容。集群版本升级的顺序与回退边界另写一篇，这一篇只讲工作负载本身的滚动更新参数怎么定。
+Deployment 默认滚动更新，新旧副本交替替换，但"怎么交替"由两个参数决定：maxSurge 控制最多比期望副本多起几个，maxUnavailable 控制最多同时不可用几个。配激进可能把流量打到未就绪实例，配保守则更新慢、还可能因资源不足卡住。这篇只讲 Deployment 滚动参数：取值与取整、零不可用代价、探针与就绪秒数配合、卡住表现与 rollout 命令；集群版本升级另文讨论。
 
-### rollingUpdate 的两个核心参数
+### 两个参数各自管什么
 
-Deployment 的 `strategy.type` 默认是 `RollingUpdate`，下面 `rollingUpdate` 控制替换节奏：
+maxSurge 是更新期间允许超出期望副本数的上限，可以是绝对个数或百分比；maxUnavailable 是更新期间允许低于期望副本数的上限，同样支持个数或百分比。两者共同决定新旧副本的叠加比例与服务容量下限。
 
-- `maxSurge`：滚动期间允许比期望副本数多出来的副本数，可以是绝对值或百分比。
-- `maxUnavailable`：滚动期间允许处于不可用状态的副本数，可以是绝对值或百分比。
-
-两者一起决定"边加边换"还是"先加后换"。`maxUnavailable: 0` 表示任何时刻可用副本数不低于期望值，必须先把新副本跑起来、就绪之后再替换旧副本，代价是发布期间集群里多占一份资源；`maxSurge: 0` 表示不允许多出副本，只能先减后加，发布中间天然有容量空档。
+更新开始时，控制器先按 maxSurge 拉起新副本，再按 maxUnavailable 停掉旧副本，循环往复直到全部替换。理解参数时要区分：maxSurge 影响峰值负载与额外资源占用，maxUnavailable 影响更新期间可承受的服务容量下降。两者不能同时为零，否则既不能多起也不能少停，更新无法进行。
 
 ```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
 spec:
-  replicas: 3
+  replicas: 10
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
-  minReadySeconds: 10
-  progressDeadlineSeconds: 600
-  template:
-    metadata:
-      labels:
-        app: api
-    spec:
-      containers:
-      - name: api
-        image: api:1.4.0
+      maxSurge: 2
+      maxUnavailable: 1
 ```
 
-怎么验证生效：发布过程中 `kubectl get deploy <name>` 看 READY 副本数，配合 `kubectl rollout status deploy/<name>` 观察新旧 ReplicaSet 的替换顺序，确认是先起新副本再摘旧副本，而不是先缩旧副本。
+### 取值与比例取整
 
-### 百分比与绝对值：副本数少时怎么取舍
+百分比参数按期望副本数计算后取整：maxSurge 向上取整，保证至少能多起约定比例的副本；maxUnavailable 向下取整，保证不可用数量不超过约定上限。例如 10 个副本、maxSurge=20%，向上取整得 2；maxUnavailable=10%，向下取整得 1。
 
-百分比参数在副本数少的时候要小心取整。`maxSurge: 25%`、4 个副本时四舍五入出 1 个；但只有 2 个副本时，25% 不足 1 个，调度器按向上取整处理，行为并不直观。副本数少时建议直接写绝对值，把数字意图写死，避免环境一变副本数就变、发布节奏跟着变。
+副本数较小时取整影响明显：3 个副本、maxUnavailable=33%，向下取整为 0，意味着更新期间不允许减少可用副本，实际更接近先起新再换旧。配置小副本服务时要把取整结果算进去，避免以为有冗余空间却被取整抹平。
 
-`maxUnavailable` 的取值要结合容量判断。多副本、前端服务扛得住短时间掉一台，可以给 1；副本总数只有 2、或者服务对可用性极敏感，就配 0，用多占一份资源换"不掉可用副本"。反过来 `maxSurge` 写太大，发布瞬间多起一堆 Pod，节点资源不够会让新副本 Pending，发布一样卡住。怎么验证生效：对照 `kubectl describe deploy` 里的滚动事件，看 Surge 出来的副本数和不可用副本数是否落在配置范围内。
+| 配置取向 | 参数组合 | 适用场景 |
+| --- | --- | --- |
+| 保可用性优先 | surge>0，unavailable=0 | 容量紧张、不能掉服务 |
+| 省资源优先 | surge=0，unavailable>0 | 节点资源有限、可短时降容 |
+| 均衡默认值 | 两者各 25% | 常规无特殊约束服务 |
+| 小副本谨慎 | 按取整后余量核算 | 副本数少，需手动算余量 |
 
-### minReadySeconds：什么时候才算真正准备好
+### maxUnavailable=0 的可用性代价
 
-探针通过只代表一次检查成功，`minReadySeconds` 要求新副本连续就绪满这个时长，才被视为可用并参与后续替换。没配这个参数，一个刚启动、内存还在涨、连接池没建完的 Pod 探针一绿就被挂上流量，前端表现为新副本接流量后短暂报错。
+把 maxUnavailable 设为 0，更新期间不允许旧副本先停，必须等新副本就绪后再替换旧实例，服务容量在更新全程保持在期望水平。这是对可用性最友好的取向，但代价是峰值需要额外副本：按 maxSurge 多起的新实例要占用 CPU、内存与端口等资源。
 
-`minReadySeconds` 必须和探针配合看：readiness 探针负责"能不能服务"，minReadySeconds 负责"稳定了多久"。两者都满足，Deployment 才认为副本 ready，继续滚下一个。关键服务给 10 到 30 秒的稳定观察期；纯静态、无状态的接口可以压到 0。怎么验证生效：`kubectl describe pod <new-pod>` 里 Conditions 的 Ready 切换时间，与探针首次成功时间相减，差值应接近你设的 minReadySeconds。
+如果集群资源不足，多起的新副本无法调度，更新就会停在等待状态。因此零不可用不是没有成本，成本转移到了资源冗余上。容量规划要为滚动更新预留 surge 所需的额外资源，否则高可用配置反而会让发布卡住。
 
-### progressDeadlineSeconds：卡住多久判失败，卡住怎么回滚
+### 与就绪探针、minReadySeconds 的配合
 
-`progressDeadlineSeconds` 是发布卡住的判定时限：超过这段时间 ReplicaSet 还没达到期望就绪副本数，Deployment 状态置为 Progressing 失败，事件里写出 progress deadline exceeded。注意它只标记卡住，不会自动回滚，需要人工或流水线触发 `rollout undo`。
+滚动参数只决定副本数量节奏，副本是否"就绪"由探针判定。readinessProbe 不通过的副本不计入可用副本，不会承接流量；minReadySeconds 要求新副本就绪后再稳定运行一段时间，才被视为可用，避免刚启动通过探针就放量、随后又崩溃。
 
-发布卡住先按顺序看：新 Pod 卡在哪个阶段（Pending、ContainerCreating、CrashLoopBackOff、NotReady），探针失败原因是什么，资源配额或节点容量是否够。确认是本次变更引入的问题，直接回滚到上一个 ReplicaSet，再排查根因。
+三者配合的关系是：探针定义什么叫就绪，minReadySeconds 定义就绪后要观察多久，滚动参数定义在这些就绪副本之间如何替换。缺少就绪探针时，控制器可能把进程刚拉起、服务尚未真正可用的副本当作健康实例，导致更新期间流量打到未就绪实例。
+
+```yaml
+readinessProbe:
+  httpGet: { path: /healthz, port: 8080 }
+  periodSeconds: 5
+  failureThreshold: 3
+minReadySeconds: 10
+```
+
+### 资源不足时卡住的表现
+
+更新卡住时，常见现象是新副本处于 Pending 或 ContainerCreating，旧副本停不下来，rollout 长时间停在某个进度。原因往往是 maxSurge 要求多起副本，但节点资源不够调度；也可能是新副本探针一直不通过，控制器认为它未就绪而不替换旧实例。
+
+排查时先看新副本事件与调度失败原因，再看探针日志与就绪状态。资源不足需要先扩容节点或调低 surge；探针不通过则要修复启动逻辑与探针配置。不要在未定位原因时反复重启或强行改副本数，卡住状态本身已经说明更新链条有缺口。
+
+### rollout 实操命令
+
+控制器提供了查看状态、历史与回滚的命令，发布与回退都应通过 rollout 操作完成，而不是手工删 Pod。
 
 ```bash
-kubectl rollout status deploy/api
-kubectl rollout history deploy/api
-kubectl rollout undo deploy/api
+# 查看当前滚动状态与进度
+kubectl rollout status deployment/web
+# 查看修订历史
+kubectl rollout history deployment/web
+# 回滚到上一版
+kubectl rollout undo deployment/web
+# 回滚到指定修订版本
+kubectl rollout undo deployment/web --to-revision=2
 ```
 
-怎么验证生效：故意制造一次镜像错误发布，观察超过 progressDeadlineSeconds 后 Deployment 事件与状态变化；回滚后 `kubectl rollout status` 显示成功，旧 ReplicaSet 副本恢复。
+发布前先确认上一版镜像与配置可回退，更新过程中用 status 观察进度，异常时及时 undo。历史记录里能看到各修订对应的变更，便于回退定位。回滚同样走滚动更新流程，受同样的 surge 与 unavailable 参数约束，资源紧张时回滚也可能变慢。
 
-### 判断表：滚动参数怎么配
+参数选择还要结合服务启动速度。启动慢、就绪观察期长的服务，新副本占用 surge 资源的时间更久，盲目调高 surge 反而加剧资源紧张。无状态服务与有状态服务取向不同：无状态副本可较快替换，有状态实例要兼顾数据与连接迁移。每次发布后回看实际更新时长、峰值副本数与失败重试，据此微调参数，而不是所有服务套用同一组百分比。
 
-| 情况 | 推荐配置 | 别这么用 |
-| --- | --- | --- |
-| 副本少、可用性敏感的核心服务 | maxUnavailable: 0，先起新再换旧 | 允许中途掉可用副本 |
-| 副本数 2 到 3 的小服务 | 写绝对值，不写百分比取整 | 用小百分比，取整行为不直观 |
-| 启动后需要预热、连接池重建 | minReadySeconds 给 10 到 30 秒 | 探针一绿就接流量 |
-| 节点资源紧张、多副本空间有限 | maxSurge 收小，分批替换 | surge 写大，新副本 Pending 卡死 |
-| 发布长时间不就绪 | 设 progressDeadlineSeconds，超时即人工回滚 | 不设时限，卡在中间状态无人发现 |
+更新卡住时不要用删 Pod 的方式强行推进：控制器会按期望副本重建，删除动作不改变调度与探针结论，还可能增加抖动。正确路径是先确认资源水位与新副本事件，再决定扩容、修探针或回滚。发布窗口避开业务高峰，给滚动更新留出观察时间，避免更新尚未完成就进入流量峰值。
+
+回滚决策要看新版本问题的性质：配置或代码缺陷导致的错误，回滚上一版最直接；数据格式不兼容、依赖下游新接口的变更，单纯回退代码可能引入新问题，需要配合数据与接口处理。rollout history 记录各修订变更，回滚前确认目标修订可用。多副本服务回滚同样按滚动节奏进行，不会瞬间全切，资源紧张时回滚耗时要计入发布预案。
+
+参数与探针是配套关系：探针过松会把未就绪副本计入可用，过严则反复重启拖慢更新。minReadySeconds 给启动后初始化留观察期，长启动服务应适当调大。评估一组参数是否合理，看实际更新时长、峰值副本数与放量后错误率，而不是照搬默认百分比。
+
+不同发布类型可配不同策略：常规滚动更新用均衡取值，要求全程不中断的核心服务用零不可用并预留 surge，资源受限的内部服务允许短时降容。参数随服务画像调整，发布后回看实际表现再优化。
 
 ### 本章要点
 
-- maxSurge 控制多出来多少副本，maxUnavailable 控制能挂掉多少副本；两者决定发布是先加后换还是先减后加。
-- 副本数少时用绝对值写滚动参数，百分比取整在小副本集上行为不直观，环境变化后节奏会跟着变。
-- minReadySeconds 是就绪后的稳定观察期，必须和 readiness 探针配合；探针只回答一次成功，稳定时长由它补。
-- progressDeadlineSeconds 只负责标记发布卡住，不会自动回滚；超时后先定位卡在哪一步，再 rollout undo 回到上一版。
-- maxUnavailable: 0 的意义是任何时刻可用副本不低于期望值，用发布期多占一份资源换取不掉服务，副本越少越值得配。
+- maxSurge 管更新期间最多多起多少，maxUnavailable 管最多同时不可用多少，两者不能同时为零。
+- 百分比按副本数计算：maxSurge 向上取整，maxUnavailable 向下取整，小副本取整影响明显。
+- maxUnavailable=0 保住全程容量，但需要为 surge 预留额外资源，资源不足时更新会卡住。
+- 就绪探针定义就绪标准，minReadySeconds 定义就绪后观察时长，与滚动参数共同决定放量节奏。
+- 卡住先查新副本调度与探针状态，区分资源不足与启动未就绪两类原因。
+- 发布、查看进度、回退都通过 rollout 命令完成，回滚同样受滚动参数约束。

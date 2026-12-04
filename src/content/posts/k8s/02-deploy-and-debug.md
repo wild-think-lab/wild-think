@@ -1,127 +1,96 @@
 ---
 title: 一次真实的 K8s 故障排查：Pod 一直在重启
-description: 从告警到定位的完整路径：CrashLoop、OOMKilled、探针误杀、节点资源不足四类问题怎么区分，以及该留哪些现场。
+description: 从重启计数与退出码入手，上一次崩溃日志定位，常见退出码含义链，探针误杀辨别，单案例完整复盘与修复回归验证。
 date: 2022-01-14
 tags: [Kubernetes,排障,运维,内核]
 ---
 
-### 起因：Pod 20 分钟内重启 14 次，下单页偶尔 502
+### 起因：告警说服务不可用，上去一看 Pod 一直在重启
 
-监控告警：`web-7d9f8c-xxxx` 在 20 分钟内重启 14 次。业务侧反馈"下单页偶尔 502"。
+线上告警提示接口超时，登录集群查看，目标 Pod 状态是 CrashLoopBackOff，重启次数一路上涨。服务没起来，但崩溃原因藏在退出码、上一次容器日志和探针配置里，需按一条具体案例逐层定位。这篇是单案例完整复盘：从重启计数入手，describe 看上次状态与退出码，logs --previous 读崩溃前输出，把常见退出码对应到根因，再区分探针误杀并做修复回归；五层框架另文展开，本篇只走通这一条链路。
 
-拿到这种问题，不要先猜代码。按固定顺序走：
+### 第一步：从 RESTARTS 与状态判断重启节奏
+
+先看 Pod 列表，关注 `STATUS` 与 `RESTARTS` 两列。`CrashLoopBackOff` 表示容器反复退出、调度器按退避策略重启；`Restarting` 则是正在拉起。重启次数增长速度能区分是启动即崩，还是运行一段时间后被打死。同时看 Pod 所在节点、所属 Deployment 与副本数，确认是单实例问题还是整批异常。
 
 ```bash
-kubectl get pods -n prod | grep -v Running
-kubectl describe pod web-7d9f8c-xxxx -n prod | sed -n '/Events/,$p'
+# 查看 Pod 状态与重启次数
+kubectl get pods -n app
+# 按节点与工作负载汇总，判断影响范围
+kubectl get pods -n app -o wide
 ```
 
-`describe` 的 Events 段几乎总能给出方向：
+如果多个 Pod 同时重启，优先怀疑镜像、配置或依赖公共服务；只有单个 Pod 反复崩，再看本机资源与个别实例状态。先定范围，避免在错误方向上翻日志。
 
-- `Back-off restarting failed container` → 容器内进程退出。
-- `OOMKilled` → 内存超 limits 被杀。
-- `Liveness probe failed` → 探针失败触发重启。
-- `FailedScheduling` → 根本没跑起来，跟重启无关。
+重启节奏也能提供线索：秒级反复退出多半是启动即失败，配置或依赖没起来；运行几分钟后退出，更像内存增长、连接泄漏或健康检查超时。退避间隔随重启次数拉长，若 Pod 长时间停在退避状态，不代表问题消失，而是调度器在暂缓重启。记录首次出现时间，对照最近发布、配置变更与依赖上线时间线。
 
-| 现象 | 首查证据 | 处置动作 |
+### describe 看 Last State 与退出码
+
+`kubectl describe pod` 里的 `State` 是当前状态，`Last State` 记录上一次退出信息，重点看 `Exit Code`、`Reason` 与退出时间。退出码是定位根因的第一线索：0 是正常退出，非 0 各有含义；`Reason` 为 `OOMKilled` 说明被内存超限杀掉，`Error` 多为进程自身报错退出。把退出时间和重启间隔对照，判断是启动失败还是运行中被杀。
+
+```bash
+# 查看 Pod 详细事件与上次退出状态
+kubectl describe pod <pod> -n app
+```
+
+事件区还会记录探针失败、拉取镜像失败、调度失败等信息。若 describe 里看不到明确原因，再往下读上一次容器的日志；不要只凭当前容器状态下结论。
+
+Last State 缺失或为空时，说明容器可能是首次启动尚未退出，或被外部直接清除；这时结合事件与当前日志判断。退出时间间隔规律性出现，常指向固定任务触发的崩溃；间隔不定则更像资源波动或依赖超时。describe 还能看到容器资源 limits、挂载卷与环境变量引用，核对是否缺配置或挂载路径不对。
+
+### logs --previous 读崩溃前输出
+
+当前容器可能是刚拉起的空进程，真正的报错在上一次退出的容器里。`kubectl logs --previous` 读取崩溃前那次容器的标准输出与错误流，栈轨迹、配置报错、依赖连接失败通常在这里。结合退出码一起看：退出码指向类别，日志给出具体原因。
+
+```bash
+# 读取上一次崩溃容器的日志
+kubectl logs <pod> --previous -n app
+# 跟随当前容器输出，观察启动过程
+kubectl logs <pod> -f -n app
+```
+
+日志里先找致命错误：配置文件缺失、环境变量为空、数据库连接被拒、端口占用、依赖服务未就绪。若日志显示进程其实正常启动后才退出，再往资源限制与探针方向查。
+
+日志为空不代表进程没跑：可能输出写到了文件而非标准流，或崩溃发生在日志初始化之前。这时进容器查看应用日志路径，或用临时命令在同镜像里复现启动。多条日志合并时，区分主容器与边车输出，避免把辅助容器的信息当成主进程报错。
+
+### 四类常见退出码的含义链
+
+不同退出码对应不同根因方向，先归类再深挖。1 是通用错误退出，多为应用自身异常；137 是被 SIGKILL 终止，常见于 OOMKilled 或被强制杀；143 是被 SIGTERM 终止，多为探针超时、滚动终止或手动停止；127 是命令未找到，常见于镜像入口命令写错或二进制缺失。
+
+| 退出码 | 含义与常见根因 | 下一步排查 |
 | --- | --- | --- |
-| 反复 Back-off 重启 | `logs --previous` 看退出栈与报错 | 修配置/依赖/权限，不反复重启 |
-| Exit Code 137 / OOMKilled | describe 的 Last State + `top pod` 占用曲线 | 调 limits 或修内存泄漏，JVM 配 MaxRAMPercentage |
-| Liveness probe failed | describe 探针事件与探针配置参数 | 放宽 initialDelay/timeout，liveness 只查本地自检 |
-| Pod Pending 起不来 | describe Events + node Allocated resources | 查 requests、污点、PVC 绑定，与重启类问题分开 |
+| 1 | 应用错误退出，配置缺失、依赖失败或代码异常 | 看 previous 日志栈轨迹与报错关键字 |
+| 137 | SIGKILL 强杀，内存超限 OOM 或被强制终止 | describe 看 Reason 是否 OOMKilled，核对 limits |
+| 143 | SIGTERM 终止，探针超时、滚动发布或手动停止 | 核对探针阈值与启动耗时，查事件记录 |
+| 127 | 命令未找到，入口命令错误或镜像缺二进制 | 核对 command/args 与镜像内可执行文件 |
 
-### 第一类：进程真的崩了
+退出码不是最终结论，而是分流依据。137 要区分内存超限与外部强杀，143 要区分正常发布终止与探针误杀，避免把发布动作当成故障。
 
-```bash
-kubectl logs web-7d9f8c-xxxx -n prod --previous --tail=100
-```
+同一退出码可能对应多种根因：137 除 OOM 外也可能是节点压力驱逐，143 可能是优雅关闭而非异常。核对节点资源压力、驱逐事件与部署历史，能把大类再缩到具体问题。退出码与日志、事件三者互相印证后再下结论，单一信号不足以定性。
 
-`--previous` 是关键——当前容器可能刚起来还没日志，崩掉的那个实例的日志才是有用的。
+排查过程中注意保留现场：记下 Pod 名、节点、退出码、上次日志关键行与事件时间，修复前后对比。若问题可在测试环境复现，优先在那里调整镜像、配置与探针，避免直接在生产反复重启试探。修复后不只看 Pod 变 Running，还要确认业务指标与错误率回落，判断故障是否真正消除，而不是重启后暂时恢复。
 
-常见原因按概率排：
+同类问题反复出现时，回到镜像与配置基线排查：基础镜像是否缺少运行依赖，启动命令与参数是否符合预期，资源限制是否匹配实际负载。把本次退出码、根因与修复方式记入案例库，下次遇到同类重启可先对照已有结论，缩短定位时间。
 
-1. 配置缺失（环境变量没注入、ConfigMap 里少了 key）——日志多为 `KeyError`、`config not found`。
-2. 依赖服务不可达（数据库连不上）——`connection refused` / `timeout`。
-3. 启动时读文件权限不足（挂载卷 UID 不对）——`permission denied`。
-4. 迁移脚本失败（数据库版本不匹配）。
+### 探针误杀与修复回归
 
-修复方向是配置，不是重启次数。
+有时应用本身没问题，是就绪或存活探针配置不当：启动慢但探针过早探测，被判定失败反复重启；探针路径错误或端口不对，健康检查一直不通过。这类情况退出码多为 143，日志里进程并未报致命错误。核对探针的 `initialDelaySeconds`、`periodSeconds`、超时阈值与检查路径，给慢启动服务留足观察期。
 
-### 第二类：OOMKilled
+定位根因后做修复：改配置、补依赖、调资源限制或修正探针，再观察 Pod 是否稳定运行。回归要点包括：重启次数不再增长、当前状态 Running、就绪探针通过、接口实际可访问，并在一段时间后复查没有再次反弹。修复记录写明根因、改动项与验证结果，便于同类问题快速对照。
 
 ```bash
-kubectl describe pod <pod> | grep -A2 'Last State'
-# Last State: Terminated  Reason: OOMKilled  Exit Code: 137
+# 修复后观察 Pod 是否稳定
+kubectl get pods -n app -w
+# 验证服务可达
+kubectl exec <pod> -n app -- curl -s http://localhost:8080/health
 ```
 
-exit code 137 = 128 + 9 = SIGKILL，通常就是内存超限。
-
-判断是"limits 设太小"还是"程序真漏内存"：
-
-```bash
-kubectl top pod <pod> --containers          # 实时占用
-kubectl get pod <pod> -o jsonpath='{.spec.containers[*].resources}'
-```
-
-如果占用曲线是持续爬升 → 泄漏，改代码；如果一启动就冲到 limits → limits 太小或 JVM/Go 堆参数没随 limits 调整。
-
-**Java 特有坑**：容器内 JVM 若未开启 `UseContainerSupport`（新版本默认开）或用老版本参数 `-Xmx` 写死大于 limits，会被 cgroup 直接杀，且看不到任何 Java OOM 日志。设置 `-XX:MaxRAMPercentage=75` 更安全。
-
-### 第三类：探针误杀
-
-```yaml
-livenessProbe:
-  httpGet: { path: /healthz, port: 8080 }
-  initialDelaySeconds: 5
-  periodSeconds: 10
-  timeoutSeconds: 1
-  failureThreshold: 3
-```
-
-三个高频错误：
-
-- `initialDelaySeconds` 太小：应用启动要 30 秒，5 秒就开始探活 → 必被杀。
-- `timeoutSeconds: 1` 太紧：GC 或冷启动时一次响应慢就被判死。
-- liveness 里查了数据库：数据库抖一下，整个应用被重启，把一次小故障放大成雪崩。
-
-**规范做法**：liveness 只查"进程是否卡死"（本地自检），readiness 才查依赖（DB、下游服务）。liveness 触发重启是不可逆的破坏性动作，必须极度保守。
-
-### 第四类：节点资源与调度
-
-```bash
-kubectl describe node <node> | sed -n '/Allocated resources/,$p'
-kubectl get pod <pod> -o jsonpath='{.status.conditions}'
-```
-
-节点 Allocatable 被 requests 打满时，新 Pod 会 Pending。此时看：
-
-- 是否有大 Pod 的 `requests` 写得离谱（比如 `cpu: 4` 实际只用 0.2）。
-- 是否有节点被打上污点（`Taints`）。
-- 是否 PVC 没绑定成功（`PersistentVolumeClaim is not bound`）。
-
-### 定位后的处置顺序
-
-1. **先止血**：回滚 `kubectl rollout undo deploy/web -n prod`，比定位快。
-2. **留现场**：`kubectl describe`、`logs --previous`、`kubectl get events` 全部存档，别急着删 Pod。
-3. **改根因**：配置、limits、探针参数，改完写进 Git。
-4. **补监控**：重启次数、OOM 次数、探针失败率都应该有告警。
-
-### 该常备的几个命令
-
-```bash
-kubectl get pods -A --field-selector=status.phase!=Running
-kubectl get events -A --sort-by=.lastTimestamp | tail -20
-kubectl rollout history deploy/web -n prod
-kubectl rollout undo deploy/web -n prod --to-revision=3
-kubectl exec -it <pod> -n prod -- sh -c 'cat /proc/1/status | head -5'
-```
-
-K8s 排障的核心不是记命令，而是**先分清"没跑起来"和"跑起来又挂了"**。前者看调度与镜像，后者看日志与退出码。方向对了，剩下的都是细节。
+案例复盘的价值在于把"看到重启"推进到"说清为什么重启、怎么修好、怎么验证"。按状态、退出码、上次日志、探针配置的顺序走，多数反复重启问题都能在不翻框架文档的情况下定位到具体改动点。
 
 ### 本章要点
 
-- 先分清"没跑起来"（看调度与镜像）和"跑起来又挂了"（看日志与退出码），方向对了再查细节
-- 进程崩溃优先看 `logs --previous`，按配置缺失、依赖不可达、权限不足、迁移失败的概率排序
-- OOMKilled 看退出码 137 与占用曲线：持续爬升是泄漏，一启动就顶到 limits 是配额或堆参数问题
-- 探针误杀多为启动延迟太短、超时太紧、liveness 查了数据库；liveness 必须极度保守，readiness 才查依赖
-- 处置顺序先止血回滚、再留现场存档、然后改根因写进 Git，最后补齐重启/OOM/探针失败的告警
+- 先看 `STATUS` 与 `RESTARTS` 判断是启动即崩还是运行后被杀，按多 Pod 还是单 Pod 圈定影响范围。
+- `describe` 的 `Last State` 给出退出码与 Reason，`OOMKilled` 与 `Error` 先分流，事件区记录探针与调度问题。
+- `logs --previous` 读崩溃前容器输出，栈轨迹与依赖报错在这里，配合退出码定位具体原因。
+- 退出码 1 应用错误、137 强杀多为 OOM、143 终止多为探针或发布、127 命令缺失，按类别再深挖。
+- 探针误杀表现为进程无致命错误却被反复终止，核对启动延迟、周期、超时与检查路径。
+- 修复后确认重启停止、Running、就绪通过、接口可达并观察期内不反弹，记录根因与改动回归。

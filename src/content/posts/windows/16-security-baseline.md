@@ -1,205 +1,98 @@
 ---
 title: Windows 安全基线：服务器装完先做这十二项
-description: 账号、审计、远程、补丁、服务、共享与 PowerShell 的安全配置，每项配可执行的命令。
+description: 账号认证、远程访问、补丁审计、服务端口四组共十二项加固，每项配命令路径、验证方法与业务影响评估，避免加固断业务。
 date: 2026-04-29
 tags: [Windows,安全,加固]
 ---
 
-### 十二项清单（按优先级）
+### 起因：系统刚装完，默认状态对着公网并不安全
 
-```
-① 本地管理员组收窄
-② 禁用不必要账户（Guest）
-③ 开启审计策略
-④ 远程访问加固（RDP 不暴露公网）
-⑤ 补丁与 Defender
-⑥ 关闭高危服务（SMBv1/Telnet 等）
-⑦ 共享与权限
-⑧ PowerShell 日志
-⑨ 屏幕锁定与密码策略
-⑩ 时间同步
-⑪ 日志集中
-⑫ 备份与快照
-```
+新装 Windows 服务器为开箱可用，默认配置偏宽松：默认管理员账号有名有姓、Guest 可能启用、远程桌面对外开放、旧协议与共享服务保留、审计日志没开。直接挂公网或内网生产环境，容易被爆破扫描。安全基线就是上线前把默认风险项按统一口径收拢：账号、远程访问、补丁审计、服务端口四组十二项，每项给命令路径、改后验证、哪些影响业务要先评估；加固不是越严越好，每步都要确认业务能跑。
 
-### ① 本地管理员组
+### 账号与认证：先收拢登录身份
+
+第一项处理默认管理员：内置 Administrator 账号名公开，容易被爆破。生产环境重命名 Administrator，或新建受限管理员账号后禁用原内置管理员，不要直接把日常操作挂在默认账号上。第二项禁用 Guest：来宾账号默认权限低，但仍可能被用于匿名访问，服务器上一般不需要，直接禁用。第三项配强密码策略与账户锁定：密码长度、复杂度、过期周期，以及多次失败后锁定，阻断在线爆破。
 
 ```powershell
-Get-LocalGroupMember -Group Administrators
+# 查看本地用户状态，禁用 Guest
+Get-LocalUser | Select-Object Name, Enabled
+Disable-LocalUser -Name "Guest"
 ```
 
-**要点**：
-
-```
-① 只保留必要账户（含域管理员组）
-② 不要"每个运维一个本地管理员"
-③ 日常账号不放管理员组
-```
-
-### ② 禁用/删除无用账户
+密码策略在 `secpol.msc` 本地安全策略，或命令行 `net accounts` 查看与设置：最小长度、复杂度、锁定阈值与时长。锁定策略注意不要设得过严，正常用户输错几次被锁会影响业务；阈值与时长按运维场景权衡。账号归属最小权限：日常登录用普通账号，需要提权再走授权，不用高权限账号做日常操作。
 
 ```powershell
-Disable-LocalUser -Name Guest
-Get-LocalUser | Where-Object Enabled
-```
-
-**"测试用的本地账号还开着"** 是最常见的后门。
-
-### ③ 审计策略
-
-```powershell
-auditpol /set /category:"登录/注销" /success:enable /failure:enable
-auditpol /set /category:"账户登录" /success:enable /failure:enable
-auditpol /set /category:"对象访问" /success:enable /failure:enable
-auditpol /get /category:* | Select-String "无"
-```
-
-**必须开的四类**：
-
-```
-登录事件、账户管理、对象访问（关键目录）、策略变更
-```
-
-**"没审计 = 出事查不到"**。
-
-### ④ RDP 加固
-
-```powershell
-# 不用 RDP 就直接关
-Set-ItemProperty "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name fDenyTSConnections -Value 1
-
-# 必须用时
-Set-ItemProperty "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name UserAuthentication -Value 1  # NLA
-Set-ItemProperty "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name PortNumber -Value 3389
-```
-
-**要点**：
-
-```
-① 绝对不把 3389 暴露公网（前置 VPN/堡垒机）
-② 开 NLA（网络级认证）
-③ 限制来源 IP
-```
-
-**"3389 直接对公网"** 是勒索软件最爱的入口。
-
-### ⑤ 补丁与 Defender
-
-```powershell
-Get-MpComputerStatus | Select AMServiceEnabled, RealTimeProtectionEnabled
-Get-HotFix | Sort-Object InstalledOn -Descending | Select -First 5
-```
-
-```powershell
-Set-MpPreference -DisableRealtimeMonitoring $false
-Update-MpSignature
-```
-
-**"为了性能关掉 Defender"** 是常见但危险的做法。
-
-### ⑥ 关闭高危协议与服务
-
-```powershell
-Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -NoRestart
-Get-Service | Where-Object {$_.Status -eq 'Running'} | Select Name, DisplayName
-```
-
-**必须关的**：
-
-```
-SMBv1、Telnet 客户端、LLMNR（组策略）、不必要的 IIS/FTP
-```
-
-**"SMBv1 开着"** 是永恒之蓝类漏洞的前提。
-
-### ⑦ 共享与权限
-
-```powershell
-Get-SmbShare
-Get-SmbShareAccess -Name <share>
-```
-
-**"Everyone 完全控制"** 是最常见的问题。
-
-```powershell
-Revoke-SmbShareAccess -Name share -AccountName Everyone -Force
-Grant-SmbShareAccess -Name share -AccountName "Domain\Ops" -AccessRight Change -Force
-```
-
-### ⑧ PowerShell 日志
-
-```powershell
-# 组策略开启（推荐）：
-# 计算机配置 → 管理模板 → Windows 组件 → PowerShell
-#   Turn on Module Logging（4103）
-#   Turn on PowerShell Script Block Logging（4104）
-```
-
-**"4104 脚本块日志"** 是排查恶意脚本的关键。
-
-### ⑨ 密码与锁屏
-
-```powershell
+# 查看账户密码与锁定策略
 net accounts
-# 最短密码长度、锁定阈值、锁定时长
 ```
+
+账号清单定期核对：禁用离职与闲置账号，服务账号单独管理、强密码且不改密码到期策略。重命名管理员后更新运维文档里的登录名。排查登录问题时先看账号状态与锁定情况，避免把策略拦截误判成系统故障。这一组是认证入口，收拢后再处理远程接入。
+
+### 远程访问：只放通必要的远程通道
+
+第四项加固远程桌面：启用网络级身份验证（NLA），禁止老旧的 RDP 安全协议；改默认端口属于辅助手段，真正防护靠防火墙与访问限制。第五项限制可远程登录的用户组，只把授权账号加入远程桌面组，不给普通用户远程权限。第六项关闭用不到的远程与共享协助服务，避免多出一条接入通道。
 
 ```powershell
-net accounts /minpwlen:8 /lockoutthreshold:5 /lockoutduration:30 /lockoutwindow:30
+# 查看远程桌面组成员
+Get-LocalGroupMember -Name "Remote Desktop Users"
 ```
 
-**"锁定阈值 0"** 意味着"可以无限试密码"。
+RDP 配置在系统属性远程选项或注册表，NLA 要求连接前先认证，减少暴露面。远程登录来源配合防火墙限制到管理网段，不直接对公网开放 3389。若有堡垒机或跳板机，业务服务器只允许从跳板机地址远程。远程协助、远程注册表等服务按实际需求关闭，不需要的保持禁用。
 
-### ⑩ 时间同步
+改远程设置前确认现有运维接入方式，避免加固后自己被锁在外面。保留一个应急登录通道，变更后先从授权地址验证能连、未授权地址被拒。远程相关审计日志开启，便于追溯登录来源。
+
+### 补丁与审计：把更新和记录补齐
+
+第七项保持系统补丁更新：配置 Windows Update 周期安装安全更新，关键补丁测试后上线；服务器不长期停留在旧补丁版本。第八项开启审计策略：登录成功/失败、对象访问、策略更改等事件记录到安全日志，出问题才有迹可查。第九项关闭 SMBv1：老旧协议存在已知漏洞，现代环境用 SMBv2/3，确认依赖后禁用。
 
 ```powershell
-w32tm /query /status
-w32tm /resync
+# 查看审计策略类别与当前设置
+auditpol /get /category:"Logon"
 ```
 
-**"时间差 > 5 分钟"** 会导致域认证/Kerberos 失败。
+审计策略用 `auditpol` 配置，登录与登录失败必开；对象访问按需要开启，全开日志量过大。安全日志留存周期与容量规划，避免日志被快速覆盖。补丁先在测试或非关键机器验证，再推生产，防止更新引发兼容问题。
 
-### ⑪ 日志集中
+SMBv1 禁用前确认老业务依赖：个别旧设备或共享场景仍走旧协议，评估后再关。更新与审计配置纳入基线检查，新装机器自动套用。定期回顾审计日志，发现异常登录与策略变更。
 
-```
-Windows 事件转发（WEF）或 转发到 syslog/日志平台
-重点：安全日志（4624/4625/4672/4720）
-```
+### 服务与端口：关掉用不到的暴露面
 
-**"只看本地事件查看器"** → 出事时机器可能已经不可用。
+第十项关闭不必要服务：默认开启的服务中，用不到的打印、索引、传真等按需禁用，缩小攻击面。第十一项防火墙默认入站拒绝，只显式放业务必需端口；不依赖"服务没暴露"，用防火墙规则兜底。第十二项限制匿名共享与空会话：禁止空枚举共享与账号，限制 Everyone 权限，防止信息被匿名扫描。
 
-### ⑫ 备份
-
-```
-系统状态备份 / 卷影副本 / 虚拟机快照（不是唯一手段）
-关键配置导出（GPO/注册表）
+```powershell
+# 查看防火墙各配置文件状态与入站默认策略
+Get-NetFirewallProfile | Select-Object Name, Enabled, DefaultInboundAction
 ```
 
-### 五个"基线做完还是有洞"
+服务禁用前确认依赖：停错关键服务会影响业务，先查服务用途与依存关系再禁用。防火墙规则按业务端口白名单维护，远程管理端口单独限制来源。共享目录权限按最小授权，不开放 Everyone 可读写。匿名访问相关注册表与策略收紧，关闭空会话枚举。
 
-```
-① 只做了"新机器"，老机器没补
-② 组策略被本地策略覆盖（gpresult 看谁赢）
-③ 域管理员日常登录工作站（凭据泄露）
-④ 服务账号权限过大
-⑤ 没有"变更后复查"（补丁/新装软件又开了端口）
-```
+端口扫描自查：从外部视角扫一遍监听端口，确认没有意外暴露。服务、端口、共享三项互相配合：服务少了、端口收了、权限紧了，暴露面才真正缩小。变更记录保留，便于回退误关的依赖服务。
 
-### 检查清单
+### 加固前评估与改后验证
 
-```
-□ 管理员组最小化
-□ 无用账户已禁用
-□ 审计策略开启（登录/账户/对象/策略）
-□ RDP 不暴露公网 + NLA
-□ Defender 开启 + 特征更新
-□ SMBv1 关闭
-□ 共享权限不用 Everyone
-□ PowerShell 日志开启
-□ 密码策略 + 锁定阈值
-□ 时间同步正常
-□ 日志集中（安全事件）
-□ 有备份与配置导出
-□ 定期复查（含老机器）
-□ 域管理员分层（不日常登录）
-```
+加固前先摸清现状：现有账号、远程接入、开放端口、依赖服务，形成清单。基线项分批实施，每批改完验证业务正常，不一次性全改导致难以定位断在哪。涉及业务的项（远程端口、SMB 版本、服务禁用、共享权限）先在测试环境或维护窗口确认。
+
+| 分组 | 基线项 | 验证与影响评估 |
+| --- | --- | --- |
+| 账号认证 | 改/禁管理员、禁 Guest、密码与锁定策略 | 查账号状态；锁定阈值别过严影响正常登录 |
+| 远程访问 | 开 NLA、限远程组、关多余远程服务 | 从授权地址可连、未授权被拒；先留应急通道 |
+| 补丁审计 | 更新补丁、开审计、禁 SMBv1 | 日志可查登录事件；先确认无旧协议依赖 |
+| 服务端口 | 关冗余服务、防火墙白名单、限匿名共享 | 扫端口无意外暴露；停服务前查依存 |
+
+每项加固后留验证记录：命令输出、端口测试、业务连通结果。出问题按清单回退对应项，而不是整体放开。基线不是一次性动作，新装机器套用、存量机器定期复查。
+
+验证时覆盖正向与反向：授权账号能登录业务、未授权账号与地址被拒；改完策略后跑一遍核心业务流程，确认认证、远程访问、文件共享都正常。审计日志改动后实际触发一次登录或失败，确认事件被记录。补丁安装后观察一段运行期，排查兼容问题。共享与端口改动用扫描工具复核，避免规则残留。基线项之间有依赖：账号策略先收拢，再配远程与服务端口，顺序打乱容易互相影响。验证记录和基线清单归档，作为后续审计与复查依据。
+
+### 取舍与长期维护
+
+基线严格程度按服务器角色定：对外服务、数据库等关键机器从严，临时测试机器可放宽但下线前清理。安全加固与业务可用性平衡：过严导致运维不便或业务报错，等于把人逼回绕过策略。基线配置尽量脚本化或模板化，减少手工配置不一致。同角色机器基线保持一致，避免每台各自为政留下遗漏项。
+
+定期复盘：新漏洞出现后补充对应基线项；离职账号、闲置服务、开放端口定期清理。监控异常登录与端口暴露，把基线纳入上线检查。加固目标是收拢默认风险，不是关闭一切功能，每一项都要能说清解决什么风险、代价是什么。
+
+### 本章要点
+
+- 账号组：重命名或禁用内置管理员、禁用 Guest、配强密码与账户锁定，服务账号单独管理最小授权
+- 远程组：启用 NLA，限制远程登录用户组与来源网段，关闭不用的远程协助服务，先留应急通道
+- 补丁审计组：定期打安全补丁，开登录与失败审计，确认无依赖后禁用 SMBv1，规划日志留存
+- 服务端口组：禁用冗余服务，防火墙入站默认拒绝加端口白名单，限制匿名共享与空会话
+- 改前盘点现状与依赖，分批实施、改后验证业务连通；每项留记录，异常可按项回退
+- 基线按机器角色松紧区分，脚本化统一配置，定期复查账号、服务与端口暴露面

@@ -1,306 +1,90 @@
 ---
 title: MongoDB 运维：副本集、索引与"为什么查询越来越慢"
-description: 副本集角色与选举、写关注、索引策略、分片键选择，以及五个让 Mongo 变慢的常见原因。
+description: 副本集状态选主，explain 扫描量与索引命中，排序 $or 索引限制，缓存慢查询分析与索引重建回收。
 date: 2024-10-21
 tags: [数据库,运维,主从复制]
 ---
 
-### 副本集的最小结构
+### 起因：数据库查询越来越慢，先分清是副本集状态、缺索引还是缓存压力
 
-```
-Primary   ：唯一接受写
-Secondary ：复制数据，可读（需设置 readPreference）
-Arbiter   ：只投票不存数据（不推荐用于生产，会造成脑裂风险）
-```
+MongoDB 业务变慢，原因可能在副本集选主、查询全表扫描、排序吃内存、缓存命中率下降或索引膨胀。只看慢查询日志不够，要结合副本集状态、执行计划与缓存统计逐层判断。本篇讲 `rs.status()` 判读与主从切换、`explain` 里扫描量与索引命中、排序和 `$or` 用不上索引的组合、WiredTiger 缓存与慢查询分析、索引重建与空间回收；分片键选择另文展开。
 
-**至少 3 个投票成员**，否则无法形成多数。
+### 副本集状态与主从切换
 
-```yaml
-# 三节点是最小可用配置
-rs0:PRIMARY> rs.status()
-```
-
-### 选举与脑裂
-
-```
-需要"多数"（N/2 + 1）才能选出 Primary
-3 节点 → 需要 2 票
-5 节点 → 需要 3 票
-```
-
-**两种经典错误**：
-
-```
-① 2 节点副本集（+1 arbiter）→ arbiter 挂了就无法选主
-② 跨机房放置不当 → 主备来回切
-```
-
-**跨机房原则**：
-
-```
-两个机房各若干节点，第三个"仲裁"放在第三方机房
-或：主 + 2 备全在一个机房，异地做 DR（异步）
-```
-
-### 写关注（writeConcern）
+副本集由 Primary 承接写，Secondary 复制数据并可读。`rs.status()` 给出各成员角色、健康状态、复制滞后与选举时间。正常情况下 Primary 唯一、Secondary 跟上 optime；Primary 不可用时副本集选举新主，期间写入短暂不可用。判读先看成员 `state`、`health` 与 `lastHeartbeat`，滞后过大的 Secondary 不能承担读分流。
 
 ```javascript
-db.orders.insertOne(doc, { writeConcern: { w: "majority", j: true, wtimeout: 5000 } })
-```
-
-**三个参数**：
-
-```
-w        ：确认写入了几个节点（"majority" 最安全；"1" 最快）
-j        ：是否等落盘（true = 写日志后才确认）
-wtimeout ：等多久算超时（超时不代表写失败！）
-```
-
-**`wtimeout` 的坑**：
-
-```
-超时了但服务端可能已经写成功
-→ 客户端不能简单重试（可能重复插入）
-→ 要用幂等键
-```
-
-**推荐配置**：
-
-```
-关键业务：w: "majority", j: true
-日志/可丢数据：w: 1（快）
-```
-
-### 读偏好（readPreference）
-
-```javascript
-db.orders.find().readPref("secondaryPreferred")
-```
-
-**五种模式**：
-
-```
-primary              ：只读主（默认，强一致）
-primaryPreferred     ：优先主，主不可用时读从
-secondary            ：只读从（可能读到旧数据）
-secondaryPreferred   ：优先从
-nearest              ：读延迟最低的节点
-```
-
-**"读从库"的代价**：
-
-```
-复制延迟期间读到旧数据（业务逻辑可能出错）
-→ 涉及"读自己刚写的"场景必须读主
-```
-
-### 索引策略
-
-**MongoDB 的索引与 MySQL 思路类似但细节不同**：
-
-```javascript
-// 单字段
-db.orders.createIndex({ userId: 1 })
-
-// 复合（顺序很重要）
-db.orders.createIndex({ userId: 1, createdAt: -1 })
-
-// 唯一
-db.users.createIndex({ email: 1 }, { unique: true })
-
-// 部分索引（只索引符合条件的文档）
-db.orders.createIndex(
-  { status: 1 },
-  { partialFilterExpression: { status: "active" } }
-)
-
-// TTL（自动过期删除）
-db.sessions.createIndex({ createdAt: 1 }, { expireAfterSeconds: 3600 })
-
-// 文本搜索
-db.posts.createIndex({ title: "text", body: "text" })
-```
-
-**复合索引的规则**：
-
-```
-① ESR 原则：Equality → Sort → Range
-② 顺序错了就无法高效利用
-③ 一个复合索引能覆盖多种查询（前缀匹配）
-```
-
-**例**：
-
-```javascript
-// 查询：status = 'paid' AND createdAt > ... ORDER BY createdAt DESC
-// 正确：{ status: 1, createdAt: -1 }
-// 错误：{ createdAt: -1, status: 1 }   ← range 在前，后面的字段用不上
-```
-
-### 五个让 Mongo 变慢的原因
-
-**① 没有索引 / 索引没被用上**
-
-```javascript
-db.orders.find({...}).explain("executionStats")
-// 看 "totalDocsExamined" 与 "nReturned" 的比值
-// 如果 examined >> returned → 全表扫
-```
-
-**"explain" 是排查的第一步**。
-
-**② 文档太大 / 数组无限增长**
-
-```
-单个文档上限 16MB
-数组字段持续 push → 文档不断变大 → 频繁移动 → 写放大
-```
-
-**处理**：
-
-```
-① 拆分成独立集合
-② 用 $slice 限制数组长度（push + $slice: -100）
-③ 大字段评估是否该存对象存储
-```
-
-**③ 索引太多**
-
-```
-每个索引都要在写入时维护
-→ 写慢、内存占用高
-```
-
-**检查**：
-
-```javascript
-db.orders.getIndexes()
-db.orders.aggregate([{ $indexStats: {} }])
-// 看 "accesses.ops" = 0 的索引 → 可以删
-```
-
-**④ 分片键选错**
-
-```
-差的分片键：
-① 单调递增（如 ObjectId、时间戳）→ 所有写入落在一个分片（热点）
-② 基数太低（如 status）→ 无法均匀分布
-③ 频繁更新（如 lastLogin）→ 文档不断迁移
-```
-
-**好的分片键**：
-
-```
-① 高基数（userId、orderId 的 hash）
-② 写入能均匀分布（用 hashed 分片键）
-③ 查询常用（避免 scatter-gather）
-```
-
-```javascript
-sh.shardCollection("app.orders", { userId: "hashed" })
-```
-
-**⑤ 连接数爆炸**
-
-```
-每个应用实例建 N 个连接 → 总连接数暴涨 → Mongo 内存与线程压力
-```
-
-**检查**：
-
-```javascript
-db.serverStatus().connections
-```
-
-**处理**：
-
-```
-① 应用侧用连接池（有上限）
-② 不要每个请求新建连接
-```
-
-### 常用运维命令
-
-```javascript
-// 状态
 rs.status()
-db.serverStatus()
-
-// 慢查询（需开 profiling）
-db.setProfilingLevel(1, { slowms: 100 })
-db.system.profile.find().sort({ ts: -1 }).limit(5)
-
-// 当前操作
-db.currentOp({ "secs_running": { $gt: 3 } })
-db.killOp(<opid>)
-
-// 集合大小
-db.orders.stats()
-
-// 副本集延迟
-rs.printSecondaryReplicationInfo()
+// 关注：members[].state, health, optimeDate, lastHeartbeatMessage
+db.printReplicationInfo()
 ```
 
-**`rs.printSecondaryReplicationInfo()` 直接显示各从库落后多少秒**，排查"读不到刚写的数据"必看。
+主从切换要区分计划内与故障：节点重启、维护触发的选举可预期；网络分区或 Primary 宕机引发的选举要查根因。Secondary 延迟高会影响只读查询与备份一致性。写关注级别决定写确认口径，关键写不能为了性能放成可能丢数据的级别。副本集成员数与投票权按高可用设计，避免少数节点被隔离后无法选出主。
 
-### 备份
+### explain 判读：扫描量与索引命中
 
-```bash
-# 逻辑备份
-mongodump --uri="mongodb://user:pass@host/db" --gzip --archive=/backup/db-$(date +%F).gz
+`explain("executionStats")` 返回查询执行计划与实际统计：`stage` 是 `COLLSCAN` 说明集合扫描，`IXSCAN` 说明走索引；`totalDocsExamined` 与 `nReturned` 差距大，代表扫描大量文档只返回少数结果，是缺索引或索引选择不佳的信号。先看扫描阶段，再看命中行数比，最后评估排序与过滤代价。
 
-# 恢复
-mongorestore --gzip --archive=/backup/db-2026-11-27.gz
-
-# 文件系统快照（副本集下：先 fsyncLock）
+```javascript
+db.orders.find({ user_id: 1001, status: "paid" }).explain("executionStats")
+// 关注：executionStats.stage, totalDocsExamined, nReturned, indexName
 ```
 
-**注意**：
+`COLLSCAN` 在大集合上基本都要补索引；已有索引但仍扫描多，可能是复合索引顺序、过滤字段与排序字段不匹配。覆盖索引（查询字段都在索引里）能避免回表，减少文档扫描。执行计划随数据分布变化，上线后用真实数据复看，不要照搬测试库结论。慢查询定位后先确认索引能否覆盖过滤、排序与返回字段，再改查询或加索引。
 
-```
-① 副本集下从 Secondary 备份（不压主库）
-② fsyncLock 期间该节点不可写（要从负载摘掉）
-③ 备份要验证能恢复（定期演练）
-```
+### 排序、$or 与索引用不上的组合
 
-### 安全基线
+排序是常见隐性代价：没有索引支撑排序时，MongoDB 在内存中排序，超出内存限制会报错或强制扫描。`sort` 字段要与过滤条件组成可用索引；跨多字段排序方向也要匹配。`$or` 每个分支都需要自己的索引，任一分支无索引会拉低整体计划。正则从前缀模糊（`^abc`）可利用索引，包含通配的中间匹配走不了索引。
 
-```yaml
-# mongod.conf
-security:
-  authorization: enabled
-  keyFile: /etc/mongo/keyfile    # 副本集内部认证
-
-net:
-  bindIp: 127.0.0.1,10.0.0.5     # 不要 0.0.0.0
-  port: 27017
+```javascript
+// 过滤 + 排序宜建复合索引
+db.orders.createIndex({ user_id: 1, created_at: -1 })
+// $or 各分支分别需要索引
+db.logs.find({ $or: [ { level: "error" }, { source: "auth" } ] }).explain("executionStats")
 ```
 
-**必做**：
+判断索引是否被用上：看计划里对应条件是否出现 `IXSCAN`，索引名是否匹配。复合索引遵循前缀原则，最左前缀缺失时后续字段用不上。大范围 `$or`、多条件拼接常导致索引选择性差，必要时拆查询或调整集合模型。排序内存上限与扫描量一起看，避免高峰期排序把缓存挤爆。
 
-```
-① 开启 authorization（默认是关闭的！）
-② 建管理员账号 + 各库专用账号（最小权限）
-③ 不要暴露公网（很多勒索事件源于暴露的 27017）
-④ 副本集用 keyFile 或 x509 内部认证
+### WiredTiger 缓存与慢查询 profiling
+
+WiredTiger 用内部缓存保存热数据与索引，命中率低会频繁读磁盘。`db.serverStatus().wiredTiger.cache` 给出字节在缓存、命中与读盘比例；缓存长期被冷数据占满，热数据挤不进来，查询延迟上升。缓存大小按内存配置，过大挤占操作系统页缓存，过小则命中率下降。
+
+```javascript
+db.serverStatus().wiredTiger.cache
+// 关注：bytes currently in the cache, tracked dirty, read into cache 相关计数
 ```
 
-**"MongoDB 暴露公网被勒索"是历史高频事件**。
+慢查询分析开 profiling：按 `slowms` 阈值记录慢操作到 system.profile，结合 explain 定位扫描量大、排序重的语句。profiler 本身有开销，生产按低阈值采样或定时开启，不要长期全量记录。缓存压力大时区分是热数据集增长、大查询污染缓存，还是索引缺失导致反复扫表；补索引往往比单纯调缓存更有效。
 
-### 检查清单
+慢查询分析要结合频率与代价：单次扫描量大但极少执行，影响有限；高频跑的中等代价查询累加起来才是主要负载。profiler 记录的操作类型、查询模式与耗时用于排序，先处理高频高代价语句。缓存命中率下降时回看近期是否上线了大范围查询、是否数据集增长超出内存，再决定调缓存还是改查询。副本集secondary 承担读分流时，其缓存与索引状态同样要监控，避免读流量压到滞后或缓存不足的节点。
 
+索引不是越多越好：每个索引都占写入开销与缓存，冗余重复的索引应评估删除。复合索引按过滤、排序、返回字段设计，最左前缀决定可用范围。定期复核核心查询的执行计划，数据量上来后原先可用的索引可能变得选择性不足，需要重建或调整。空间回收与碎片整理在业务窗口执行，操作前备份并观察副本同步状态。
+
+### 索引重建与空间回收
+
+索引长期增删会产生碎片，体积膨胀、效率下降；集合删除大量文档后磁盘空间不会自动还给操作系统。必要时重建索引回收碎片，大集合在线重建避免长时间锁表。空间回收按存储引擎手段处理，删除数据后评估是否需要压缩或重建集合。索引不是越多越好：过多索引拖慢写入、占缓存，定期核对哪些索引真正被查询用到。
+
+```javascript
+// 重建指定索引
+db.orders.reIndex()
+// 查看索引大小与使用情况
+db.orders.getIndexes()
 ```
-□ 副本集 ≥ 3 投票成员
-□ 跨机房有仲裁/DR 方案
-□ 关键写用 w:majority + j:true
-□ 幂等处理（应对 wtimeout 重试）
-□ 读自己刚写 → 读主
-□ 复合索引遵循 ESR
-□ explain 检查 examined/returned 比
-□ 定期清理无用索引（$indexStats 为 0）
-□ 控制文档大小与数组长度
-□ 分片键高基数且写入均匀（考虑 hashed）
-□ 应用侧连接池有上限
-□ 开启 authorization + bindIp 收紧
-□ 从 Secondary 备份且演练过恢复
-```
+
+索引治理结合慢查询与执行计划：长期未被命中的冗余索引评估删除，高频查询补齐覆盖索引。碎片与空间问题在容量监控里跟踪，磁盘接近上限前处理。重建与压缩在业务窗口执行，先备份并观察副本集同步。长期看，查询变慢往往是数据增长后索引与缓存没跟上，定期用执行计划复核核心查询的扫描量与命中率。
+
+| 信号 | 含义 | 处置切入点 |
+| --- | --- | --- |
+| COLLSCAN + 高 examined/returned | 缺索引或索引不佳 | 按过滤排序补复合/覆盖索引 |
+| 排序超出内存限制 | 无索引支撑 sort | 排序字段进索引，匹配方向 |
+| 缓存命中率低、读盘增多 | 热数据挤不进缓存 | 查大查询污染与索引缺失，调缓存 |
+| Secondary 滞后增大 | 复制跟不上 | 查负载、网络与写关注级别 |
+
+### 本章要点
+
+- `rs.status()` 看角色、健康与复制滞后，选举区分计划内与故障；滞后成员不承担读分流，关键写慎放低级别写关注。
+- `explain("executionStats")` 看 COLLSCAN/IXSCAN 与 examined/returned 比值，差距大即缺索引或索引选择差。
+- 排序字段需进索引并匹配方向，`$or` 每分支各自要索引，前缀模糊可走索引、中间通配不行。
+- WiredTiger 缓存看命中与读盘比例，慢查询用 profiler 按 slowms 采样；缓存压力先查大查询与缺索引。
+- 索引碎片在线重建，删除数据后按引擎手段回收空间；定期清理未命中冗余索引，避免拖慢写入。
+- 用真实数据复核核心查询的扫描量与命中率，数据增长后索引与缓存要跟着调整。

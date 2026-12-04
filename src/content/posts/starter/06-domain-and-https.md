@@ -1,178 +1,100 @@
 ---
 title: 给自己的项目上域名与 HTTPS：备案、解析、证书、上线检查
-description: 从买域名到 HTTPS 生效的完整顺序、备案到底卡在哪、DNS 解析的四种记录、证书三种获取方式，以及上线前必查的八项。
+description: 备案与免备案取舍，A/CNAME 记录与 TTL，证书签发续期，证书链报错，跳转混合内容与 HSTS 检查。
 date: 2022-06-28
 tags: [入门,DNS,TLS,部署]
 ---
 
-### 完整顺序
+### 起因：项目要对外访问，从买域名到浏览器出现安全锁，中间每一步都可能卡住
 
-```
-买域名 → 实名认证 → 备案（境内服务器必须）→ DNS 解析 → 服务器就绪
-      → 申请证书 → 配 HTTPS → 强制跳转 → 上线检查
-```
+个人项目或小业务上线，最容易低估的是域名与 HTTPS 这条链路：备案要排队、解析记录配错、证书没续上、证书链缺一段，浏览器就报不安全。本篇按真实顺序讲：备案与免备案怎么选，A/CNAME 记录与 TTL 怎么定，Let's Encrypt 证书获取与自动续期，证书链不完整时中间设备与浏览器的报错，以及上线前的检查清单；面向自建站点，不展开云托管静态站点的一键流程。
 
-最容易出错的是把顺序搞反：**服务器没就绪就解析，解析没生效就调证书，证书没生效就发出去**。
+### 备案与免备案的取舍
 
-### 备案：卡在哪
+在国内大陆节点提供网站服务，域名需要完成备案，备案期间网站不能访问，流程包括主体核验、资料提交与管局审核，周期以周计；用海外节点或海外 CDN 可绕开备案，但访问质量受国际链路影响，合规上仍需对照当地要求。先定部署位置：面向国内用户且用大陆机房，预留备案时间；个人演示、测试站点可用海外节点快速上线。
 
-在境内（大陆）服务器上跑网站，需要 ICP 备案。
-
-流程要点：
-
-1. **域名实名认证**后才能备案（个人/企业证件要与主体一致）。
-2. 备案必须通过**服务器提供商**提交（阿里云/腾讯云等有备案系统）。
-3. 需要**网站负责人**信息、幕布拍照（部分省份）。
-4. 审核周期：管局通常 7–20 个工作日。
-
-三个坑：
-
-- **域名注册人与备案主体不一致** → 驳回。
-- **网站名称含"新闻/教育/医疗"等前置审批词** → 需要额外资质，否则驳回。
-- **备案期间域名不能解析到未备案的服务器**，会被拦截。
-
-不备案的后果：域名被阻断（80/443 直接不通），不是"罚款"，是"打不开"。
-
-如果服务器在境外（香港、海外），不需要备案，但**国内访问延迟与稳定性会差**，且部分场景（小程序、公众号跳转）要求备案域名。
-
-### DNS 解析：四种记录
-
-| 类型 | 用途 | 例子 |
-| --- | --- | --- |
-| A | 域名 → IPv4 | `app.example.com → 1.2.3.4` |
-| AAAA | 域名 → IPv6 | 同上，v6 地址 |
-| CNAME | 别名 → 另一个域名 | `www → app.example.com`，或指向 CDN |
-| TXT | 验证/策略 | 证书验证、SPF、DKIM |
-
-常见配置：
-
-```
-@      A      1.2.3.4
-www    CNAME  app.example.com
-api    A      1.2.3.5
+```text
+决策要点：
+- 大陆服务器 + 面向国内访问：先备案，再上线
+- 海外服务器/CDN：免备案，关注跨境延迟与稳定性
+- 备案域名与服务器、接入商需一致，换机房要重新接入
 ```
 
-**CNAME 不能与 A 记录同名共存**（同一主机名的 CNAME 与 A 冲突），这是最常见的解析配置错误。
+备案不是买完域名就完事：主体信息、网站名称、服务内容都要审核，个人备案与企业备案材料不同。上线后若域名解析到未备案的大陆 IP，接入商可能拦截访问。规划项目时间线时把备案周期算进去，不要等到发布前才发现站点打不开。涉及支付、用户数据的业务，除备案外还要评估相应的经营资质。
 
-生效时间：TTL 决定。改解析前先把 TTL 调小（如 60 秒），改完再调回（如 600 秒），可以减少"改了但不生效"的等待。
+域名本身也要做基本保护：开启注册商的转移锁，联系邮箱保持可用且不与域名同主体泄露，定期检查注册到期时间，避免域名被过期释放或恶意转出。子域名规划先定主域与业务前缀，后续新增服务沿用同一套命名，避免解析记录零散难维护。
 
-验证：
+### 解析记录：A、CNAME 与 TTL
+
+DNS 解析把域名指向服务位置。`A` 记录把域名解析到 IPv4 地址；`CNAME` 把域名别名到另一个域名，常用于托管服务、CDN 与反向代理域名，解析到目标后再由目标给出 IP。根域名（`example.com`）通常不能设 CNAME，用 A 记录或厂商的转发记录；子域名（`www`、`api`）适合 CNAME。TTL 是记录缓存时长，调整期设短一点便于快速生效，稳定后调长减少解析查询。
+
+```text
+example.com.    300  A      203.0.113.10
+www             300  CNAME  cdn.example.net.
+api             600  A      203.0.113.20
+```
+
+记录配错最常见的是 CNAME 目标少写末尾点、A 记录指向已下线 IP、子域名与根记录冲突。改解析后用 `dig` 或 `nslookup` 在不同网络验证，确认生效记录与预期一致。上线切换期间 TTL 先调低，回滚时才能快速切回；稳定运行后把 TTL 提到十分钟到一小时。邮件相关记录（MX、SPF）与 Web 解析分开管理，避免一条记录影响两类服务。
+
+解析变更后在不同运营商网络复测，本地 DNS 缓存可能让改动看起来没生效，用指定解析器查询绕过缓存。历史记录里不再使用的子域名及时删除，避免遗留记录指向旧主机被利用。CDN 或反向代理场景下，源站 A 记录只对内网或代理开放，公网解析走 CNAME 到边缘节点。
+
+### 证书获取：Let's Encrypt 与 90 天续期
+
+公开可信证书可通过 Let's Encrypt 免费签发，用 HTTP-01 或 DNS-01 校验域名控制权。HTTP-01 在站点指定路径放校验文件，要求 80 端口可访问；DNS-01 写一条 TXT 记录，适合泛域名或无公网 HTTP 的场景。证书有效期 90 天，必须自动续期，靠系统定时器（如 certbot 的 renew timer）在到期前续签，不要手动每年想起来再续。
 
 ```bash
-dig +short app.example.com
-dig +short NS example.com
-dig +short TXT _acme-challenge.app.example.com
-```
+# 签发证书（HTTP-01 示例）
+certbot --nginx -d example.com -d www.example.com
 
-不要用本机 `ping` 判断解析是否生效——本机可能有 DNS 缓存。
-
-### 证书：三种获取方式
-
-**① Let's Encrypt（免费，90 天自动续）**
-
-```bash
-certbot --nginx -d app.example.com -d www.app.example.com
-```
-
-自动续期：
-
-```bash
+# 检查自动续期定时器与 dry-run
 systemctl list-timers | grep certbot
-certbot renew --dry-run      # 必须测一次
+certbot renew --dry-run
 ```
 
-**② 商业证书（一年，含保险）**
+续期失败的常见原因：80 端口被挡、校验路径被反向代理改写、DNS TXT 记录未传播、证书配置仍指向旧文件。`renew --dry-run` 模拟续签，提前发现问题；续签后确认 Web 服务加载了新证书，而不是定时器跑了但进程没重载。泛域名证书用 DNS-01，通配符覆盖子域名，新增子域名不必重复签发。
 
-适合对外商业站点（部分支付渠道要求）。注意**证书链要完整**（`fullchain.pem` 而不是 `cert.pem`），否则部分安卓/老客户端报"不受信任"。
+### 证书链不完整与中间设备报错
 
-**③ 云厂商托管证书**
-
-在 CDN/负载均衡上传证书，后端用 HTTP。省事，但**后端到 LB 之间是明文**，内网也要考虑可信度。
-
-验证证书链是否完整：
-
-```bash
-openssl s_client -connect app.example.com:443 -servername app.example.com </dev/null 2>/dev/null \
- | openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt
-```
-
-或用在线工具看"证书链是否完整"。
-
-### Nginx 配置模板
+浏览器信任的是完整证书链：站点证书 + 中间 CA 证书，只配站点证书、缺中间证书时，部分浏览器或网络设备会报证书不可信，即使证书本身没过期。不同客户端表现不一致：桌面浏览器可能缓存了中间证书而正常，手机或公司代理设备就报错。排查时用证书检查工具看链是否完整，在 Web 服务配置里把中间证书拼进证书文件。
 
 ```nginx
+# 证书文件包含站点证书 + 中间证书链
+ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
+ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+```
+
+`fullchain.pem` 已含中间证书，直接用它最稳妥；自己拼接证书时顺序不能反。报错信息里看是域名不匹配、证书过期还是链不完整：域名不匹配检查证书覆盖的 SAN，过期看续期，链不完整补中间证书。中间设备（代理、防火墙、手机热点）缓存与校验行为不同，上线后换网络、换浏览器各测一遍，避免只在本机通过。
+
+### 上线检查清单
+
+HTTPS 上线不是证书装上就结束，要逐项过：HTTP 自动跳转到 HTTPS；页面资源（脚本、样式、图片、接口）全部走 HTTPS，避免混合内容；证书链完整且在有效期；HSTS 头按需开启，告诉浏览器后续只用 HTTPS；重定向链路不要出现循环。检查工具看证书、链、协议与响应头，浏览器控制台确认无混合内容告警。
+
+```nginx
+# HTTP 跳转 HTTPS
 server {
     listen 80;
-    server_name app.example.com www.app.example.com;
-    return 301 https://$host$request_uri;
+    server_name example.com;
+    return 301 https://example.com$request_uri;
 }
 
-server {
-    listen 443 ssl http2;
-    server_name app.example.com www.app.example.com;
-
-    ssl_certificate     /etc/letsencrypt/live/app.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/app.example.com/privkey.pem;
-
-    ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_prefer_server_ciphers off;
-    ssl_session_cache shared:SSL:10m;
-    ssl_session_timeout 1d;
-
-    add_header Strict-Transport-Security "max-age=31536000" always;
-    add_header X-Content-Type-Options nosniff always;
-
-    location / {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-}
+# HTTPS 响应头示例（HSTS 先观察再加长有效期）
+add_header Strict-Transport-Security "max-age=300" always;
 ```
 
-三个注意：
+| 检查项 | 合格标准 | 常见问题 |
+| --- | --- | --- |
+| 解析生效 | 多网络 dig 指向预期 IP/别名 | CNAME 缺末尾点，A 记录指向旧 IP |
+| 证书有效 | 未过期、域名匹配、链完整 | 续期定时器未跑，只配站点证书缺中间 |
+| 跳转与混合内容 | HTTP 跳 HTTPS，资源全加密 | 接口或图片仍走 http，控制台告警 |
+| HSTS 与协议 | 头按需开启，禁用弱协议 | 一上来设超长 max-age 导致回滚困难 |
 
-1. **HSTS 要谨慎**：一旦下发 `max-age=31536000`，浏览器会记住一年内必须 HTTPS。证书出问题时用户连不上，且**无法回退**。第一次上线先用小 `max-age`。
-2. `X-Forwarded-Proto` 必须传，否则后端生成的重定向链接会变成 `http://`。
-3. `ssl_prefer_server_ciphers off` 在现代配置里是推荐值（让客户端选，交给 TLS1.3）。
+HSTS 要谨慎：一旦下发较长有效期，浏览器会强制走 HTTPS，证书出问题时短期切回 HTTP 也被拦截；先短周期观察，确认稳定再加长。重定向先 80→443 单层跳，避免多级跳转放大延迟。上线后保留解析与证书配置记录，换服务器或 CDN 时对照检查，防止新环境漏配中间证书或跳转。
 
-### 上线前八项检查
+### 本章要点
 
-```
-□ 域名解析正确（A/CNAME 生效，dig 验证）
-□ 80 → 443 跳转生效（curl -I http://... 应返回 301）
-□ 证书链完整（openssl 验证，不只看浏览器绿锁）
-□ TLS 版本 ≥1.2（openssl s_client -tls1 应失败）
-□ 证书到期告警（剩余 <30 天通知）
-□ 静态资源也走 HTTPS（避免混合内容）
-□ 备份与回滚方案（旧证书/旧配置保留）
-□ 访问日志与错误日志正常落盘
-```
-
-一键检查脚本：
-
-```bash
-#!/usr/bin/env bash
-H=$1
-echo "== 跳转 =="; curl -sI "http://$H" | head -1
-echo "== 证书 =="; echo | openssl s_client -servername "$H" -connect "$H:443" 2>/dev/null \
-  | openssl x509 -noout -dates -subject
-echo "== TLS1.1 应失败 =="; echo | openssl s_client -tls1_1 -connect "$H:443" 2>&1 | grep -m1 -E 'alert|error'
-echo "== HSTS =="; curl -sI "https://$H" | grep -i strict-transport
-```
-
-### 常见问题
-
-| 现象 | 原因 |
-| --- | --- |
-| 浏览器报警但 curl 正常 | 证书链缺中间证书 |
-| 部分手机打不开 | 只支持了 TLS1.3 或证书链问题 |
-| 图片不显示 | 混合内容（http 资源嵌在 https 页面） |
-| 域名解析生效但访问 404 | Host 头没对上 `server_name` |
-| 备案被驳回 | 主体/名称/证件不一致 |
-
-### 一句话总结
-
-域名与 HTTPS 的难点不在技术，而在**顺序与细节**：先备案再解析、先证书链完整再上线、HSTS 从小值开始。这三点做对，就没有"上线当天打不开"这种事。
+- 大陆节点先备案并预留周期，海外节点免备案但评估跨境延迟；备案域名、服务器与接入商需一致。
+- A 记录指 IP，CNAME 别名到服务域名；根域名慎用 CNAME，调整期短 TTL、稳定后调长。
+- Let's Encrypt 证书 90 天有效，必须配自动续期定时器，`renew --dry-run` 提前发现 80 端口与校验问题。
+- 只配站点证书会导致链不完整，用 fullchain 或按顺序拼中间证书；换网络换浏览器复测。
+- 上线检查跳转、混合内容、证书链与 HSTS，资源与接口全部走 HTTPS，不留 http 引用。
+- HSTS 先短周期观察再加长，避免强制 HTTPS 后回滚困难；记录解析与证书配置供迁移对照。

@@ -1,166 +1,89 @@
 ---
 title: PromQL 与告警规则：从"能看"到"能叫"
-description: 四种指标类型、selector 与区间向量、rate 与 irate 的差别、聚合与分组、SLO 类告警的写法，以及告警噪音怎么降。
+description: 讲 rate、irate、increase 区别，聚合标签坑，直方图 p99 前提，for 压抖动及业务告警。
 date: 2022-10-26
 tags: [Prometheus,监控,告警]
 ---
 
-### 四种指标类型，先分清
+### 起因：面板能看图，告警却要么不叫要么乱叫
 
-| 类型 | 含义 | 例子 |
-| --- | --- | --- |
-| Counter | 只增不减 | `http_requests_total` |
-| Gauge | 可上可下 | `node_memory_used_bytes` |
-| Histogram | 分桶统计 | `http_request_duration_seconds_bucket` |
-| Summary | 客户端算好的分位 | `rpc_duration_seconds{quantile="0.99"}` |
+监控面板曲线都能画出来，真到告警却常见两类问题：要么指标越界没人被叫，要么一抖就刷屏。根子往往在 PromQL 写法：计数器增长率算错、聚合标签对不齐、分位数前提不满足、表达式只盯指标越界而不描述业务影响。这一篇从查询到告警串一遍：rate、irate、increase 怎么选窗口，by 和 without 标签坑，直方图算 p99 的前提，for 怎么压抖动，最后说明告警应描述业务影响，而不是只报数字异常。
 
-对 Counter **永远先 `rate()` 再用**，直接画原始值只会看到一条永远上升的线。
+### rate、irate、increase 与窗口选择
 
-### selector 与区间
+计数器只增不减（重启后归零除外），不能直接用当前值比较，要算区间内的每秒增长率。`rate` 取区间内平均每秒增长，平滑适合看趋势和告警；`irate` 取区间最后两个点的瞬时速率，反映尖峰但波动大；`increase` 算区间内总增量，是 rate 乘窗口的结果。窗口要覆盖多个抓取周期，太短样本不足，太长会把突发变化抹平。
 
 ```promql
-http_requests_total{job="api",status!="200"}          # 瞬时向量
-http_requests_total{job=~"api|web"}[5m]               # 5 分钟区间向量
-http_requests_total{status=~"5.."}[1h]                # 正则
-```
-
-`offset` 用来对比历史：`http_requests_total offset 1d`。
-
-### rate 与 irate
-
-```promql
-# 5 分钟平均速率（推荐，抗抖动）
+# 平均每秒请求速率（示例）
 rate(http_requests_total[5m])
-
-# 瞬时速率（只看最后两个点，适合看突刺，不适合告警）
+# 瞬时速率，看最近尖峰（示例）
 irate(http_requests_total[1m])
+# 区间总增量（示例）
+increase(http_requests_total[1h])
 ```
 
-`rate()` 的窗口至少要是抓取间隔的 4 倍，否则点数不够会算出诡异的 0。抓取 15s 时用 `[1m]` 最稳。
+计数器重启归零会造成 rate 瞬时下探，查询时留意实例重启记录。告警用 rate 更稳，容量和趋势也用 rate；只想看最近一瞬毛刺再用 irate。窗口长度与评估周期配合：常见 5 分钟窗口覆盖数个抓取点。increase 适合汇报一段时间累计量，不适合做实时告警阈值。指标若是 Gauge（可上可下），就不要套 rate，直接比较当前值或预测增量。同一个计数器在不同面板用不同函数，要分清看趋势还是看瞬时。
 
-### 常用表达式模板
+### by/without 聚合与多标签坑
+
+聚合用 `by` 按指定标签分组，丢弃其他标签；`without` 排除指定标签，保留其余标签。分组标签选错，会把不同实例、不同接口混到一起算总和，造成平均值掩盖单点问题。多标签场景下尤其要核对：接口路径、实例、状态码这些维度要不要保留，聚合后剩下的标签是否还能定位到具体对象。
 
 ```promql
-# 1. QPS（按接口）
-sum by (path) (rate(http_requests_total[5m]))
-
-# 2. 错误率
-sum(rate(http_requests_total{status=~"5.."}[5m]))
-/ sum(rate(http_requests_total[5m]))
-
-# 3. P99 延迟（Histogram）
-histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))
-
-# 4. CPU 使用率（排除 idle）
-100 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100
-
-# 5. 内存使用率
-100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)
-
-# 6. 磁盘剩余
-100 * node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes
-
-# 7. 实例存活比例
-sum(up{job="api"}) / count(up{job="api"})
-
-# 8. 同环比（今天 vs 昨天同一时刻）
-sum(rate(http_requests_total[5m]) offset 1d)
+# 按接口和状态码聚合速率（示例）
+sum by (path, status) (rate(http_requests_total[5m]))
+# 去掉实例标签，按服务聚合（示例）
+sum without (instance) (rate(http_requests_total[5m]))
 ```
 
-`histogram_quantile` 必须先 `sum by (le)` 再算，否则会把不同 label 的桶混在一起。
+常见坑：`by` 只写服务名，把多实例错误合并，单实例变慢被平均掉；标签取值不稳定（如带完整 URL、用户 ID）会造成基数膨胀，聚合时应归并到粗粒度标签。告警分组要保留能定位对象的标签，例如实例、接口、机房。对比两侧指标时标签集合要一致，否则相减或匹配结果对不上。聚合函数选择也看意图：求和看总量，平均看整体水位，最大看最差实例，告警常按最大或分位数而不是平均。标签改名或新增后，旧规则里的分组要同步更新。
 
-### 告警规则怎么写
+做比率类计算时，分子分母要按相同标签分组，避免一侧带实例、另一侧不带导致匹配为空。缺失序列也要考虑：某实例刚下线或指标未上报，聚合后可能被自动剔除，告警对象列表随之变化，必要时用 `or` 补全基线实例。写好表达式后先在面板上用历史时段回放，确认曲线形态、分组数量和极值都符合预期，再落到告警规则，避免规则上线后才发现聚合把关键维度抹掉。
 
-```yaml
-groups:
-- name: api-slo
-  rules:
-  - alert: ApiHighErrorRate
-    expr: |
-      sum(rate(http_requests_total{job="api",status=~"5.."}[5m]))
-      / sum(rate(http_requests_total{job="api"}[5m])) > 0.05
-    for: 5m
-    labels:
-      severity: page
-    annotations:
-      summary: "API 5xx 比例 {{ $value | humanizePercentage }}"
-      runbook: "https://wiki/runbook/api-5xx"
+### histogram_quantile 算 p99 的前提
 
-  - alert: InstanceDown
-    expr: up{job="api"} == 0
-    for: 2m
-    labels:
-      severity: page
-```
-
-三个关键字段：
-
-- `for`：持续多久才发。**没有 `for` 的告警等于给噪音开门**。
-- `labels.severity`：决定走哪条通知渠道（page 打电话，ticket 建单）。
-- `annotations.runbook`：**告警必须带处置入口**，否则半夜收到告警的人只能猜。
-
-### 降噪的五个手段
-
-1. **加 `for`**：瞬时抖动不算问题。
-2. **按业务影响排序**：`severity` 分三档，只有 page 才叫醒人。
-3. **抑制（inhibit）**：主机挂了就别再发它上面 20 个服务的告警。
-
-```yaml
-inhibit_rules:
-- source_matchers: [alertname="InstanceDown"]
-  target_matchers: [severity=~"warning|ticket"]
-  equal: [instance]
-```
-
-4. **分组（group_by）**：同一次故障的多个告警合成一条。
-
-```yaml
-route:
-  group_by: [alertname, cluster]
-  group_wait: 30s
-  group_interval: 5m
-  repeat_interval: 4h
-```
-
-5. **消除"永远成立"的规则**：上线前用 `promtool check rules` 并观察一周历史数据，确认不会 24 小时持续 firing。
-
-```bash
-promtool check rules rules/*.yml
-promtool test rules test.yml
-```
-
-### 记录规则：把贵的查询预先算好
-
-```yaml
-groups:
-- name: precompute
-  interval: 30s
-  rules:
-  - record: job:http_requests:rate5m
-    expr: sum by (job) (rate(http_requests_total[5m]))
-```
-
-面板和告警都引用 `job:http_requests:rate5m`，查询瞬间完成，不再每次扫原始序列。
-
-### SLO 类告警：按"预算消耗"叫，而不是按"指标超线"叫
+分位数来自直方图，不是随便一条序列都能算 p99。`histogram_quantile` 输入按 le 桶聚合后的 histogram 向量，先把各实例或接口的桶聚合到一起，再算分位；前提是原始指标是带 `le` 标签的 histogram 类型，且桶边界设计合理。缺少桶或桶间隔太大，分位数结果失真。算出来的是近似值，桶分布越密越准。
 
 ```promql
-# 30 天错误预算已消耗比例（目标 99.9%）
-1 - (
-  sum(rate(http_requests_total{status!~"5.."}[30d]))
-  / sum(rate(http_requests_total[30d]))
-) / 0.001
+# 按接口算 p99 延迟（示例）
+histogram_quantile(0.99,
+  sum by (le, path) (rate(http_request_duration_seconds_bucket[5m])))
 ```
 
-超过 1 就该停止发布、开始修，而不是等到月底看报表。这类告警的 `severity` 通常是 ticket 而非 page——它影响的是"发布节奏"，不是"现在挂了"。
+顺序不能反：先按 le 和维度聚合桶，再喂给 historgam_quantile，直接对单条序列算会得到错误结果。跨实例聚合时各实例桶边界要一致，混不同指标类型会失败。延迟分位数要和请求量一起看：低流量接口 p99 波动大，样本不足时分位数不可靠。桶边界按实际延迟分布配置，否则长尾落不到合适桶里。p99 反映尾部体验，平均延迟低不代表 p99 好，面试和排障都要分开看。没有 histogram 时只能用摘要近似，精度和可聚合性都受限。
 
-### 排障：为什么图上是断的
+### for 抑制抖动
 
-- `up == 0`：抓取失败（网络、端口、认证）。
-- 有目标但没数据：`metric_relabel_configs` 把 label 删了，或 `honor_labels` 冲突。
-- 数据点间隔变大：抓取超时（`scrape_timeout` < 实际耗时）。
-- 数值是 0：`rate()` 窗口太短，或 Counter 发生了重置（进程重启）——`rate()` 会自动处理重置，但会有一个尖峰。
+`for` 让表达式持续满足一段时间才触发告警，压住一次抓取抖动或瞬时毛刺。没有 for，单次越限就告警，噪音多；for 太长，真正故障又叫得慢。时长按指标特性定：瞬时状态类短一些，趋势累积类可长一些，并配合阈值留出余量。告警进入 pending 状态计时，恢复后自动清除。
 
-### 一句话总结
+```yaml
+# 告警规则片段（示例）
+# expr: rate(http_requests_total[5m]) == 0
+# for: 2m
+# 连续两个评估周期无请求才判异常
+```
 
-PromQL 的核心是把 Counter 变成"速率"、把 Histogram 变成"分位"；告警的核心是**用 `for` 过滤抖动、用 runbook 给出下一步**。
+for 不能替代合理阈值：阈值贴着正常波动，for 再长也会反复触发。抖动来源先排查抓取间隔、实例重启和指标缺失，而不是一味拉长 for。多条同类告警可用分组和抑制规则避免同时刷屏。持续时间要覆盖一次正常抖动的长度，又不能超过业务可接受的故障发现时间。告警恢复也要观察一段时间，避免刚恢复又反复触发。记录每次告警从触发到恢复的时长，回头校准 for 和阈值。
+
+除 for 外，告警规则还可配合 `unless`、`and` 排除已知维护窗口或临时豁免，避免变更期间大量误报。表达式里引用的指标名和标签要与实际采集一致，规则上线前在查询界面跑一遍当前值，确认不会立刻触发也不会永远静默。多条告警共用同一批标签时，路由按标签分组，避免同类通知重复轰炸。
+
+### 告警表达式写业务影响而非指标越界
+
+好的告警描述"出了什么需要人处理的问题"，而不是"某个数字变了"。表达式应指向用户可感知或服务受损的结果：错误率上升、请求积压、健康检查失败、资源耗尽影响处理。纯指标展示类阈值（如某 CPU 水位偏高但服务正常）更适合看板，不适合告警。每条告警要能回答：影响谁、严重到什么程度、接手人该往哪查。
+
+| 表达式取向 | 问题 | 改进方向 |
+| --- | --- | --- |
+| 单看 CPU 越限 | 可能只是空闲波动 | 结合延迟或错误率判断 |
+| 错误率无基线 | 正常波动也触发 | 按比例或持续时间定阈值 |
+| 只报指标数字 | 接手人不知影响 | 描述受损链路与对象 |
+| 无分组定位标签 | 告警找不到实例 | 保留实例、接口等标签 |
+
+告警标签带上服务、实例、接口、级别，便于路由和定位；注解给出 dashboard 链接和初步排查方向。同一故障不要铺多条重复告警，合并到能代表结果的一条。容量类告警关注增长趋势而非瞬时水位，避免日常波动打扰。定期回看告警：哪些从未被处置、哪些重复触发，按治理方法删减合并（分级与路由另有专篇）。最终目标是每条告警都对应一个可行动的后果，而不是把面板阈值搬上告警通道。
+
+### 本章要点
+
+- rate 看平均趋势适合告警，irate 看瞬时尖峰，increase 看区间总量；窗口覆盖多个抓取周期，Gauge 不套 rate
+- by 按标签分组、without 排除标签，分组保留可定位对象，避免平均掩盖单点和不稳定标签膨胀基数
+- histogram_quantile 先按 le 与维度聚合桶再算分位，依赖带 le 的 histogram 和合理桶边界，结果为近似值
+- for 持续满足才触发，压住瞬时抖动，时长按指标特性和故障发现容忍度定，不能替代合理阈值
+- 告警指向错误率、积压、健康失败等业务受损结果，保留定位标签与排查入口
+- 定期回看告警有效性，删无行动和重复项，让每条告警对应可行动后果

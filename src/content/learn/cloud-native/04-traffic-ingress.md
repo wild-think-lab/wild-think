@@ -7,183 +7,167 @@ minutes: 40
 
 ## 一、先弄懂它是什么
 
-把流量访问想成寄快递找门店：收件地址先由 DNS 解析到商场入口（入口负载均衡），入口按店名和片区把人引到对应铺位（Ingress 路由），铺位门口的接待台（Service）再把客人领到在岗店员（Pod）。任何一段对不上，客人要么找不到店，要么被引到空铺位；排查时要从外到内逐层确认，而不是一上来就翻 Pod 日志。
+把外部访问想成从大街走进一栋写字楼：先到大门（入口控制器或负载均衡），前台按门牌（域名、路径）引到对应部门（Service），部门再把人领到具体工位（Pod）。任何一段门牌对不上、大门没开、部门没工位，访客都会被挡在外面。本章沿这条链路讲 Service 四类类型的选择、端点与容器端口对齐、ClusterIP 不通与 CNI 的关系、Ingress 控制器就绪与 IngressClass 匹配、externalTrafficPolicy 对源 IP 的影响，以及逐段验证命令。为什么外部访问不到，多半是某一段断了；按链路从外到内逐段取证，比反复重启 Pod 有效。
 
-一句话定义：本章讲业务服务怎么把流量接进来：先按暴露范围选 Service 类型，再用 Ingress 做域名与路径路由，外部访问沿 DNS、入口、Service、Pod 四层链路走；"访问不到"按这四层逐段定位。边界：本章不展开 CNI 实现与负载均衡厂商特性，Service 转发原理在网络原理章节讲，这里只讲选型边界与落地判据。
+### 外部访问链路分段
 
-这张表是本节的字典，卡住时回来查一行就行。
+一次外部请求经过：客户端 → 入口（Ingress 控制器 / 云负载均衡 / NodePort）→ Service → 端点（Pod）→ 容器端口。每段都有自己的地址与选择规则：入口按域名和路径匹配 Service，Service 按标签选择 Pod，端点再指向 Pod 内监听端口。排查从最外层开始：先确认入口可达，再看 Service 是否有端点，最后进容器确认端口在听。跨段混查容易误判，先定请求断在哪一段。
 
-| 词 | 一句话解释 |
-| --- | --- |
-| ClusterIP | 默认 Service 类型，分配集群内部虚拟地址，只在集群内可访问 |
-| NodePort | 在每个节点上开一个固定端口，通过节点 IP 加端口访问 |
-| LoadBalancer | 由云平台（或本地负载均衡器）分配外部访问入口，转发到后端 |
-| Ingress | 七层路由规则，按域名与路径把请求转发到对应 Service |
-| IngressClass | 标识这条 Ingress 由哪个入口控制器实现，规则不会凭空生效 |
-| Endpoints | Service 选中的后端 Pod 地址列表；列表为空说明后端没选中或未就绪 |
-| pathType | 路径匹配方式，分精确匹配、前缀匹配与由控制器决定三类 |
-| NetworkPolicy | 网络访问策略，可放行或拦截 Pod 之间、入口到 Pod 的流量 |
-| DNS | 域名解析，把访问域名指向入口地址；解析错了后面链路再通也到不了 |
+### 四类 Service 选择
+
+Service 有四种常用类型。ClusterIP 默认，只在集群内分配虚拟地址，供内部互访。NodePort 在每个节点开一个高位端口，外部经节点端口访问，适合测试与简单暴露。LoadBalancer 由云厂商分配外部负载均衡，面向公网入口。ExternalName 把服务映射到外部域名，做 DNS 别名。选择看访问范围：内部调用用 ClusterIP，临时对外用 NodePort，生产公网用 LoadBalancer 或 Ingress。类型选错，外部自然访问不到；把内部服务建成 ClusterIP 又期待公网直连是常见误配。
+
+### 端点与 targetPort
+
+Service 有 `port`（Service 端口）、`targetPort`（Pod 端口）与容器内 `containerPort`。targetPort 要对准容器实际监听的端口；名字或数字对不上，端点虽可能存在但转发到错误端口，表现为连接拒绝或超时。先确认容器进程监听的端口，再对齐 targetPort。`get endpoints` 列出后端 Pod 与端口；端点为空说明标签选择器没匹配或 Pod 未就绪，端口对不上则端点有地址但后端不通。
+
+### ClusterIP 与 CNI
+
+ClusterIP 是集群内部虚拟服务地址，由 kube-proxy 与 CNI 配合转发。集群内访问不通时，先区分是 Service 无端点，还是跨节点 Pod 网络本身不通。CNI 未装、Pod 网段冲突或节点间路由缺失，会导致 ClusterIP 与 Pod 地址都不可达。Pod 间直连能通而 Service 不通，偏 Service 配置；连 Pod 直连都不通，偏 CNI 与节点网络。用跨节点测试 Pod 分别访问 Service 与 Pod IP，即可区分两层问题。
+
+### Ingress 控制器与 class
+
+Ingress 是七层路由规则，本身不接流量，必须有对应的 Ingress 控制器在集群里运行并监听规则。控制器未就绪、副本未起，Ingress 写了也没有入口承接。每个 Ingress 带 `ingressClassName`，要与控制器声明的 class 匹配；class 不匹配，规则被对应控制器忽略。域名解析先指向控制器入口地址，证书与路径规则在 Ingress 上配置。404 可能是控制器没加载规则、class 不符，也可能是后端服务无端点，逐层区分。
+
+### externalTrafficPolicy 与源 IP
+
+外部流量经 Service 转发时，`externalTrafficPolicy` 影响源 IP 保留。默认 Cluster 模式会把请求再转发到其他节点，源 IP 被换成节点地址；Local 模式保留客户端源 IP，但流量只能落到本节点后端，可能导致负载不均。需要按真实客户端 IP 做限流、审计或黑白名单时用 Local，并配合节点健康检查；不在意源 IP、更看重均衡时用 Cluster。源 IP 丢失先查策略与代理层级，不要误以为应用没取到真实地址。
 
 ## 二、动手：把服务从集群内暴露到外部
 
-**Step 1｜先确认后端就绪，查看 Endpoints**
+1. 先在集群内验证后端与 Service 端点：
 
-为什么：Service 是否有后端，最快的判断是看 Endpoints；后端没选中或没就绪，后面入口配得再对也没流量。
+对外暴露前先确认内部链路通，再谈入口。
 
 ```bash
-kubectl get endpoints order-api -n prod
-# 预期：ENDPOINTS 列列出若干 Pod 地址加容器端口；列为空先查选择器标签与就绪状态
+kubectl get svc <svc> -o wide
+# 预期：看 port 与 targetPort；核对 targetPort 是否等于容器监听端口
+kubectl get endpoints <svc>
+# 预期：列出就绪 Pod IP 与端口；为空先查标签选择器与就绪探针
 ```
 
-偏差排查：Endpoints 为空时，先核对 Service 的 selector 与 Pod 标签是否一致，再看 Pod 是否 Ready；readiness 未通过的副本不会进入 Endpoints。
+```bash
+kubectl exec <test-pod> -- curl -s http://<svc>:<port>/
+# 预期：集群内能取到响应；不通先看端点，再进容器核对监听端口
+```
 
-**Step 2｜按暴露范围选 Service 类型**
+容器内 `ss -lntp` 确认进程端口；targetPort 与 containerPort 不一致是内部不通的高频诱因。
 
-为什么：三种类型边界不同，选错会让内部服务暴露过宽，或外部流量没有可用入口。
+2. 按访问范围选 Service 类型：
+
+内部互访用 ClusterIP，临时对外用 NodePort，生产公网交给 LoadBalancer 或 Ingress。
 
 ```yaml
-# svc-order-api.yaml
 apiVersion: v1
 kind: Service
-metadata: { name: order-api, namespace: prod }
+metadata: { name: web, namespace: default }
 spec:
-  selector: { app: order-api }
-  ports: [{ port: 80, targetPort: 8080 }]
-  type: ClusterIP
-```
-
-```yaml
-# 需要通过节点直连时改为 NodePort，端口落在 30000–32767 范围
-spec:
+  selector: { app: web }
   type: NodePort
   ports: [{ port: 80, targetPort: 8080, nodePort: 30080 }]
 ```
 
-```yaml
-# 需要外部入口时改为 LoadBalancer，由入口分配外部地址
-spec:
-  type: LoadBalancer
+```bash
+kubectl get svc web
+# 预期：NodePort 30080；经任一节点 IP:30080 访问受节点防火墙与安全组限制
 ```
+
+NodePort 只适合临时验证；生产公网入口用 LoadBalancer 或 Ingress 控制器，不直接把高位端口暴露给公网。
+
+3. 装并核对 Ingress 控制器与 class：
+
+Ingress 规则要有控制器承接，class 必须与控制器一致。
 
 ```bash
-kubectl apply -f svc-order-api.yaml
-kubectl get svc order-api -n prod
-# 预期：ClusterIP 只显示集群内地址；NodePort 显示节点端口；LoadBalancer 额外显示外部入口地址
+kubectl get pods -n ingress-nginx
+# 预期：控制器副本运行；无副本则先安装对应控制器
+kubectl get ingressclass
+# 预期：列出可用 class；Ingress 的 ingressClassName 与之匹配
 ```
 
-边界：ClusterIP 是集群内服务互访的默认选择；NodePort 让每台节点都开端口，适合临时调试或节点直连场景；LoadBalancer 面向正式外部流量，由入口设备转发。ClusterIP 虚拟地址由 kube-proxy 实现转发，ping 不通属正常，端口连通性要靠实际请求判断。
-
-偏差排查：外部能访问到 NodePort 却访问不到 ClusterIP，是类型边界造成的，不是故障；反过来内部服务被配成 NodePort 或 LoadBalancer，要按暴露范围收回。
-
-**Step 3｜写 Ingress，核对 host、path 与后端端口**
-
-为什么：入口按域名和路径路由，host 不匹配、路径不命中、后端端口写错都会落到默认后端或 404。
-
 ```yaml
-# ingress-order-api.yaml
 apiVersion: networking.k8s.io/v1
 kind: Ingress
-metadata: { name: order-api, namespace: prod }
+metadata: { name: web, namespace: default }
 spec:
   ingressClassName: nginx
   rules:
-  - host: api.example.com
+  - host: web.example.com
     http:
       paths:
-      - path: /v1
+      - path: /
         pathType: Prefix
-        backend:
-          service: { name: order-api, port: { number: 80 } }
+        backend: { service: { name: web, port: { number: 80 } } }
 ```
+
+域名先解析到控制器入口；控制器未就绪或 class 不匹配，规则不会被加载，表现为 404 或无入口响应。
+
+4. 逐段从外到内验证，必要时调源 IP 策略：
+
+先入口、再 Service、再端点、最后容器端口；源 IP 需求对应改策略。
 
 ```bash
-kubectl apply -f ingress-order-api.yaml
-kubectl get ingress order-api -n prod
-# 预期：规则显示 host 为 api.example.com，后端指向 order-api 的 80 端口
+curl -s -H 'Host: web.example.com' http://<控制器入口>/
+# 预期：经入口取到响应；不通先看控制器日志与 Ingress 规则
+kubectl get endpoints web
+# 预期：后端端点就绪；再进容器确认 8080 在监听
 ```
 
-匹配要点：pathType=Prefix 按路径段匹配，`/v1` 能匹配 `/v1` 与 `/v1/x`，不匹配 `/v1x`；后端 port 填的是 Service 的端口，不是容器 targetPort。Ingress 只是一条规则，必须有对应控制器在集群内运行，规则才会被实现。
-
-偏差排查：返回 404 先核对请求 Host 头是否与规则 host 一致、路径是否命中前缀；后端 502 先查 Service 端口号与 Endpoints 是否有就绪副本。
-
-**Step 4｜沿四层链路逐层验证**
-
-为什么：外部访问链路是 DNS → 入口 → Service → Pod，哪一层断了问题就在哪一层，逐层请求可以一次定位断点。
-
-```bash
-# 第一层：Pod 自身
-kubectl exec -n prod deploy/order-api -- curl -s http://127.0.0.1:8080/healthz
-# 预期：返回健康响应；不通先查容器内端口与进程
-
-# 第二层：Service，在临时调试容器里访问
-kubectl run tmp-check --rm -it --image=registry.example.com/curl:latest -n prod -- \
-  curl -s http://order-api.prod.svc.cluster.local/v1/healthz
-# 预期：经 Service 访问到后端；不通先看 Endpoints 与 Service 端口
-
-# 第三层：入口控制器内带 Host 头访问
-kubectl exec -n ingress-nginx deploy/ingress-nginx-controller -- \
-  curl -s -H "Host: api.example.com" http://127.0.0.1/v1/healthz
-# 预期：控制器按规则转发到后端；不通查 IngressClass 与 host/path
-
-# 第四层：外部域名访问
-curl -s http://api.example.com/v1/healthz
-# 预期：经 DNS 与入口返回业务响应；不通先查 DNS 解析到的地址
+```yaml
+spec:
+  externalTrafficPolicy: Local
 ```
 
-偏差排查：某一层返回连接拒绝，问题留在该层；Pod 通、Service 不通查选择器与端点，Service 通、入口不通查路由规则，入口通、外部不通查 DNS 与入口健康检查。
-
-**Step 5｜按六类顺序排查"访问不到"**
-
-为什么：访问不到的原因分布在链路各层，按从外到内的固定顺序排查，能避免在 Pod 日志里反复打转。
-
-```bash
-# 1. DNS 是否解析到入口地址
-nslookup api.example.com
-# 预期：返回入口对应的保留段地址；解析不到或地址不符先查 DNS 记录
-
-# 2. 入口控制器是否在运行
-kubectl get pods -n ingress-nginx
-# 预期：控制器副本 Running；缺失时 Ingress 规则不会被实现
-
-# 3. 后端 Endpoints 是否就绪
-kubectl get endpoints order-api -n prod
-# 预期：列出就绪 Pod 地址；为空回到选择器与探针排查
-```
-
-六类排查点依次为：DNS 没解析到入口地址；入口负载均衡健康检查失败、后端被标记异常；Ingress 控制器未运行或 IngressClass 对不上；请求 Host 与规则 host 不一致；Service 端口写错或后端选择器不匹配；NetworkPolicy 或节点防火墙拦住入口到 Pod 的流量。
-
-偏差排查：用控制器内 `curl` 带 Host 头能通、外部不通，问题在 DNS 或入口健康检查；控制器内也不通，问题在 Service 之后。
+需要保留真实客户端 IP 时设 Local，并关注本节点后端健康与均衡；取不到源 IP 先查策略与前置代理是否已改写地址。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 域名解析不到入口地址 | DNS 记录未配或指向了错误地址 | `nslookup` 看解析结果，核对域名与入口地址绑定 |
-| 入口把所有后端标记异常，返回 502/503 | 健康检查路径或端口配错 | 核对入口健康检查指向的端口与路径，查后端就绪状态 |
-| Ingress 规则建好了但完全不生效 | 控制器未运行，或 IngressClass 不匹配 | `kubectl get pods -n ingress-nginx` 与 `kubectl get ingressclass` |
-| 带域名访问返回默认后端或 404 | 请求 Host 与规则 host 不一致 | 用 `curl -H "Host: api.example.com"` 复现并核对规则 host |
-| 规则命中路径但后端 502 | 后端 Service 端口写错，或 Endpoints 为空 | 核对后端 port 是 Service 端口，查 `kubectl get endpoints` |
-| 控制器内能通，Pod 却收不到请求 | NetworkPolicy 或防火墙拦截 | 从控制器 exec 到 Pod 网络路径逐段测，查策略放行规则 |
-| ClusterIP 地址 ping 不通但请求正常 | 虚拟地址由 kube-proxy 转发，不响应 ICMP | 用 curl 发真实请求判断，不要把 ping 不通当故障 |
+| 外部访问不到，集群内也不通 | Service 无端点或 targetPort 错 | get endpoints，核对标签与容器监听端口 |
+| Service 有 IP 但端点为空 | 选择器不符或 Pod 未就绪 | 比对标签与探针状态，describe 看事件 |
+| 连 Pod 直连都不通 | CNI 未装、网段冲突或节点路由缺失 | 查 CNI 插件状态与 Pod 网段，跨节点测试 |
+| Ingress 加载后仍 404 | 控制器未就绪、class 不符或后端无端点 | 查控制器副本、ingressClassName 与后端端点 |
+| NodePort 外部连不上 | 节点防火墙、安全组未放通高位端口 | 核对节点端口与安全组，先节点本机测试 |
+| 后端拿到的源 IP 是节点地址 | externalTrafficPolicy 为 Cluster | 查策略，需要真实 IP 改 Local 并看健康检查 |
+| 域名打不开 | DNS 未解析到控制器入口 | 核对解析记录指向与控制器外部地址 |
 
 ## 四、五个坑
 
-1. **把 Service 类型按"能暴露就行"随意选**：内部互访服务被配成 NodePort 或 LoadBalancer，每台节点都开端口，攻击面被放大。错了会怎样：内部数据库、缓存入口暴露到节点或外部；选型先看访问范围，集群内互访优先 ClusterIP。
-2. **以为建了 Ingress 资源就有入口**：Ingress 只是规则描述，没有对应控制器监听并实现规则，流量不会自动进来。错了会怎样：规则存在却无人转发，外部访问不到；先确认控制器副本运行，再核对 IngressClass 与规则匹配。
-3. **后端端口填成容器端口**：Ingress 后端指向的是 Service 的 port，写成容器 targetPort 会转发到错误端口。错了会怎样：规则命中但后端拒绝连接；核对顺序是 Service port 再到 targetPort。
-4. **pathType 不写或路径段理解错**：前缀按路径段匹配，`/v1` 不匹配 `/v1x`；缺 pathType 时行为由控制器决定，规则与预期不一致。错了会怎样：部分路径 404，上线后才发现路由漏配；规则里显式写 Exact 或 Prefix，并用请求逐条验证。
-5. **只在一层做链路排查**：从 Pod 日志开始翻，DNS、入口、策略层的问题被漏掉。错了会怎样：故障定位绕远路，后端没动却反复重启 Pod；固定按 DNS → 入口 → Service → Pod 顺序逐层发请求，断点停在哪层就查哪层。
+1. **把内部服务建成 ClusterIP 又期待公网直连**
+   现象：集群内能访问，外部完全连不上。
+   原因：Service 类型只允许集群内寻址，没有外部入口。
+   怎么避免：按访问范围选类型，公网入口走 LoadBalancer 或 Ingress。
+
+2. **targetPort 与容器端口对不上**
+   现象：端点存在但转发连接拒绝或超时。
+   原因：Service 转发到错误端口，容器进程监听在另一端口。
+   怎么避免：先在容器内确认监听端口，再对齐 targetPort 与 containerPort。
+
+3. **以为写了 Ingress 就有入口**
+   现象：规则存在，但请求没有任何控制器承接。
+   原因：集群里没装对应 Ingress 控制器，或副本未就绪。
+   怎么避免：先确认控制器运行并监听，再核对规则是否被加载。
+
+4. **IngressClass 与控制器不匹配**
+   现象：规则被忽略，域名一直 404。
+   原因：Ingress 声明的 class 没有控制器对应。
+   怎么避免：get ingressclass 核对名称，Ingress 填匹配的 ingressClassName。
+
+5. **源 IP 丢失却只在应用层排查**
+   现象：限流、审计拿到的都是节点地址，看不到真实客户端。
+   原因：Cluster 策略二次转发改写了源 IP，或前置代理已改写。
+   怎么避免：需要真实 IP 时用 Local 策略并配健康检查，同时排查前置代理头。
 
 ## 五、检查清单
 
-```text
-[ ] 能按访问范围说清 ClusterIP、NodePort、LoadBalancer 三者的边界
-[ ] 会用 kubectl get endpoints 判断后端是否选中且就绪
-[ ] Ingress 配了 ingressClassName，且集群内有对应控制器运行
-[ ] 规则写明 host 与 pathType，后端端口填的是 Service 端口
-[ ] 能沿 Pod → Service → 入口控制器 → 外部四层逐层发请求定位断点
-[ ] 能按 DNS、入口健康检查、控制器、host、后端端口、网络策略六类顺序排查
-[ ] 知道 ClusterIP 虚拟地址 ping 不通属正常，连通性靠真实请求判断
-[ ] 练习目录保留 Service 与 Ingress YAML，敢改 host 或路径复现 404 再修回
-```
+1. [ ] 能说清客户端到容器端口的完整链路与每段职责
+2. [ ] 能按访问范围选 ClusterIP、NodePort、LoadBalancer、ExternalName
+3. [ ] 会核对 port、targetPort 与 containerPort 三者对应关系
+4. [ ] 排障先看 endpoints 是否为空，再查标签选择器与就绪探针
+5. [ ] 能区分 Service 配置问题与 CNI Pod 网络问题
+6. [ ] 知道 Ingress 需要对应控制器运行，规则本身不接流量
+7. [ ] 会核对 ingressClassName 与控制器 class 是否匹配
+8. [ ] 会从入口、Service、端点到容器端口逐段验证
+9. [ ] 理解 externalTrafficPolicy Cluster 与 Local 对源 IP 的影响
+10. [ ] 部署前确认域名解析、入口地址与后端端点都已就绪

@@ -1,177 +1,100 @@
 ---
 title: jq 实战：把接口返回的 JSON 变成一张能看的表
-description: 十个高频表达式、数组与对象的互转、错误容忍与默认值、以及"接口返回几百 KB 但只需要三个字段"的处理方式。
+description: jq 出表与筛选统计组合，命令行传参与文件注入，排序去重，大 JSON 流式解析与常见坑点判断。
 date: 2023-06-17
 tags: [工具,命令行,API]
 ---
 
-### 先记住三个符号
+### 起因：接口一返回一大坨 JSON，肉眼根本看不出规律
 
-```
-.          当前对象
-.[]        展开数组
-|          管道（把左边结果给右边）
-```
+curl 或脚本拿到的接口数据常是嵌套 JSON：字段散在多层数组，终端打印一片花括号引号，人眼要翻半天。落成表格、按条件筛条目、分组计数，命令行用 jq 几行表达式就能完成，不用写临时 Python。这篇按实战顺序讲：数组怎么拍成表、筛选统计怎么组合、变量文件怎么传入、排序去重怎么写，大文件内存不够怎么换流式；jq 与 yq 对照另文展开。
 
-一个最小例子：
+### 出表：`.[] | [.字段] | @tsv` 把数组拍成表
+
+jq 最常用的动作是遍历数组并挑出需要的字段。`.[]` 把数组逐个展开成元素，`[.a, .b, .c]` 把选中字段收进一个数组，`@tsv` 把数组渲染成制表符分隔的一行，配合 `--raw-output` 直接打印。字段在嵌套对象里就用路径逐层取，数组下标按位置取。表头可以自己先用 echo 打出，再跟在 jq 输出后面，终端按列对齐。
 
 ```bash
-curl -s https://api.example.com/orders | jq '.data[].id'
+curl -s https://api.example.com/users \
+  | jq -r '.[] | [.id, .name, .status, .created_at] | @tsv'
 ```
 
-### 十个高频表达式
+字段名带横线或特殊字符时用 `."field-name"` 取。需要重命名字段，就在数组里用 `(.role // "未知")` 这类表达式先兜底空值。`@csv` 输出逗号分隔，适合直接喂给表格软件；`@tsv` 在终端看更稳，不会因为字段里出现逗号错位。嵌套很深的响应先单独 `| .items` 定位到真正的业务数组，再遍历，避免在包装层上取值落空。
+
+出表前先确认数据结构：用 `. | keys` 看顶层键，`.items[0]` 看单条样本长什么样，再决定选哪些字段。数组为空时 jq 不输出行，不是命令出错。对象不是数组时不要套 `.[]`，会报类型错误。列顺序按可读性排：标识字段在前，状态与时间在后。多次过滤中间结果可以先存临时文件，再逐步加工，比一条超长管道好调试。
+
+### 筛选与统计：select、map、group_by 组合
+
+筛选条目用 `select(条件)`，条件里比较字段大小、字符串相等、成员判断都支持；多个条件用 `and`、`or` 组合。`map(表达式)` 对每个元素统一做变换，把派生字段算出来再筛选。统计分两步：`group_by(字段)` 先按某字段分组，每组是一个数组；再用 `map(length)` 或 `map(map(.count) | add)` 算每组条目数与聚合值。
+
+```jq
+# 按状态分组并统计每组数量
+.items | group_by(.status) | map({status: .[0].status, count: length})
+```
+
+`map` 和 `select` 可以串起来：先筛出符合条件的条目，再对结果做字段映射。分组前若字段类型不一致（有的是数字有的是字符串），`group_by` 会按原始值分组，先 `map(.n |= tonumber)` 统一类型。计数之外，求和用 `map(.price) | add`，最大值用 `max_by(.price)`，平均用 `(map(.price) | add) / length`。空数组做除法会出错，先判断长度或给默认值。
+
+统计口径要先想清楚：是对原始条目计数，还是对派生后的字段计数；重复条目是否先去重。分组结果本身是嵌套数组，输出成表时再 `map([.key, .count]) | @tsv`。条件里区分空值与零：`null` 与 `0` 比较结果不同，空字符串也单独判断。复杂统计一条管道写不清时，分成多条命令看中间结果，确认每一步类型再往下接，比一次写到底容易定位问题。
+
+### 传参：`--arg` 与 `--slurpfile` 注入外部值
+
+过滤条件常来自命令行变量：环境变量、脚本算出的 ID、文件里的清单。`--arg name value` 把值作为字符串传入，表达式里用 `$name` 引用；`--argjson` 传入的是 JSON 类型，数字与布尔不会被当字符串。外部大对象用 `--slurpfile name file` 把整个 JSON 文件读进变量，表达式里 `$name[0]` 取第一个元素。
 
 ```bash
-# ① 取字段
-jq '.data.total'
-
-# ② 展开数组，取某字段
-jq '.data.items[].name'
-
-# ③ 构造新对象
-jq '.data.items[] | {id: .id, amount: .amount}'
-
-# ④ 条件过滤
-jq '.data.items[] | select(.status == "failed")'
-
-# ⑤ 映射转换（数组 → 数组）
-jq '[.data.items[] | .id]'
-
-# ⑥ 排序与取前 N
-jq '[.data.items[]] | sort_by(.createdAt) | reverse | .[0:5]'
-
-# ⑦ 分组统计
-jq '[.data.items[]] | group_by(.status) | map({status: .[0].status, count: length})'
-
-# ⑧ 求和
-jq '[.data.items[].amount] | add'
-
-# ⑨ 转 CSV（配 @csv）
-jq -r '.data.items[] | [.id, .status, .amount] | @csv'
-
-# ⑩ 缺字段给默认值
-jq '.data.items[] | {id: .id, note: (.note // "-")}'
+# 按传入的状态与价格下限筛选
+jq --arg st "active" --argjson min 100 \
+  '.items[] | select(.status == $st and .price >= $min)' data.json
 ```
 
-### 输出成一张表
+用 `--arg` 传数字时注意类型：传进去的是字符串，比较大小前要 `tonumber`，否则会按字典序比较得到错误结果。环境变量直接拼进 jq 字符串会有引号转义问题，一律走 `--arg` 传入，让 jq 自己处理转义。`--rawfile` 把文本文件内容作为字符串读入，适合注入模板或长文本清单。变量名在表达式里带 `$` 前缀，漏掉前缀会被当成字段路径取空。
+
+文件注入适合两份数据对照：一份是接口结果，一份是本地白名单或配置，用 `--slurpfile` 读入后在表达式里判断成员关系。大文件不要用命令行参数传内容，参数长度有限制，走文件注入更稳妥。脚本里多次调用 jq 时，把公共过滤表达式存成变量复用，避免重复写长管道。传参方式确定后，对比直接改硬编码值的旧命令，确认筛选结果一致再替换。
+
+### 排序与去重：sort_by、unique_by
+
+排序用 `sort_by(字段)`，多字段排序传函数数组 `sort_by([.a, .b])`；反向排序接 `| reverse`。去重分两种：`unique` 对整个值去重，`unique_by(.字段)` 按某字段保留第一条。需要先排序再去重时，`unique` 内部要求同值相邻，先 `sort` 再 `unique`，否则去重不干净。
+
+```jq
+# 按更新时间倒序，按用户 ID 去重保留最新
+.items | sort_by(.updated_at) | reverse | unique_by(.user_id)
+```
+
+`unique_by` 保留分组里遇到的第一条，所以先排好序再去重，保证留下的是最新或最优那条。数字与字符串混在一起排序会报错，先统一类型。按多字段去重把判断条件写成数组：`unique_by([.user_id, .tenant])`。排序后输出表，时间字段按 ISO 格式可直接排，非标准时间先在表达式里转成可比较形式。
+
+去重前后对比数量：处理前后各 `length` 一次，判断去掉了多少重复条目。嵌套对象去重时，`unique` 比较整个对象，字段顺序不同会被当成不同值，先规范字段再比较。导出前确认去重键选对：按业务主键去重，不要用可能重复的展示名。排序与去重属于纯变换，不依赖外部数据，适合写成固定片段复用。
+
+### 大 JSON：`--stream` 流式降内存
+
+普通 jq 一次性把整个 JSON 读进内存，几百兆的日志导出会把进程内存顶满。`--stream` 边解析边输出路径与值，内存占用稳定，代价是输出变成路径片段、需要自己拼回结构。超大数组可以配合分段处理：只取需要的字段路径，不把完整对象留在内存里。
 
 ```bash
-curl -s "$API" | jq -r '
-  ["id","status","amount","created"],
-  (.data.items[] | [.id, .status, .amount, .createdAt])
-  | @tsv' | column -t -s $'\t'
+# 流式只提取每个条目的状态字段，避免整文件入内存
+jq -c --stream 'select(.[0][-1] == "status") | .[1]' big.json
 ```
 
-产出：
+流式模式下每条输出是 `[路径数组, 值]`，叶子节点才有值，中间路径节点值为 `null`；按路径最后一段匹配目标字段，过滤掉不需要的分支。需要聚合时先流式筛出目标字段，再把结果汇总到第二步普通 jq 处理，两段式比硬在流式里做分组稳妥。流式不支持复杂嵌套重组，能不重组就不重组，只取扁平标量最省事。
 
-```
-id      status   amount  created
-o-1001  paid     199.00  2026-11-27T10:00:00Z
-o-1002  failed   99.00   2026-11-27T10:05:00Z
-```
+判断什么时候换流式：文件大小、可用内存、单条记录体积综合看，普通模式解析明显卡顿或报内存错误就改流式。流式输出顺序与文件顺序一致，去重和排序放到筛完之后。管道里前面的命令先过滤掉大字段，再交给 jq，也能降低内存。大文件处理前先看样本结构，确认目标字段路径，避免流式遍历时路径判断写错导致空结果。
 
-`@tsv`（制表符）比 `@csv` 更适合终端展示，配 `column -t` 自动对齐。
+### 写法取舍与常见坑
 
-### 两个最实用的进阶用法
+jq 表达式是函数式管道，每一步输入输出都是 JSON，类型对不上就报错。写复杂表达式先在小样本上跑通，再套到全量数据。命令行里 jq 代码用单引号包住，内部需要引号时注意转义；脚本文件里可以把表达式拆行写，注释用 `#`。
 
-**① `map` 与 `walk`**
+| 场景 | 常用写法 | 注意点 |
+| --- | --- | --- |
+| 出表 | `.[] \| [.a,.b] \| @tsv` | 先定位业务数组，空值兜底 |
+| 筛选 | `select(.x > n and .y == "s")` | 类型统一，空值与零分开判断 |
+| 分组计数 | `group_by(.k) \| map({k: .[0].k, n: length})` | 分组前类型一致 |
+| 传参 | `--arg v x`、`--slurpfile v f.json` | 数字走 `--argjson` 或 `tonumber` |
+| 去重 | `sort_by(.k) \| reverse \| unique_by(.k)` | 先排序再留第一条 |
+| 大文件 | `--stream` 按路径叶子取值 | 输出是路径片段，分步聚合 |
 
-```bash
-# 把所有字符串值转成大写
-jq 'walk(if type == "string" then ascii_upcase else . end)'
+常见错误集中在类型与空值：取到 `null` 还继续访问子字段会报错，用 `?` 或 `//` 兜底；数字当字符串比较结果不对；数组当对象遍历报类型错误。管道中间结果类型不确定时，先用 `type` 打印确认。能用一条表达式解决就不写临时脚本，需要循环、分支复杂时再考虑 Python。jq 适合在命令行和管道里做即时加工，不替代正式的数据处理程序。
 
-# 把数组里每个对象的某个字段改名
-jq '.data.items |= map(.name as $n | del(.name) | .title = $n)'
-```
+### 本章要点
 
-**② 递归找某个 key**
-
-```bash
-# 在任意层级找所有 "errorMsg"
-jq '.. | objects | select(has("errorMsg")) | .errorMsg'
-```
-
-`..` 是递归下降，排查嵌套很深的响应时特别有用。
-
-### 接口返回几百 KB，只要三个字段
-
-```bash
-curl -s "$API" | jq -c '.data.items[] | {id, status, latency: .metrics.p99}'
-```
-
-`-c`（compact）输出单行 JSON，方便后续喂给别的工具或写入文件做流处理。
-
-```bash
-# 流式处理大文件，避免一次性读入内存
-jq -c '.data.items[]' huge.json | while read -r line; do
-  echo "$line" | jq -r '.id'
-done
-```
-
-### 错误容忍
-
-接口偶尔返回 `null` 或结构不同：
-
-```bash
-jq '.data.items[]?.id'            # ? 表示"不存在也不报错"
-jq '.data.items // [] | .[].id'   # 默认空数组
-jq 'try (.data.items[] | .id) catch "parse-error"'
-jq 'if (.data | type) == "array" then .data else [.data] end'
-```
-
-`?` 是最常用的容错符：加在可能不存在的字段或数组后面。
-
-### 组合示例：从多个接口拼一张报表
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-api="https://api.example.com"
-
-curl -s "$api/orders" > /tmp/orders.json
-curl -s "$api/users"  > /tmp/users.json
-
-jq -n --slurpfile o /tmp/orders.json --slurpfile u /tmp/users.json '
-  ($u[0].data | map({key: .id, value: .name}) | from_entries) as $names
-  | $o[0].data.items
-  | map({order: .id, user: $names[.userId] // "unknown", amount: .amount})
-  | sort_by(-.amount)
-  | .[0:10]
-'
-```
-
-`from_entries` 把 `[{key,value}]` 变成对象，是"用 ID 关联两张表"的标准做法。
-
-### 与 JMESPath / yq 的区别
-
-| 工具 | 适合 |
-| --- | --- |
-| jq | JSON 任意变换，最灵活 |
-| JMESPath | 云 CLI 的查询语法（`--query`） |
-| yq | YAML（语法接近 jq） |
-
-K8s 场景：
-
-```bash
-kubectl get pod -o json | jq -r '
-  .items[] | select(.status.phase != "Running")
-  | [.metadata.name, .status.phase] | @tsv'
-```
-
-这条比 `grep` 靠谱得多——`kubectl get` 的表格输出会被截断，JSON 不会。
-
-### 五个常见坑
-
-1. **忘了 `-r`**：默认输出带引号的 JSON 字符串，`"o-1001"` 而不是 `o-1001`。
-2. **`.[]` 用在对象上**：对象遍历 values；要 key 用 `keys`。
-3. **数字精度**：jq 用双精度浮点，超过 2^53 的 ID 会丢精度，提前当字符串处理。
-4. **中文编码**：默认转义非 ASCII，加 `-r` 或 `-a`。
-5. **大文件内存**：几百 MB 的 JSON 用 `--stream`，否则吃满内存。
-
-```bash
-jq --stream 'select(length==2) | .[1]' huge.json | head
-```
-
-### 一句总结
-
-jq 的价值不在"能查字段"，而在**把接口返回直接变成人能读的表或下游能吃的结构**。会 `select / map / group_by / @tsv / from_entries` 这五个，日常就够了。
+- 出表用 `.[] | [选中字段] | @tsv`，先 `keys` 与单条样本确认结构，空值用 `//` 兜底
+- 筛选 `select`、变换 `map`、分组 `group_by` 可串联；分组前统一类型，聚合先判断空数组
+- 外部值走 `--arg`（字符串）、`--argjson`（JSON 类型）、`--slurpfile`（文件对象），避免引号拼接
+- 排序 `sort_by`，去重 `unique_by`；先排序再去重以保留最新条目，去重键选业务主键
+- 超大 JSON 用 `--stream` 按路径叶子取值降内存，聚合拆成两步，普通模式内存吃紧再换
+- 表达式每步都是 JSON，类型对不上就报错；小样本跑通再上全量，复杂逻辑再考虑脚本

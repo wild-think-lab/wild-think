@@ -1,194 +1,143 @@
 ---
 title: Go 测试：单测、表驱动、基准与集成测试的分层
-description: 测试怎么写才不"为了覆盖率而写"、表驱动与并行、mock 的边界、benchmark 与 pprof 结合、以及 CI 里怎么分层跑。
+description: Go 测试分层：表驱动子测试，并行与共享状态，基准与内存分配，集成测试标签隔离，替身边界，覆盖率意义与盲区。
 date: 2023-12-06
 tags: [Go,实验,性能,CI/CD]
 ---
 
-### 先分层，再写测试
+### 起因：单测重复臃肿、基准看不出分配、集成测试依赖外部环境，需要按层次分开
 
-```
-单测（毫秒级）   纯逻辑、纯函数、边界条件
-组件测试（秒级） 一个模块 + 真实依赖（如内存 DB、临时文件）
-集成测试（分钟） 跨服务、真实网络/数据库
-端到端（分钟+）  完整链路，通常只在预发跑
-```
+Go 测试从快到慢、从独立到依赖分层：纯函数单测追求快速可重复，表驱动覆盖多组输入输出；基准测试量化性能与分配；集成测试对接真实或模拟的外部依赖，需要单独隔离。分层目的是让单测每次提交快速跑完，慢测试按需触发，外部依赖不污染纯逻辑验证。写测试先判断被测代码依赖什么，再决定放哪一层、用什么替身。
 
-CI 里分层跑：
+### 表驱动测试与 t.Run 子测试
 
-```bash
-go test ./... -short                 # 单测（用 testing.Short() 跳集成）
-go test ./... -run Integration -tags=integration
-```
-
-**没有分层的测试会慢到没人跑**，最后全部被 `-skip` 掉。
-
-### 表驱动：Go 里的标准写法
+表驱动把输入、期望与场景描述组织成切片，循环用 `t.Run` 起子测试，每个用例独立命名与失败报告。新增场景只需补一条记录，不必复制测试函数。子测试名能在输出里直接定位到失败用例。
 
 ```go
-func TestParseDuration(t *testing.T) {
+func TestAdd(t *testing.T) {
     cases := []struct {
-        name    string
-        in      string
-        want    time.Duration
-        wantErr bool
+        name string
+        a, b int
+        want int
     }{
-        {"seconds", "30s", 30 * time.Second, false},
-        {"minutes", "5m", 5 * time.Minute, false},
-        {"empty", "", 0, true},
-        {"negative", "-5s", 0, true},
-        {"garbage", "abc", 0, true},
+        {"正数相加", 2, 3, 5},
+        {"含零", 0, 7, 7},
+        {"负数", -4, 1, -3},
     }
-
     for _, c := range cases {
-        c := c
         t.Run(c.name, func(t *testing.T) {
-            t.Parallel()
-            got, err := ParseDuration(c.in)
-            if (err != nil) != c.wantErr {
-                t.Fatalf("err=%v wantErr=%v", err, c.wantErr)
-            }
-            if got != c.want {
-                t.Errorf("got %v want %v", got, c.want)
+            if got := Add(c.a, c.b); got != c.want {
+                t.Errorf("Add(%d,%d)=%d, want %d", c.a, c.b, got, c.want)
             }
         })
     }
 }
 ```
 
-要点：
+表项里应覆盖正常边界、非法输入与典型错误场景。断言对比期望值，失败信息带上实际与期望。循环里注意捕获循环变量，子测试闭包按当前用例取值，避免全部引用最后一条。
 
-- **`t.Run` + `t.Parallel`**：子测试并行，快，且失败时能定位到具体 case。
-- **`c := c`**：Go 1.22 之前必须写（循环变量捕获），1.22+ 可省。
-- 每条 case 要有 `name`，否则失败输出是 `TestParseDuration/#03` 这种没法读的东西。
+### t.Parallel 与共享状态
 
-### 该测什么，不该测什么
-
-**该测**：
-
-- 边界条件（空、0、负数、超长、并发）。
-- 错误分支（不是只有 happy path）。
-- 业务规则（金额计算、状态流转、权限判断）。
-
-**不该测**：
-
-- 第三方库本身（`json.Marshal` 不需要你测）。
-- 私有实现的细节（重构就断的测试是负债）。
-- 只为了覆盖率的空壳断言。
-
-判断：**测试应该描述"行为契约"，而不是"我现在的实现"**。
-
-### mock 的边界
+`t.Parallel` 标记可并行的测试，等待同组测试一起调度。并行测试之间不能共享可变状态，也不能依赖执行顺序；需要独占资源（临时目录、端口、全局配置）的测试要么串行，要么为每个用例准备独立实例。
 
 ```go
-type Store interface {
-    Get(ctx context.Context, id string) (*Order, error)
-}
-
-// 测试里实现一个假实现
-type fakeStore struct{ data map[string]*Order; err error }
-func (f *fakeStore) Get(_ context.Context, id string) (*Order, error) {
-    if f.err != nil { return nil, f.err }
-    return f.data[id], nil
-}
+t.Run("并发场景", func(t *testing.T) {
+    t.Parallel()
+    // 使用独立实例，不写包级可变变量
+})
 ```
 
-原则：
+并行加速只在测试相互独立时成立。共享数据库、全局单例或临时文件的测试强行并行会产生偶发失败。测试结束清理自建资源，避免残留影响同包其他用例。
 
-- **只 mock 跨边界的东西**（DB、外部 API、时钟、随机）。
-- **不要 mock 自己的内部函数**（说明设计有问题，应该抽接口）。
-- 优先用真实实现的轻量替代（sqlite、内存 map）而不是 mock 框架。
+### testing.B 基准与 -benchmem
 
-### 时钟与随机：可测试性的前提
+基准测试用 `testing.B` 测量执行耗时，循环 `b.N` 次，`b.ResetTimer` 去掉准备阶段耗时。`-benchmem` 同时报告每次操作的内存分配次数与字节数，帮助识别热路径上的多余分配。
 
 ```go
-type Clock interface{ Now() time.Time }
-
-type realClock struct{}
-func (realClock) Now() time.Time { return time.Now() }
-
-// 测试用
-type fixedClock struct{ t time.Time }
-func (f fixedClock) Now() time.Time { return f.t }
-```
-
-不注入时钟，所有"过期/重试/限流"逻辑都没法测。
-
-### 基准测试
-
-```go
-func BenchmarkJoin(b *testing.B) {
-    data := make([]string, 1000)
+func BenchmarkParse(b *testing.B) {
+    input := []byte("...")
     b.ResetTimer()
     for i := 0; i < b.N; i++ {
-        _ = strings.Join(data, ",")
+        _ = Parse(input)
     }
 }
 ```
 
 ```bash
-go test -bench=. -benchmem -count=3
+go test -bench=. -benchmem -run=^$
 ```
 
-三个参数的意义：
+基准结果受机器负载影响，对比要在相近环境重复多次。预热、预分配与输入规模要固定，避免把准备成本计入测量。分配指标比单纯耗时更能暴露循环内拼接、逃逸到堆等问题。
 
-- `-benchmem`：显示内存分配（`allocs/op` 往往比 ns/op 更重要）。
-- `-count=3`：跑 3 次取稳定性，避免单次抖动。
-- `-benchtime=3s`：延长采样。
+### 集成测试用 build tag 隔离
 
-对比优化前后：
-
-```bash
-go test -bench=. -benchmem > old.txt
-# 改代码
-go test -bench=. -benchmem > new.txt
-benchstat old.txt new.txt
-```
-
-`benchstat` 会给出变化百分比与显著性，比肉眼比较可靠。
-
-### 覆盖率：用来看，不用来考核
-
-```bash
-go test ./... -coverprofile=cover.out
-go tool cover -html=cover.out
-```
-
-判断标准：
-
-- **核心业务逻辑 70%+** 是合理目标。
-- **追求 90%+ 通常换来一堆无意义断言**。
-- 覆盖率低的地方优先看"是不是根本没测错误分支"。
-
-### 集成测试的写法
+对接数据库、接口或消息队列的集成测试运行慢、依赖外部环境，可用 build tag 与普通单测分开，默认 `go test` 不编译这类文件。在文件头部声明标签，运行时显式带上标签才执行。
 
 ```go
 //go:build integration
 
-func TestCreateOrder(t *testing.T) {
-    if testing.Short() { t.Skip("skip in short mode") }
+package repo
 
-    dsn := os.Getenv("TEST_DB_DSN")
-    if dsn == "" { t.Skip("no TEST_DB_DSN") }
-
-    db, err := sql.Open("postgres", dsn)
-    // ...
-    t.Cleanup(func() { truncateAll(db) })
-}
+// 依赖真实测试库，需要环境变量提供连接串
 ```
 
-要点：
+```bash
+go test -tags=integration ./...
+```
 
-- **build tag 隔离**，默认 `go test` 不跑。
-- **`t.Cleanup` 清数据**，避免测试间互相污染。
-- **缺环境变量就 Skip**，不要让本地开发被卡住。
+集成测试要准备可重复的测试数据与清理逻辑，能在本地与 CI 一致启动。外部依赖用容器或临时实例提供，不依赖开发本机残留状态。标签命名统一，CI 里分阶段跑单测与集成测试。
 
-### 常见反模式
+### httptest 与 sqlmock 的边界
 
-| 反模式 | 问题 |
-| --- | --- |
-| 测试之间共享全局状态 | 顺序依赖，并行就挂 |
-| `time.Sleep` 等待 | 慢且不稳（应轮询到条件满足） |
-| 断言错误字符串 | 改文案就断 |
-| 一个测试断言 20 件事 | 失败时不知道哪坏了 |
-| 只有 happy path | 错误分支从未被验证 |
+HTTP 处理函数可用 `httptest` 构造请求与响应记录器，不启动真实端口验证路由与状态码。数据库访问可用 mock 替身模拟查询结果与错误，验证仓储层逻辑而不连真实库。两者都是单测层的替身，边界是不验证真实网络握手或真实 SQL 执行。
+
+```go
+req := httptest.NewRequest(http.MethodGet, "/orders?id=1", nil)
+rec := httptest.NewRecorder()
+handler.ServeHTTP(rec, req)
+```
+
+mock 验证的是代码对返回结果的处理，不保证 SQL 与真实数据库兼容；这部分交给集成测试覆盖。替身行为要模拟成功、错误与边界数据，不要只覆盖 happy path。
+
+### 覆盖率的意义与盲区
+
+覆盖率统计被测试执行到的代码行，帮助发现未被覆盖的分支，但高覆盖率不等于测试充分。错误分支、边界组合与并发竞争可能被执行到却没有正确断言，覆盖数字掩盖了薄弱点。
+
+| 测试类型 | 目标 | 工具与隔离方式 |
+| --- | --- | --- |
+| 单元测试 | 验证纯逻辑与分支 | 表驱动、t.Run，快速无外部依赖 |
+| 基准测试 | 量化耗时与分配 | testing.B、-benchmem，固定输入 |
+| 集成测试 | 对接外部依赖 | build tag 隔离，准备可重复环境 |
+| 替身测试 | 验证结果处理 | httptest、sqlmock，不验真实协议 |
+
+评审时结合覆盖率看断言质量：每个分支是否有对应期望，错误路径是否被触发。覆盖率按包或函数查看，针对核心业务与复杂分支补测试，而不是追求整体百分比。
+
+表驱动用例覆盖等价类、边界值与典型错误，每个用例独立命名，失败时能直接看到是哪一组输入出问题。断言要明确期望值，不要只判断非空或不报错。循环变量在闭包里显式传入子测试，避免所有子用例引用同一循环值。
+
+并行测试依赖独立的临时目录、端口与内存状态，不共享全局单例。需要串行的测试不要加并行标记，共享资源用锁或独立实例隔离。测试结束清理自建数据，避免残留影响同包其他用例的结果稳定性。
+
+基准测试预热后再计时，固定输入规模，重复多次取稳定结果。关注每次操作的分配次数与堆字节，分配热点往往比纯耗时更值得优化。集成测试对接真实依赖时准备初始化与清理脚本，保证本地与 CI 都能重复跑通。
+
+基准函数内不要把准备工作计入计时，循环外完成数据构造，循环内只测目标操作。并行基准用固定输入避免互相干扰，结果对比注明机器与版本。测试替身模拟边界返回，包括错误与空数据，集成测试再覆盖真实依赖的兼容性。
+
+覆盖率统计的是执行到的行，不等于分支与断言都被验证。核心业务的错误路径、边界组合与并发场景要单独补测试，而不是用整体覆盖率数字凑数。测试代码本身也要保持简洁可读，表驱动用例命名清楚，让失败时能快速定位问题输入。
+
+测试金字塔里单测占比最大，追求快与独立；基准只针对热点函数；集成测试覆盖外部依赖契约。三层互补，不能用单测替代真实依赖验证，也不要把慢集成测试混进每次提交的快速检查。
+
+测试命名与业务场景对应，让失败用例能反推出受影响的功能点。
+
+测试依赖通过接口注入替身，不要在测试里连接生产数据。共享的测试辅助函数保持简单，避免辅助逻辑本身成为新的隐患。CI 里快速单测与慢集成测试分阶段执行，保证反馈速度。
+
+新增功能同步补充对应表驱动用例与必要基准，保持测试覆盖随代码更新。
+
+测试代码与被测代码同步评审，保证用例本身准确可靠。
+
+测试覆盖随功能迭代补充，避免旧用例长期不维护而失效。
+
+### 本章要点
+
+- 表驱动加 `t.Run` 用例独立命名，覆盖正常、边界与非法输入，闭包注意捕获循环变量。
+- `t.Parallel` 只用于相互独立的测试，共享可变状态与独占资源不要并行。
+- `testing.B` 配合 ResetTimer 测耗时，`-benchmem` 看分配次数与字节数，对比环境要一致。
+- 集成测试用 build tag 隔离，默认不跑，显式触发并准备可重复的外部环境与清理。
+- httptest、sqlmock 是单测替身，不替代真实协议与 SQL 的集成验证；覆盖率看断言质量而非只看百分比。

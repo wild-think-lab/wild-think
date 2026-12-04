@@ -7,180 +7,174 @@ minutes: 55
 
 ## 一、先弄懂它是什么
 
-**一次数据请求是一个有限状态机：UI 必须为 pending、成功、失败、取消四种状态分别准备表现，缺一种就会在边界条件下露馅。**
+前端数据请求不是"成功或失败"两态，而是 pending、成功、失败、取消的状态机；界面要随状态切换。这一章讲 fetch 的拒绝规则、请求取消、竞态防护、缓存取舍与乐观更新回滚。JS 异步基础在事件循环章节，这里聚焦请求状态管理。
+
+### 请求状态机
 
 ```
-                ┌──────── 成功（拿到响应，解析数据）
-                │
-pending ────────┼──────── 失败（网络错误 / 业务状态码 / 解析失败）
-                │
-                └──────── 取消（abort / 超时 / 组件卸载 / 被更新请求取代）
+pending：请求发出等待响应
+成功：拿到可用数据更新界面
+失败：网络或 HTTP 错误，展示错误态
+取消：主动放弃，不处理迟到响应
 ```
 
-**状态机思维的价值**：loading 只在 pending 期间显示；失败要区分"可重试"与"不可重试"；取消不是失败，不应弹错误提示。
+每个请求都要覆盖这几种状态；只处理成功会留下一直转圈的 pending。状态切换要有明确入口，避免界面卡在中间态。
 
-### fetch 最反直觉的一点：它只拒绝网络错误
+### fetch 的拒绝规则
 
-```
-fetch(url)
-  ├─ 断网、DNS 失败、CORS 拦截、URL 不可达  →  Promise reject
-  ├─ HTTP 404 / 500 / 401 / 403           →  Promise resolve（不 reject）
-  └─ 响应体 JSON 解析失败                   →  解析那一步才 reject
-```
+`fetch` 只在网络层失败（连不上、被中断）时 reject；HTTP 4xx、5xx 不会 reject，响应照样 resolve，要自己读 `response.ok` 与状态码判断。这是 fetch 反直觉的一点：状态码错误不等于 Promise 拒绝。封装时必须先判 `ok`，再解析正文。
 
-- **4xx/5xx 不会让 fetch 抛错**：必须读 `res.ok` 或 `res.status`，手动抛业务错误。
-- 响应头、状态码在 resolve 时就可用；真正抛错的是网络层与解析层。
-- 把"HTTP 错误"和"网络错误"混在一个 catch 里，是重试逻辑写错的常见根源。
+### 取消请求
 
-### AbortController 的传播路径
+`AbortController` 可以中止进行中的 fetch；信号传给请求，取消后 Promise 以取消错误结束。组件卸载、切换页面、重复发起新请求时，取消旧请求避免迟到响应污染界面。取消不是失败，要在状态上区分。
 
-```
-调用方创建 AbortController
-   │  controller.signal 传给 fetch 的 signal 选项
-   ▼
-需要取消时调用 controller.abort()
-   │  fetch 的 Promise 以 AbortError reject
-   ▼
-业务层识别 AbortError，按"取消"处理而不是按"失败"处理
-```
+### 竞态与过期响应
 
-- 信号可以从外层传入（组件卸载、路由切换），也可以由封装函数内部创建并与超时组合。
-- 取消之后不要再更新对应的 UI 状态，否则就是在已废弃的上下文里写数据。
-- `AbortSignal.timeout(ms)` 直接产出一个超时信号；`AbortSignal.any` 可以把多个信号（外部取消 + 超时）组合成一个。
+连续快速发起多个请求时，先发的可能后返回，旧响应覆盖新数据，这是竞态。防护方式：记录当前请求序号或标识，响应回来时比对是否仍是最新请求，过期响应直接丢弃。切换查询条件、重复提交都要防竞态。
 
-### 竞态：旧请求覆盖新结果
+### 缓存取舍
 
-```
-t0 用户搜 "a" → 请求 A 发出（慢，300ms 回）
-t1 用户改搜 "b" → 请求 B 发出（快，100ms 回）
-t2 B 结果先到，页面显示 b
-t3 A 结果才到，覆盖掉 b —— 页面显示的是过期数据
-```
-
-- **代次（generation）防护**：每次请求领一个序号，响应回来时比对序号，过期响应直接丢弃。
-- **请求去重**：同一个 in-flight 请求被多个调用方复用时，共享同一个 Promise，不重复发。
-- **内存缓存与 HTTP 缓存是两层东西**：
-
-| 层级 | 生命周期 | 作用范围 | 适用内容 |
-| --- | --- | --- | --- |
-| 内存缓存（Map/变量） | 页面存活期间 | 当前标签页当前上下文 | 会话内重复读、去重结果 |
-| HTTP 缓存头（Cache-Control / ETag） | 按头规定的有效期 | 浏览器 / 中间层 | 静态资源、可复用的公开数据 |
-
-- 内存缓存刷新即失效，不跨标签页；把它当长期缓存用，会出现"刷新后数据变了"的错觉。
+请求结果可缓存以减少重复请求，但缓存要区分可复用数据与易变数据。缓存命中直接用，未命中再请求；失效时机要明确。不要把每次请求都当新数据，也不要把易变数据长期缓存。缓存键对应参数，避免不同条件串数据。
 
 ### 乐观更新与回滚
 
-```
-① 先把 UI 改成预期结果（乐观态），同时记下旧值快照
-② 发出请求
-   ├─ 成功：标记为已确认
-   └─ 失败：用快照回滚 UI，再提示错误
-```
+乐观更新先按预期改界面，再发请求；成功保持，失败回滚到原状态。适合交互频繁、可容忍短暂不一致的场景。乐观更新要保存旧值以便回滚；写操作失败或取消时，恢复界面并提示。不确定能否成功的关键写操作，改用先请求后更新。
 
-- 乐观更新适合"写操作可重试、短暂不一致可接受"的场景（点赞、收藏、勾选）。
-- 没有快照的回滚等于没做回滚；并发编辑下，回滚还要注意别覆盖别人刚写的值。
-- 待同步状态（本地已改、服务端未确认）要和已确认状态区分开，避免反复重试丢失。
+### 封装请求的边界
 
-### 边界与失效条件
+封装统一处理 baseURL、超时、错误分类、取消标识；业务层只关心状态与数据。封装不要吞掉所有错误，要把网络错误、HTTP 错误、业务错误区分抛出，便于界面按类型处理。
 
-1. **取消不是回滚**：abort 终止的是请求，本地乐观态需要单独处理。
-2. **超时必须显式设置**：不设超时，慢接口会一直挂着，pending 永不结束。
-3. **重试要有上限与退避**：故障环境下无限重试会放大流量，雪上加霜。
-4. **缓存键要带齐维度**：相同 URL 但身份、地区、版本不同，不能共用一份缓存。
+这张表是本节字典：
+
+| 词 | 一句话解释 |
+| --- | --- |
+| 状态机 | pending/成功/失败/取消的状态流转 |
+| fetch.ok | 标识 HTTP 状态是否成功 |
+| AbortController | 中止进行中请求的控制器 |
+| 竞态 | 旧响应晚到覆盖新数据 |
+| 过期响应 | 已被新请求取代的迟到响应 |
+| 缓存 | 复用已取数据减少重复请求 |
+| 乐观更新 | 先改界面再发请求，失败回滚 |
+| 回滚 | 失败后恢复到更新前的状态 |
+
+合格请求管理与裸调 fetch 的差别在状态全覆盖、拒绝规则判对、可取消、竞态防护、乐观更新有回滚：
+
+- 合格：四态都有界面分支，先判 response.ok，AbortController 取消旧请求，响应比对标识丢弃过期，缓存区分数据类型，乐观更新存旧值可回滚。
+- 不合格：只处理成功态，把 4xx/5xx 当成功，不取消导致卸载后写界面，旧响应覆盖新数据，乐观更新失败无法恢复。
+
+**底线：请求是 pending/成功/失败/取消状态机；fetch 仅网络错误 reject，HTTP 错误要读 ok 判；AbortController 取消并区分取消与失败；比对标识丢弃过期响应；缓存按数据易变取舍；乐观更新存旧值、失败回滚。**
 
 ## 二、动手：封装带超时、可取消、丢弃过期响应的 request
 
+1. 基础封装并判 HTTP 状态：
+
 ```js
-// request.mjs
-export async function request(url, { signal, timeoutMs = 5000 } = {}) {
-  const ctrl = new AbortController();
-
-  // 外层信号触发时，联动 abort 内部控制器
-  if (signal) {
-    if (signal.aborted) {
-      ctrl.abort();
-    } else {
-      signal.addEventListener('abort', () => ctrl.abort(), { once: true });
-    }
+async function request(url, options = {}) {
+  const resp = await fetch(url, options)
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`)
   }
+  return resp.json()
+}
+// 预期：网络错误才 reject；4xx/5xx 靠 resp.ok 判断后抛出
+```
 
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const combined = AbortSignal.any([ctrl.signal, timeoutSignal]);
+2. 加 AbortController 取消：
 
-  let res;
-  try {
-    res = await fetch(url, { signal: combined });
-  } catch (err) {
-    if (err.name === 'AbortError') {
-      throw new Error('请求已取消或超时', { cause: err });
-    }
-    throw err;
-  }
+```js
+const controller = new AbortController()
+fetch(url, { signal: controller.signal })
+// 需要中止时调用 controller.abort()
+```
 
-  // 业务状态码手动判错，fetch 本身不拒绝 4xx/5xx
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`, { cause: res });
-  }
-  return res.json();
+3. 防竞态丢弃过期响应：
+
+```js
+let latest = 0
+
+async function load(keyword) {
+  const id = ++latest
+  const data = await request(`/search?q=${keyword}`)
+  if (id !== latest) return // 已被更新请求取代，丢弃
+  render(data)
 }
 ```
 
-下面用代次序号演示竞态丢弃（本地用延迟模拟慢请求，不依赖真实服务）：
+4. 区分取消与错误：
 
 ```js
-// race.mjs（本地用延迟模拟慢请求；真实场景把 sleep 换成上面的 request）
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-let token = 0;
-
-async function query(label, delay) {
-  const mine = ++token;
-  await sleep(delay);
-  if (mine !== token) {
-    console.log(`${label} 已过期，响应丢弃`);
-    return;
-  }
-  console.log(`${label} 生效，结果 delay=${delay}`);
+try {
+  await request(url, { signal: controller.signal })
+} catch (err) {
+  if (err.name === "AbortError") return // 主动取消，不提示错误
+  showError(err)
 }
-
-query('先发出（慢）', 300);
-query('后发出（快）', 100);
 ```
 
-```bash
-# 依赖：Node 18+（内置 fetch、AbortSignal.timeout、AbortSignal.any）
-node race.mjs
-```
+5. 乐观更新与回滚：
 
-**观察点**：先发出的慢请求先排队、后返回，被代次序号判定为过期并丢弃；后发出的快请求生效。真实场景把 `sleep` 换成 `request('http://api.internal/...')`，防护逻辑不变。
+```js
+const old = state.text
+state.text = next
+try {
+  await save(next)
+} catch {
+  state.text = old // 失败回滚
+  showError("保存失败")
+}
+```
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 接口返回 404/500 却没进入 catch | fetch 不拒绝业务状态码 | 先判 `res.ok` 与 `res.status` |
-| 切换页面后旧请求返回并更新了新页面 | 无竞态防护、未 abort | 代次 token 比对或卸载时取消 |
-| abort 后的 AbortError 被当成网络错误上报 | 取消与失败未区分 | 识别 `err.name === 'AbortError'` |
-| 慢接口一直转圈，pending 永不结束 | 未设超时 | `AbortSignal.timeout` 兜底 |
-| 重复点击触发多个相同请求 | 未做 in-flight 去重 | 共享 Promise，相同键合并请求 |
-| 乐观更新失败后 UI 停留在错误状态 | 未存快照、无回滚 | 改前记旧值，失败时恢复 |
-| 刷新页面后内存缓存还在生效 | 缓存键或生命周期判断错 | 区分内存缓存与 HTTP 缓存头 |
+| 4xx/5xx 被当成功处理 | 未读 response.ok | 封装里先判 ok，非成功抛错 |
+| 卸载后仍写界面 | 旧请求未取消 | 用 AbortController 中止并忽略响应 |
+| 切换条件后界面数据错乱 | 竞态，旧响应晚到覆盖 | 比对请求标识，丢弃过期响应 |
+| 界面一直 pending | 缺失败或取消分支 | 补全失败、取消状态处理 |
+| 乐观更新失败后界面错误 | 未保存旧值回滚 | 更新前存旧值，失败恢复 |
+| 易变数据被旧缓存命中 | 缓存策略不当 | 按数据类型区分缓存与失效时机 |
+| 取消被当成失败报错 | 未区分 AbortError | 捕获后判断取消类型，不弹错误 |
+| 封装吞掉错误类型 | 统一抛一个错误 | 网络、HTTP、业务错误分类抛出 |
 
 ## 四、五个坑
 
-1. **把 4xx/5xx 当 reject**：fetch 不会拒绝，必须先自检 `res.ok`。
-2. **组件卸载不 abort**：回调继续写已卸载上下文，状态错乱。
-3. **乐观更新不留回滚快照**：失败后直接变成脏数据。
-4. **内存缓存当长期缓存用**：刷新即失效，不跨标签页，别混用。
-5. **重试无上限无退避**：服务端故障时重试把流量进一步放大。
+1. **以为非 2xx 会 reject**
+   现象：404/500 仍走成功分支。
+   原因：误解 fetch 拒绝规则。
+   怎么避免：先判 response.ok，HTTP 错误主动抛出。
+
+2. **不取消旧请求**
+   现象：组件卸载或切换后迟到响应更新界面。
+   原因：未用 AbortController 中止。
+   怎么避免：离开或重复请求时 abort 旧请求，取消响应不处理。
+
+3. **不防竞态覆盖**
+   现象：快速切换后显示旧关键词结果。
+   原因：先发后到的响应覆盖新数据。
+   怎么避免：记录请求标识，响应回来比对，过期即丢弃。
+
+4. **乐观更新不回滚**
+   现象：保存失败，界面停留在错误状态。
+   原因：未保存更新前旧值。
+   怎么避免：更新前存旧值，失败恢复并提示。
+
+5. **缓存不分数据类型**
+   现象：易变数据显示陈旧结果。
+   原因：所有请求统一长期缓存。
+   怎么避免：按数据易变程度定缓存策略与失效时机，缓存键对应参数。
 
 ## 五、检查清单
 
-```text
-[ ] 每个请求都有 pending、成功、失败、取消四态处理
-[ ] 业务状态码在封装层统一判断并抛错
-[ ] 慢请求设置超时，外部取消信号可传入
-[ ] 列表/搜索场景用代次序号丢弃过期响应
-[ ] 写操作做乐观更新前先存旧值快照，失败可回滚
-[ ] 缓存键带齐身份、地区、版本等维度
-[ ] 重试带上限、退避与可重试错误白名单
+```
+[ ] 说得出 pending、成功、失败、取消四种状态
+[ ] 理解 fetch 仅网络错误 reject、HTTP 错误需读 ok
+[ ] 会用 AbortController 中止进行中请求
+[ ] 能区分主动取消与真正失败
+[ ] 会用请求标识比对丢弃过期响应防竞态
+[ ] 理解缓存要区分可复用与易变数据
+[ ] 知道缓存键要对应请求参数
+[ ] 会实现乐观更新并在失败时回滚旧值
+[ ] 理解关键写操作可先请求后更新
+[ ] 有练习目录，敢封装一个带取消、竞态防护与错误分类的请求函数
 ```

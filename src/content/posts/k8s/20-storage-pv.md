@@ -1,96 +1,80 @@
 ---
 title: 探针与优雅停机：readiness、liveness 与 preStop
-description: readiness 摘流量、liveness 重启、startup 扛慢启动，preStop 宽限与探针指错依赖的反例。
+description: 探针停机链路：端点摘除、preStop、信号、宽限到强杀的顺序，摘流配合、时间账与存活探针三类典型事故。
 date: 2025-04-09
 tags: [监控,发布,后端]
 ---
 
-### 起因：一次滚动更新，用户侧连续几十秒 502
+### 起因：滚动更新期间旧 Pod 秒退，在途请求被接连 502
 
-下午发一个小版本，三个副本逐个替换。发布期间监控页面上 502 持续了大约四十秒，新 Pod 起来了但一直不接流量，旧 Pod 被一个个换下，中间出现了空档。回滚之后我去翻 Pod 描述，发现新容器里进程已经在监听端口，但 readiness 探针没配，K8s 不知道它能不能对外服务；旧 Pod 收到退出信号后立刻被摘，在途连接还没处理完就断了。这类问题表面看是"发布抖动"，拆开看是三件事没分清：健康状态怎么上报、慢启动怎么保护、退出前留多少时间。
+发布时三个副本逐个替换，监控里 502 持续几十秒：旧 Pod 一收到退出信号就终止，在途请求被掐断；新 Pod 进程已监听，流量却还没切进来，形成空档。回滚后翻事件才看清，问题不在业务代码，而在停机链路没理顺：端点摘除有延迟，preStop 没留等待，宽限期太短。探针基础定义在调度一篇展开，这里只讲停机前后的顺序、时间账与常见误配。
 
-### 三种探针各管一件事
+### 删除 Pod 的时序：摘端点、preStop、信号、宽限、强杀
 
-K8s 给一个容器配三类探针，语义完全不同，混用是最常见的事故来源。
+Pod 被删除或滚动更新换下时，并不是一上来就杀进程。先由控制面把该 Pod 从 Service 的端点列表摘除，端点更新通过 kubelet 与 kube-proxy 在集群内传播；随后 kubelet 执行配置的 `preStop` 生命周期钩子；钩子结束后再向容器主进程发 `SIGTERM`；进入 `terminationGracePeriodSeconds` 倒计时，应用在这段时间内排空在途连接、释放资源；倒计时结束仍未退出，才发 `SIGKILL` 强制终止。
 
-- readinessProbe（就绪探针）：失败只把 Pod 从 Service 后端摘掉，不重启容器。流量不再进来，容器本身继续跑，等探针恢复再重新挂回后端。
-- livenessProbe（存活探针）：失败会触发 kubelet 重启容器。这是破坏性动作，判定必须保守。
-- startupProbe（启动探针）：专门保护慢启动的应用，在它成功之前，liveness 和 readiness 都不参与判定。Java、Go 里做预热、加载缓存的服务，冷启动几十秒很正常，没有 startupProbe 时 liveness 很容易在启动阶段就误杀。
+| 阶段 | 系统动作 | 观察点与风险 |
+| --- | --- | --- |
+| 端点摘除 | Pod 从 Service 后端列表移除 | 端点与iptables/iptables规则传播有延迟，瞬间仍可能收到新连接 |
+| preStop | 执行生命周期钩子命令 | 钩子先于 SIGTERM，适合等待摘流生效 |
+| SIGTERM | 通知主进程优雅退出 | 应用需自行捕获信号并停止接收新请求 |
+| 宽限期 | 倒计时内等待进程退出 | 时间必须覆盖 preStop 等待加应用关闭耗时 |
+| SIGKILL | 强杀仍在运行的进程 | 未排空的连接被直接断开，请求失败 |
 
-判断依据很直接：探针失败后你希望系统做什么动作？摘流量用 readiness，重启用 liveness，扛过启动期用 startup。一个探针只回答一个问题，不要在 liveness 里顺带检查业务依赖。
+理解这条顺序，才能判断 502 出现在哪一环：是端点没及时摘除、preStop 没等待、应用没处理信号，还是宽限期不够被强杀。
 
-```yaml
-readinessProbe:
-  httpGet:
-    path: /readyz
-    port: 8080
-  periodSeconds: 10
-  timeoutSeconds: 2
-  failureThreshold: 3
-livenessProbe:
-  httpGet:
-    path: /livez
-    port: 8080
-  periodSeconds: 10
-  timeoutSeconds: 2
-  failureThreshold: 3
-startupProbe:
-  httpGet:
-    path: /livez
-    port: 8080
-  periodSeconds: 5
-  failureThreshold: 30
-```
+### readiness 必须先于 liveness 生效：摘流顺序不能反
 
-startupProbe 的 failureThreshold 乘以 periodSeconds 就是留给冷启动的总窗口，上面这组参数给了 150 秒。窗口内启动成功就交给后面两个探针接管。怎么验证生效：`kubectl describe pod <name>` 里能看到三个探针的最近探测结果，启动阶段 liveness 一栏不会出现 restart 计数异常增长。
+停机与健康检查的分工要先分清：readiness 失败只把 Pod 从 Service 后端摘掉，不重启容器；liveness 失败才触发 kubelet 重启容器。对退出流程而言，关键顺序是先靠 readiness 判定不可接流、把端点摘掉，再进入终止动作。如果把依赖健康检查塞进 liveness，依赖抖动时容器被重启而不是摘流，局部故障被放大成整组重建。
 
-### 探针的时间账：几个参数怎么凑出容错窗口
+新老交替时同理：新 Pod 要先通过 readiness 挂上后端、能稳定接流量，旧 Pod 才开始退出。若新 Pod 还没就绪旧 Pod 已被摘光，服务就出现空档；若旧 Pod 不等到端点摘除就放进程退出，在途请求没有保护。readiness 负责能不能接流量，liveness 负责进程是否卡死重启，两者语义不能互换，摘流动作永远先于重启与终止。
 
-探针不是"配了路径就行"，几个时间参数决定了多快判死：
+### 宽限期与 preStop 耗时怎么配合
 
-- initialDelaySeconds：容器启动后等多久再开始探测。有 startupProbe 时这个参数基本可以不用，交给启动探针。
-- periodSeconds：两次探测的间隔，默认 10 秒。
-- timeoutSeconds：单次探测超时时间，默认 1 秒。慢查询、GC 停顿期间 1 秒太紧，一次慢响应就被判死。
-- failureThreshold：连续失败几次才判定失败，默认 3 次；readiness 连续成功 threshold 次后恢复就绪。
-
-一次 liveness 判死的最坏耗时约等于 `periodSeconds × failureThreshold + timeoutSeconds`。按默认值算，约 31 秒才重启一次；把 period 调成 2 秒、threshold 调成 1，就是 3 秒判死，抖动窗口里一次 GC 就能连环重启。怎么验证生效：压测或重启观察 `kubectl get pod -w`，看探针失败到重启之间的间隔是否符合你设的时间账，而不是几秒内反复 CrashLoopBackOff。
-
-### preStop 与终止宽限：退出前到底留了多少时间
-
-Pod 被删除或滚动更新换下时，kubelet 先发 SIGTERM，然后进入终止倒计时；倒计时结束还没退出，才发 SIGKILL 强杀。这个倒计时由 `terminationGracePeriodSeconds` 控制，默认 30 秒。
-
-`preStop` 生命周期钩子在 SIGTERM 之前执行，典型用途是先让 Pod 从负载均衡、注册中心摘下来，留几秒让在途连接走完，再收到退出信号直接退出。只配 preStop 里的 `sleep 10`，价值在于：Service 的端点更新和健康检查摘流都有传播延迟，先睡一会儿，确保新流量不再路由进来，再退出处理存量请求。
+`terminationGracePeriodSeconds` 是从 SIGTERM 算起的硬上限，默认三十秒。preStop 在 SIGTERM 之前执行，钩子自身的耗时不占用这段宽限期，但总退出时间仍受宽限约束：preStop 等待加应用优雅关闭的时间，必须小于宽限期，否则进程还没处理完就被 SIGKILL。应用关闭要十五秒、preStop 睡十秒，宽限至少给到三十秒并留出余量；宽限设成五秒，preStop 还没走完就被强杀，等价于没有优雅停机。
 
 ```yaml
 lifecycle:
   preStop:
     exec:
-      command: ["sh", "-c", "sleep 10"]
+      command: ["sh", "-c", "sleep 5"]
 terminationGracePeriodSeconds: 30
 ```
 
-宽限时间必须大于 preStop 等待时间加上应用优雅关闭的耗时。应用自己关闭要 15 秒、preStop 睡 10 秒，宽限给到 30 秒才留得出余量；宽限设成 5 秒，preStop 还没睡完就被 SIGKILL，在途请求全断。怎么验证生效：`kubectl delete pod` 后观察容器终止时长，`kubectl describe pod` 的 Events 里能看到 Killing 与 grace period 记录，确认退出流程跑满了约定时间而不是被秒杀。
+配置时把两段时间写进同一份评审：先列应用关闭需要多少秒、preStop 等待多少秒，再反推宽限期。改宽限期要同步核对探针周期与端点传播时间，避免只调一边。
 
-### 反例：liveness 指错依赖，一次抖动放大成连环重启
+```bash
+kubectl describe pod <pod> | grep -A8 Events
+```
 
-最典型的错误配置：liveness 探针去连数据库或下游 RPC。依赖服务抖两秒，探针连续失败，容器被重启；重启期间连接池重建、缓存预热，又增加负载，依赖压力更大，下一轮探针再失败，几轮之后整组 Pod 连环重启，局部小故障被放大成全站不可用。
+退出后用上面命令看 Events 里的 Killing 与 grace period 记录，确认容器是跑完约定时间退出，还是被过早强杀。
 
-正确的分工是：liveness 只查本地进程是否卡死（本地自检、端口是否监听、关键线程是否存活），不经过网络；依赖健康度交给 readiness——依赖不通时摘流量，等依赖恢复再接流量，不触发重启。另外探针不要只验返回 200 就完事，`/livez` 和 `/readyz` 后端实现也要分开：livez 快而轻，readyz 才检查下游连通性。
+### preStop sleep 几秒为什么能救 502
 
-### 判断表：探针配置怎么取舍
+preStop 里常见的 `sleep 5` 看似简单，作用是抵消摘流传播延迟。Service 端点更新、kube-proxy 规则刷新、客户端与负载均衡的缓存都不是瞬时生效；Pod 刚被标记不可用，旧连接仍可能在规则尚未刷新时路由过来。preStop 先睡几秒，让端点摘除与规则下发完成，再让应用收到信号退出，这段缓冲挡住了"刚摘流就断进程"造成的 502。
 
-| 场景 | 该配什么 | 别这么用 |
-| --- | --- | --- |
-| 依赖数据库、下游 RPC 的业务接口 | readiness 检查依赖，失败摘流量 | 把依赖检查放进 liveness 触发重启 |
-| 冷启动几十秒的 Java、预热服务 | startupProbe 设足失败窗口 | 用大 initialDelaySeconds 硬等，期间 liveness 误杀 |
-| 收到 SIGTERM 后需要排空在途连接 | preStop 摘流等待，宽限大于关闭耗时 | 直接退出，不做任何摘流等待 |
-| 本地进程卡死但端口还在监听 | liveness 做本地关键线程自检 | 只探端口连通就判定存活 |
-| 探针偶尔慢响应（GC、排队） | 放宽 timeoutSeconds 与 failureThreshold | period 2 秒、threshold 1 秒快速判死 |
+sleep 的时长按摘流传播时间定，不必越长越好：规则传播快、有服务注册中心主动下线的场景，两三秒足够；依赖客户端缓存、长连接较多的场景适当加长。preStop 除了等待，也可以执行主动下线动作，比如向注册中心注销地址、关闭接收新连接的端口，再睡一小段排空。只 sleep 而应用不处理 SIGTERM，宽限期一到照样被强杀；信号处理、连接排空与 preStop 摘流要配合在一起。
+
+### liveness 配错的三种典型事故
+
+第一种是 liveness 去查网络依赖：连数据库、连下游 RPC，依赖抖两秒探针连续失败，容器被重启；重启期间连接池重建、缓存预热又加重负载，依赖压力更大，几轮之后整组 Pod 连环重启。第二种是判死参数过激进：periodSeconds 两秒、failureThreshold 一，一次 GC 停顿或排队慢响应就被判死，反复 CrashLoopBackOff。第三种是只探端口是否监听：进程卡死但端口仍在挂着，liveness 永远成功，死容器不被重启，流量继续落到僵死实例。
+
+正确做法是 liveness 只做本地自检：关键线程是否存活、本地健康状态是否正常，不经过网络；依赖健康度交给 readiness，不通就摘流量、恢复再接回。探针端点也要分开，livez 快而轻，readyz 才检查下游连通性。配置上线前观察一次慢启动与压测抖动下的探针结果，避免把本地探针做成依赖故障的放大器。
+
+端点摘除依赖控制面下发与数据面规则刷新，不同网络实现的传播时间不同；在这段延迟内，旧 Pod 仍可能收到新连接，preStop 等待正是覆盖这个窗口。SIGTERM 之后应用要自行停止监听并接收存量请求，信号没有被进程捕获时，进程不会进入优雅退出，倒计时一到就被强杀。
+
+短连接请求在 Shutdown 内可等待跑完，长连接生命周期长、不会主动结束，不能一直挂着旧进程；停止时先停止接收新长连接，向存量连接发关闭帧或心跳超时提示，给客户端有限时间重连到新实例，超过宽限期再强制断开。退出前还要关闭数据库连接池、队列消费者等持有的外部资源，避免残留占用。
+
+宽限期测算覆盖三段：端点传播等待、preStop 钩子耗时、应用内部排空与资源释放。应用关闭耗时按最慢正常请求取值，而不是取平均值；探针周期过长也会延长摘流生效时间，需要一并计入。发布演练时观察旧 Pod 实际存活时长与在途连接收尾情况，校准宽限是否留足余量。
+
+判死参数过激进时，一次 GC 停顿或排队慢响应就触发重启，重建期间连接池与缓存预热又加重依赖压力，形成恶性循环；liveness 只做本地关键线程自检，依赖健康交给 readiness 判断。
+
+应用停止顺序与探针配置一起评审：先摘流、再排空、最后释放资源，宽限期与探针周期相互对齐，发布演练覆盖滚动更新与缩容两种场景。
 
 ### 本章要点
 
-- readiness 失败只摘流量不重启，liveness 失败才重启，两者语义不能互换；摘流问题交给 readiness，重启动作必须保守。
-- startupProbe 用来扛慢启动，窗口由 failureThreshold 乘 periodSeconds 算出；慢启动应用没有启动探针，liveness 极易在启动阶段误杀。
-- 判死耗时按 periodSeconds、failureThreshold、timeoutSeconds 算账；参数越激进，一次 GC 或排队抖动就越容易演变成连环重启。
-- preStop 在 SIGTERM 之前摘流等待，terminationGracePeriodSeconds 必须覆盖 preStop 等待加应用关闭耗时；宽限不够等于没有优雅停机。
-- liveness 不查网络依赖，依赖抖动只摘流量不重启；把依赖放进 liveness，会把局部故障放大成整组 Pod 连环重启。
+- 停机时序是摘端点、preStop、SIGTERM、宽限期、SIGKILL 五段，先摘流再退出，最后才强杀。
+- readiness 负责摘流不重启，liveness 负责判死重启；新 Pod 就绪挂回后端后，旧 Pod 才开始退出。
+- 宽限期必须覆盖 preStop 等待加应用关闭耗时，余量不足等于优雅停机失效。
+- preStop 的 sleep 用来抵消端点与规则传播延迟，时长按摘流速度定，配合信号处理与连接排空。
+- liveness 不查网络依赖、参数不过激进、不能只探端口；三类误配都会把小抖动放大成连环重启。

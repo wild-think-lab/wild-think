@@ -7,169 +7,181 @@ minutes: 60
 
 ## 一、先弄懂它是什么
 
-把 GitLab 想成公司里的研发资料室加评审台：代码仓库是档案柜，Merge Request 是送审流程，内置流水线是门口的质检线，谁交了什么、谁批了什么、哪一步构建过，全部在一个地方留痕。
+把 GitLab CE 想成代码仓库加 CI 机房：仓库存源码与版本历史，内置流水线 Runner 跑构建部署，旁边连着数据库、缓存与邮件服务。CE 以 omnibus 包把多组件打包安装，改配置后用 reconfigure 生效。本章讲安装到跑通第一条流水线、排障命令、备份恢复与内存紧张时的组件裁剪，流水线设计与权限模型另有章节。
 
-一句话定义：GitLab CE 是一体化研发协作平台，把代码托管、评审协作与 CI/CD 收在同一套系统里，权限与审计有单一事实来源。边界：本章只讲单机 omnibus 部署、Runner 注册与一条流水线跑通，不讲高可用集群、镜像仓库与 Pages 的深度配置；Runner 之外的独立 CI 服务端本体不在本章重复。
+一句话定义：本章讲 `gitlab.rb` 的 `external_url` 与 `gitlab-ctl reconfigure`、组件与端口、Runner 注册与 `config.toml` 并发、`gitlab-ctl status/tail` 排障、`gitlab-backup create` 与恢复前置、内存不够时 puma/sidekiq 调小。边界：不讲高可用集群、邮件域名 DKIM 配置与企业版功能。
 
-这张表是本节的字典，卡住时回来查一行就行。
+### 组件构成与资源占用
 
-| 词 | 一句话解释 |
-| --- | --- |
-| omnibus | GitLab 官方打包方式，把应用、数据库、缓存等组件装进一个安装包，统一由 gitlab-ctl 管理 |
-| external_url | 配置在 gitlab.rb 里的对外身份地址，决定 clone 链接、邮件与回调里的域名 |
-| reconfigure | `gitlab-ctl reconfigure`：按 gitlab.rb 渲染配置并拉起所有组件，改配置后必须跑一次 |
-| Runner | 流水线执行器，负责拉取代码、按脚本执行构建测试；可以和 GitLab 主服务分机部署 |
-| executor | Runner 的执行方式，docker 用容器跑每条作业，shell 直接在 Runner 宿主上跑 |
-| `.gitlab-ci.yml` | 仓库根目录的流水线定义文件，写阶段、作业与脚本，推送后触发一次 Pipeline |
-| Sidekiq | 后台异步任务进程，负责流水线调度、邮件、备份等；它挂了流水线不会自动跑 |
-| Gitaly | Git 仓库读写的 RPC 服务，clone/push 卡住多先查它 |
-| gitlab-secrets.json | 存放加密密钥的文件，2FA、CI 变量、集成凭据都靠它解密，丢了无法恢复 |
+GitLab CE 内置 Web 前端（Puma）、后台任务（Sidekiq）、PostgreSQL 数据库、Redis 缓存、Gitaly 仓库服务、Workhorse 与邮件组件。组件多、内存占用高，单机部署要按官方最低配置预留；小内存机器必须裁剪后台并发与 Worker 数，否则安装后服务起不稳。各组件由 omnibus 统一管理，日常通过 `gitlab-ctl` 控制，不单独装系统服务。
 
-要先认清资源门槛：GitLab 是 Rails 单体加常驻后台进程，再带 PostgreSQL、Redis、Gitaly，4 核 8G 只是能启动，8 核 16G 加 SSD 才是能用；内存不够必须先加 swap 兜底，否则容易被 OOM 杀掉。
+### external_url 与 reconfigure
+
+`gitlab.rb` 是唯一配置入口，`external_url` 定义浏览器访问的对外地址，影响克隆地址、回调与证书路径。改完配置必须跑 `gitlab-ctl reconfigure`，它按配置重新生成组件设置并重启相关服务；只改文件不 reconfigure 不生效。`external_url` 用域名或可达 IP，端口非 80/443 时在地址里写明；地址变更后克隆 URL 与集成回调要同步核对。
+
+### 内置服务与端口
+
+Web 服务走 80/443，Git 协议走 SSH 22（或自定义端口），PostgreSQL、Redis 主要在本机回环监听。对外暴露的主要是 Web 与 SSH；数据库与缓存不应对外开放。`gitlab-ctl status` 列各组件运行状态，端口冲突会让对应服务起不来。改端口要同时改 `gitlab.rb` 与防火墙，避免 Web 起在非预期地址。
+
+### Runner 注册与并发配置
+
+Runner 是独立执行器，注册时拿到 GitLab 提供的 token，绑定到实例或项目。Runner 的 `config.toml` 配并发 `concurrent`（同时跑多少作业）、执行器类型（shell/docker）与标签。并发按机器 CPU/内存设，不是越大越好；资源不足时并发过高会把 Runner 机器打满。标签区分任务类型，流水线按标签选 Runner；注册后在 GitLab 界面确认 Runner 在线、未被锁定。
+
+### 排障命令与日志位置
+
+`gitlab-ctl status` 看组件健康；`gitlab-ctl tail` 实时跟踪综合日志，`tail <service>` 看单个组件日志。Web 500、流水线卡住、注册失败分别查 Puma、Sidekiq 与 Runner 日志。日志在 `/var/log/gitlab/<组件>` 下；数据库连接错误看 PostgreSQL 与 Redis 状态。排障先 status 定位异常组件，再 tail 对应日志，不要整台机器盲目重启。
+
+### 备份恢复与资源裁剪
+
+备份用 `gitlab-backup create` 导出仓库、数据库与上传物；配置文件 `gitlab.rb` 与密钥（secrets）要单独备份，否则恢复后凭据与二要素解不开。恢复需要先装好同版本 GitLab、还原配置与密钥，再导入备份。内存紧张时调小 Puma Worker 数与 Sidekiq 并发/进程数，关闭不用的组件（如 Mattermost、Prometheus 内嵌项），用 `gitlab-ctl reconfigure` 生效；裁剪后观察状态与流水线能否正常跑。
 
 ## 二、动手：从安装到跑通第一条流水线
 
-**Step 1｜确认前提：内存、swap、磁盘与端口先查清**
+1. 配置 external_url 并 reconfigure：
 
-为什么：GitLab 吃内存是架构决定的，不是配置没优化；先把资源和端口核对清楚，避免装完整天 502。80、443、SSH 端口（22 或改用 2222）不能和已有服务冲突。
-
-```bash
-free -h
-# 预期：可用内存接近 8G 以上更稳；内存不足先配 swap 再继续
-sudo swapon --show
-# 预期：能看到 swap 分区或文件；没有 swap 时先建交换文件兜底
-df -h /var/opt/gitlab
-# 预期：GitLab 数据目录所在盘剩余空间充足，建议独立挂 SSD
-ss -lntu | grep -E ':80|:443|:2222'
-# 预期：无输出，相关端口没被别的服务占住
-```
-
-偏差排查：内存只有 2G~4G 还硬装，puma 与 Sidekiq 会反复起不来；swap 不够先加交换文件，不要先调小组件内存去硬扛。
-
-**Step 2｜装 omnibus 包，挂出三个持久化目录并首次 reconfigure**
-
-为什么：配置、日志、数据三个默认目录必须保留并纳入备份，升级和迁移全靠它们；包在本机已下载，按发行版安装后先跑一次 reconfigure 让组件初始化完成。
-
-```bash
-# RHEL/CentOS：本机已下载 gitlab-ce 的 rpm 包；Debian/Ubuntu 换成 apt install -y ./xxx.deb
-sudo dnf install -y gitlab-ce-<版本>.rpm
-# 预期：安装完成；配置在 /etc/gitlab、日志在 /var/log/gitlab、数据在 /var/opt/gitlab
-sudo gitlab-ctl reconfigure
-# 预期：输出配置过程，结尾 components are ready；首次初始化耗时较长，耐心等
-sudo gitlab-ctl status
-# 预期：各组件标 running；有组件 down 先看其日志，不要急着重复 reconfigure
-```
-
-偏差排查：reconfigure 中途报错，先读报错段落在哪一步；磁盘空间不足、共享内存过小都会中断；`--shm-size` 类共享内存不够时组件会异常退出，按报错调大。
-
-**Step 3｜改 external_url 与备份路径，再 reconfigure 让地址生效**
-
-为什么：`external_url` 是这套系统的对外身份，页面显示的 clone 地址、邮件链接、回调域名都来自它；改错了或改完不 reconfigure，clone 地址就会是错的。SSH 主机与端口要和实际访问一致。
+编辑 omnibus 配置，写对外地址，重新生成组件设置。
 
 ```ruby
-# /etc/gitlab/gitlab.rb
-external_url 'http://gitlab.example.com'
-gitlab_rails['gitlab_ssh_host'] = 'gitlab.example.com'
-gitlab_rails['gitlab_shell_ssh_port'] = 22
-gitlab_rails['backup_path'] = '/var/opt/gitlab/backups'
-gitlab_rails['backup_keep_time'] = 604800
+# /etc/gitlab/gitlab.rb 片段
+external_url 'https://gitlab.example.com'
 ```
 
 ```bash
 sudo gitlab-ctl reconfigure
-# 预期：重新渲染配置无报错；页面仓库地址显示 gitlab.example.com，与实际访问一致
+# 预期：组件按配置生成并重启；首次安装耗时较长
+sudo gitlab-ctl status
+# 预期：各组件 run 状态；有 down 的先看对应日志
 ```
 
-偏差排查：clone 地址里出现的是主机名或旧域名，说明 external_url 没改对或没跑 reconfigure；SSH 端口对外不是 22 时，`gitlab_shell_ssh_port` 必须同步改成实际端口，否则用户按页面给的地址连不上。
+地址含非标准端口时写进 external_url；变更后核对克隆地址与回调。
 
-**Step 4｜注册 Runner，写最小流水线并跑绿一条作业**
+2. 核对服务与端口：
 
-为什么：GitLab 主服务只负责调度，真正执行构建测试的是 Runner；先在项目设置里拿到认证令牌，注册时打上 tag，再在仓库根目录写一条最小流水线，推送后看作业从 pending 变 passed。Runner 与主服务建议分机部署，隔离风险。
+确认 Web 与 SSH 对外，数据库缓存留在回环。
 
 ```bash
-# Runner 已在本机或独立机器安装；注册按提示填：GitLab 地址 http://gitlab.example.com、
-# 项目 Runners 页拿到的认证令牌、executor 选 docker、默认镜像 alpine:3.20、tag 标 linux
-sudo gitlab-runner register
-sudo gitlab-runner status
-# 预期：Runner 在线，项目 Runners 页面显示绿色可用
+sudo gitlab-ctl status
+ss -ltnp | grep -E ':80|:443|:22'
+# 预期：Web 与 SSH 端口在听；PostgreSQL/Redis 不对外暴露
 ```
+
+3. 注册 Runner 并配并发：
+
+在 GitLab 生成注册 token，Runner 注册后改 config.toml 并发。
+
+```bash
+# 注册（token 来自 GitLab 界面）
+sudo gitlab-runner register
+# 按提示填实例地址、token、执行器类型与标签
+```
+
+```toml
+# /etc/gitlab-runner/config.toml 片段
+concurrent = 2
+[[runners]]
+  name = "ci-runner"
+  executor = "docker"
+  tags = ["docker"]
+```
+
+```bash
+sudo gitlab-runner restart
+# 预期：Runner 在线；并发按机器资源设定，标签与流水线匹配
+```
+
+4. 跑通第一条流水线：
+
+仓库内放 `.gitlab-ci.yml`，推送后观察作业在 Runner 上执行。
 
 ```yaml
-# 仓库根目录 .gitlab-ci.yml
-stages:
-  - test
-
-hello job:
-  stage: test
-  tags:
-    - linux
+# .gitlab-ci.yml 片段
+stages: [build]
+build:
+  stage: build
+  tags: [docker]
   script:
-    - echo "pipeline ok"
+    - echo "ci pipeline ok"
 ```
 
 ```bash
-git add .gitlab-ci.yml
-git commit -m "add minimal pipeline"
-git push origin main
-# 预期：项目 Pipelines 页面出现一条流水线，hello job 由带 linux tag 的 Runner 执行，结果 passed
+# GitLab 界面查看流水线与作业日志
+sudo gitlab-ctl tail sidekiq
+# 预期：作业排队与执行记录可见；卡住查 Runner 与后台日志
 ```
 
-偏差排查：作业一直 pending，先看 Runner 是否在线、job 的 tag 是否和 Runner 注册标签一致；executor 选 docker 时 Runner 宿主要能拉到基础镜像；镜像别用浮动 tag 当生产写法，固定明确版本。
+5. 备份与内存裁剪：
 
-**Step 5｜做备份与恢复演练，记下升级顺序**
-
-为什么：GitLab 的备份不是复制数据目录，必须用 `gitlab-backup create` 生成一致性快照；而且备份包只含数据库、仓库与制品，配置目录里的加密密钥要单独打包，丢了 2FA 和 CI 变量全部解不开。恢复必须同版本，升级只能逐级小版本走。
+先导出备份并单独留存配置密钥；内存不足时调小 Worker 与并发。
 
 ```bash
 sudo gitlab-backup create
-# 预期：在 backup_path 生成 <时间戳>_<版本>_<哈希>.tar 备份包
-sudo tar -czf gitlab-config-$(date +%F).tar.gz /etc/gitlab
-# 预期：配置目录打包留存，里面包含 gitlab.rb 与 gitlab-secrets.json
-
-# 恢复顺序（版本必须与备份时一致）：
-sudo gitlab-ctl stop puma
-sudo gitlab-ctl stop sidekiq
-sudo gitlab-backup restore BACKUP=<时间戳>
-# 先把同批次的 /etc/gitlab/gitlab.rb 与 gitlab-secrets.json 还原回去
-sudo gitlab-ctl reconfigure
-sudo gitlab-ctl restart
+# 预期：备份包存于 /var/opt/gitlab/backups
+# 另备份 /etc/gitlab/gitlab.rb 与 secrets 文件
 ```
 
-升级路径：先完整备份 → 逐级小版本升级，不跨大版本跳 → reconfigure → 逐项验证 clone、push、流水线。
+```ruby
+# gitlab.rb 裁剪片段（内存紧张时）
+puma['worker_processes'] = 2
+sidekiq['concurrency'] = 5
+```
 
-偏差排查：恢复后 2FA 登录不上、CI 变量解不开，多半是 secrets 文件没还原；备份包恢复必须在同版本 GitLab 上做，跨版本恢复数据库迁移会失败。
+```bash
+sudo gitlab-ctl reconfigure
+# 预期：裁剪生效，status 各组件稳定
+```
+
+恢复前置：同版本 GitLab、配置与密钥先还原，再导入备份包。
 
 ## 三、判据表
 
-这张表左边是屏幕上真实会出现的现象，中间是最可能的根因，右边是先敲的命令或先查的检查点。
-
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 浏览器打开站点返回 502 | puma 未起或 PostgreSQL 不可用 | `gitlab-ctl status`，`gitlab-ctl tail postgresql` |
-| clone / push 卡住很久不返回 | Gitaly 异常，或数据盘写满 | `gitlab-ctl status gitaly`，`df -h /var/opt/gitlab` |
-| 流水线作业一直 pending 不跑 | 没有在线 Runner，或 job tag 与 Runner 标签不匹配 | 项目 Runners 页看 Runner 状态与 tags，核对 `.gitlab-ci.yml` 的 tags |
-| 大仓库 push 返回 413 | 反向代理 body 上限太小 | 反代放大 `client_max_body_size`，核对 external_url 与代理透传头 |
-| 克隆地址里的域名或端口不对 | external_url 或 SSH host/port 没配，或改完没 reconfigure | 查 `/etc/gitlab/gitlab.rb`，改完跑 `gitlab-ctl reconfigure` |
-| 恢复备份后 2FA、CI 变量失效 | 只还原了备份包，gitlab-secrets.json 没一起还原 | 核对 `/etc/gitlab/gitlab-secrets.json` 是否来自同批次备份 |
-| 页面变只读，push 全部失败 | 磁盘写满触发只读维护模式 | `df -h` 找满的目录，清理后重启服务解除只读 |
+| 改了配置不生效 | 未跑 reconfigure | 核对 gitlab.rb 后执行 `gitlab-ctl reconfigure` |
+| Web 500 或页面报错 | Puma/数据库/缓存组件异常 | status 定位组件，tail 对应日志 |
+| 流水线作业一直排队 | Runner 离线、标签不匹配或并发打满 | 查 Runner 在线状态、config.toml 标签与 concurrent |
+| 克隆地址不对 | external_url 与实际访问地址不一致 | 核对 external_url 与克隆 URL 生成规则 |
+| 注册 Runner 失败 | token 错或实例地址不通 | 核对 token 与网络，Runner 日志看注册报错 |
+| 备份恢复后凭据解不开 | 未单独备份 secrets 密钥 | 核对配置与密钥还原，备份包含数据库与仓库 |
+| 小内存机器服务起不稳 | 后台并发与 Worker 过高 | 调小 puma worker 与 sidekiq 并发，reconfigure 生效 |
 
 ## 四、五个坑
 
-1. **内存不足硬上 2C4G**：觉得先装上再说，资源不够靠调参数省。后果是 puma 与 Sidekiq 反复被 OOM 杀掉，站点整天 502、流水线调度不动，体验极差；GitLab 4 核 8G 只是能启动，推荐 8 核 16G 加 SSD，内存不够先加 swap，再考虑换 Gitea 这类轻量方案。
-2. **external_url 改了却不 reconfigure**：手改 gitlab.rb 里的域名就以为生效，忘了渲染配置。后果是页面 clone 链接、邮件链接、回调域名仍是旧值，用户按页面地址根本连不上；改完 external_url 与 SSH 端口必须跑 `gitlab-ctl reconfigure` 并核对显示地址。
-3. **只备备份包，不打包 /etc/gitlab**：跑了 `gitlab-backup create` 就认为备份完整，配置目录没人管。后果是恢复后 `gitlab-secrets.json` 缺失，2FA、CI 变量、第三方集成密钥全部解不开，等于半套系统报废；每次备份必须把 `/etc/gitlab`（含 gitlab.rb 与 secrets）单独打包留存。
-4. **Runner 挂生产宿主、共享 docker.sock**：为了省事把 Runner 和生产服务放一台机器，还把 docker.sock 挂给 Runner。后果是流水线作业拿到宿主 root 级权限，一条恶意或出错的 job 就能波及生产；Runner 应隔离机器，executor 用容器并按最小权限配，不与生产混跑。
-5. **跨大版本直接升级**：攒了几个版本一次性升到最新，跳过中间版本。后果是数据库迁移跨版本失败，GitLab 起不来，回滚成本极高；升级必须先完整备份，按小版本逐级升，每级 reconfigure 后验证 clone、push 与流水线再继续。
+1. **改 gitlab.rb 不跑 reconfigure**
+   现象：配置看起来改了，行为没有变化。
+   原因：组件设置需 reconfigure 重新生成。
+   怎么避免：每次改配置后执行 `gitlab-ctl reconfigure` 再验证。
+
+2. **Runner 并发按最大值开**
+   现象：Runner 机器被作业打满，构建超时或 OOM。
+   原因：并发未结合 CPU/内存，任务争抢资源。
+   怎么避免：concurrent 按资源设定，标签隔离任务类型。
+
+3. **只备份数据库不存密钥**
+   现象：恢复后二要素、集成凭据解不开。
+   原因：secrets 未随配置单独备份。
+   怎么避免：备份包之外单独留存 gitlab.rb 与 secrets，恢复先还原密钥。
+
+4. **数据库/缓存端口对外暴露**
+   现象：内部组件可被外部直接访问，扩大攻击面。
+   原因：端口绑定到 0.0.0.0 或防火墙放行。
+   怎么避免：PostgreSQL/Redis 留回环，对外只开 Web 与 SSH。
+
+5. **排障直接整台重启**
+   现象：组件问题被掩盖，日志线索丢失，故障反复。
+   原因：没用 status/tail 先定位异常组件。
+   怎么避免：先 status 定位，再 tail 单组件日志，按组件处置。
 
 ## 五、检查清单
 
 ```text
-[ ] 资源达标：内存接近 8G 以上（推荐 16G），swap 已配，数据盘独立且有水位告警
-[ ] /etc/gitlab、/var/log/gitlab、/var/opt/gitlab 三个默认目录保留并纳入备份，status 各组件 running
-[ ] external_url 与 SSH host/port 和实际访问一致，改完跑过 reconfigure，clone 地址显示正确
-[ ] 能用 502、push 卡住、流水线 pending 三类现象分别定位到 puma/数据库、Gitaly、Runner
-[ ] Runner 注册成功并打了 tag，项目 Runners 页面在线，最小 .gitlab-ci.yml 流水线跑绿
-[ ] 备份含 gitlab-backup 备份包，且 /etc/gitlab（gitlab.rb、gitlab-secrets.json）单独打包
-[ ] 做过同版本恢复演练，确认 2FA 与 CI 变量还原后仍可用
-[ ] 升级路线明确：先备份、逐级小版本、每级验证 clone/push/流水线，Runner 与生产隔离
+[ ] external_url 配置正确，克隆地址与集成回调核对过
+[ ] 改配置后执行 reconfigure，status 各组件 run
+[ ] Web 与 SSH 对外，数据库、缓存留在回环不对外
+[ ] Runner 注册成功并在线，标签与流水线任务匹配
+[ ] config.toml 并发按机器 CPU/内存设定
+[ ] 第一条 .gitlab-ci.yml 作业在 Runner 上跑通
+[ ] gitlab-backup create 导出仓库、数据库与上传物
+[ ] gitlab.rb 与 secrets 密钥单独备份，恢复前置明确
+[ ] 内存紧张时调小 puma worker 与 sidekiq 并发并生效
+[ ] 排障先 status 定位组件，再 tail 对应日志，不盲目重启整机
 ```

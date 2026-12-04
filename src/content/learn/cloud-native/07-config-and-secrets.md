@@ -7,180 +7,170 @@ minutes: 45
 
 ## 一、先弄懂它是什么
 
-把集群里的配置想成餐厅的两样东西：菜单贴在墙上（ConfigMap），客人和后厨照着做；保险柜钥匙（Secret）单独保管，只交给需要开门的人。菜谱写进菜谱（镜像）后改不动，所以口味参数、数据库地址这类东西要外置到墙上和保险柜里，换菜时不必重新印菜谱。
+把配置想成租房合同里可替换的条款：应用主体是房子，环境相关的地址、开关、密钥是条款，换城市只换条款，不重新盖房子。镜像里写死数据库地址或密码，等于把条款砌进墙里，换环境只能重新构建镜像，密钥还会随镜像层永久留下。本章讲配置从镜像里拆出来的三种来源、ConfigMap 挂载后的同步与重读、Secret 的真实保护强度、外部密钥方案、不可变配置与滚动更新触发，以及镜像历史层里残留密钥的清理。配置与密钥分开看待：配置可以明文进版本库，密钥必须走独立渠道，两者都不能进镜像构建上下文。
 
-一句话定义：ConfigMap 存放非敏感的键值配置，Secret 存放口令、证书这类敏感信息，二者都通过挂载卷或环境变量进入容器。边界：它们都不负责权限审计与加密存储，Secret 只是把值做了 base64 编码；真正的加密密钥管理要交给外部密钥系统。
+### 配置三来源取舍
 
-这张表是本节的字典，卡住时回来查一行就行。
+配置进入运行环境主要有三条路。环境变量适合少量、启动即读的开关与地址，容器里通过 env 注入，改起来直接但变更要重启进程。配置文件适合多段、结构化参数，以挂载文件方式进容器，应用按文件读取。外部配置中心适合多服务共享、动态推送、需要审计与回滚的配置，应用运行时拉取或监听变更。取舍看变更频率与规模：简单单机用 env 或挂载文件，多服务动态配置才上配置中心；别把一大段结构化配置硬塞成环境变量，也别为单服务引入整套配置中心。
 
-| 词 | 一句话解释 |
-| --- | --- |
-| ConfigMap | 集群里存非敏感配置的对象，按键值对或文件形式提供给 Pod |
-| Secret | 存敏感信息的对象，值以 base64 编码存放，不等于加密 |
-| base64 | 一种可逆编码，任何人拿到值都能解码出原文 |
-| 环境变量注入 | 把配置项写成容器的环境变量，进程启动时读取一次 |
-| 挂载卷注入 | 把 ConfigMap 或 Secret 挂成容器内文件，文件内容随对象更新 |
-| envFrom | 一次性把整个 ConfigMap 或 Secret 的所有键值灌成环境变量 |
-| subPath | 只把卷里的单个文件挂进容器，避免目录覆盖镜像内文件 |
-| 外部密钥管理 | 口令存放在集群之外的密钥系统，集群只在运行时拉取 |
-| 轮换 | 更换口令或证书的动作，要求应用能重新读取新值 |
-| checksum 注解 | 在 Pod 模板里记录配置内容摘要，配置变化时触发滚动更新 |
+### ConfigMap 挂载与同步
+
+ConfigMap 存非密配置，可以用环境变量引用，也可以挂载成文件。挂载进容器的目录里，每个键是一个文件；ConfigMap 更新后，kubelet 会在一段时间内把新值同步进挂载文件，subPath 单文件挂载与普通目录挂载的同步行为不同，subPath 更新不会自动刷新。很多应用只在启动时读一次配置，文件变了进程并不重读，需要发信号或重启生效；是否动态生效取决于应用自身的配置加载机制。挂载路径写错、键名与应用期望的文件名对不上，表现为读不到配置或读到空文件。
+
+### Secret 只是 Base64
+
+Secret 和 ConfigMap 结构相近，值以 Base64 编码存放，但编码不是加密：拿到 Secret 内容的人解码即可得到明文。集群内有权限读 Secret 的账号能看到值，etcd 里默认仍是可解码存储，Secret 不提供机密性保护。密钥、口令、证书不要用明文写进镜像、源码或普通 ConfigMap；Secret 只能降低误扩散，不能替代加密存储与访问控制。传输链路、etcd 静态加密、RBAC 最小权限要另外配置，才谈得上保护密钥。
+
+### 外部密钥管理
+
+把 Secret 真正托管到外部系统是生产做法。Vault 等密钥管理系统签发短期凭据，应用按周期换取，不用落长期静态密钥。Sealed Secrets 把加密后的密文存进集群，只有控制器私钥能解开，便于把密文随 Git 流转。外部 secret 驱动把外部密钥源同步成集群 Secret，密钥本体留在外部，集群只放引用与同步结果。选型看团队是否已有密钥平台：短期高价值凭据用 Vault，需要 GitOps 流转用 Sealed Secrets，外部已有凭据库用外部驱动。无论哪种，都要管住谁能读生成的 Secret。
+
+### immutable 与滚动更新触发
+
+ConfigMap 或 Secret 可以标记 `immutable: true`，之后内容不可修改，只能整体新建替换，适合不希望被误改的基线配置。普通配置更新后，挂载文件会同步，但已经运行的 Pod 不一定重读；要让变更稳定生效，通常触发滚动更新重新创建 Pod。镜像标签固定时，仅改配置不会自动拉新镜像；配置变更与镜像发布要分开验证。改完 Secret 后若仍用旧值，先确认 Pod 是否重建、应用是否重读，而不是误以为挂载没生效。
+
+### 镜像历史层残留密钥
+
+密钥写进 Dockerfile、构建上下文或历史提交时，密钥会进入镜像分层：即使后续层删掉文件，旧层里仍能取出。重新构建并不能擦掉历史层，仓库里拉到的旧镜像 tag 仍带着残留。清理要从源头断：把密钥移到运行时注入，从构建上下文与源码历史里移除，轮换已泄露的密钥，旧镜像 tag 从仓库删除或标记不可用。只改最新 Dockerfile 而不轮换密码，泄露面依然存在。
 
 ## 二、动手：把配置和密钥从镜像里拆出来
 
-**Step 1｜先看清现有 Pod 是怎么拿到配置的**
+1. 区分参数，分别用环境变量与挂载文件注入：
 
-为什么：注入方式决定了改配置后多久生效，动手前先分清眼前是挂载卷还是环境变量。
-
-```bash
-kubectl get configmap -n app
-# 预期：列出命名空间内的 ConfigMap 名称与键数量
-kubectl get secret -n app
-# 预期：列出 Secret 名称与类型；DATA 列是键数量，看不到原文
-kubectl describe deployment order-api -n app | grep -A6 "Environment\|Mounts"
-# 预期：看到 env、envFrom 或 volumeMounts 段，判断注入方式
-```
-
-偏差排查：describe 里既没有 env 也没有 volumeMounts，说明配置被写进了镜像或启动命令，先把这部分外置出来再谈更新。
-
-**Step 2｜用挂载卷方式提供配置，观察更新延迟**
-
-为什么：挂成文件后，kubelet 会把 ConfigMap 内容同步进 Pod，文件更新有延迟，且应用必须重新读文件才会用上新值。
+启动即读的开关走 env，结构化参数走文件；两类都不放进镜像。
 
 ```yaml
-# config-order-api.yaml
 apiVersion: v1
 kind: ConfigMap
-metadata: { name: order-api-config, namespace: app }
+metadata: { name: app-config, namespace: default }
 data:
-  app.conf: |
-    log_level: info
-    timeout_seconds: 3
----
+  app.properties: |
+    server.port=8080
+    cache.ttl=300
+```
+
+```yaml
 apiVersion: apps/v1
 kind: Deployment
-metadata: { name: order-api, namespace: app }
+metadata: { name: app, namespace: default }
 spec:
-  replicas: 2
-  selector: { matchLabels: { app: order-api } }
+  replicas: 1
+  selector: { matchLabels: { app: app } }
   template:
-    metadata: { labels: { app: order-api } }
+    metadata: { labels: { app: app } }
     spec:
       containers:
-      - name: order-api
-        image: registry.example.com/order-api:1.0
-        volumeMounts:
-        - { name: cfg, mountPath: /etc/order-api, readOnly: true }
+      - name: app
+        image: registry.example.com/app:v1
+        env: [{ name: APP_ENV, value: prod }]
+        volumeMounts: [{ name: cfg, mountPath: /etc/app }]
       volumes:
       - name: cfg
-        configMap: { name: order-api-config }
+        configMap: { name: app-config }
 ```
 
 ```bash
-kubectl apply -f config-order-api.yaml
-kubectl exec -n app deploy/order-api -- cat /etc/order-api/app.conf
-# 预期：容器内文件内容与 ConfigMap 的 app.conf 一致
+kubectl get configmap app-config -o yaml
+kubectl exec deploy/app -- cat /etc/app/app.properties
+# 预期：容器内读到配置文件；env 在 exec 环境中可见
 ```
 
-偏差排查：目录挂载会用卷内容覆盖镜像里 `/etc/order-api` 下原有文件；只想替换单个文件时，在 volumeMounts 里加 `subPath: app.conf`。更新 ConfigMap 后文件通常在数秒内同步，但进程若启动时读一次就缓存，必须 reload 或重启才生效。
+挂载目录下键名即文件名；应用只在启动读一次时，改 ConfigMap 后要重启 Pod 才生效。
 
-**Step 3｜对比环境变量注入的更新行为**
+2. 用 Secret 存凭据，核对它只是编码而非加密：
 
-为什么：环境变量在容器启动时定型，改 ConfigMap 不会改变已运行容器的环境变量，这是两种注入最容易被忽略的差别。
-
-```yaml
-# env-order-api.yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata: { name: order-api, namespace: app }
-spec:
-  template:
-    spec:
-      containers:
-      - name: order-api
-        image: registry.example.com/order-api:1.0
-        envFrom:
-        - configMapRef: { name: order-api-config }
-```
+口令与证书进 Secret，不在镜像或源码里写明文。
 
 ```bash
-kubectl apply -f env-order-api.yaml
-kubectl exec -n app deploy/order-api -- printenv LOG_LEVEL
-# 预期：打印启动时读取的环境变量值；改完 ConfigMap 后这个值不会自动变
-```
-
-偏差排查：已运行 Pod 的环境变量不随 ConfigMap 更新，必须滚动重启才会刷新；若 Deployment 里同时写了 `env` 与 `envFrom`，显式 `env` 会覆盖同名的 envFrom 项，排查时先核对这个优先级。
-
-**Step 4｜创建 Secret、解码核对，并接外部密钥**
-
-为什么：Secret 的值是 base64 编码，任何人能读到 Secret 就能解码，敏感口令不应长期留在集群对象或 Git 里；外部密钥系统负责真实值保管与轮换。
-
-```bash
-kubectl create secret generic db-password -n app --from-literal=password='change-me-2026'
-# 预期：创建成功；describe 里 password 显示为 base64 串
-kubectl get secret db-password -n app -o jsonpath='{.data.password}' | base64 -d
-# 预期：打印出原文 change-me-2026，证明编码可逆、不是加密
+kubectl create secret generic db-pass \
+  --from-literal=password='Strong-2026' -n default
+kubectl get secret db-pass -o jsonpath='{.data.password}' | base64 -d
+# 预期：解码即得明文；这说明 Secret 不是加密存储
 ```
 
 ```yaml
-# external-db-password.yaml
-# external-secrets.io 是 External Secrets Operator 的 API 组，不是网址
-apiVersion: external-secrets.io/v1beta1
-kind: ExternalSecret
-metadata: { name: db-password, namespace: app }
-spec:
-  refreshInterval: 1h
-  secretStoreRef: { name: vault-backend, kind: SecretStore }
-  target: { name: db-password, creationPolicy: Owner }
-  data:
-  - secretKey: password
-    remoteRef: { key: secret/app/db, property: password }
+      env: [{ name: DB_PASSWORD, valueFrom: { secretKeyRef: { name: db-pass, key: password } } }]
 ```
 
-偏差排查：外部密钥拉取失败时，先看 SecretStore 连接与授权；轮换后按 `refreshInterval` 重新拉取，应用侧要支持重读口令，否则新值不会被使用。
+读 Secret 的权限靠 RBAC 收紧；etcd 静态加密与链路加密另行开启，不能把 Secret 当成保险箱。
 
-**Step 5｜故意改一次配置，走一遍"没生效"的排查顺序**
+3. 接入外部密钥方案，让长期密码不下发到集群：
 
-为什么：配置不生效往往不是配置本身错，而是注入方式、覆盖优先级或应用缓存问题，按顺序排除最快。
+已有密钥库用外部驱动同步，需要 GitOps 流转用 Sealed Secrets，高价值短期凭据用 Vault 换取。
 
 ```bash
-kubectl edit configmap order-api-config -n app
-# 预期：保存后对象内容已更新
-kubectl rollout restart deployment/order-api -n app
-# 预期：触发滚动；新 Pod 启动后再进容器核对文件与环境变量
+# 外部 secret 驱动把远端密钥源同步为本地 Secret，集群只保留引用
+kubectl get secret -n default
+# 预期：本地 Secret 由控制器生成；轮换在远端执行，集群跟随同步
 ```
 
-偏差排查：改完仍读旧值，依次核对：Pod 模板是否因配置变化触发滚动、挂载是否被目录覆盖、env 是否覆盖 envFrom、应用是否缓存了启动配置、外部密钥是否已刷新。
+方案落地前先确认控制器权限：谁能读生成的 Secret、凭据多久轮换一次、短期令牌如何回收，再谈接入业务。
+
+4. 标记不可变配置，并用滚动更新让变更生效：
+
+基线配置加 immutable 防误改；配置变更需要稳定生效时触发重建。
+
+```yaml
+data: { app.properties: "server.port=8080\ncache.ttl=300\n" }
+immutable: true
+```
+
+```bash
+kubectl rollout restart deploy/app
+kubectl rollout status deploy/app
+# 预期：Pod 重建后新配置生效；改 ConfigMap 但不重启，进程可能仍读旧值
+```
+
+事后排查镜像历史层：检查 Dockerfile 与构建上下文是否含密钥，git 历史与旧镜像 tag 是否残留；泄露过的口令必须轮换，只删最新文件不够。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 改了 ConfigMap，容器内文件还是旧内容 | 应用启动时读一次并缓存，未 reload 也未重启 | 进容器看文件是否已更新；再确认进程是否重新读取配置 |
-| 环境变量改了，已运行 Pod 里仍是旧值 | 环境变量在容器启动时定型，不会随 ConfigMap 刷新 | `kubectl rollout restart` 后核对新 Pod 的 printenv |
-| 挂载目录下镜像原有文件不见了 | 目录挂载覆盖了镜像内同名目录 | 检查 volumeMounts 是否需要改用 subPath 单文件挂载 |
-| Secret 里的口令被当成安全存储 | Secret 仅 base64 编码，可读即可解码 | 核对该口令是否已接入外部密钥系统；检查版本库历史是否有明文 |
-| envFrom 的配置项没生效 | 同名 env 显式覆盖了 envFrom 项 | describe Deployment 的 Environment 段，对比 env 与 envFrom 键名 |
-| 外部密钥刷新后应用仍用旧口令 | 应用未重读，或 refreshInterval 未到 | 看 ExternalSecret 事件；核对应用是否支持凭据热重载 |
-| Pod 启动读不到配置文件 | 键名与挂载路径不一致，或 ConfigMap 未创建 | exec 进容器看挂载点文件；`get configmap` 核对键名 |
+| 容器读不到配置文件 | 挂载路径或键名与应用期望不符 | 进容器查 /etc/app 目录键名，核对 volumeMounts 路径 |
+| 改了 ConfigMap 进程仍用旧值 | 应用只启动读一次，未重读或未重启 | 看应用加载时机，rollout restart 后再验证 |
+| subPath 挂载更新不刷新 | subPath 不跟随 ConfigMap 同步 | 改回目录挂载，或重建 Pod 生效 |
+| Secret 值被普通账号读到 | RBAC 过宽，Secret 本身不加密 | 查角色绑定，收紧读权限，确认 etcd 加密 |
+| 配置更新后未生效 | 未触发滚动重建，或镜像 tag 固定 | rollout status 看 Pod 是否重建，核对挂载来源 |
+| 旧镜像仍能解出密码 | 密钥进过历史层，旧 tag 未清 | 查构建上下文与 git 历史，轮换口令并删旧 tag |
+| 外部凭据未同步到集群 | 外部 secret 控制器异常或引用错 | 查控制器日志与远端引用，核对生成的 Secret |
 
 ## 四、五个坑
 
-1. **以为 Secret 是加密存储**：Secret 的值只是 base64 编码，编码完全可逆，能读取 Secret 的人解码就拿到原文。错了会怎样：把生产口令裸 base64 提交进版本库，历史里就留了一份可还原的口令，泄露面比明文小不了多少。敏感值要放外部密钥系统，版本库里只保留加密后的 Sealed Secret。
-2. **以为改完 ConfigMap Pod 就立刻用上新配置**：挂载文件有同步延迟，环境变量更是启动时定型，应用还可能启动时缓存。错了会怎样：发版后观察到旧配置仍在跑，误判为发布失败反复重启。先分清注入方式，文件型走 reload 或重启，环境变量型必须滚动刷新。
-3. **用目录挂载把镜像内文件盖掉**：卷挂到某个目录时，该目录下镜像自带文件会被卷内容整体覆盖。错了会怎样：镜像里预置的默认配置、证书或静态文件凭空消失，进程启动报错。只替换单个文件时用 subPath，整目录提供配置时确认目录内文件清单。
-4. **把 Secret YAML 提交进版本库**：base64 不是脱敏，仓库里的编码串随时可被还原。错了会怎样：即使后续删掉文件，历史仍保留旧口令，轮换前整个记录都要按泄露处理。密钥用外部密钥或 Sealed Secret 进仓库，部署仓库不存真实值。
-5. **忽视 env 与 envFrom 的覆盖优先级**：显式 `env` 项同名时压过 envFrom 灌入的值。错了会怎样：以为改 ConfigMap 就能调参，实际生效的是 Deployment 里写死的旧值，排查方向全错。核对 Environment 段时逐键对比来源，变更记录里写清每个配置项由谁提供。
+1. **把密码写进镜像或源码**
+   现象：镜像构建后密码随层保留，仓库旧 tag 仍能取出。
+   原因：密钥在构建阶段进入 Dockerfile、上下文或提交历史。
+   怎么避免：密钥运行时注入，构建上下文不放凭据，泄露即轮换并清理旧层与旧 tag。
+
+2. **以为 Secret 是加密保险箱**
+   现象：拿到 Secret 的账号解码后直接看到明文口令。
+   原因：Secret 只做 Base64 编码，集群内可读者即可解码。
+   怎么避免：按明文凭据对待，配合 RBAC 最小权限、etcd 静态加密与外部密钥系统。
+
+3. **把大段结构化配置塞成环境变量**
+   现象：变量臃肿难维护，分段配置拼字符串易错。
+   原因：选错注入方式，文件类参数被拆成大量 env。
+   怎么避免：少量开关用 env，结构化参数挂载文件，共享动态配置上配置中心。
+
+4. **改完配置不重启就当已生效**
+   现象：挂载文件已变，但运行进程仍按旧配置跑。
+   原因：应用启动时读一次，不监听配置文件变更。
+   怎么避免：确认应用是否支持热加载，不支持就滚动重建 Pod，并以运行态验证为准。
+
+5. **只删最新文件以为清掉了残留**
+   现象：历史镜像层与旧提交里仍能找回密钥。
+   原因：镜像分层不可变，旧层不会因新层删除而消失。
+   怎么避免：从源码与历史移除，轮换已泄露密钥，清理旧镜像 tag，必要时重建仓库历史。
 
 ## 五、检查清单
 
-```text
-[ ] 能分清挂载卷注入与环境变量注入在更新行为上的差别
-[ ] 会创建 ConfigMap 并挂成文件，知道目录覆盖与 subPath 的边界
-[ ] 会用 envFrom 灌入配置，知道显式 env 会覆盖同名项
-[ ] 能说清 Secret 只是 base64 编码、可逆解码，不等于加密
-[ ] 会用 base64 -d 解码核对 Secret 值，知道不能把裸 Secret 提交版本库
-[ ] 了解外部密钥系统与轮换流程，知道应用要支持重读新凭据
-[ ] 改配置后能按五个原因逐项排查未生效问题
-[ ] 练习目录里保留一份挂载型与一份 env 型的 Deployment 副本，敢改配置复现差异
-```
+1. [ ] 能说清 env、挂载文件、外部配置中心三种来源的取舍
+2. [ ] 会写 ConfigMap 并以环境变量或文件两种方式挂载进容器
+3. [ ] 知道挂载目录键名即文件名，分清目录挂载与 subPath 的同步差异
+4. [ ] 理解 Secret 只是 Base64 编码，不把它当加密保险箱
+5. [ ] 会用 RBAC 收紧 Secret 读取权限，确认 etcd 静态加密状态
+6. [ ] 认识 Vault、Sealed Secrets、外部 secret 驱动的定位与适用场景
+7. [ ] 会用 immutable 锁定基线配置，理解其只能整体替换
+8. [ ] 配置变更后会用 rollout restart 触发重建并验证生效
+9. [ ] 能排查镜像历史层残留密钥，知道泄露口令必须轮换
+10. [ ] 能区分配置与密钥的存放渠道，两者都不进镜像构建上下文

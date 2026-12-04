@@ -1,224 +1,115 @@
 ---
 title: MySQL 锁：为什么"只查不改"也会死锁
-description: 间隙锁、临键锁、意向锁的作用范围，隔离级别怎么影响加锁，以及六种"看起来没问题"的死锁场景。
+description: MySQL 锁案例：行读锁范围，间隙锁在 RR 下行为，元数据锁被长事务卡住，等待视图取证，死锁日志读法。
 date: 2024-04-28
 tags: [MySQL,数据库,并发]
 ---
 
-### 先把锁的分类说清
+### 起因：只查不改也出现锁等待甚至死锁，改表长期挂起，根因在持锁长事务与加锁范围
 
-```
-按粒度：表锁 / 行锁 / 页锁（InnoDB 基本是行锁）
-按模式：共享锁（S）/ 排他锁（X）
-按用途：记录锁（Record）/ 间隙锁（Gap）/ 临键锁（Next-Key）/ 插入意向锁
-按实现：意向锁（IS/IX）是"表级标志"，用于快速判断表内是否有行锁
-```
+MySQL 的并发阻塞不只来自显式写操作。当前读语句会加行锁，隔离级别较高时还会加间隙锁锁住范围，元数据锁则阻塞表结构变更。要解释只查不改也卡住，需要分清记录锁、间隙锁、临键锁与 MDL 各锁住什么对象、由哪类语句触发。取证优先看性能模式里的锁与等待关系，再结合死锁日志判断两边各持什么锁、在等什么锁，而非凭经验反复重跑。
 
-**关键概念**：
+### 行锁读取：FOR UPDATE 与 LOCK IN SHARE MODE
 
-```
-间隙锁（Gap Lock）：锁住"记录之间的空隙"，防止插入
-临键锁（Next-Key）：记录锁 + 间隙锁（左开右闭区间），RR 默认
-```
-
-**这就是"只查不改也会死锁"的根源**：`SELECT ... FOR UPDATE` 在 RR 下会加临键锁。
-
-### 实验：只读查询引发死锁
+事务内 `SELECT ... FOR UPDATE` 对命中记录加排他行锁，其他事务不能再锁这些记录，也不能修改；`LOCK IN SHARE MODE` 加共享读锁，允许其他事务读，但阻止对记录加排他锁或修改。两类都是当前读，区别于普通快照读不加行锁。
 
 ```sql
--- 表结构
-CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
-INSERT INTO t VALUES (1,10),(5,20),(10,30);
-
--- 会话 A
 BEGIN;
-SELECT * FROM t WHERE id = 5 FOR UPDATE;   -- 锁住 (1,5] 这段（临键锁）
-
--- 会话 B
-BEGIN;
-SELECT * FROM t WHERE id = 7 FOR UPDATE;   -- 想插在 (5,10) 之间，被 A 的间隙锁挡住
+SELECT stock FROM goods WHERE id = 1001 FOR UPDATE;
+-- 持锁期间其他事务更新该行会等待
+UPDATE goods SET stock = stock - 1 WHERE id = 1001;
+COMMIT;
 ```
 
-**注意**：`id=7` 这行根本不存在，但 B 依然被阻塞 —— 因为 **A 锁住了"5 到 10 之间的间隙"**。
+加锁范围取决于查询能否走索引。走唯一索引时通常锁定命中记录；索引条件不清晰或扫描范围大时，锁住的记录会比预期多。语句结束、事务提交或回滚后才释放锁，因此事务长度直接影响锁持有时间。
 
-**这就是"查不存在的行也会锁"**。
+### 间隙锁与 RR 隔离级别下的加锁范围
 
-### 隔离级别如何改变加锁
-
-| 隔离级别 | 普通 SELECT | `SELECT FOR UPDATE` |
-| --- | --- | --- |
-| READ UNCOMMITTED | 不加锁 | 加锁 |
-| READ COMMITTED | 不加锁（MVCC 快照） | 只锁存在的记录（无间隙锁） |
-| REPEATABLE READ | 不加锁（MVCC 快照） | **加临键锁（含间隙）** |
-| SERIALIZABLE | 加共享锁 | 加锁 |
-
-**RR 与 RC 的最大区别就在这里**：
-
-```
-RC  ：SELECT FOR UPDATE 不加间隙锁 → 死锁概率低
-RR  ：加间隙锁 → 防幻读，但死锁概率高
-```
-
-**很多团队把默认改成 RC**，就是为了降低死锁。
-
-### 六种"看起来没问题"的死锁
-
-**① 两个事务交叉更新**
+在可重复读级别下，InnoDB 用临键锁（记录锁加间隙锁）防止幻读：锁住索引记录以及记录之间的间隙。即使没有命中某条记录，落在间隙内的插入也可能被阻塞。这就是两个只做范围查询和插入的事务互相等待、形成死锁的常见原因。
 
 ```sql
--- A: UPDATE t SET v=1 WHERE id=1;  然后 UPDATE t SET v=2 WHERE id=2;
--- B: UPDATE t SET v=3 WHERE id=2;  然后 UPDATE t SET v=4 WHERE id=1;
+-- RR 下按范围当前读，会锁住对应索引段的记录与间隙
+SELECT id FROM orders WHERE id BETWEEN 100 AND 200 FOR UPDATE;
 ```
 
-**经典 AB-BA 死锁**。修法：**统一更新顺序**（按 id 升序）。
+间隙锁只在当前读与特定隔离级别生效。降低隔离级别能减少间隙锁，但要评估脏读、不可重复读的影响。定位间隙锁问题时，先看语句使用的索引与扫描区间，判断锁到底覆盖了哪些记录和空洞。
 
-**② 唯一索引与非唯一索引混合**
+### MDL 元数据锁：长事务把 ALTER TABLE 卡住
+
+表结构变更需要获取 MDL 写锁。只要表上还有未结束的事务，哪怕只是普通查询，也持有 MDL 读锁，`ALTER TABLE` 就排在后面等待；后续新查询又排在 ALTER 之后，形成排队堆积。表面看是改表卡住，根因是旧长事务迟迟不提交。
 
 ```sql
--- A: 用唯一索引更新
-UPDATE t SET v=1 WHERE uk = 'x';
--- B: 用非唯一索引更新同一行
-UPDATE t SET v=2 WHERE normal_idx = 'y';
+-- 先看当前正在运行、持有该表 MDL 的事务
+SELECT id, user, host, db, command, time, state, info
+FROM information_schema.processlist
+WHERE db = 'shop'
+ORDER BY time DESC;
 ```
 
-**不同索引路径 → 加锁顺序不同 → 交叉死锁**。
+处理思路是找到持锁的长事务，确认能否结束；必要时在低峰操作改表，避免与长事务重叠。改表语句堆积会阻塞新请求，不能只反复重试 ALTER。配合 `performance_schema` 与元数据锁视图确认等待链。
 
-**③ 间隙锁 + 插入**
+### 用 data_locks 与 data_lock_waits 取证
+
+性能模式的 `data_locks` 记录当前持有的锁，`data_lock_waits` 记录等待关系，两者按线程与锁 ID 关联。先找等待中的事务，再回溯它在等哪把锁、持锁线程是谁。
 
 ```sql
--- A: SELECT * FROM t WHERE id BETWEEN 1 AND 10 FOR UPDATE;   -- 锁住大区间
--- B: INSERT INTO t VALUES (3, ...);                          -- 插入意向锁被挡
--- A 又要插 3 → 与 B 互等
-```
-
-**④ 外键**
-
-```
-更新父表 → 需要锁子表的相关行 → 与另一事务反向操作互等
-```
-
-**外键是死锁的常见放大器**。
-
-**⑤ 大批量 UPDATE 不分批**
-
-```sql
-UPDATE t SET flag=1 WHERE created_at < '2026-01-01';  -- 扫 100 万行，锁 100 万行
-```
-
-**长事务 + 大量行锁 → 阻塞一切**。修法：分批（每次 1000 行）。
-
-**⑥ `REPLACE INTO` / `INSERT ... ON DUPLICATE KEY`**
-
-```
-先加插入意向锁，冲突后再升级为排他锁 → 过程中的锁顺序不固定
-```
-
-### 怎么查死锁
-
-```sql
--- 最近一次死锁
-SHOW ENGINE INNODB STATUS\G
--- 找 "LATEST DETECTED DEADLOCK" 段
-```
-
-**这段信息非常详细**：
-
-```
-① 两个事务各持有什么锁
-② 各自在等什么锁
-③ 涉及哪张表、哪个索引、哪一行
-```
-
-**开启死锁日志**：
-
-```sql
-SET GLOBAL innodb_print_all_deadlocks = ON;
--- 所有死锁写入 error log
-```
-
-**监控**：
-
-```sql
-SHOW STATUS LIKE 'Innodb_deadlocks';   -- 累计死锁次数
-```
-
-**死锁 ≠ 错误**：InnoDB 会自动回滚其中一个事务，业务侧看到的是 `Deadlock found when trying to get lock`。
-
-**要关注的是"频率"**：偶尔一次可接受，持续出现必须修。
-
-### 减少死锁的七个手段
-
-```
-① 事务尽量短（不做网络调用、不做大计算）
-② 统一加锁顺序（按主键/固定字段排序）
-③ 用主键或唯一索引定位（避免走非唯一索引）
-④ 减少间隙锁：能接受就用 RC 隔离级别
-⑤ 大更新分批（每批 500–1000 行 + 短暂 sleep）
-⑥ 减少外键（或用应用层保证一致性）
-⑦ 重试机制（捕获死锁后重试 2–3 次）
-```
-
-**重试的正确写法**：
-
-```
-捕获错误码 1213（死锁）/ 1205（锁等待超时）
-→ 随机退避 50–200ms 后重试
-→ 最多 3 次
-```
-
-**不要无限重试**，否则会放大拥塞。
-
-### 锁等待超时
-
-```sql
-SHOW VARIABLES LIKE 'innodb_lock_wait_timeout';   -- 默认 50 秒
-```
-
-**50 秒太长**：用户早就超时了，连接还占着。
-
-**建议**：
-
-```
-OLTP 业务：5–10 秒
-批量任务：单独会话临时调大
-```
-
-```sql
-SET SESSION innodb_lock_wait_timeout = 600;   -- 仅当前会话
-```
-
-### 查看当前锁等待
-
-```sql
--- MySQL 8.0
-SELECT * FROM performance_schema.data_locks;
-SELECT * FROM performance_schema.data_lock_waits;
-
--- 谁在等谁
-SELECT
-  r.trx_id waiting_trx,
-  r.trx_mysql_thread_id waiting_thread,
-  b.trx_id blocking_trx,
-  b.trx_mysql_thread_id blocking_thread
+SELECT waiting_pid, waiting_query, blocking_pid, blocking_query
 FROM performance_schema.data_lock_waits w
-JOIN information_schema.innodb_trx b ON b.trx_id = w.BLOCKING_ENGINE_TRANSACTION_ID
-JOIN information_schema.innodb_trx r ON r.trx_id = w.REQUESTING_ENGINE_TRANSACTION_ID;
+JOIN performance_schema.data_locks l
+  ON w.lock_id = l.lock_id;
+
+SELECT lock_id, engine, lock_type, lock_mode, lock_data, lock_status
+FROM performance_schema.data_locks;
 ```
 
-**这比 `SHOW PROCESSLIST` 精确得多**（后者只看到 `Locked` 状态，看不到谁锁的）。
+`lock_mode` 能区分排他、共享及临键锁类型，`lock_data` 显示锁定的索引键范围。读到结果后先判断是行记录冲突、间隙冲突还是 MDL 排队，再决定优化索引、缩短事务或调整语句。
 
-### 检查清单
+### 死锁日志怎么读
 
+死锁发生时 InnoDB 自动回滚其中一个事务，另一个继续。死锁日志里两段事务分别列出：持有哪些锁、正在等待什么锁、被回滚的语句是什么。阅读时先找两边持锁与等待的索引记录，判断循环等待是怎么形成的，再回看索引与访问顺序。
+
+```sql
+-- 开启后查看最近死锁（不同版本视图位置略有差异）
+SHOW ENGINE INNODB STATUS;
 ```
-□ 事务尽量短（无网络/无长计算）
-□ 统一加锁顺序
-□ 用主键/唯一索引定位更新
-□ 评估隔离级别（RR 的间隙锁代价）
-□ 大更新分批
-□ 谨慎使用外键
-□ 业务侧有死锁重试（限次 + 退避）
-□ lock_wait_timeout 调到合理值
-□ 开 innodb_print_all_deadlocks
-□ 监控 Innodb_deadlocks 频率
-□ 会用 data_lock_waits 查锁等待链
-```
+
+日志里关注事务执行的语句、锁定的索引项、等待的锁类型。常见模式是两个事务以相反顺序更新或锁定相近记录，或范围查询加间隙锁与插入互相阻塞。解决方向包括统一加锁顺序、缩小查询范围、让索引更精准、缩短事务持锁时间。
+
+### 降冲突前先分清锁类型
+
+| 锁类型 | 触发来源 | 阻塞表现 |
+| --- | --- | --- |
+| 记录排他锁 | FOR UPDATE、更新命中行 | 其他事务改同一行或加排他锁等待 |
+| 共享读锁 | LOCK IN SHARE MODE | 阻止排他修改，允许并发读 |
+| 间隙/临键锁 | RR 下范围当前读 | 间隙内插入被阻塞，易与插入事务死锁 |
+| MDL 元数据锁 | 表上未结束事务 | ALTER 等结构变更排队，新请求跟随堆积 |
+
+不要把所有等待都归结为行锁：先确认是数据行冲突、范围间隙还是表结构元数据排队。索引是否命中决定锁住的范围大小，事务是否短小决定锁持有多久。
+
+索引是否命中直接决定加锁范围。查询走唯一索引时锁定精确记录；条件模糊或索引失效时扫描范围变大，锁定的记录与间隙随之增多。排查锁等待时先看语句执行计划，确认用到的索引，再评估是否需要补索引或收紧查询条件。
+
+长事务是锁持有时间拉长的常见原因：事务内夹杂远程调用、人工等待或多余查询，行锁与元数据锁一直不释放。优化方向是缩短事务边界，把不必要的操作移到事务外，提交后再做后续处理。批量处理分批提交，避免单次事务锁定大量记录。
+
+取证时把等待链画清楚：等待事务在等哪把锁，持锁事务是谁、在做什么、何时提交。定位到持锁长事务后，先评估能否安全结束，再决定回滚或继续等待。线上不要凭感觉终止事务，先确认其在途操作与影响范围，再按预案处理。
+
+降低冲突的常规手段是统一多行操作的加锁顺序，让不同事务按相同顺序访问记录；查询尽量走索引缩小范围；大事务拆成小批提交。这些做法不改变隔离级别，但能减少交叉等待与间隙锁碰撞。上线前在测试环境复现死锁场景，验证调整后的加锁路径。
+
+死锁发生后被回滚的事务通常需要重试，重试前确认资源状态已回滚到一致。线上出现频繁死锁时汇总死锁日志，找出反复冲突的语句与索引，从访问顺序与查询范围上统一优化，而不是逐个事务手工处理。
+
+等待锁的语句先确认是否为必要的当前读，能快照读完成的不必加排他锁。
+
+排查时先区分是应用层长事务未提交，还是数据库内部锁等待堆积。把持锁与等待的事务信息保留下来，分析访问的记录与索引。优化后在测试环境复现原死锁场景，确认循环等待已消除。
+
+锁问题复盘后把优化后的语句与索引记录下来，便于回归对比。
+
+定期审查长事务与加锁语句，把潜在冲突消除在上线前。
+
+锁等待超时按业务可接受范围配置，避免事务无限挂起。
+
+### 本章要点
+
+- `FOR UPDATE` 加排他行锁，`LOCK IN SHARE MODE` 加共享读锁，都是当前读；锁随事务结束才释放。
+- RR 下范围当前读使用临键锁，记录与间隙都可能被锁，是查询与插入互相死锁的常见来源。
+- 长事务持有的 MDL 读锁会卡住 ALTER TABLE，并让后续查询排队，根因常在旧事务而非改表语句。
+- 用 `data_locks` 与 `data_lock_waits` 关联持锁线程、等待线程与锁范围，先分清锁类型再处理。
+- 读死锁日志看两边持锁与等待的索引项，从加锁顺序、索引命中与事务长度上降冲突。

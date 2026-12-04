@@ -1,205 +1,96 @@
 ---
 title: MySQL 5.7 升 8.0：哪些东西会坏
-description: 排序规则、认证插件、保留字、GROUP BY 隐式排序、JSON 行为变化，以及可灰度的升级步骤与回滚方案。
+description: 字符集排序规则变化，SQL 模式与分组隐式排序，认证插件致旧客户端失效，保留字元数据变化，升级预检与回归要点。
 date: 2023-01-16
 tags: [MySQL,迁移,架构,数据库]
 ---
 
-### 升级前必须知道的六个变化
+### 起因：升级前一切正常，升到 8.0 后老查询报错、旧客户端连不上
 
-**① 默认字符集与排序规则**
+MySQL 5.7 到 8.0 不是版本号进位，服务端行为、默认规则与认证机制都在收紧。升级事故常表现为：老查询报分组列错误，旧客户端连接失败，分组结果排序变了，个别表名列名撞上保留字。这些问题在 5.7 宽松环境下被掩盖，升到 8.0 集中暴露。这篇按实际会踩的坑梳理字符集、SQL 模式、认证插件、分组排序、保留字与元数据变化及预检命令；升级步骤与回滚另文展开，本篇聚焦哪些东西会坏。
 
-```
-5.7：utf8（其实是 utf8mb3）+ utf8_general_ci
-8.0：utf8mb4 + utf8mb4_0900_ai_ci
-```
+### 默认字符集与排序规则变化
 
-影响：
-
-- 老表的 `utf8_general_ci` 与新表的 `utf8mb4_0900_ai_ci` 排序结果可能不同（如 `a` 与 `A`、中文排序）。
-- **跨表 JOIN 时排序规则不一致会报错**：
-
-```
-Illegal mix of collations for operation 'join'
-```
-
-处理：
+5.7 默认字符集是 latin1，8.0 默认改为 utf8mb4，默认排序规则也随之更新。这意味着新建库表的存储编码默认不同：老应用若按 latin1 习惯写入多字节字符，升级后字符集换算可能出现乱码或排序不符。已有的老库表通常保留原有字符集，不会自动转换，但新对象、连接字符集与历史数据的衔接需要核对。升级前盘点核心库表的 `CHARACTER SET` 与 `COLLATION`，确认是否要统一到 utf8mb4，以及转换长度是否足够。
 
 ```sql
--- 升级前统一
-ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
--- 或保留旧规则
-SET default_collation_for_utf8mb4 = utf8mb4_general_ci;
-```
-
-**② 默认认证插件**
-
-```
-5.7：mysql_native_password
-8.0：caching_sha2_password
-```
-
-影响：老客户端（老版本 PHP/Java 驱动、Navicat 老版本）**连不上**，报 `Authentication plugin 'caching_sha2_password' cannot be loaded`。
-
-处理：
-
-```sql
--- 单用户降回旧插件
-ALTER USER 'app'@'%' IDENTIFIED WITH mysql_native_password BY 'xxx';
-
--- 或全局默认
-[mysqld]
-default_authentication_plugin = mysql_native_password
-```
-
-**③ 保留字**
-
-8.0 新增保留字：`RANK`、`ROW`、`GROUPS`、`LEAD`、`LAG`、`CUBE` 等。
-
-影响：如果表名/字段名叫 `rank`、`row`，**不加反引号的 SQL 会语法错误**。
-
-扫描：
-
-```bash
-grep -rniE '\b(rank|row|groups|lead|lag|cube|over|window)\b' app/sql/ | head
-```
-
-处理：加反引号，或改名。
-
-**④ GROUP BY 不再隐式排序**
-
-```
-5.7：GROUP BY 会隐式 ORDER BY（依赖这个行为的代码会出问题）
-8.0：不保证顺序
-```
-
-处理：显式写 `ORDER BY`。
-
-**⑤ JSON 与正则**
-
-- `JSON` 函数行为有调整（如 `JSON_EXTRACT` 返回类型）。
-- 正则引擎从 Henry Spencer 换成 ICU，**正则语法与行为不同**（大小写、Unicode 类）。
-
-**⑥ 不再支持的功能**
-
-| 移除 | 替代 |
-| --- | --- |
-| `Query Cache` | 应用层缓存 / Redis |
-| `innodb_file_format` | 已固定 |
-| `PROCEDURE ANALYSE` | 自行统计 |
-| 部分 `sql_mode` 组合 | 用新的组合 |
-
-### 升级前检查
-
-**① 兼容性扫描（官方工具）**
-
-```bash
-mysqlsh --uri root@localhost:3306 -- util check-for-upgrade
-```
-
-输出会列出：不兼容的排序规则、保留字冲突、已废弃参数。
-
-**② 参数体检**
-
-```bash
-mysqld --verbose --help > /tmp/8.0-defaults.txt
-diff <(grep -E '^[a-z_]+' /etc/mysql/my.cnf | sort) ...
-```
-
-主要检查：已废弃的参数（如 `innodb_large_prefix`、`innodb_file_format`）**存在会导致 8.0 启动失败**。
-
-**③ 表结构与数据量**
-
-```sql
-SELECT table_schema, COUNT(*), SUM(data_length)/1024/1024 AS mb
-FROM information_schema.tables GROUP BY table_schema;
-```
-
-大表升级耗时主要在"字典升级"（8.0 会重建数据字典）。
-
-### 升级步骤（可灰度）
-
-```
-① 备份（mysqldump + xtrabackup 双保险）
-② 预发环境升级 + 跑全量业务测试
-③ 生产：从库先升（5.7 主 → 8.0 从，官方支持这种组合）
-④ 观察到从库稳定（1–3 天）
-⑤ 主从切换（把 8.0 提升为主）
-⑥ 旧主降级为从或下线
-```
-
-**关键点**：5.7 主 → 8.0 从 是官方支持的复制组合，可以"先升从库"降低风险。
-
-切换：
-
-```bash
-# 主库设为只读，等从库追平
-mysql -e "SET GLOBAL super_read_only=ON;"
-# 确认 Seconds_Behind_Master=0 且 GTID 一致
-# 提升从库
-mysql -e "SELECT * FROM performance_schema.replication_group_members;"   # 视架构而定
-mysql -e "STOP SLAVE; RESET SLAVE ALL;"
-mysql -e "SET GLOBAL super_read_only=OFF;"
-```
-
-### 回滚方案
-
-```
-① 镜像/快照回滚（最快，5 分钟内）
-② 备份恢复（30 分钟–数小时，取决于数据量）
-③ 主从切回（前提是旧主还在且未写入新数据）
-```
-
-**升级当天不要做数据变更（DDL）**，否则回滚后数据结构不一致。
-
-### 升级后要验的六项
-
-```sql
--- 1. 版本与字符集
-SELECT VERSION(); SHOW VARIABLES LIKE 'character_set_server';
-
--- 2. 认证插件（老客户端能否连）
-SELECT user, plugin FROM mysql.user;
-
--- 3. 排序规则一致性（是否还有 utf8_general_ci 混用）
+-- 查看库表字符集与排序规则
 SELECT table_schema, table_name, table_collation
 FROM information_schema.tables
-WHERE table_collation LIKE '%general_ci';
-
--- 4. 保留字冲突（启动日志里有无语法错误）
--- 5. 慢查询是否变化
--- 6. 复制状态
-SHOW SLAVE STATUS\G
+WHERE table_schema NOT IN ('mysql','sys','information_schema','performance_schema');
 ```
 
-### 一个真实的坑
+字符集问题最隐蔽的表现不是报错，而是中文显示异常、排序时大小写或重音排序不符。升级后先跑一批含中文与混合大小写的查询，对照 5.7 环境结果，确认排序与存储一致。
 
-升级后业务报错：
+历史表若长期用 latin1 存储中文，升级不会自动转码，乱码可能早已存在只是没暴露。计划统一字符集时，先导出核对现有数据是否已正确编码，再评估转换与字段长度放大；转换过程备份原表，避免不可逆的字符损坏。连接串字符集也要和库表一致，否则同一数据在不同客户端显示不同。
 
-```
-Illegal mix of collations (utf8mb4_general_ci,IMPLICIT) and (utf8mb4_0900_ai_ci,IMPLICIT) for operation '='
-```
+### SQL 模式：ONLY_FULL_GROUP_BY 与宽松行为收紧
 
-原因：老表是 `utf8mb4_general_ci`，新加的表是 8.0 默认 `utf8mb4_0900_ai_ci`，JOIN 时报错。
-
-修复（不改数据）：
+8.0 默认开启更严格的 SQL 模式，`ONLY_FULL_GROUP_BY` 要求 `GROUP BY` 中的非聚合列必须全部出现在分组条件里。5.7 时期允许的"分组取任意一行"写法，在 8.0 直接报错。此外对日期非法值、零日期、多余分隔符等宽松容忍度也下降。应用里历史遗留的不规范 SQL，会在这一层集中暴露。
 
 ```sql
--- 连接级临时统一
-SET collation_connection = utf8mb4_general_ci;
+-- 查看当前 SQL 模式
+SELECT @@sql_mode;
+-- 升级前收集违反 ONLY_FULL_GROUP_BY 的可疑查询
+-- （结合慢查询与应用日志逐条核对分组语句）
 ```
 
-根治：把全库统一到同一排序规则（需要重建表，安排窗口）。
+处理顺序是先改 SQL 让它符合严格模式，而不是长期把 sql_mode 放宽回 5.7。放宽模式只是把问题推迟，且与未来版本方向相悖。逐条修正分组列、补全聚合条件，比在服务端关校验更稳妥。
 
-### 检查清单
+| 变化点 | 5.7 行为 | 8.0 影响 |
+| --- | --- | --- |
+| 默认字符集 | latin1 | utf8mb4，新对象编码与排序规则不同 |
+| SQL 模式 | 分组与日期容忍宽松 | 严格模式拦截不规范查询 |
+| 认证插件 | mysql_native_password | caching_sha2_password，旧驱动握手失败 |
+| 分组排序 | GROUP BY 附带隐式排序 | 需显式 ORDER BY，顺序不再保证 |
 
+### 认证插件：caching_sha2_password 导致旧客户端失败
+
+8.0 默认认证插件改为 `caching_sha2_password`，而 5.7 常用 `mysql_native_password`。旧版本驱动、老语言客户端或连接池若不支持新插件，握手阶段就失败，表现为"能 ping 通、账号密码对，但连不上"。这类问题与业务 SQL 无关，卡在认证环节。排查时先确认客户端驱动版本是否支持 caching_sha2_password，不支持则升级驱动；过渡期也可为特定账号指定兼容插件，但这只是临时措施。
+
+```sql
+-- 查看账号使用的认证插件
+SELECT user, host, plugin FROM mysql.user;
+-- 过渡期为旧客户端账号指定兼容插件（临时方案）
+ALTER USER 'legacy'@'%' IDENTIFIED WITH mysql_native_password BY '***';
 ```
-□ mysqlsh check-for-upgrade 无高危项
-□ 废弃参数已删除（否则起不来）
-□ 保留字冲突已扫描
-□ 排序规则已统一或已设默认
-□ 老客户端的认证插件兼容性验证过
-□ 备份 + 快照双保险
-□ 先升从库，观察后再切主
-□ 升级当天不做 DDL
+
+注意密码加密与传输安全：兼容插件会降低认证强度，只给确实无法升级驱动的老账号使用，并列入后续淘汰清单。升级前梳理应用侧驱动版本，避免上线后大面积连接失败。
+
+连接失败排查要区分网络、账号与插件三层：端口通不通、账号是否存在、密码是否正确，最后才看插件不匹配。报错信息里若出现认证插件未知、握手失败，基本指向驱动版本问题。中间件、报表工具、定时任务使用的驱动容易被遗漏，要和在线应用一起列入清单逐项验证。
+
+### GROUP BY 隐式排序消失与保留字变化
+
+5.7 中 `GROUP BY` 附带按分组列排序的隐式行为，很多老查询依赖这个顺序输出；8.0 不再保证分组结果天然有序，需要显式 `ORDER BY`。原本"分组即排序"的结果会变乱，报表与列表顺序问题由此产生。此外 8.0 新增一批保留字，老表名、列名若与保留字重名，未加反引号会解析失败；`information_schema` 视图结构与字段也有调整，依赖旧元数据写法的脚本需要核对。
+
+```sql
+-- 显式排序，不依赖 GROUP BY 的隐式顺序
+SELECT dept, COUNT(*) FROM emp GROUP BY dept ORDER BY dept;
+-- 与保留字重名的标识符用反引号包裹
+SELECT `order`, `rank` FROM sales;
 ```
+
+这类变化不报错于连接层，而在查询结果与解析层。升级回归时重点跑报表、列表与导出类语句，对照顺序与字段是否符合预期；元数据脚本在测试库先跑一遍，确认视图字段仍可取到。
+
+除保留字外，8.0 对 SQL 语法解析更严格，废弃写法、隐式类型转换、部分函数行为也有调整。存储过程、触发器、视图等数据库内对象要单独编译检查；依赖旧性能统计信息的执行计划可能变化，升级后观察慢查询是否回归。把应用与数据库内对象分开回归，避免问题混在一起难定位。
+
+### 升级前用 mysqlsh 预检
+
+正式升级前用 MySQL Shell 的升级检查工具扫描实例，它会列出不兼容项、弃用特性与风险点，按建议逐条处理。预检覆盖认证插件、SQL 模式、保留字、字符集、存储引擎与对象兼容性等类别，输出分级报告。不要跳过预检直接在生产升级；先在备份副本上跑检查与回归，确认应用查询、定时任务、报表脚本都通过后，再安排生产窗口。
+
+```bash
+# 用 mysqlsh 连接并执行升级预检（示例）
+mysqlsh --host=127.0.0.1 --user=root --password -- util checkForServerUpgrade \
+  --target-version=8.0
+```
+
+预检发现的问题分两类：必须先改的阻塞项，与可在升级后跟进的提示项。结合备份、回滚方案与灰度顺序安排升级，核心业务先在预发环境完整验证，再切生产。
+
+### 本章要点
+
+- 8.0 默认字符集改为 utf8mb4，老库表字符集需盘点核对，多字节内容与排序要在对照环境验证。
+- `ONLY_FULL_GROUP_BY` 等严格模式收紧，不规范分组 SQL 会报错，应改查询而非长期放宽 sql_mode。
+- 默认 `caching_sha2_password` 会让不支持的旧客户端握手失败，先升级驱动，兼容插件仅作临时过渡。
+- `GROUP BY` 不再隐式排序，需显式 `ORDER BY`；新增保留字与元数据视图变化要核对表名列名与脚本。
+- 升级前用 `mysqlsh util checkForServerUpgrade` 预检，按分级报告处理阻塞项与提示项。
+- 先在备份副本回归查询、任务与报表，确认通过后再安排生产窗口与回滚预案。

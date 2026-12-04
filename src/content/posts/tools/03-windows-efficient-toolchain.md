@@ -1,157 +1,102 @@
 ---
 title: Windows 侧的效率工具箱：包管理、终端与脚本
-description: 别再用"下载安装包 → 下一步 → 下一步"。winget/scoop 管软件、Windows Terminal + PowerShell 7 管终端、计划任务与 profile 管自动化。
+description: 三类包管理器定位命令，终端与脚本配置文件、别名跳转工具，Linux 子系统互通，以及软件源与签名策略坑。
 date: 2022-02-01
 tags: [Windows,工具,Shell,工程化]
 ---
 
-### 三件事把 Windows 变成能干活的环境
+### 起因：还在靠下载安装包一路下一步
 
-1. **包管理**：软件装、更新、卸载都能一条命令。
-2. **终端**：一个能分屏、能记历史、能配主题的窗口。
-3. **脚本**：重复操作写成 PowerShell 函数，随 profile 加载。
+在 Windows 搭开发环境，耗时间的常是到处找安装包、手动下一步装软件、配终端和环境变量。包管理器可批量装升软件，现代终端加 PowerShell 7 统一命令行体验，再配跳转工具和 WSL2，日常不必反复点图形界面。本篇按包管理、终端脚本、效率工具、WSL 互通和常见坑整理三类管理器定位、profile 配置、跳转工具、宿主互访及源与签名策略坑。
 
-### winget：官方包管理
+### 包管理：winget、scoop、choco 定位
 
-```powershell
-winget search nginx
-winget install --id Git.Git -e
-winget install --id Microsoft.PowerShell -e
-winget upgrade --all
-winget list --upgrade-available
-```
-
-优点：微软官方源 + 大量厂商提交，和 App Installer 集成。缺点：部分软件仍需交互式安装、企业环境可能需要代理。
-
-常用清单：
+三个包管理器定位不同。winget 是系统自带的官方管理器，面向通用软件安装升级，命令简洁；scoop 把软件装到用户目录、不依赖管理员，开发工具和命令行工具居多；choco 偏系统级包管理，生态较老，很多包需要管理员权限。选型看软件类型和是否愿意动系统目录，不必三个混用到底。
 
 ```powershell
-# 导出/恢复（换机器时非常省事）
-winget export -o D:\setup\winget.json
-winget import -i D:\setup\winget.json
+# winget 安装与搜索（示例）
+winget install Git.Git
+winget search nodejs
+# scoop 安装到用户目录（示例）
+scoop install git
+# choco 系统级安装（示例，需管理员）
+choco install vscode
 ```
 
-### scoop：绿色软件与开发工具
+winget 适合装常用桌面软件，升级用统一命令；scoop 绿色化、卸载干净，适合开发 CLI；choco 适合已有 Chocolatey 环境的机器。包来源要选官方或可信仓库，安装前看清包名避免装到仿冒包。同一软件不要在多个管理器里各装一份，否则升级路径混乱。定期批量升级已装软件，比逐个去官网下新版可靠。
+
+| 管理器 | 安装位置 | 适用与权限 |
+| --- | --- | --- |
+| winget | 系统托管目录 | 通用桌面软件、官方来源 |
+| scoop | 用户目录 | 开发 CLI、免管理员 |
+| choco | 系统目录 | 系统级包、需管理员 |
+| PSGallery | 模块目录 | PowerShell 模块、按策略安装 |
+
+### Windows Terminal 与 PowerShell 7 配置
+
+Windows Terminal 作为统一终端界面，挂 PowerShell 7、CMD、WSL 等多个配置页，标签、分屏和字体集中设置。PowerShell 7 是跨平台新版，与系统自带 Windows PowerShell 5.1 并存，日常脚本尽量用 7。profile 脚本在启动时加载，放别名、函数和常用环境变量，避免每次手敲。
 
 ```powershell
-Set-ExecutionPolicy RemoteSigned -Scope CurrentUser
-irm get.scoop.sh | iex
-
-scoop bucket add extras
-scoop install git 7zip ripgrep fd fzf neovim
-scoop update *
+# 查看 profile 路径（示例）
+$PROFILE
+# 在 profile 里定义别名与函数（示例）
+Set-Alias g git
+function k { kubectl @args }
 ```
 
-优点：装到用户目录，不需要管理员权限，卸载干净（直接删目录）。适合 CLI 工具、便携软件。
+profile 分当前用户和所有用户、不同宿主几处，修改后新开终端生效。别名只适合简单命令，复杂逻辑写成函数并加注释。PowerShell 7 与 5.1 模块和语法有差异，老脚本迁移时先在 7 里跑一遍。终端主题、字号和默认 shell 在 Terminal 设置里统一，保留原始控制台给少数老式程序。常用目录和路径写成变量，脚本里引用而不是硬编码。
 
-分工建议：**系统级软件用 winget，CLI 与便携工具用 scoop。**
+搭终端配置时先确认默认启动 shell 是 PowerShell 7，再把常用函数、别名和环境变量集中写到当前用户 profile，避免散落在每次会话里。profile 加载失败会拖慢终端启动，函数里不要放依赖外部路径的初始化动作。跨机器同步时把 profile 纳入自己的配置仓库，换机直接复制。PowerShell 7 兼容大部分 5.1 脚本，但个别调用系统组件的命令行为不同，关键脚本迁移后要逐项验证输出。
 
-### Windows Terminal + PowerShell 7
+### 跳转与效率工具
+
+命令行目录跳转工具记住常用位置，输入简短命令直达，比逐层 cd 快。剪贴板历史、文件批量重命名、窗口管理这类小工具按习惯补，不盲目装一堆。效率工具的判断标准是减少重复敲击和鼠标切换，功能重合的留一个即可。
+
+```text
+# 常见效率方向（示例）
+# 目录跳转：z 类工具按访问频率记忆目录
+# 剪贴板：保留多条历史便于粘贴
+# 搜索：快速按文件名或内容定位
+```
+
+跳转工具依赖使用积累，初期先把高频项目目录加进记忆。命令历史在 PowerShell 里靠方向键和搜索补全，常用命令写成函数或别名。自动化能脚本化的重复操作不要每次手动点图形界面。工具装完记一份清单，换机器时照着重建环境，而不是凭印象再找一遍。
+
+效率工具的取舍标准是能否稳定减少重复动作：目录跳转解决反复输入长路径，剪贴板历史解决复制后被覆盖，快速搜索解决找文件和配置的时间。先挑自己每天反复做的两三件事对应工具，其余按需补充，避免装一堆只打开一次的软件。命令行能完成的操作优先写成脚本或函数沉淀到 profile，图形小工具只补命令行不便处理的部分。定期回看已装工具的使用频率，长期不用的卸载，保持工具箱精简。
+
+### WSL2 与宿主互通
+
+WSL2 在轻量虚拟机里跑 Linux 发行版，开发时既能用 Linux 工具链，又能访问宿主 Windows 文件。两者互通：Windows 盘符挂在 WSL 的 `/mnt/` 下，WSL 服务可通过宿主 IP 被 Windows 访问，宿主访问 WSL 服务用 localhost 转发。跨文件系统操作注意性能，大文件和编译尽量放在 Linux 文件系统内，不要在 `/mnt/c` 下做密集 IO。
+
+```text
+# 互通要点（示例）
+# WSL 访问 Windows：/mnt/c/Users/...
+# Windows 访问 WSL 服务：localhost 转发或 WSL IP
+# 编译与依赖放在 WSL 原生文件系统内
+```
+
+WSL2 与宿主的网络是 NAT 模式，局域网其他机器访问 WSL 服务需做端口转发。发行版之间文件不互通，按需挂载。内存和磁盘占用可在 `.wslconfig` 里限制。需要 Linux 环境但不想装双系统时，WSL2 是折中；纯 Windows 原生工具链仍走宿主。更新 WSL 内核和发行版版本，避免旧版本的互通问题。
+
+日常在 WSL 里克隆代码、装依赖和跑构建，尽量落在发行版原生目录，性能明显高于跨到 `/mnt/c`。需要把产物取回 Windows 时再从挂载目录复制，而不是把整个工程放在 Windows 侧。WSL 服务默认只对本机 localhost 暴露，对外提供访问时配置端口转发或绑定对应地址。磁盘镜像会随使用增长，定期清理发行版内不用的依赖，避免虚拟磁盘无限膨胀。
+
+### 仓库源与脚本签名策略的坑
+
+PowerShell 模块仓库默认源可能受限，`Set-PSRepository` 可切换可信源并设置安装策略。脚本执行策略限制未签名脚本运行，本地开发脚本可按用户范围放宽，但不要为了方便把系统策略完全关掉。下载模块前核对源和版本，避免引入不可信包。
 
 ```powershell
-# 默认 shell 改为 pwsh 7
-# Terminal 设置 → 默认配置文件 → PowerShell 7
+# 查看与设置仓库源（示例）
+Get-PSRepository
+Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+# 查看执行策略（示例）
+Get-ExecutionPolicy -List
 ```
 
-必备配置（`$PROFILE`，路径 `~\Documents\PowerShell\Microsoft.PowerShell_profile.ps1`）：
+执行策略是安全边界而不是身份验证，绕过时要清楚风险；公司环境可能由组策略统一锁定，个人无权改。签名策略相关报错先判断是脚本未签名、源不可信还是策略被禁用。模块安装到用户目录还是全局目录，影响多用户机器的权限。升级模块和工具时留意 breaking change，保留旧版本回退。环境搭建完成后把源、策略和已装工具记入清单，便于复查一致性。
 
-```powershell
-# 主题与提示符（需先 Install-Module posh-git / oh-my-posh）
-Import-Module posh-git
-oh-my-posh init pwsh --config "$env:POSH_THEMES_PATH\jandedobbeleer.omp.json" | Invoke-Expression
+### 本章要点
 
-# 常用别名
-Set-Alias ll Get-ChildItem
-function grep { param($p) Select-String -Pattern $p -Path * -Recurse }
-function ports { Get-NetTCPConnection -State Listen | Sort-Object LocalPort }
-
-# 默认 UTF-8，避免中文乱码
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$OutputEncoding = [System.Text.Encoding]::UTF8
-```
-
-`ports` 这个函数比 `netstat -ano` 好用：直接给你端口、进程名、PID。
-
-### 系统排查常用命令（替代图形界面）
-
-```powershell
-# 进程与端口
-Get-Process | Sort CPU -Descending | Select -First 10 Name, CPU, WS
-Get-NetTCPConnection -State Listen | Select LocalAddress, LocalPort, OwningProcess
-
-# 磁盘
-Get-Volume | Select DriveLetter, SizeRemaining, Size
-Get-ChildItem C:\ -Directory | ForEach-Object {
-  [pscustomobject]@{ Dir=$_.FullName; GB=[math]::Round((Get-ChildItem $_.FullName -Recurse -Force -EA 0 |
-    Measure-Object Length -Sum).Sum/1GB,2) }
-} | Sort GB -Descending | Select -First 10
-
-# 事件日志（最近 1 小时错误）
-Get-WinEvent -FilterHashtable @{LogName='System'; Level=1,2; StartTime=(Get-Date).AddHours(-1)} |
-  Select TimeCreated, Id, ProviderName, Message -First 10
-
-# 服务
-Get-Service | Where Status -eq 'Stopped' | Select Name, DisplayName
-```
-
-### 计划任务（替代"手动点一下"）
-
-```powershell
-$action  = New-ScheduledTaskAction -Execute 'pwsh.exe' `
-  -Argument '-NoProfile -File D:\scripts\backup.ps1'
-$trigger = New-ScheduledTaskTrigger -Daily -At 03:00
-$set     = New-ScheduledTaskSettingsSet -StartWhenAvailable `
-  -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName 'DailyBackup' -Action $action `
-  -Trigger $trigger -Settings $set -User 'SYSTEM' -RunLevel Highest
-```
-
-三个参数值得记住：`-StartWhenAvailable`（错过时间开机补跑）、`MultipleInstances IgnoreNew`（防重入）、`RunLevel Highest`（需要管理员权限时）。
-
-### 效率小工具清单
-
-| 工具 | 作用 |
-| --- | --- |
-| fzf | 模糊查找文件/历史命令 |
-| ripgrep (rg) | 比 findstr 快一个数量级的文本搜索 |
-| fd | 更友好的 find |
-| bat | 带高亮的 cat |
-| 7-Zip | 解压（装 scoop 后命令行 `7z` 可用） |
-| Sysinternals Suite | Process Explorer / TCPView / Autoruns，排查神器 |
-
-```powershell
-scoop install fzf ripgrep fd bat
-# rg 用法
-rg -n "timeout" D:\project\src
-```
-
-### 一个实际脚本：批量检查机器补丁与磁盘
-
-```powershell
-param([string[]]$Computers = @($env:COMPUTERNAME))
-$out = foreach ($c in $Computers) {
-  try {
-    Invoke-Command -ComputerName $c -ScriptBlock {
-      [pscustomobject]@{
-        Host    = $env:COMPUTERNAME
-        LastHotfix = (Get-HotFix | Sort InstalledOn -Descending |
-                      Select -First 1).HotFixID
-        FreeGB  = [math]::Round((Get-Volume C:).SizeRemaining/1GB,1)
-        Uptime  = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
-      }
-    } -ErrorAction Stop
-  } catch {
-    [pscustomobject]@{ Host=$c; Error=$_.Exception.Message }
-  }
-}
-$out | Format-Table -AutoSize
-```
-
-### 几条习惯建议
-
-- 所有脚本放固定目录（如 `D:\scripts`），加入 PATH。
-- 用 Git 管理你的 PowerShell 脚本与 profile，换机器直接 clone。
-- 别用记事本改配置文件，用 VS Code（`winget install Microsoft.VisualStudioCode`）。
-- 管理员操作默认用 `sudo`（Windows 11 已原生支持）或明确开提权窗口，别整天挂管理员。
-
-工具的价值不在多，而在**你每次都要做的事，只需敲一条命令**。
+- winget 面向官方通用软件，scoop 用户目录绿色开发工具，choco 系统级需管理员，同类软件只在一个管理器里维护
+- Windows Terminal 统一多 shell，PowerShell 7 与 5.1 并存，别名函数放 profile，改动后新终端生效
+- 跳转、剪贴板、搜索类工具按高频重复动作选，重合工具留一个，清单化便于换机重建
+- WSL2 经 /mnt 访问 Windows，服务靠 localhost 或 IP 互通，密集 IO 放 Linux 原生文件系统
+- 用 Set-PSRepository 管可信源，执行策略按需放宽但不全关，公司环境受组策略约束
+- 环境配置记录源、策略和已装工具，升级留意兼容性并保留回退版本

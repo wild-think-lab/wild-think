@@ -1,181 +1,122 @@
 ---
 title: Go 写 gRPC 服务：从 proto 到能上线
-description: proto 设计、代码生成、拦截器、超时与重试、五个"本地通线上不通"的原因。
+description: Go 远程调用服务：接口定义与生成，四种调用模式，拦截器日志超时重试，连接管理健康检查，命令行验证与超时传递。
 date: 2026-11-20
 tags: [Go,API,后端]
 ---
 
-### 一、先定 proto（接口即契约）
+### 起因：接口要走 gRPC，从 proto 定义到上线还差连接、拦截与验证
 
-```proto
+服务间接口决定用 gRPC，但团队只写过普通 HTTP，不清楚 proto3 怎么定义、代码怎么生成，四种模式适用什么场景，也没考虑拦截器、连接管理、健康检查与命令行验证。本篇按定义到上线顺序讲清 proto 生成、四种模式、拦截器、连接与阻塞拨号、健康检查反射、grpcurl 验证，以及 Deadline 沿调用链传递。
+
+### proto3 定义与代码生成
+
+proto 文件用 proto3 语法声明服务与方法，请求响应消息定义字段编号，字段编号在消息中唯一且向后兼容。服务接口声明方法与入参出参，生成 Go 客户端与服务端代码。生成命令通过 protoc 配合 Go 插件，输出 pb.go 文件，保留生成文件不手工修改。
+
+```protobuf
 syntax = "proto3";
-package order.v1;
 
-option go_package = "example.com/order/api/order/v1;orderv1";
+package hello;
+option go_package = "example.com/hello;hello";
 
-message CreateOrderRequest {
-  string user_id = 1;
-  repeated Item items = 2;
-  string idempotency_key = 3;   // 幂等键
-}
-message CreateOrderResponse {
-  string order_id = 1;
-  int32 status = 2;
-}
+message HelloRequest { string name = 1; }
+message HelloReply  { string message = 1; }
 
-service OrderService {
-  rpc CreateOrder(CreateOrderRequest) returns (CreateOrderResponse);
-  rpc GetOrder(GetOrderRequest) returns (GetOrderResponse);
+service Greeter {
+  rpc SayHello(HelloRequest) returns (HelloReply);
 }
 ```
-
-**约定**：
-
-```
-① 包名带版本（order.v1），升级不破坏老客户端
-② 字段编号不复用（删字段要 reserved）
-③ 幂等键放在请求体（不要靠 header 猜）
-```
-
-### 二、代码生成
 
 ```bash
+# 生成 Go 客户端与服务端桩代码
 protoc --go_out=. --go_opt=paths=source_relative \
-       --go-grpc_out=. --go-grpc_opt=paths=source_relative \
-       proto/order/v1/order.proto
+  --go-grpc_out=. --go-grpc_opt=paths=source_relative \
+  hello.proto
 ```
 
-**建议**：把生成命令写进 `Makefile`，并在 CI 校验"生成物与源一致"（避免有人手改）。
+字段编号不要复用已删除字段，新增字段用新编号；消息保持向后兼容，老客户端能读新消息。服务端实现生成的接口，客户端调用生成的客户端桩。proto 作为接口契约，改动走评审并同步生成代码。包名与 go_package 按模块路径设置，避免生成包导入混乱。
 
-### 三、服务端最小实现
+### 四种调用模式
+
+gRPC 有四种模式：一元调用是一次请求一次响应，最接近普通 HTTP；服务端流由服务端持续返回多条消息；客户端流由客户端连续发送、服务端一次响应；双向流双方交替收发。模式按交互形态选择，不要把本应流的场景硬做成多次一元调用。
+
+| 模式 | 数据流 | 典型场景 |
+| --- | --- | --- |
+| 一元调用 | 请求一次，响应一次 | 常规查询、命令 |
+| 服务端流 | 服务端多条返回 | 日志推送、进度下发 |
+| 客户端流 | 客户端多条发送 | 批量上传、聚合上报 |
+| 双向流 | 双方交替收发 | 实时通信、会话 |
+
+流模式要处理流结束、中断与错误返回，服务端在循环中判断上下文是否取消。一元调用实现最简单，调试也最直接；流场景注意背压与消息大小。方法命名与消息结构在 proto 阶段定清，生成后再改接口成本高。客户端按模式选择对应的调用方法，阻塞与异步语义由生成桩封装。
+
+### 拦截器：日志、超时与重试
+
+拦截器在方法执行前后插入统一逻辑：服务端拦截器记录调用方、方法、耗时与错误码；客户端拦截器附加元数据、统一超时与重试。一元与流式拦截器签名不同，分别实现。日志不记录敏感内容，错误码映射到 gRPC 状态。重试只对幂等方法开启，并带退避与次数上限。
 
 ```go
-type server struct{ orderv1.UnimplementedOrderServiceServer }
-
-func (s *server) CreateOrder(ctx context.Context, req *orderv1.CreateOrderRequest) (*orderv1.CreateOrderResponse, error) {
-	if req.GetUserId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "user_id required")
-	}
-	if req.GetIdempotencyKey() != "" {
-		if id, ok := s.cache.Get(req.GetIdempotencyKey()); ok {
-			return &orderv1.CreateOrderResponse{OrderId: id}, nil
-		}
-	}
-	id, err := s.store.Create(ctx, req)
-	if err != nil {
-		return nil, status.Error(codes.Internal, "create failed")
-	}
-	return &orderv1.CreateOrderResponse{OrderId: id}, nil
-}
-
-func main() {
-	lis, _ := net.Listen("tcp", ":9090")
-	s := grpc.NewServer(
-		grpc.ChainUnaryInterceptor(logging, recovery, timeout(5*time.Second)),
-	)
-	orderv1.RegisterOrderServiceServer(s, &server{})
-	s.Serve(lis)
+// 服务端一元拦截器示例骨架
+func loggingInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo,
+  handler grpc.UnaryHandler) (any, error) {
+  start := time.Now()
+  resp, err := handler(ctx, req)
+  log.Printf("method=%s cost=%s err=%v", info.FullMethod, time.Since(start), err)
+  return resp, err
 }
 ```
 
-**"错误要带 code"**（`codes.InvalidArgument`），不要返回裸 error（客户端无法区分）。
+拦截关注点分头处理：日志记录方法、耗时与状态码并脱敏；超时由上下文 Deadline 控制，不无限等待下游；重试只对幂等调用有限重试，非幂等不自动重试；鉴权在拦截器用元数据校验身份并统一落库。
 
-### 四、拦截器
+拦截器链按顺序组合，鉴权先于业务逻辑。超时在客户端与服务端两侧都要判断，避免一侧取消另一侧仍在跑。重试配合退避，防止故障时放大流量。统一逻辑放拦截器，业务方法里不重复写日志与鉴权。
+
+### 连接管理与 WithBlock
+
+客户端用拨号建立连接，`grpc.WithBlock` 让拨号阻塞直到连接就绪或超时，适合启动时必须连上的场景；非阻塞拨号则在后台重连，调用时再等待连接。连接保持长连接复用，不需要每次请求新建连接。地址、超时与重连参数在拨号时配置，连接状态配合健康检查观察。
 
 ```go
-func timeout(d time.Duration) grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
-		ctx, cancel := context.WithTimeout(ctx, d)
-		defer cancel()
-		return h(ctx, req)
-	}
-}
-
-func recovery(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (resp any, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = status.Error(codes.Internal, "panic")
-		}
-	}()
-	return h(ctx, req)
-}
+conn, err := grpc.Dial("dns:///service:9000",
+  grpc.WithTransportCredentials(creds),
+  grpc.WithBlock(),
+  grpc.WithTimeout(5*time.Second),
+)
 ```
 
-**recovery 必须有**：一个 panic 会让整个进程退出。
+拨号方式上，WithBlock 阻塞等到就绪再返回，适合启动必须依赖下游；非阻塞在后台异步连接，可容忍初次连接延迟；长连接按池式复用，适合高频调用；连接在进程结束时释放清理。
 
-### 五、客户端：超时、重试、连接复用
+生产环境凭据按 TLS 配置，明文只用于本地实验。连接断开后客户端按配置重连，业务调用处理连接不可用错误。不要在每次请求里拨号新建连接，那会失去长连接优势。连接生命周期与客户端实例绑定，长驻服务复用全局连接。
+
+### 健康检查、反射与 grpcurl 验证
+
+服务端注册健康检查服务，供编排与上游探活；反射服务让工具在不读 proto 的下列出方法与调用。上线前用 grpcurl 命令行调用方法，验证接口可达、请求响应与错误码符合预期。健康状态分开反映服务存活与下游依赖状态，不要把依赖不可用等同于进程崩溃。
+
+```bash
+# 列出反射提供的服务与方法
+grpcurl -plaintext localhost:9000 list
+# 调用一元方法
+grpcurl -plaintext -d '{"name":"x"}' localhost:9000 hello.Greeter/SayHello
+```
+
+几项能力各有注意：健康检查用于探活与重启判断，要区分进程存活与依赖状态；反射供工具发现接口，生产可按需关闭；grpcurl 做命令行联调，验证鉴权与错误码；状态码用于错误分类，与业务错误映射。
+
+反射暴露接口结构，公网环境按安全策略决定是否开启。grpcurl 验证覆盖正常请求、缺字段、下游失败几类情况。健康检查端点不要依赖重资源操作，避免探活自身拖垮服务。联调通过后再接入业务客户端。
+
+### 超时与 Deadline 传递
+
+调用链上超时通过 context 传递，上游设定 Deadline，下游从上下文读取剩余时间，避免每层各自无限等待。服务端收到取消或超时后及时停止工作并释放资源。超时值按调用层级递减，最外层设定总时限，内部调用留出余量。元数据与身份随 context 或元数据传递，贯穿整条调用链。
 
 ```go
-conn, err := grpc.DialContext(ctx, "order-svc:9090",
-	grpc.WithTransportCredentials(insecure.NewCredentials()),
-	grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16<<20)),
-	grpc.WithChainUnaryInterceptor(retryInterceptor))
-defer conn.Close()
+ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+defer cancel()
+resp, err := client.SayHello(ctx, req)
 ```
 
-**要点**：
+超时环节上，客户端设定总超时，常见错误是不设 Deadline 一直挂起；服务端监听 ctx.Done()，避免取消后仍占用资源；下游调用继承剩余时间，不要每层重新放大超时；错误返回映射超时状态，不把内部错误直接外泄。
 
-```
-① conn 要复用（不要每次请求 Dial）
-② 每次调用带 context 超时
-③ 重试只对"幂等操作"（Create 要有幂等键）
-```
+Deadline 到点后 context 取消，下游应退出循环与流。跨服务传递时保留父上下文，不要在中间环节脱离它新建无超时上下文。超时与重试配合：已超时的调用不再发起重试。上线前演练下游慢响应与断开场景，确认取消能及时生效。
 
-### 六、五个"本地通线上不通"
+### 本章要点
 
-**① 用了 insecure 凭证但线上要 TLS**
-
-```
-本地明文没问题，线上必须 creds
-```
-
-**② 消息超过默认大小（4MB）**
-
-```
-gRPC 默认 4MB → 大响应被拒
-→ 设 MaxRecvMsgSize，或改分页
-```
-
-**③ 负载均衡没开**
-
-```
-k8s 默认按 TCP 长连接 → 只有一个 Pod 收到流量
-→ 用 headless svc + 客户端 LB，或服务端 keepalive 短连接
-```
-
-**④ 代理/网关不支持 HTTP/2**
-
-```
-Nginx 要 http2 + grpc_pass（不是 proxy_pass）
-```
-
-**⑤ keepalive 参数被中间设备重置**
-
-```
-60s 空闲被防火墙断 → 设 keepalive + 重连
-```
-
-### 七、可观测
-
-```
-① 每次调用记录 method / code / duration
-② 服务端暴露 Prometheus 指标（按 method 分）
-③ 链路追踪（metadata 传 trace id）
-```
-
-### 检查清单
-
-```
-□ proto 带版本包名
-□ 生成命令在 Makefile，CI 校验
-□ 错误统一用 status code
-□ 有 recovery 拦截器
-□ 有超时拦截器
-□ 客户端复用 conn
-□ 重试仅幂等
-□ 大消息上限明确
-□ HTTP/2 与网关配置正确
-□ 负载均衡方案明确
-□ 有 method 级指标
-□ 有 trace id 透传
-```
+- proto3 定服务与消息，字段编号向后兼容，protoc 生成客户端服务端桩。
+- 四种模式按数据流选择，流处理结束、中断与背压。
+- 拦截器统一日志、超时、鉴权与有限重试，敏感报文脱敏。
+- 拨号区分阻塞与非阻塞，长连接复用，退出时关闭连接。
+- 健康检查与反射辅助探活和联调，grpcurl 验证接口，Deadline 沿调用链传递并及时释放资源。

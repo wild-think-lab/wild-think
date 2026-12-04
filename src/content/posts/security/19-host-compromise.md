@@ -1,311 +1,90 @@
 ---
 title: 主机入侵排查：一台机器"看起来正常但 CPU 一直 100%"
-description: 从挖矿木马到隐藏进程，八类常见入侵痕迹、逐层排查命令，以及"被替换的命令"怎么识别。
+description: 分清挖矿、跳板与被扫描，线程进程树追隐藏程序，ss 看外联，查持久化入口，校验命令完整性与取证断网顺序。
 date: 2024-04-07
 tags: [安全,入侵排查,Linux]
 ---
 
-### 典型开场
+### 起因：CPU 一直 100%，但 top 里看不出明显问题
 
-```
-现象：某台云主机 CPU 持续 100%，但 top 里看不到明显的高占用进程
-或者：top 里有个叫 "kdevtmpfsi" / "xmrig" / "[kworker]" 的进程
-```
+一台机器 CPU 长期打满，常规视图却看不到刺眼的高占用进程，或进程名伪装成内核线程。先别急着杀进程重启：排查要先定性——是植入挖矿占用算力，是被当跳板发起连接，还是暴露公网被扫描。三类痕迹位置和处置方向不同，定性错会漏掉持久化入口。本文按进程、网络、持久化、完整性、取证顺序展开。
 
-**"[xxx]" 带方括号但能在 top 里看到，往往是伪装成内核线程的恶意进程**。
+### 进程与线程：top -H、进程树、/proc 与 lsof 追隐藏程序
 
-### 排查顺序（逐层）
-
-```
-① 进程层（谁在跑）
-② 网络层（连到哪）
-③ 文件层（从哪来、改了什么）
-④ 启动层（怎么每次重启都活）
-⑤ 账号层（谁进来的）
-⑥ 内核层（是否被 rootkit 挂钩）
-```
-
-### ① 进程层
+先用 `top -H` 看线程级占用，单个进程可能拆出多个高 CPU 线程；`ps -ef --forest` 看父子关系，确认进程是被谁拉起的。ps 与 netstat 都可能被替换，关键信息要回到 `/proc` 核对：`/proc/<pid>/exe` 指向可执行文件真实路径，`lsof -p <pid>` 看打开的文件、库与网络句柄。可执行文件显示 `(deleted)` 说明程序删掉了自身文件但仍在运行，可从 `/proc/<pid>/exe` 复制留存样本。
 
 ```bash
-# 按 CPU 排序（top 的默认视图可能被篡改，用 ps 交叉验证）
+top -H -p <pid>
 ps -eo pid,ppid,user,pcpu,pmem,etime,cmd --sort=-pcpu | head -20
-
-# 进程树（看父进程）
-ps -ef --forest | head -60
-
-# 名字可疑的
-ps -ef | grep -E "kdevtmpfsi|xmrig|minerd|kinsing|ddgs|sysupdate" 
-
-# 从 /proc 直接看（绕过 ps 可能被替换）
-for p in /proc/[0-9]*; do
-  echo "$(basename $p) $(cat $p/comm 2>/dev/null) $(readlink $p/exe 2>/dev/null)"
-done | grep -v "kernel"
-```
-
-**关键判据**：
-
-```
-① 可执行文件在 /tmp、/dev/shm、/var/tmp → 高度可疑
-② 进程名像内核线程但 exe 指向普通文件 → 伪装
-③ 父进程已死（PPID=1）但进程还活着 → 被 reparent 的孤儿
-④ 命令带长串 base64/十六进制 → 混淆
-```
-
-**"可执行文件被删除但进程还在跑"**：
-
-```bash
+ps -ef --forest
 ls -l /proc/<pid>/exe
-# 输出 "-> /tmp/xxx (deleted)" → 恶意进程删了自己的文件
-# 可以恢复：
-cp /proc/<pid>/exe /evidence/recovered_bin
+lsof -p <pid>
 ```
 
-**这个技巧非常实用**：攻击者常删掉文件但进程还在跑。
+可疑判据：可执行文件落在 `/tmp`、`/dev/shm`、`/var/tmp`；名字像内核线程但 exe 指向普通文件；父进程已退出、进程被 reparent 到 PID 1；命令行带大段 base64 或十六进制混淆。
 
-### ② 网络层
+线程与进程交叉核对：`top -H` 看到的高 CPU 线程要回到所属进程，再用 `ps -p <pid> -T` 列线程；`/proc/<pid>/status` 看状态、内存与启动时间，启动时间晚于系统更新且路径可疑就重点留存。若 ps 列表与 `/proc` 下数字目录数量对不上，说明观测工具可能已被篡改，后续命令一律回到 `/proc` 或干净工具取数。
+
+### 网络外联：ss 看连接，分辨矿池、C2 与扫描流量
+
+进程定性之后看网络。`ss -tnp` 列出已建立连接与对应进程，`ss -lntp` 看监听端口；UDP 与 DNS 也不要漏，部分 C2 走 DNS 隧道。挖矿通常连固定矿池端口（3333、4444、5555、7777 等）并长期保持连接；跳板或后门会连陌生公网 C2，或向内网其他机器发起大量连接；被扫描主要体现为大量来源 IP 访问本机服务，本机主动外联很少。用 whois 或归属地查询确认外联地址，再对照业务白名单。
 
 ```bash
-ss -antp | grep ESTAB
-# 或
-netstat -antp | grep ESTAB
-
-# 看 DNS 查询（C2 常走 DNS）
-ss -u -a | head -20
-
-# 可疑端口监听
+ss -tnp
 ss -lntp
+ss -unp
 ```
 
-**判据**：
+| 类型 | 典型痕迹 | 处置方向 |
+| --- | --- | --- |
+| 挖矿 | 高 CPU，连矿池端口，样本在临时目录 | 停进程、清样本、查持久化入口 |
+| 跳板/C2 | 外联陌生 IP 或内网横连，有监听后门 | 隔离主机、留存连接证据、轮换凭据 |
+| 被扫描 | 入站连接多、来源分散，本机少外联 | 加固暴露服务、改端口/限速、查爆破成功 |
+| 正常业务 | 连接地址在白名单，进程路径正规 | 排除告警，补充基线 |
 
-```
-① 连到陌生公网 IP 的 3333/4444/5555/8080/8443 → 常见 C2/矿池端口
-② 进程名与端口用途不符
-③ 大量对外连接（扫描/爆破其他主机）
-```
+### 持久化三处：crontab、systemd、rc.local 及更隐蔽入口
 
-**查 IP 归属**：
+杀掉进程后若不堵持久化入口，重启或被守护进程拉起后还会复现。先查三处常规入口：当前用户与系统 crontab、`/etc/cron.d` 等周期目录；systemd 的 service 与 timer；`/etc/rc.local` 与 profile.d 脚本。再看更隐蔽的挂钩：`/etc/ld.so.preload` 劫持动态链接、PAM 模块在登录时执行、SSH authorized_keys 里带 `command=` 的受限后门。
 
 ```bash
-whois <ip>
-# 或 curl ipinfo.io/<ip>
-```
-
-**矿池特征**：
-
-```
-常见端口：3333、4444、5555、7777、9999
-常见域名：pool.minexmr.com、xmrpool.eu
-```
-
-### ③ 文件层
-
-```bash
-# 最近 7 天被修改的文件（排除日志）
-find / -xdev -type f -newermt '-7 days' \
-  -not -path '/var/log/*' -not -path '/proc/*' -not -path '/sys/*' \
-  2>/dev/null | head -50
-
-# 可疑目录里的可执行文件
-find /tmp /dev/shm /var/tmp /run -type f -executable 2>/dev/null
-
-# 隐藏文件
-find / -name ".*" -type f -newermt '-7 days' 2>/dev/null | head
-
-# 不可变属性（攻击者常给文件加 +i 防删）
-lsattr -R /usr/bin 2>/dev/null | grep -E "^\S+\s+i"
-```
-
-**"chattr +i" 是恶意软件的常见手法**：文件加了不可变属性，`rm` 会报 Operation not permitted。
-
-**去掉**：
-
-```bash
-chattr -i /path/to/file && rm -f /path/to/file
-```
-
-**校验关键命令是否被替换**：
-
-```bash
-# 用 rpm/dpkg 校验包完整性
-rpm -Va | grep -E "^..5"          # RHEL 系
-debsums -c                        # Debian 系
-
-# 或与已知好包比对
-rpm -qf /usr/bin/ps
-```
-
-**"ps 被替换"的识别**：
-
-```
-① ps 输出的进程数 < /proc 里数字目录数
-② ps 看不到某个明显的进程
-③ 文件大小/修改时间异常
-```
-
-**最可靠的办法**：**用静态编译的 busybox 或从干净机器拷一份工具来排查**。
-
-```bash
-# 用干净的工具
-/opt/clean/busybox ps
-/opt/clean/busybox netstat -antp
-```
-
-### ④ 启动层（持久化）
-
-```bash
-# cron
 crontab -l
 ls -la /etc/cron.d /etc/cron.hourly /etc/cron.daily
-cat /etc/crontab
-
-# systemd
 systemctl list-units --type=service --state=running
-ls -la /etc/systemd/system/
-grep -r "ExecStart" /etc/systemd/system/*.service
-
-# rc.local / init
-cat /etc/rc.local 2>/dev/null
-
-# 用户级
-ls -la ~/.config/autostart 2>/dev/null
-
-# SSH 后门
-cat ~/.ssh/authorized_keys
-grep -r "command=" /root/.ssh/ 2>/dev/null
-```
-
-**最隐蔽的持久化**：
-
-```
-① systemd 的 timer（不只 service）
-② ld.so.preload（劫持所有动态链接）
-③ PAM 模块（登录时执行）
-④ /etc/profile.d/ 下的脚本（登录即执行）
-```
-
-```bash
-# 检查 ld.so.preload（这是 rootkit 的经典手法）
+grep -r "ExecStart" /etc/systemd/system/
+cat /etc/rc.local
 cat /etc/ld.so.preload
-
-# 检查 PAM
-ls -la /lib*/security/ | head
-grep -r "pam_exec" /etc/pam.d/
+cat ~/.ssh/authorized_keys
 ```
 
-**`/etc/ld.so.preload` 里有东西 → 几乎可以确定被挂钩了**。
+可疑 systemd 单元先 stop 再 mask，防止被其他单元拉起；timer 与 service 同样要查，攻击者常把重启逻辑藏在定时器里。
 
-### ⑤ 账号层
+账号层也要一并看：列出 UID 为 0 的非 root 账号、有登录 shell 的账号、空密码账号与 sudo 授权，核对最近登录与失败登录记录；authorized_keys 里陌生公钥和带 `command=` 的受限命令都是后门线索。低权限账号也可能被用来潜伏，不能只盯 root。
+
+### 完整性校验：chkrootkit 与 rpm -Va 识别被替换命令
+
+排查工具本身可能被篡改：ps 看不到某些进程、netstat 隐藏连接，就是典型迹象。用包管理校验关键命令是否被替换：RHEL 系 `rpm -Va` 列出校验异常的文件，重点看二进制被改动；Debian 系用 debsums。`chkrootkit` 作为辅助扫描，检查常见 rootkit 痕迹与可疑文件，但结果需要人工复核，不能单凭它下结论。最稳妥的方式是从干净机器拷一套静态编译工具（如 busybox）来比对进程、网络与文件列表。
 
 ```bash
-# UID 为 0 的非 root 账号
-awk -F: '$3==0 {print}' /etc/passwd
-
-# 有 shell 的账号
-awk -F: '$7 !~ /nologin|false/ {print $1, $7}' /etc/passwd
-
-# 空密码账号
-awk -F: '$2=="" {print $1}' /etc/shadow
-
-# sudo 权限
-cat /etc/sudoers
-ls -la /etc/sudoers.d/
-
-# 最近登录
-last -a | head -20
-lastb -a | head -20
+rpm -Va | grep -E "^..5"
+rpm -qf /usr/bin/ps
+chkrootkit
 ```
 
-**"新增的 UID 0 账号"是最常见的后门**：
+识别替换还可交叉比对：`ps` 输出的进程数是否少于 `/proc` 下数字目录数量；二进制大小、修改时间与包记录是否一致；`ld.so.preload` 是否注入了陌生库。发现核心命令被替换，基本说明控制权较深，优先考虑重建而不是就地清理。
 
-```bash
-# 例：root2:x:0:0:...
-usermod -L root2      # 先锁
-# 再评估是否删除（保留证据先记录）
-```
+文件层补充排查：列出最近几天改动的可执行文件与隐藏文件，重点看 `/tmp`、`/dev/shm`、`/var/tmp`、`/run`；用 `lsattr` 检查被加上不可变属性的文件，恶意程序常靠 `+i` 防止被删除，清除前先 `chattr -i`。内核模块用 `lsmod` 与 `modinfo` 核对，名字古怪、无签名或与硬件无关的模块要重点标记；内核级 rootkit 普通命令看不到挂钩，发现迹象直接按重建处理，不在原机反复取证清理。
 
-### ⑥ 内核层
+### 取证顺序与断网处置：先留证再清理
 
-```bash
-# 内核模块
-lsmod
-cat /proc/modules
+处置顺序不能反：先隔离网络再采集证据，最后才清理。断网优先用云安全组或防火墙封掉出入流量，只保留运维管理通道，避免样本继续外联或横向扩散；不要直接关机，内存中的进程、连接与密钥会丢失。采集证据包括进程列表、连接表、监听端口、持久化配置、可疑样本与哈希，样本从 `/proc/<pid>/exe` 复制并算 sha256 留存。确认持久化点后再停服务、mask 单元、去除不可变属性并删除文件；最后轮换 SSH key、数据库密码、云 AK/SK 与 CI token，并排查同网段是否被横向登录。内核模块异常、ld.so.preload 挂钩或命令被替换到无法可信排查时，结论是从可信镜像重建，迁移业务数据，而不是在原机上反复清理。
 
-# 可疑模块（名字古怪、无签名）
-modinfo <module> | grep -E "filename|description"
+取证时记录采集时间、主机名与操作人员，证据文件保留只读副本；清理动作单独列清单，每一步对应已确认的恶意项，避免误删业务文件。对外联 IP 与样本哈希补一份归属和用途记录，复盘时能回答"怎么进来、做了什么、影响范围多大"。同网段其他主机按相同入口复查，重点看是否使用同一口令或密钥登录。
 
-# 内核完整性（如启用）
-dmesg | grep -i "taint"
-```
+### 本章要点
 
-**内核级 rootkit 的迹象**：
-
-```
-① lsmod 里有陌生模块
-② /proc/kallsyms 里符号被改
-③ 系统调用表被 hook（普通手段看不到）
-```
-
-**结论**：**内核级被控 → 直接重建**，不要尝试清理。
-
-### 一个完整处置流程
-
-```bash
-# 1. 隔离（不关机）
-#    云安全组里封掉该主机的出入流量，只留运维通道
-
-# 2. 采集
-mkdir -p /evidence && cd /evidence
-ps -ef > ps.txt; ss -antp > ss.txt; lsmod > lsmod.txt
-cp /proc/<pid>/exe ./evil.bin
-sha256sum evil.bin > sha.txt
-
-# 3. 确认持久化点
-crontab -l > cron.txt
-ls -la /etc/systemd/system/ > units.txt
-cat /etc/ld.so.preload > ldpreload.txt
-
-# 4. 阻断（先停服务，避免反复拉起）
-systemctl stop <evil>.service
-# 或 mask（防被其他服务拉起）
-systemctl mask <evil>.service
-
-# 5. 清除
-chattr -i <files>
-rm -f <files>
-
-# 6. 轮换
-#    SSH key、数据库密码、云 AK/SK、CI token 全部换
-
-# 7. 重建（推荐）
-#    从可信快照/镜像重建，迁移业务数据
-```
-
-### 五个"排查时容易漏"的点
-
-```
-① 只查了 CPU 高，没查"网络外联"（挖矿常伴随 C2）
-② 只查了 root，没查普通账号（攻击者常用低权限账号潜伏）
-③ 只查了当前机器，没查横向（同网段其他机器）
-④ 只删了文件，没停服务（被 systemd 立刻拉起）
-⑤ 只清了恶意进程，没查"怎么进来的"（会再被进一次）
-```
-
-### 检查清单
-
-```
-□ 用干净工具排查（防 ps/netstat 被替换）
-□ 检查 /tmp /dev/shm 下的可执行文件
-□ 检查 (deleted) 的进程可执行文件并恢复
-□ 统计 ESTAB 连接与可疑端口
-□ 检查 cron / systemd / rc.local / profile.d
-□ 检查 /etc/ld.so.preload（重点！）
-□ 检查 UID=0 账号与 authorized_keys
-□ 检查 lsmod 有无陌生模块
-□ 检查关键命令完整性（rpm -Va / debsums）
-□ 停服务 + mask（防拉起）再清除
-□ 轮换所有密钥
-□ 排查同网段横向
-□ 结论：内核级被控 → 重建
-```
+- 先定性挖矿、跳板还是被扫描：算力占用、主动外联、入站扫描三类痕迹位置不同。
+- top -H 看线程，ps --forest 看父子，/proc/<pid>/exe 与 lsof -p 追真实路径与句柄。
+- ss -tnp 与 ss -lntp 对照白名单分辨矿池、C2 与扫描流量，UDP/DNS 一并检查。
+- 持久化查 cron、systemd service/timer、rc.local，再查 ld.so.preload、PAM 与 SSH 后门。
+- rpm -Va、debsums 与 chkrootkit 校验命令完整性，工具可疑时用干净静态工具比对。
+- 先隔离留证再清理取证，轮换全部凭据并排查横向；内核级被控直接重建。

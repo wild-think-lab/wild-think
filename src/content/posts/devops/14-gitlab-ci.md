@@ -1,281 +1,110 @@
 ---
 title: GitLab CI 从零到可用：一份能直接抄的流水线
-description: 从 .gitlab-ci.yml 的最小可用版本，到缓存、并行、制品、环境与手动审批，附十个常见报错。
+description: 流水线骨架含阶段作业脚本规则，缓存与制品分工，依赖图编排，变量与镜像登录，分支环境条件与手动发布。
 date: 2024-02-25
 tags: [Git,CI/CD,部署]
 ---
 
-### 最小可用版本
+### 起因：流水线能跑起来，但缓存、依赖和发布顺序总是乱
+
+从零写 GitLab CI 常见混乱：作业依赖说不清、缓存与制品混用、部署在所有分支乱跑、镜像登录变量无处放。本篇给一份可直接抄的流水线骨架，讲 stage、job、script、rules 结构，cache 与 artifacts 分工，needs 做 DAG 依赖，镜像登录变量传递，rules:if 控制分支环境，manual 卡住生产发布。
+
+### .gitlab-ci.yml 骨架：stage、job、script、rules
+
+流水线由 stage 串成阶段，每个 stage 下有若干 job，job 定义镜像、脚本和条件。顶层 `stages` 声明阶段顺序，job 里 `stage` 归属某阶段，`script` 是实际执行命令，`rules` 控制什么条件下作业运行。默认同阶段并行、阶段间顺序执行。一份最小流水线先有构建、测试、部署三个阶段，每个阶段挂对应作业。
 
 ```yaml
 stages:
-- build
-- test
-- deploy
+  - build
+  - test
+  - deploy
 
 build:
   stage: build
-  image: node:20
   script:
-  - npm ci
-  - npm run build
-  artifacts:
-    paths:
-    - dist/
-    expire_in: 1 week
+    - echo "编译产物"
 
 test:
   stage: test
-  image: node:20
   script:
-  - npm ci
-  - npm test -- --ci
+    - echo "跑测试"
+```
 
+作业命名见名知义，script 分步写清命令，失败的那条命令会让作业变红。`image` 指定作业运行的容器，没有镜像时用默认 runner 环境。`tags` 绑定具备特定能力的 runner。阶段划分不必一次过细，先让主干流程跑通，再拆出并行和条件作业。每个 job 只做一件事，便于定位失败环节。
+
+骨架搭好后先跑一条最简单的构建测试流水线，确认 runner 能拉起镜像、脚本能否执行，再往上加缓存、制品和部署。作业失败时先看脚本退出码和日志最后一步，区分是依赖没装上、编译错误还是测试不通过。yaml 缩进和列表符号要严格一致，层级错位是 CI 配置里最常见的语法问题。把公共的镜像、变量和脚本路径抽成可复用片段，后续多个作业引用同一份定义，避免每个 job 重复抄写。
+
+### cache 与 artifacts 的分工
+
+cache 用来加速重复下载的依赖，内容在作业和分支之间共享，允许失效，不保证完整；artifacts 是作业产出的可交付物，随流水线保存并传给后续阶段，需要时显式传递。依赖目录用 cache，构建出的二进制、包、测试报告用 artifacts。两者不要混用：把产物当缓存会丢，把依赖当制品会让制品体积膨胀。
+
+| 类型 | 用途 | 边界 |
+| --- | --- | --- |
+| cache | 加速依赖下载 | 可失效、跨作业共享 |
+| artifacts | 交付与传递产物 | 按保留期保存 |
+| needs 依赖 | 显式取上游制品 | 按作业引用 |
+| 内置变量 | 提交哈希、仓库地址 | 直接引用、不硬编码 |
+
+cache 声明路径和可选 key，按分支或语言分组，避免不同项目互相污染。artifacts 设置过期时间，部署产物可长期保留供回溯。后续作业需要上游制品时，用依赖或 needs 显式声明，不是自动拿到所有产物。清理策略上，缓存定期失效重建，制品只保留有交付价值的部分。
+
+### needs 做 DAG 依赖
+
+默认按 stage 顺序串行，`needs` 可以让作业直接依赖指定上游 job，跳过中间阶段形成有向无环图。并行的构建、快速测试先用 needs 接上，不必等整个阶段排完。needs 同时能声明下载对应 job 的 artifacts。依赖关系写清楚后，流水线既并行又不会乱序。
+
+```yaml
+test:
+  stage: test
+  needs:
+    - job: build
+      artifacts: true
+  script:
+    - echo "用上一步产物跑测试"
+```
+
+DAG 里避免循环依赖，needs 指向的 job 必须在同一条流水线内。并行作业之间如果共享同一产物，要明确谁产出、谁消费。阶段保留给宏观顺序，needs 处理细粒度依赖。调整流水线时核对依赖图：某作业迟迟不跑，常是 needs 指向的上游失败或没生成制品。
+
+用 needs 后，作业不再被动等待整个 stage 结束，只等它真正需要的那个上游。这样测试可以在构建完成后立即开始，多个快速检查并行推进，整体流水线时长缩短。随着作业增多，把依赖集中放在 needs 段统一管理，阶段只保留大的先后层次，避免 stage 嵌套过深让并行度降不下来。随着作业增多，把依赖集中放在 needs 段统一管理，阶段只保留大的先后层次，避免 stage 嵌套过深让并行度降不下来。
+
+### 变量与 CI_REGISTRY 登录
+
+流水线变量分项目级、组级和保护变量，敏感值存为 masked/protected 变量，不写进 yaml。登录容器镜像仓库时，用 CI 自带变量和预置凭据拼接登录命令，作业里先登录再拉取或推送镜像。镜像地址、仓库地址用变量拼装，避免硬编码环境差异。
+
+```yaml
 deploy:
   stage: deploy
-  image: alpine:3.19
   script:
-  - apk add --no-cache openssh-client rsync
-  - eval $(ssh-agent -s)
-  - echo "$SSH_PRIVATE_KEY" | ssh-add -
-  - mkdir -p ~/.ssh && ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
-  - rsync -az --delete dist/ "$DEPLOY_USER@$DEPLOY_HOST:/srv/app/"
-  only:
-  - main
+    - docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+    - docker build -t "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA" .
 ```
 
-**三个关键点**：
+保护变量只在保护分支和标签可用，敏感凭据不要出现在普通分支作业里。CI_COMMIT_SHA 这类内置变量可直接用作镜像标签，保证可回溯。变量在脚本里引用要加引号，防止空值导致命令拼错。需要区分环境时，用环境变量注入不同配置，而不是复制多份部署脚本。
 
-```
-① artifacts 把产物传给后续 job（不重复构建）
-② only: main 让部署只在主分支跑
-③ 密钥放在 CI/CD Variables（不要在 yaml 里）
-```
+变量按可见范围分层：项目级只影响当前仓库，组级共享给组内项目，敏感值一律走保护和掩码变量，不在 yaml 里写明文。内置变量如提交哈希、分支名、流水线号可直接引用，用来打标签和记录版本。不同环境的连接地址、配置项通过变量注入，作业脚本保持通用。引用变量前确认它在当前作业和分支范围内可见，普通分支拿不到保护变量是正常现象，不要为了取凭据把变量降级为普通。
 
-### 缓存 vs 制品
+### rules:if 控制分支环境与手动发布
 
-```
-cache     同一 job 在不同流水线之间复用（如 node_modules）
-artifacts 同一流水线内 job 之间传递（如 dist、测试报告）
-```
+rules 按分支、标签、变更路径等条件决定作业是否运行。主干和合并请求跑构建测试，部署到预发随主干自动进行；生产部署设为 `when: manual`，由人点击触发，并限定保护分支和对应环境。条件写清后，普通分支不会误触生产发布。
 
 ```yaml
-# 缓存依赖（加速安装）
-cache:
-  key:
-    files:
-    - package-lock.json          # lock 变了缓存就失效
-  paths:
-  - node_modules/
-```
-
-**`cache:key:files`** 很重要：不写的话，依赖变了但缓存还是旧的，会出诡异问题。
-
-### 并行与矩阵
-
-```yaml
-test:
-  stage: test
-  parallel: 4                       # 跑 4 个副本
-  script:
-  - npm ci
-  - npx jest --shard=$CI_NODE_INDEX/$CI_NODE_TOTAL
-
-# 或按不同版本/环境
-lint:
-  parallel:
-    matrix:
-    - NODE_VERSION: ["18", "20", "22"]
-  image: node:$NODE_VERSION
-  script:
-  - npm ci && npm run lint
-```
-
-**`parallel: 4` 的收益**：测试从 4 分钟降到 1 分多（前提是测试能分片）。
-
-### 环境与手动审批
-
-```yaml
-deploy:staging:
+deploy_prod:
   stage: deploy
-  environment:
-    name: staging
-    url: https://staging.example.com
-  script:
-  - ./deploy.sh staging
-  only: [main]
-
-deploy:prod:
-  stage: deploy
-  environment:
-    name: production
-    url: https://example.com
-  script:
-  - ./deploy.sh production
-  when: manual                    # 手动点按钮
-  allow_failure: false            # 手动任务不能"跳过"
-  only: [main]
-```
-
-**`when: manual` + `environment: production`** 是"生产发布要点按钮"的标准做法。
-
-GitLab 的 Environment 还会记录"哪个版本部署到了哪个环境"，回滚时有据可查。
-
-### 完整的可抄版本（带规则）
-
-```yaml
-workflow:
   rules:
-  - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-  - if: '$CI_COMMIT_BRANCH == "main"'
-  - if: '$CI_COMMIT_TAG'
-
-default:
-  image: node:20
-  cache:
-    key:
-      files: [package-lock.json]
-    paths: [node_modules/]
-  before_script:
-  - npm ci --prefer-offline
-
-stages:
-- lint
-- test
-- build
-- deploy
-
-lint:
-  stage: lint
-  script: [npm run lint]
-
-unit:
-  stage: test
-  script: [npm run test:unit]
-  coverage: '/All files[^|]*\|[^|]*\s+([\d\.]+)/'
-  artifacts:
-    when: always
-    reports:
-      junit: reports/junit.xml
-      coverage_report:
-        coverage_format: cobertura
-        path: coverage/cobertura-coverage.xml
-
-build:
-  stage: build
-  needs: [lint, unit]
-  script: [npm run build]
-  artifacts:
-    paths: [dist/]
-    expire_in: 1 week
-
-deploy:prod:
-  stage: deploy
-  needs: [build]
-  environment:
-    name: production
-    url: https://example.com
-  script: [./ci/deploy.sh]
-  rules:
-  - if: '$CI_COMMIT_TAG'
-    when: manual
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
+      environment: production
+  script:
+    - echo "人工确认后发布生产"
 ```
 
-**`needs`** 让 job 不用等整个 stage 完成，直接依赖具体 job → 流水线更快。
+`rules:if` 可以组合分支、变量和变更路径，多条件按顺序匹配。手动作业不是自动跳过，而是等待人工触发；配合环境记录可看到每次部署到哪个环境。预发与生产的脚本尽量共用，只在环境变量和触发条件上区分。发布前保留制品和版本号，失败时能回滚到上一个可用版本。
 
-### 十个常见报错
+条件匹配按 rules 顺序从上到下，命中第一条就决定后续动作，因此先写更具体的分支规则，再写兜底条件。`changes` 可只在指定路径文件变更时跑作业，适合前端、后端分开构建的项目。手动触发的生产作业要配合审批权限，避免任何人都能点发布。每次部署记录提交哈希、触发人和环境，回滚时能定位到对应制品。把不同环境的差异收敛到变量和环境定义里，部署脚本本身保持一份，减少复制带来的不一致。
 
-**① `This job is stuck because you don't have any runners online`**
+### 本章要点
 
-```
-原因：没有可用的 Runner 或 tag 不匹配
-处理：检查 Runner 的 tag 与 job 的 tags 是否一致
-```
-
-**② `Permission denied (publickey)`**
-
-```
-原因：SSH 私钥格式或 known_hosts 问题
-处理：私钥要用"原文"（含 BEGIN/END 行），不要 base64
-```
-
-**③ `npm ci` 报 lock 文件不同步**
-
-```
-原因：package.json 改了但 lock 没更新
-处理：本地 npm install 后提交 lock
-```
-
-**④ 缓存没生效**
-
-```
-原因：cache:key 没写 files，或 Runner 是 docker executor 且没配 volume
-处理：加 cache:key:files；Runner 配 /cache 目录
-```
-
-**⑤ 制品太大导致上传慢**
-
-```
-处理：只传必要文件（dist 而不是整个仓库），加 expire_in
-```
-
-**⑥ `rules` 与 `only` 混用**
-
-```
-❌ 同时写 only/except 和 rules → 报错或行为诡异
-✅ 只用一个（新版推荐 rules）
-```
-
-**⑦ 变量里带特殊字符导致 shell 报错**
-
-```
-处理：用引号包裹 "$VAR"，或在变量设置里标记为"masked"
-```
-
-**⑧ MR 流水线重复跑**
-
-```
-原因：push 到分支 + 开 MR → 两条流水线
-处理：workflow:rules 里排除 branch pipeline（只保留 MR）
-```
-
-**⑨ 部署脚本没有执行权限**
-
-```
-处理：script 里 chmod +x，或直接 bash ./deploy.sh
-```
-
-**⑩ 超时**
-
-```
-默认 job 超时 60 分钟（可项目设置里改）
-处理：拆分长 job，或用 needs 并行
-```
-
-### 安全检查清单
-
-```
-□ 密钥放 CI/CD Variables（masked + protected）
-□ protected 变量只对 protected 分支可用
-□ 部署 job 用 environment（可追溯）
-□ 生产部署 when: manual
-□ 不在 yaml 里 echo 密钥
-□ Runner 的 executor 权限受限（docker executor，不用 shell executor 跑公网项目）
-□ 第三方镜像固定 digest 或版本
-```
-
-**`protected` 变量的意义**：只有受保护分支（如 main）才能读到，避免"任何分支都能拿到生产密钥"。
-
-### 检查清单
-
-```
-□ 有 cache（含 key:files）
-□ 有 artifacts（build 传给 deploy）
-□ 部署只在 main/tag
-□ 生产手动审批
-□ 用 needs 缩短流水线
-□ 测试有覆盖率与 junit 报告
-□ 变量设 masked + protected
-□ 不混用 rules 与 only
-□ 镜像固定版本而非 latest
-```
+- 顶层 stages 定阶段顺序，job 归属阶段、写 script 与 rules，单作业只做一件事便于排错
+- cache 管可失效的依赖加速，artifacts 管需传递和留存的产物，二者不要混用
+- needs 显式声明上游依赖与制品，形成 DAG 并行，避免循环依赖和无序传递
+- 敏感凭据存 masked/protected 变量，用内置 CI 变量登录镜像仓库，镜像标签挂提交哈希
+- rules:if 按分支标签路径控制运行，预发自动、生产 manual 人工触发并限定保护分支
+- 部署脚本跨环境共用，只换变量与触发条件，保留制品和版本号以便回滚

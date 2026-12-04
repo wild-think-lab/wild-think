@@ -1,137 +1,89 @@
 ---
 title: Go 访问数据库：database/sql 与连接池
-description: 讲清 Open 只建池、Ping 验证、池参数按库容量反推，以及 rows 关闭、ErrNoRows 与超时控制。
+description: 连接数打满的三条成因，rows 未关闭与结果未消费泄漏，最长存活防僵死，Stats 水位和启动自检要点。
 date: 2024-08-05
 tags: [Go,数据库,工程化]
 ---
 
-### 起因：连接数在发布后被打满
+### 起因：服务上线后偶发 too many connections，池子里的连接到底漏在哪
 
-服务上线后压测，数据库侧看到连接数持续上涨，实例数一多就触到 `max_connections`。代码里每次请求都新建一个驱动连接，用完没有归还；连接池参数全用默认值，也没按数据库容量算过上限。排查方向不是换 ORM，而是先把 `database/sql` 自带的连接池用对。
+Go 服务接数据库，上线后常暴露连接池问题：高峰期报 `too many connections`，或复用被数据库端关掉的僵死连接。`sql.Open` 只初始化池，连接何时建、放多久、如何复用才是故障根源。本篇站在故障视角，讲连接打满成因、两类泄漏、连接最长存活时间、`db.Stats()` 水位与启动 Ping 自检；池参数与事务教学另文展开。
 
-这篇只讲标准库 `database/sql` 的用法：建池、验证、池参数、单次查询超时、行处理与错误分支，不涉及任何 ORM。
+### too many connections 的三条成因
 
-### sql.Open 只是建池，不等于连上了
-
-`sql.Open("mysql", dsn)` 返回一个 `*sql.DB`，它内部维护连接池，但这一步**不建立网络连接**，也不校验 DSN 是否正确。真正验证连通性要调 `db.PingContext`，拿 context 控制探测超时。
+数据库侧连接数被打满，常见三条路径。一是应用池上限设得过高，多个实例叠加超过数据库 `max_connections`；二是连接被借出后长期不归还，池里可用连接耗尽，每个请求再新开连接；三是连接泄漏——`rows` 没关闭、结果集没消费，连接一直被占用。判断先看数据库当前连接数与来源，再对照应用池配置，不要一上来就抬数据库连接上限。
 
 ```go
+// 初始化只建池，不代表连通；启动后 Ping 验证
 db, err := sql.Open("mysql", dsn)
-if err != nil {
-	return err
-}
-
-ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-defer cancel()
-if err := db.PingContext(ctx); err != nil {
-	return err
-}
+if err != nil { return err }
+if err := db.Ping(); err != nil { return err }
 ```
 
-`*sql.DB` 是长生命周期对象，通常在启动时建一次，传给业务层复用；不要每处理一个请求就 Open 一次、用完关闭。
+第一条成因要做容量反推：单实例池上限 × 实例数 + 备用连接 ≤ 数据库 `max_connections`，留出备份、迁移与人工排查的余量。第二条多由慢查询或阻塞事务占住连接，需要查长事务与慢 SQL。第三条是代码缺陷，靠规范与泄漏检测发现。三条路径处置方向不同，混在一起只会反复重启服务、暂时压下告警。
 
-### 连接池三个参数怎么定
+### 连接泄漏：rows.Close 与未消费结果
 
-`SetMaxOpenConns` 限制最大打开连接数，`SetMaxIdleConns` 限制空闲连接数，`SetConnMaxLifetime` 限制连接最大存活时间。取值要按数据库侧的 `max_connections` 和应用实例数反推，而不是照搬默认值。
-
-```go
-db.SetMaxOpenConns(25)
-db.SetMaxIdleConns(25)
-db.SetConnMaxLifetime(time.Hour)
-```
-
-推算口径：数据库 `max_connections` 留出一部分给运维、迁移和其他实例，剩下的按应用实例数均分。比如库允许 200 个连接，预留 50，剩 150 分给 6 个实例，每实例上限 25，和上面的 `SetMaxOpenConns(25)` 对齐。`SetMaxIdleConns` 不超过 `MaxOpenConns`，空闲数留成和打开数一致，避免高峰时反复建连。`ConnMaxLifetime` 要短于数据库侧和中间件的空闲超时，防止连接被中间件断开后仍被复用。
-
-### 单次查询：context 控制超时
-
-每个查询调用都带上 context，用 `context.WithTimeout` 限定本次语句的等待上限。数据库慢查询或网络抖动时，context 到期会取消语句，不会让 goroutine 一直挂着。
+`Query` 返回的 `*sql.Rows` 持有一条连接，必须在读完后 `rows.Close()` 归还；忘记关闭，这条连接直到 `Rows` 被 GC 才可能释放，高峰期连接被慢慢耗光。即使只取一行，用 `QueryRow` 也要把结果扫描进变量，未消费的行同样占用资源。规范做法是拿到 `rows` 后立刻 `defer rows.Close()`，并在函数返回前读完全部行。
 
 ```go
-ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-defer cancel()
-
-row := db.QueryRowContext(ctx, "SELECT name FROM users WHERE id = ?", id)
-```
-
-长事务里的多条语句共用一个事务 context；单条短查询单独取超时即可。不要把 `context.Background()` 直接传进查询，那样没有任何超时上限。
-
-### 读行：defer Close 与 rows.Err()
-
-`QueryContext` 返回 `*sql.Rows`，用完必须关闭。标准做法是拿到 rows 后立刻 `defer rows.Close()`，并且遍历结束后检查 `rows.Err()`——遍历过程中的错误不会在 `range` 里自动抛出。
-
-```go
-rows, err := db.QueryContext(ctx, "SELECT id, name FROM users WHERE active = ?", true)
-if err != nil {
-	return err
-}
+rows, err := db.Query("SELECT id, name FROM users WHERE dept = ?", dept)
+if err != nil { return err }
 defer rows.Close()
 
 for rows.Next() {
-	var id int64
-	var name string
-	if err := rows.Scan(&id, &name); err != nil {
-		return err
-	}
-	_ = id
-	_ = name
+    var id int
+    var name string
+    if err := rows.Scan(&id, &name); err != nil { return err }
+    _ = id; _ = name
 }
-if err := rows.Err(); err != nil {
-	return err
-}
+if err := rows.Err(); err != nil { return err }
 ```
 
-`rows.Close()` 重复调用是安全的；即使遍历中途 return，defer 也会把连接归还池中。
+常见漏法：循环里提前 `return` 没触发关闭、把 `rows` 存到全局后没人回收、`QueryRow` 拿到 `sql.ErrNoRows` 之外的错误没处理。排查泄漏看 `db.Stats()` 里 `OpenConnections` 持续上涨、`Idle` 趋近于零，同时数据库连接数跟着涨。代码评审把 `Query` 后是否成对关闭列为检查项，压测时观察连接数是否在请求结束后回落。
 
-### ErrNoRows：查不到是正常分支
+### SetConnMaxLifetime 与僵死连接
 
-`QueryRowContext` 查不到记录时返回 `sql.ErrNoRows`。这不是错误，是"没有这条数据"的正常分支，单独判断，不要按失败处理。
+数据库侧有空闲超时（MySQL `wait_timeout`），到点会主动杀掉空闲连接；应用池并不知道，下次复用这条连接时就拿到一条已失效的僵死连接，报读写错误。解决办法是设 `SetConnMaxLifetime`，让池里连接在接近数据库超时之前主动过期重建，而不是复用被服务端关掉的连接。取值要小于数据库 `wait_timeout`，留出网络与时钟误差。
 
 ```go
-var name string
-err := db.QueryRowContext(ctx, "SELECT name FROM users WHERE id = ?", id).Scan(&name)
-switch {
-case errors.Is(err, sql.ErrNoRows):
-	return nil, ErrNotFound
-case err != nil:
-	return nil, err
-default:
-	return name, nil
-}
+// 连接最长存活小于 MySQL wait_timeout，避免拿到僵死连接
+db.SetConnMaxLifetime(30 * time.Minute)
+db.SetConnMaxIdleTime(5 * time.Minute)
+db.SetMaxOpenConns(50)
+db.SetMaxIdleConns(10)
 ```
 
-### Prepared Statement 与池耗尽时的表现
+只设最大空闲时间不够：连接被借出长期使用、或刚被服务端杀掉时，存活上限仍要兜底。`ConnMaxIdleTime` 控制空闲回收，`ConnMaxLifetime` 控制物理连接寿命，两者配合避免长期持有一条被对端关闭的连接。连接重建是池的正常行为，不必把存活时间设成无限；调参后观察新建连接频率与失效报错是否下降。
 
-重复执行的语句可以用 `db.PrepareContext` 预编译，返回 `*sql.Stmt`，再用 `stmt.QueryContext` 执行。预编译语句占用连接，用完要关闭；语句结构固定、执行频繁时收益明显，一次性查询直接用 `QueryContext` 即可。
+### db.Stats 看池子水位与启动自检
 
-连接池耗尽时，新的查询不会立刻报错，而是在获取连接这一步等 context 到期。表现为请求排队、goroutine 堆积，最终超时返回。观察池状态可以用 `db.Stats()` 看打开连接数和等待计数；等待计数持续上升说明上限设小了或连接归还不及时。
+`db.Stats()` 给出池内连接画像：`OpenConnections` 打开总数、`Idle` 空闲可复用、`InUse` 正在使用、`MaxOpenConnections` 上限，还有等待连接的计数。水位判断看 InUse 是否长期贴近上限、等待计数是否增长、Idle 是否长期为零；持续高水位说明池太小或连接被占住，等待堆积会直接放大请求延迟。
 
-池状态可以在运行时导出，方便确认连接是否按上限分配、是否存在等待。定位时先看数据库侧连接数，再对照进程内 `db.Stats()` 的计数。
-
-```bash
-# 数据库侧当前连接数（按实际客户端工具执行）
-mysql -h db.internal -e "SHOW STATUS LIKE 'Threads_connected';"
-
-# 进程内观察 OpenConnections、InUse、Idle 与等待计数
-./app -metrics :9090
+```go
+st := db.Stats()
+log.Printf("open=%d idle=%d inuse=%d max=%d waits=%d",
+    st.OpenConnections, st.Idle, st.InUse, st.MaxOpenConnections, st.WaitCount)
 ```
 
-### 判断表：SQL 使用口径
+启动自检不能省：`sql.Open` 不验证连通，`Ping` 才真正建一条连接确认网络、账号、库名可用；服务在数据库未就绪时启动，应按策略重试或快速失败，而不是带着坏池运行。运行期把池水位指标接到监控，按 InUse 水位、等待次数、连接重建频率设告警。故障时先读数据库连接来源与长事务，再回看应用池配置与泄漏点，按三条成因逐项排除。
 
-| 情形 | 做法 | 判据 |
+连接池参数要结合数据库容量反推：`MaxOpenConns` 不是越大越好，过大的应用池叠加多实例会顶满数据库连接上限，过小则并发排队。`MaxIdleConns` 决定保留的空闲连接数，过高占着不用的连接，过低则频繁新建连接增加握手开销。空闲连接被数据库端超时杀掉后，靠存活上限重建兜底，不要假设池里每条连接一直有效。慢查询与长事务是占住连接的主要内因，池配置只能缓解，根治要回到 SQL 与事务设计。
+
+排查泄漏有几个直接信号：`OpenConnections` 随请求量单调上涨不回落，`Idle` 长期为零，数据库侧连接数跟着应用增长；压测结束后连接数不下降，基本可判定有 rows 未关闭。代码里凡是 `Query`、`QueryContext` 返回的结果集，统一在拿到后立即 `defer rows.Close()`，循环结束后再检查 `rows.Err()`。封装数据访问层时把关闭动作收进公共方法，避免每个业务函数各自忘记；评审时把结果集成对出现列为硬性检查项，压测观察连接归还曲线作为上线依据。
+
+| 现象 | 典型成因 | 处置方向 |
 | --- | --- | --- |
-| 启动时建立连接 | `sql.Open` 后 `PingContext` 验证 | Open 不连库，DSN 错误要靠 Ping 暴露 |
-| 连接数上限 | 按库 `max_connections` 与实例数均分 | 单实例上限不超过均分结果 |
-| 每条查询 | 带 `context.WithTimeout` | 防止慢查询拖垮 goroutine |
-| 遍历结果集 | `defer rows.Close()` 后检查 `rows.Err()` | 遍历错误不会自动抛出 |
-| 查不到记录 | 单独判 `sql.ErrNoRows` | 这是正常分支，不是失败 |
-| 高频重复语句 | `PrepareContext` 预编译 | 语句固定、执行频繁才值得 |
-| 池打满 | 先看 `db.Stats()` 等待计数 | 等 context 到期，不是即时报错 |
+| too many connections | 池上限叠加超数据库上限 | 按实例数反推连接配额，留备用余量 |
+| 连接数只涨不落 | rows 未关闭、结果未消费泄漏 | 成对 Close，评审与压测核对归还 |
+| 偶发读写失败 | 复用被 wait_timeout 杀掉的僵死连接 | 设 ConnMaxLifetime 小于数据库超时 |
+| 请求延迟排队 | InUse 贴上限、等待计数增长 | 看慢查询长事务，必要时调池上限 |
 
 ### 本章要点
 
-- `sql.Open` 只建连接池，连通性靠 `PingContext` 验证，`*sql.DB` 长生命周期复用
-- 三个池参数按数据库连接上限和实例数反推，空闲数不超过打开数，存活时间短于中间件超时
-- 每条查询带独立超时 context，不用裸 `context.Background()`
-- rows 遍历后 `defer Close` 归还连接，并检查 `rows.Err()`
-- `sql.ErrNoRows` 是正常分支，用 `errors.Is` 单独判断
-- 池耗尽时查询在等连接，看 `Stats` 等待计数定位上限或归还问题
+- `sql.Open` 只初始化池，连通性靠 `Ping` 验证；连接数打满先分三条成因：配额过高、连接被占、代码泄漏。
+- `Query` 返回的 rows 必须 `defer Close()` 归还，未消费结果同样占用连接；提前返回也要保证关闭。
+- `SetConnMaxLifetime` 要小于数据库空闲超时，防止复用服务端已关闭的僵死连接；空闲与存活上限配合使用。
+- `db.Stats()` 看 Open/Idle/InUse/等待水位，长期高水位或等待堆积说明池小或连接被占。
+- 启动做 Ping 自检，池水位与重建频率接入监控；故障先查数据库连接来源和长事务，再回看应用池与泄漏。
+- 连接配额按实例数反推并留备用，不要靠抬高数据库 `max_connections` 掩盖池设计问题。

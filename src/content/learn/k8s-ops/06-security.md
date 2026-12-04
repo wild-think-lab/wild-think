@@ -7,180 +7,153 @@ minutes: 50
 
 ## 一、先弄懂它是什么
 
-集群安全像一栋办公楼的安保：大门门禁管谁能进（API 访问），办公室门锁管进来后能动什么（Pod 能力），楼层间通道管能走到哪（网络隔离），快递验货管搬进来的东西干不干净（供应链）。只锁大门不管钥匙落在谁手上，等于安保只做了一半；任何一层留了后门，其余几层的配置都会被绕过去。
+把集群安全想成园区分区：围墙划定命名空间边界，门禁（RBAC）决定谁能进哪栋楼，访客身份（ServiceAccount）限制随身权限，安检（准入与镜像策略）拦危险物品，监控录像（审计日志）事后还原谁在什么时候做了什么。边界先划清，权限按最小给，行为留痕可追溯。
 
-一句话定义：集群安全分 API、Pod、网络、供应链四层；RBAC 按最小权限授予身份能力，审计日志记录谁在什么时间做了什么操作。边界：本章讲集群侧安全基线与审计；密钥管理与外部密钥系统在配置章节展开。
+一句话定义：本章讲命名空间与 RBAC 边界、ServiceAccount 与令牌自动挂载、Pod Security Admission 三档、kube-apiserver 审计策略分级与落点、`kubectl auth can-i --as` 验证、镜像来源与准入控制。边界：RBAC 四象限与最小化写法另有章节，本篇聚焦边界划定与审计取证。
 
-这张表是本节的字典，卡住时回来查一行就行。
+### 四层安全边界总览
 
-| 词 | 一句话解释 |
-| --- | --- |
-| Role | 命名空间级权限规则，只作用于本命名空间 |
-| ClusterRole | 集群级权限，可跨命名空间使用，授予面更大 |
-| resourceNames | 把权限进一步限定到某几个具体资源对象 |
-| ServiceAccount | Pod 调用 apiserver 时使用的身份，简称 SA |
-| securityContext | 容器与 Pod 的运行身份、能力、文件系统等安全设置 |
-| PSA | Pod Security Admission，按 restricted/baseline/privileged 档位准入校验 |
-| NetworkPolicy | 按标签与命名空间限制 Pod 出入站流量的规则 |
-| 审计日志 | apiserver 记录的操作日志，分 None、Metadata、Request 三档 |
+第一层命名空间做资源与策略的分区；第二层 RBAC 约束主体对资源与动词的权限；第三层 Pod 安全标准限制容器运行姿态；第四层准入与镜像策略控制哪些镜像能进集群。四层叠加：边界决定活动范围，权限决定动作大小，安全标准限制姿态，准入拦截来源，审计记录行为。单层加固挡不住越界使用，需要各层按职责配合；审计贯穿前四层，把谁在边界内做了什么动作留成可回溯的记录。
+
+### 命名空间与 RBAC 边界
+
+命名空间把工作负载、配置与网络策略分区，跨区访问要显式放行。RBAC 用 Role/ClusterRole 绑 Subject，资源与动词尽量收窄：能看日志就不给 pod 全权限，能读 ConfigMap 就不绑写权限。权限边界按团队与环境切分，测试账号不挂生产角色。验证权限用 `auth can-i` 模拟目标身份，避免把"能登录"误当成"有操作权"。
+
+### ServiceAccount 与令牌自动挂载
+
+每个 Pod 可挂一个 ServiceAccount 作为 API 身份；默认挂载的令牌能访问 API，非必要应关闭自动挂载。`automountServiceAccountToken: false` 关掉 Pod 级令牌注入；不需要调 API 的工作负载用 `default` 之外的专用账号并收紧权限。令牌过期与轮换按集群策略管理，不把长期令牌写进镜像或配置。身份最小化：Pod 只拿完成任务所需的 API 权限。
+
+### Pod Security Admission 三档
+
+PSA 在准入时按三档约束 Pod 姿态：privileged 不限制，baseline 去掉明显危险项，restricted 对标加固基线（禁特权、限能力、禁止宿主命名空间与危险挂载）。命名空间按档打标签，新建 Pod 进入对应档位；历史应用先在 baseline 观察，再逐步向 restricted 收敛。违规 Pod 被拒或告警，档位策略与业务实际姿态匹配，避免一上来全 restricted 导致存量起不来。
+
+### API 审计策略分级与落点
+
+apiserver 审计记录谁在什么时间访问了什么资源、用什么动词。审计策略分级别：None 不记录，Metadata 记请求元数据（用户、资源、动词），Request 记请求体，Response 记响应体；级别越细数据量越大。审计日志按后端落点保存（日志文件或聚合系统），生产至少保留 Metadata 级别用于事后取证。敏感操作（删除资源、改绑定、提升权限）应能从审计中还原时间线；只看准入拒绝记录不足以追溯越权尝试。
+
+### 镜像来源与准入控制
+
+准入控制器在资源进入集群前校验：镜像必须来自受信仓库，高危漏洞与未签名镜像被拦截。策略可校验镜像仓库前缀、签名与扫描结果，禁止直接用公共 latest 镜像上生产。准入与 PSA 配合：准入管"哪份镜像能进"，PSA 管"容器以什么姿态跑"。镜像来源白名单按环境维护，测试与生产仓库分开，避免非受信制品混入。准入规则变更要先在测试环境验证，避免误拦正常业务镜像导致发布卡住。
 
 ## 二、动手：搭一套最小权限的安全基线
 
-**Step 1｜盘点四层边界与现有身份权限**
+1. 按环境与团队划分命名空间：
 
-为什么：先看清谁持有什么权限、Pod 开了哪些危险能力、网络是否默认互通，再决定收紧哪一层。
-
-```bash
-kubectl get clusterrolebindings -o wide
-# 预期：列出集群级绑定；重点核对谁被绑到 cluster-admin
-kubectl get roles -A
-# 预期：列出各命名空间 Role；识别过宽的 verbs 与 resources
-```
-
-偏差排查：发现长期持有 cluster-admin 的 CI 或个人账号，先按 Step 2 收回并改为命名空间最小权限；再逐个核对 Pod 的特权、hostPath、hostNetwork 设置。
-
-**Step 2｜写最小化 RBAC：优先 Role、限定资源与动作**
-
-为什么：权限面越小，凭据泄露后的爆炸半径越小；命名空间内能解决的不用 ClusterRole，能限定到具体资源就不放开整类。
-
-```yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata: {name: app-reader, namespace: app}
-rules:
-- apiGroups: [""]
-  resources: ["pods", "pods/log"]
-  verbs: ["get", "list", "watch"]
-- apiGroups: [""]
-  resources: ["configmaps"]
-  resourceNames: ["app-config"]
-  verbs: ["get"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata: {name: app-reader-bind, namespace: app}
-subjects:
-- {kind: ServiceAccount, name: ci, namespace: app}
-roleRef: {kind: Role, name: app-reader, apiGroup: rbac.authorization.k8s.io}
-```
+工作负载与配置分区，跨区访问显式放行，不共用一个大命名空间。
 
 ```bash
-kubectl apply -f role.yaml
-# 预期：Role 与 RoleBinding 创建成功；ci 身份只能读本命名空间指定资源
+kubectl create ns app-prod
+kubectl get ns
+# 预期：环境/团队命名空间分开，策略按命名空间落地
 ```
 
-偏差排查：规则里出现 verbs 为 `["*"]`、resources 为 `["*"]` 或绑定 cluster-admin，都是过度授权；按真实操作需要逐条收窄。不需要调用 apiserver 的 Pod，在 spec 里设 `automountServiceAccountToken: false`。
+边界先于权限；命名空间混放会让 RBAC 与网络策略难以收窄。
 
-**Step 3｜收紧 Pod 安全上下文与 PSA**
+2. 收紧 RBAC 并模拟身份验证：
 
-为什么：容器一旦以 root 或特权方式运行，被攻破后可直接波及节点；非 root、只读根文件系统、丢弃能力能挡掉大部分落地工具。
-
-```yaml
-securityContext:
-  runAsNonRoot: true
-  runAsUser: 1000
-  allowPrivilegeEscalation: false
-  readOnlyRootFilesystem: true
-  capabilities: {drop: ["ALL"]}
-  seccompProfile: {type: RuntimeDefault}
-```
+角色只给必要资源与动词，用 `auth can-i` 以目标身份核对。
 
 ```bash
-# 先以 warn 观察违规 Pod，确认收敛后再提升为 enforce
-kubectl label ns app pod-security.kubernetes.io/warn=restricted
-kubectl label ns app pod-security.kubernetes.io/enforce=restricted
-# 预期：违规 Pod 被准入拒绝；新调度不再落 privileged、root 等配置
+kubectl auth can-i get pods --as=system:serviceaccount:app-prod:reader
+# 预期：只读账号能 get pods；超出范围的动词返回 no
+kubectl auth can-i delete pods --as=system:serviceaccount:app-prod:reader
+# 预期：返回 no，证明删除权限未授予
 ```
 
-偏差排查：业务需要写临时目录，先挂 emptyDir 给可写路径，不要直接放开根文件系统写权限。
+权限按资源与动词收窄；能读日志不绑 pod 全权限，能读配置不绑写权限。
 
-**Step 4｜配默认拒绝的 NetworkPolicy**
+3. 关闭不必要的令牌自动挂载：
 
-为什么：默认放行的网络平面允许 Pod 间随意横向通信，一处被攻破就能蔓延；先拒绝全部入出站，再按需逐条放行。
+不调 API 的负载关闭自动挂载，专用账号收紧权限。
 
 ```yaml
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: {name: default-deny, namespace: app}
+# Pod 模板片段
 spec:
-  podSelector: {}
-  policyTypes: ["Ingress", "Egress"]
----
-# 在默认拒绝基础上，只放行 API 服务需要的入口与 DNS 出口
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: {name: api-allow, namespace: app}
-spec:
-  podSelector: {matchLabels: {app: api}}
-  ingress:
-  - from: [{namespaceSelector: {matchLabels: {name: ingress}}}]
-    ports: [{port: 8080}]
-  egress:
-  - to: [{namespaceSelector: {matchLabels: {name: dns}}}]
+  serviceAccountName: app-reader
+  automountServiceAccountToken: false
 ```
 
-偏差排查：策略不生效先确认 CNI 支持 NetworkPolicy；只拒绝入站不够，出站默认放行仍方便横向移动，两类都要覆盖。
-
-**Step 5｜配置审计日志三档与集中收集**
-
-为什么：出事时要靠审计回溯操作轨迹；三档记录深度不同，敏感资源需要记录请求体，普通操作记元数据即可控制体量。apiserver 需带 `--audit-policy-file` 与 `--audit-log-path` 启动参数。
-
-```yaml
-apiVersion: audit.k8s.io/v1
-kind: Policy
-rules:
-- level: RequestResponse
-  verbs: ["create", "update", "patch", "delete"]
-  resources:
-  - group: ""
-    resources: ["secrets", "serviceaccounts"]
-- level: Metadata
-  omitStages: ["RequestReceived"]
+```bash
+kubectl describe pod <pod> -n app-prod | grep -i automount
+# 预期：automountServiceAccountToken 为 false；需要调 API 的专用账号另授最小权限
 ```
 
-三档含义：None 不记录；Metadata 只记操作元数据（谁、何时、对哪个资源），不记请求体；Request 记录请求与响应体，体量最大，只给敏感资源使用。审计日志必须集中收集并对敏感操作告警，只存本地无人看等于没配。
+长期令牌不进镜像与配置；身份只拿完成任务所需的 API 权限。
 
-**Step 6｜核对五类被绕过路径**
+4. 给命名空间打 PSA 档位：
 
-为什么：配置看起来齐全，仍可能从 SA token、hostPath、privileged、hostNetwork、默认放行五条路径绕过去，逐项排查清单如下。
+先 baseline 观察存量，再向 restricted 收敛，违规被拒或告警。
 
-```text
-SA token 泄露：Pod 内凭据被带出或随日志外泄，先关闭不需要的自动挂载
-hostPath：挂载宿主机目录等于把节点文件系统交给容器，禁止业务使用
-privileged：特权容器拥有节点几乎全部能力，PSA 应直接拒绝
-hostNetwork：共用宿主机网络栈，可嗅探节点流量，按最小范围使用
-默认放行：未配默认拒绝策略，或 CNI 不支持导致规则空转
+```bash
+kubectl label ns app-prod pod-security.kubernetes.io/enforce=baseline
+kubectl label ns app-prod pod-security.kubernetes.io/audit=baseline
+# 预期：新建 Pod 按 baseline 校验，违规在准入与审计中可见
 ```
+
+存量应用先在 baseline 跑稳；restricted 前核对特权、能力与宿主挂载是否清理。
+
+5. 核对审计级别与镜像准入：
+
+生产至少保留 Metadata 级审计；镜像按受信仓库白名单准入。
+
+```bash
+kubectl get validatingadmissionpolicy
+# 预期：存在镜像来源、签名或扫描相关的准入策略
+# 审计后端落点：查看 apiserver 审计配置与日志/聚合系统保留级别
+```
+
+准入管镜像来源，PSA 管运行姿态；白名单按环境分开维护。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 某 Pod 能读写全集群资源 | 被绑定 cluster-admin 或通配 verbs | `kubectl get clusterrolebindings`；核对 roleRef 与规则 |
-| 容器内可写宿主机目录 | 配置了 hostPath 挂载 | describe Pod 查 volumes.hostPath；移除该挂载 |
-| 容器能力集包含 SYS_ADMIN 等 | privileged 或未丢弃 Linux 能力 | 查 securityContext.capabilities；drop ALL 并设非 root |
-| Pod 间可任意互通 | 无默认拒绝策略，或 CNI 不支持 NetworkPolicy | 查策略清单与 CNI 插件能力；补 Ingress/Egress 拒绝 |
-| 审计里看不到敏感操作请求体 | 该资源只配了 Metadata 档 | 对 secrets、serviceaccounts 提升到 RequestResponse |
-| 日志只在单节点本地 | 未做集中收集，节点重建即丢失 | 核对日志采集链路与远端存储；配敏感操作告警 |
-| 不需要调 apiserver 的 Pod 仍挂着 SA token | 未关闭 automountServiceAccountToken | 查 Pod spec；设 false 并清理挂载的 secret |
+| 普通账号能删生产 Pod | RBAC 绑了过宽的 ClusterRole 或动词 | `auth can-i --as` 模拟身份，核对 Role 资源与动词 |
+| Pod 携带多余 API 令牌 | 自动挂载未关闭，ServiceAccount 权限过大 | 查 `automountServiceAccountToken` 与账号绑定角色 |
+| 特权容器被准入放行 | 命名空间 PSA 档位为 privileged | 查 ns 的 PSA 标签与 enforce/audit 档位 |
+| 事后查不到谁做的操作 | 审计级别过低或未落保存 | 核对 apiserver 审计策略级别与后端保留配置 |
+| 公共 latest 镜像进了生产 | 准入缺镜像来源白名单 | 查准入策略的仓库前缀校验与签名要求 |
+| 跨命名空间互访失控 | 网络策略与 RBAC 边界未收窄 | 核对跨区访问规则与账号授权范围 |
+| 违规 Pod 静默启动 | PSA 只配 audit 未配 enforce | 查档位标签，违规应在准入被拒或告警 |
 
 ## 四、五个坑
 
-1. **只做 RBAC 不管 Pod 能力**：身份权限再小，特权容器或 hostPath 被攻破后仍能直达节点；API 层收紧的同时必须落地安全上下文与 PSA。
-2. **给 CI 或自动化账号发 cluster-admin**：自动化凭据一旦泄露就是全集群失守，且轮换与审计都困难。按命名空间授予 Role，限定 resourceNames 与具体 verbs，不发集群级管理员权限。
-3. **NetworkPolicy 只拒绝入站**：出站默认放行时，被攻破的 Pod 可以主动访问其他服务做横向移动；默认拒绝要同时覆盖 Ingress 与 Egress，再逐条放行。
-4. **审计开到最大档却没人看**：全量 RequestResponse 体量巨大，既拖慢 apiserver 又淹没关键事件；按资源分级设档，敏感操作单独告警，日志集中留存可回溯。
-5. **镜像来源不做校验**：供应链层没有白名单与验签，被篡改的镜像照常进集群，前面四层边界都会被镜像内的恶意代码利用。镜像只来自可信仓库，关键镜像按摘要固定并验签。
+1. **给账号绑 cluster-admin 求省事**
+   现象：账号能改任意资源，越权后难以追溯边界。
+   原因：RBAC 未按资源与动词收窄，用高权限角色兜底。
+   怎么避免：角色只给必要动作，用 `auth can-i` 模拟验证最小权限。
+
+2. **默认挂载的令牌不处理**
+   现象：Pod 令牌可访问 API，被攻破后扩大控制面。
+   原因：非必要负载保留自动挂载，账号用宽权限 default。
+   怎么避免：关闭自动挂载，专用账号授最小权限，令牌不落地到配置。
+
+3. **PSA 一上来全 restricted**
+   现象：存量应用因历史姿态被批量拒起，业务中断。
+   原因：没先 baseline 观察，档位超过现有应用承受度。
+   怎么避免：先 baseline 跑稳，清理特权与危险挂载后再升 restricted。
+
+4. **审计只留准入拒绝记录**
+   现象：越权尝试与敏感操作事后无法还原时间线。
+   原因：审计级别过低或后端未保留取证日志。
+   怎么避免：生产至少 Metadata 级别，敏感操作可回溯到用户与动词。
+
+5. **准入不校验镜像来源**
+   现象：非受信仓库、未签名镜像进入生产。
+   原因：缺仓库白名单与签名扫描策略。
+   怎么避免：准入按环境维护来源白名单，拦截高危与未签名制品。
 
 ## 五、检查清单
 
 ```text
-[ ] 盘点过 cluster-admin 绑定与各命名空间 Role，移除过度授权
-[ ] RBAC 优先用 Role 与 RoleBinding，规则限定 resources、verbs 与 resourceNames
-[ ] 不需要调 apiserver 的 Pod 关闭了 SA token 自动挂载
-[ ] 容器以非 root 运行、只读根文件系统、丢弃 ALL 能力并启用 seccomp
-[ ] PSA 在 warn 观察后提升为 enforce，违规 Pod 无法准入
-[ ] 配置了同时覆盖入站与出站的默认拒绝 NetworkPolicy，并确认 CNI 支持
-[ ] 审计按 None/Metadata/Request 分级，敏感资源记录请求体并集中收集告警
-[ ] 排查过 SA token、hostPath、privileged、hostNetwork、默认放行五条绕过路径
+[ ] 命名空间按环境与团队分区，跨区访问显式放行
+[ ] RBAC 角色资源与动词收窄，测试账号不挂生产角色
+[ ] 用 auth can-i --as 模拟目标身份，验证权限边界
+[ ] 不调 API 的 Pod 关闭 automountServiceAccountToken
+[ ] ServiceAccount 专用化，只授完成任务所需的 API 权限
+[ ] 长期令牌未写进镜像或配置，轮换策略明确
+[ ] 命名空间配 PSA enforce 与 audit 档位，违规可拒可告警
+[ ] 存量先 baseline 观察，清理后再向 restricted 收敛
+[ ] 生产审计至少 Metadata 级别，后端保留可追溯的操作记录
+[ ] 准入校验镜像受信来源、签名与扫描结果，测试生产仓库分开
 ```

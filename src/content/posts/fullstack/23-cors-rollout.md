@@ -1,84 +1,104 @@
 ---
 title: CORS 落地：预检、Cookie 与多域名的那些坑
-description: 讲清简单请求与预检请求差别、凭证模式下来源不能通配、跨站 Cookie 属性要求与多域名回显处理。
+description: 跨域落地：简单请求与预检触发条件，允许系列字段语义，带凭证限制，多域名回显与缓存标记，预检缓存与排障读法。
 date: 2024-09-26
 tags: [前端,后端,API,安全]
 ---
 
-### 起因：跨域带 Cookie 的接口，浏览器预检直接拦掉
+### 起因：前端调后端跨域报红，不知道是预检没过还是凭证没带
 
-前端页面在一个域名下，接口跑在另一个域名下，不带凭证时接口能调通；一旦请求里带上 Cookie，浏览器就报跨域错误。这类问题不是接口权限问题，而是浏览器的同源策略在拦截响应。这一篇只讲 CORS 在落地时的具体规则与坑：哪些请求会触发预检、凭证模式下响应头怎么配、多域名白名单怎么回显，以及网关和业务层重复设置头会造成什么冲突。
+前后端分离后浏览器报跨域错误，接口有时能通、有时被预检拦住，带 Cookie 时怎么配都不对，多域名环境分不清固定来源还是动态回显。本篇讲清简单请求与预检触发条件、Allow 系列字段含义，带凭证限制，多域名回显与 Vary，以及 Max-Age 和 403 排障。同源与网络层先排除，再看响应头。
 
-### 简单请求与预检：OPTIONS 与请求头
+### 简单请求与预检的触发条件
 
-跨域请求分两类。满足简单请求条件的（方法为 GET/POST/HEAD，头字段属于白名单集合，不含自定义头），浏览器直接发出，服务端在响应里回 `Access-Control-Allow-Origin`。不满足的请求，浏览器先发一个 `OPTIONS` 预检请求，带上 `Access-Control-Request-Method` 和 `Access-Control-Request-Headers`，询问服务端是否允许真实请求；预检通过后才发真实请求。
+浏览器把满足条件的请求归为简单请求：方法是 GET、HEAD、POST，头字段限于少数安全名单，`Content-Type` 为表单、纯文本等允许值，不带自定义头与凭证之外的特殊设置。不满足这些条件就先发预检 OPTIONS 请求，询问服务端是否允许实际请求的方法、头与来源，通过后再发真实请求。
 
-排查时先在浏览器网络面板看有没有 `OPTIONS` 请求及其状态码：预检失败表现为真实请求没发出，失败原因写在控制台。预检处理要在业务路由之前完成，OPTIONS 不进业务逻辑。怎么验证生效：构造一个带自定义头的接口请求，面板里先出现 OPTIONS 预检，预检响应允许后真实请求发出；简单请求直接进入真实请求阶段。
-
-### Allow-Origin 与 credentials：不能用通配
-
-带凭证（Cookie、授权头）的请求，响应必须满足两个条件：`Access-Control-Allow-Credentials` 为 `true`，并且 `Access-Control-Allow-Origin` 是具体的来源域名，不能是 `*`。规范里通配符 `*` 与凭证模式互斥，浏览器会拒绝这类响应。
-
-错误与正确配置的对照：
-
-```nginx
-# 错误：带凭证时 Allow-Origin 不能用通配
-add_header Access-Control-Allow-Origin "*";
-add_header Access-Control-Allow-Credentials "true";
-
-# 正确：回显具体来源域名
-add_header Access-Control-Allow-Origin "https://app.example.com";
-add_header Access-Control-Allow-Credentials "true";
+```text
+简单请求：直接发实际请求，响应头回允许来源
+预检请求：先 OPTIONS 问方法/头/来源，通过后再发实际请求
 ```
 
-服务端要从请求的 `Origin` 头判断是否在白名单内，命中才回显该来源；不在名单内不返回允许头。怎么验证生效：浏览器控制台无凭证相关拦截，响应头里 Allow-Origin 是具体域名而非 `*`，`Allow-Credentials` 为 `true`。
+判断卡在简单请求还是预检阶段，看浏览器网络面板有没有 OPTIONS 记录。自定义请求头、PUT/DELETE 方法、JSON 内容类型通常都会触发预检。预检失败时真实请求根本没发出，后端日志看不到实际接口调用，这一点常被误判为服务没收到请求。
 
-### Cookie 与 SameSite=None; Secure
+### Allow 系列字段的语义
 
-跨站带 Cookie 时，Cookie 自身属性也要配合。`SameSite=None` 才允许跨站发送，且必须同时带 `Secure`，即只在 HTTPS 下传输；缺任一条件浏览器都不会把 Cookie 带上。这与 CORS 是两层约束：CORS 决定响应是否被浏览器读取，Cookie 属性决定凭证是否被浏览器发出。
+`Access-Control-Allow-Origin` 声明允许的来源；`Access-Control-Allow-Methods` 允许的方法；`Access-Control-Allow-Headers` 允许携带的自定义头；`Access-Control-Allow-Credentials` 表示是否允许携带凭证；`Access-Control-Max-Age` 缓存预检结果的秒数。每个字段回答浏览器一个具体问题，缺哪个头就报对应限制。
 
-后端下发 Cookie 的示例口径：
+```http
+Access-Control-Allow-Origin: https://app.example.com
+Access-Control-Allow-Methods: GET, POST, PUT, DELETE
+Access-Control-Allow-Headers: Content-Type, Authorization
+Access-Control-Allow-Credentials: true
+Access-Control-Max-Age: 600
+```
+
+| 响应头 | 作用 | 常见错误 |
+| --- | --- | --- |
+| Allow-Origin | 允许的来源 | 多域名时写死错误来源 |
+| Allow-Methods | 允许的方法 | 漏掉实际用到的 PUT |
+| Allow-Headers | 允许的自定义头 | 没回显前端带的头 |
+| Allow-Credentials | 是否带凭证 | 与通配来源冲突 |
+| Max-Age | 预检缓存时长 | 设 0 导致每次重复预检 |
+
+预检返回的允许方法与头要覆盖实际请求用到的集合，漏一个就被浏览器拦下。响应头是服务端或网关加的，前端无法绕过浏览器校验。排障时先看 OPTIONS 与实际请求各自的响应头，对比缺哪一项。
+
+### 带 Cookie：不能用通配，必须开凭证
+
+请求携带 Cookie 或凭证时，前端要设置凭证模式，服务端 `Allow-Credentials` 为 true，且 `Allow-Origin` 不能返回 `*`，必须回显具体来源。通配来源与凭证同时使用会被浏览器拒绝，即使后端返回了也不生效。凭证场景下来源必须一一匹配，不能图省事用星号。
 
 ```javascript
-response.setHeader(
-  'Set-Cookie',
-  'session=abc123; Path=/; SameSite=None; Secure; HttpOnly'
-);
+// 前端携带凭证
+fetch('/api/order', { credentials: 'include' })
 ```
 
-本地 HTTP 调试时注意：`SameSite=None; Secure` 的 Cookie 在非 HTTPS 下不会被保存，本地联调需要用 HTTPS 环境或单独的开发 Cookie 配置。怎么验证生效：请求发出时请求头里携带了 Cookie，响应下发的 Cookie 属性包含 `SameSite=None; Secure`，浏览器应用存储中 Cookie 状态正常。
-
-### 多域名白名单回显与 Vary: Origin
-
-一个后端可能服务多个前端域名。做法是维护来源白名单，请求 `Origin` 命中名单后，把该 Origin 原样回显到 `Access-Control-Allow-Origin`，而不是写死单一域名。回显时必须配合 `Vary: Origin`：缓存层按来源区分缓存内容，否则不同域名命中同一份缓存响应，会把 A 域名的允许头发给 B 域名。
-
-| 来源情形 | 响应处理 | 不该做的事 |
-| --- | --- | --- |
-| 请求 Origin 在白名单内 | 回显该 Origin，带允许凭证头 | 回显 `*` 或写死其他域名 |
-| 请求 Origin 不在名单内 | 不返回 CORS 允许头 | 为方便调试放行全部来源 |
-| 多域名共用后端 | 配 `Vary: Origin` 区分缓存 | 不带 Vary 让缓存串域名 |
-| 预检请求 | 放行方法与头字段，不进业务 | OPTIONS 被业务路由 404 |
-| 带凭证请求 | 凭证头与具体 Origin 同时满足 | 只配 Allow-Credentials 不核对来源 |
-
-怎么验证生效：分别用两个白名单域名发请求，响应 Allow-Origin 与各自 Origin 对应，缓存响应随 Origin 区分，非白名单来源拿不到允许头。
-
-### 预检缓存与网关、业务层的头冲突
-
-预检结果可以被浏览器缓存，`Access-Control-Max-Age` 给出缓存秒数，缓存期内同一接口不再重复发 OPTIONS。设这个值要权衡：过长的预检缓存会在后端策略调整后延迟生效，过短则预检请求频繁。
-
-头冲突是落地时常见问题：网关层统一加了 CORS 头，业务框架又重复设置一次，响应里出现两个 `Access-Control-Allow-Origin`，浏览器视为非法。统一口径：CORS 头在网关或业务层只在一处设置，另一处关闭；上线前检查响应头不重复、不打架。
-
-```nginx
-add_header Access-Control-Max-Age "600";
-add_header Vary "Origin";
+```http
+HTTP/1.1 204 No Content
+Access-Control-Allow-Origin: https://app.example.com
+Access-Control-Allow-Credentials: true
 ```
 
-怎么验证生效：预检响应带 `Access-Control-Max-Age`，二次访问同接口不再重复预检；响应头中各 CORS 字段只出现一次，网关与业务层没有重复追加。
+跨域 Cookie 还要配合 SameSite、Domain 与安全属性设置，CORS 只解决浏览器跨域放行，不替代 Cookie 自身策略。二级域名、多环境来源分别纳入允许清单，不要把生产来源开到测试环境。凭证相关报错在控制台指向凭证与来源不匹配，先核对这两项。
+
+### 多域名动态回显与 Vary: Origin
+
+允许多个来源时，服务端校验请求 `Origin` 是否在白名单内，命中后把该来源原样回显到 `Allow-Origin`，而不是返回列表或通配。响应带上 `Vary: Origin`，告诉缓存节点不同来源要分别缓存，避免一个来源的响应被复用给另一个来源。白名单校验在服务端完成，不能把校验完全交给浏览器。
+
+```http
+Access-Control-Allow-Origin: https://app.example.com
+Vary: Origin
+Access-Control-Allow-Credentials: true
+```
+
+几种做法中，回显固定单来源只适合简单站点；白名单动态回显配合 Vary: Origin 保证缓存安全；返回通配在凭证场景与浏览器冲突被拒，只在无凭证时可用；把来源列表拼进头浏览器不识别，不应使用。
+
+来源缺失的同源请求不强制返回允许头；重定向、二级跳转场景核对最终来源是否仍在白名单。网关、CDN 可能覆盖或丢失响应头，动态回显在最靠近后端的一层处理，并验证缓存层没有改写。新增域名时先加白名单再发布前端入口。
+
+### Max-Age 与预检 403 排障
+
+`Max-Age` 让浏览器在一段时间内缓存预检结果，减少重复 OPTIONS；设得过长，来源或方法变更后旧缓存仍可能影响，调试时可临时设 0。预检返回 403 时，先读 OPTIONS 响应：是来源不在白名单、方法或头没被允许，还是网关鉴权拦截了 OPTIONS 请求。
+
+```bash
+# 直接复现预检请求，查看响应头
+curl -i -X OPTIONS https://api.example.com/order \
+  -H "Origin: https://app.example.com" \
+  -H "Access-Control-Request-Method: PUT" \
+  -H "Access-Control-Request-Headers: Authorization"
+```
+
+排障时按现象对号入座：OPTIONS 返回 403/404 先看网关或路由是否放行预检；真实请求被拦且没有 OPTIONS，多为简单请求来源不匹配；凭证报错查是否用了通配来源或没开 Credentials；多来源串缓存是缺少 Vary: Origin；每次都发 OPTIONS 则是 Max-Age 过短或缓存失效。
+
+OPTIONS 常被鉴权中间件当成需要登录的请求拦下，要让预检匿名通过。排障区分浏览器控制台报错、实际响应头与网络层连通：能 curl 通但浏览器拦，基本是 CORS 头问题；curl 也不通则是网络或服务本身问题。结论落到具体缺失的头或来源，再对应配置修改。
+
+预检请求本身不带业务报文，排查时不要在 OPTIONS 上找业务参数；重点看响应头是否回了正确的来源、方法与头。跨域报错在浏览器控制台给出具体缺失项，按提示对照服务端返回头。网关、负载均衡与 CDN 任一环节都可能改写或移除 CORS 头，逐层确认响应头到达浏览器时仍然完整。
+
+预检缓存时长按变更频率设定，接口频繁调整时缩短 Max-Age，避免旧的允许范围长期驻留浏览器。
+
+来源白名单在服务端统一维护，新增域名走配置发布，不在代码里散落判断。
 
 ### 本章要点
 
-- 不满足简单请求条件的跨域调用先发 OPTIONS 预检，带 `Access-Control-Request-Method`/`Headers`，预检要在业务路由前处理
-- 带凭证时 Allow-Origin 必须是具体域名，通配 `*` 与 `Allow-Credentials: true` 互斥
-- 跨站 Cookie 要 `SameSite=None; Secure`，这是浏览器发凭证的前提，与 CORS 读取响应是两层约束
-- 多域名按白名单回显 Origin 并配 `Vary: Origin`，避免缓存把允许头串给其他域名
-- `Access-Control-Max-Age` 控制预检缓存时长；CORS 头只能一处设置，网关与业务层重复追加会导致响应非法
+- 简单请求直发，自定义头/特殊方法触发 OPTIONS 预检，预检没过真实请求不发出。
+- Allow 系列头分别约束来源、方法、头、凭证与缓存，缺哪个浏览器报哪项。
+- 带凭证必须回显具体来源并开 Credentials，`*` 与凭证不能共存。
+- 多来源白名单校验后动态回显，配 `Vary: Origin` 防止缓存串用。
+- Max-Age 控制预检缓存，403 先分清是来源方法头不允许还是网关拦下 OPTIONS。

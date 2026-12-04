@@ -1,149 +1,84 @@
 ---
 title: MySQL 主从复制与备份恢复：能回滚才算有数据库
-description: binlog 三种格式、主从搭建的六个关键参数、延迟与不一致排查，以及一次完整的 xtrabackup + binlog 时间点恢复。
+description: 重心放在备份与时间点恢复演练：全备记录位点、binlog 回放到误删前一刻，精确停点并验证能回到指定时刻。
 date: 2021-12-02
 tags: [MySQL,主从复制,备份]
 ---
 
-### 先定一个基线
+### 起因：备份天天在跑，误删后却不知道能回到几点
 
-数据库的三件保命装备：
+数据库每天有备份任务，文件也在增长，但真发生误删表或错误更新时，才发现备份只能回到昨夜，白天的数据全丢。备份"存在"不等于"能恢复到指定时刻"，能不能回滚、能回到哪个时间点，才是备份体系真正的验收标准。本篇重心放在备份与时间点恢复演练上：全备如何记录位点，binlog 如何回放到误删前一刻，如何用精确停点控制恢复边界，并在演练里验证能回到 10:03 之前。
 
-1. **全量备份**（每周或每天），可恢复。
-2. **binlog 持续保留**（不少于 7 天），支持按时间点恢复。
-3. **一个从库**，用于读扩展 + 备份落地 + 故障切换。
+### 全备怎么留可回放的位点
 
-缺任何一件，"删库跑路"就从段子变成事故。
+逻辑全备用 `mysqldump`，关键是保证一致性并记录 binlog 位点。`--single-transaction` 在事务内导出 InnoDB 数据，避免长时间锁表；`--source-data`（旧版本为 `--master-data`）把当前 binlog 文件名和位置写进备份文件，作为后续回放的起点。没有位点记录，恢复时就不知道从哪个 binlog、哪个位置开始追，时间点恢复无从谈起。
 
-### binlog 三种格式
-
-| 格式 | 记录内容 | 优点 | 缺点 |
-| --- | --- | --- | --- |
-| STATEMENT | SQL 语句 | 日志小 | 含 `NOW()`、`UUID()` 的函数会不一致 |
-| ROW | 行变更前后镜像 | 主从强一致，可做闪回 | 日志大 |
-| MIXED | 自动切换 | 折中 | 排查复杂 |
-
-生产建议 **ROW + `binlog_row_image=FULL`**，配合 `binlog2sql` / `my2sql` 可以做误删闪回。
-
-```ini
-[mysqld]
-server_id = 1
-log_bin = /var/lib/mysql/binlog
-binlog_format = ROW
-binlog_row_image = FULL
-binlog_expire_logs_seconds = 604800    # 7 天
-sync_binlog = 1
+```bash
+# 一致性全备并记录 binlog 位点（示例）
+mysqldump --single-transaction --source-data=2 --all-databases \
+  --routines --triggers > full-20260301.sql
 ```
 
-### 搭建主从：六个必须对齐的参数
+备份完成后核对文件里记录的位点和文件名，把它与备份版本、时间一起归档。全备要定期做，binlog 连续保留在全备覆盖区间内；binlog 被清理得比全备周期还短，中间的历史就断了。演练用的备份先恢复到隔离实例，不直接动生产。
 
-```ini
-# 主库
-server_id = 1
-log_bin = /var/lib/mysql/binlog
-binlog_format = ROW
+全备之外还要关注备份完整性：导出能否成功导入、对象是否齐全、触发器和存储过程是否带上。备份文件存放位置与生产库分开，避免同一块盘损坏时一起丢。记录全备生成耗时和体量，作为恢复时的时间预估依据。`--source-data=2` 以注释形式记录位点，便于阅读；需要直接用于复制时再调整为可执行格式。全备期间关注磁盘空间和导出耗时，避免备份把库所在盘写满。
 
-# 从库
-server_id = 2
-relay_log = /var/lib/mysql/relay
-read_only = ON
-log_slave_updates = ON
+备份对象要覆盖业务库、系统库配置和必要的账号权限定义，只导业务表恢复后可能缺用户和权限。备份完成后校验文件大小和可解压性，定期抽查能否导入。增量策略上，全备之间靠 binlog 衔接，binlog 保留天数必须长于全备周期，否则最早一段增量无法回放。记录每次全备对应的位点和时间，恢复时按时间倒查最近的基线备份。
+
+### binlog 回放到误删前一刻
+
+恢复分两步：先导入全备基线，再从全备位点开始回放 binlog，一直推进到误操作发生之前。binlog 用 `mysqlbinlog` 解析回放，按文件名顺序逐个处理；用 `--stop-datetime` 或 `--stop-position` 把回放停在误删语句之前，避免把坏数据也放回去。误删时间点要先从 binlog 或业务日志里确认清楚。
+
+```bash
+# 从备份位点之后的 binlog 回放到指定时刻前（示例）
+mysqlbinlog --start-datetime="2026-03-01 00:00:00" \
+  --stop-datetime="2026-03-01 10:03:00" \
+  binlog.000120 binlog.000121 | mysql -u root
 ```
 
-`server_id` 重复是"复制建不起来"的第一大原因，两边必须不同。
+`--stop-datetime` 按时间停，适合能确定误操作发生时刻的场景；同时间点有多个事务时，用 `--stop-position` 按位点精确停更稳妥。回放前先把相关 binlog 解析出来检查，找到误删语句所在的事件和位置，确认停点落在它之前。回放过程在隔离实例上完成，验证无误再考虑切回。
 
-步骤：
+### 演练：验证能回到 10:03 之前
+
+演练先造可识别的数据：在基线后陆续写入带时间标记的记录，10:00 写入一批正常数据，10:03 执行一条误删或错误更新，10:05 又写入新数据。目标是恢复到 10:03 之前——10:00 的数据要在，10:03 的坏操作和 10:05 的数据都不要。先全备基线，再回放 binlog 到 10:03 前，恢复到隔离实例后逐条核对。
 
 ```sql
--- 主库：建复制账号并授权
-CREATE USER 'repl'@'10.10.10.%' IDENTIFIED BY '***';
-GRANT REPLICATION SLAVE ON *.* TO 'repl'@'10.10.10.%';
-
--- 主库：取一致性位点（推荐 mysqldump --single-transaction，不锁表）
--- FLUSH TABLES WITH READ LOCK; SHOW MASTER STATUS; UNLOCK TABLES;
+-- 恢复后核对：误删前的记录存在，坏操作结果不存在
+SELECT COUNT(*) FROM demo_table WHERE mark <= '2026-03-01 10:03:00';
 ```
 
-```sql
--- 从库
-CHANGE REPLICATION SOURCE TO
-  SOURCE_HOST='10.10.10.10', SOURCE_USER='repl',
-  SOURCE_PASSWORD='***', SOURCE_AUTO_POSITION=1;
-START REPLICA;
-SHOW REPLICA STATUS\G
-```
+核对标准写清楚：预期存在哪些记录、哪些应当缺失，而不是只看实例能启动。比对行数、关键表内容和索引状态，确认恢复结果与预期一致。记录演练用了多长时间、卡在哪个环节，作为真实故障时的 RTO 参考。如果停点算错，把 10:05 的数据也回放进来或漏掉 10:00 的数据，都说明停点判断需要修正。演练记录每次尝试的停点、命中的事件和核对结果，沉淀成可复用的判断方法。
 
-重点看三行：`Replica_IO_Running: Yes`、`Replica_SQL_Running: Yes`、`Seconds_Behind_Source`。
+演练还要覆盖一次真实误删场景：先在隔离库造业务数据，执行误删表或错误更新，再走完整恢复链路，确认能把数据救回。比较不同停点方式的结果，体会时间停点与位点停点的差别。恢复后检查自增主键、外键关系和索引状态是否正常，避免数据回来但结构不完整。演练中发现的备份缺口、binlog 断点或导入报错，当场记录并整改，不留到真实故障。
 
-### 复制延迟与不一致
+### 备份方式与恢复边界
 
-```sql
-SHOW REPLICA STATUS\G   -- 关注 Seconds_Behind_Source
-SHOW PROCESSLIST;       -- 看 SQL 线程在跑什么
-```
+| 备份类型 | 恢复粒度与适用场景 | 主要限制 |
+| --- | --- | --- |
+| 逻辑全备 | 回到全备时刻，中小数据量 | 大库导出导入慢 |
+| 物理备份 | 回到备份时刻，大库快速恢复 | 与版本磁盘格式相关 |
+| binlog 回放 | 精确到时刻位点，补增量 | 依赖 binlog 完整保留 |
+| 快照 | 回到快照时刻，整机快速回退 | 颗粒粗，不含逻辑增量 |
 
-延迟常见原因：
+时间点恢复能回到多新，取决于全备间隔和 binlog 保留：全备越密、binlog 越完整，可回退窗口越靠前。物理备份恢复速度快，但跨版本或异机还原要验证兼容性；逻辑备份通用性好但大库耗时。演练时把不同备份方式都试一次，确认各自恢复路径可行，而不是只依赖一种。
 
-- 大事务（一次更新 50 万行 → 从库追很久）。拆批提交。
-- 从库无索引，`ROW` 回放做全表扫描。
-- 从库被报表查询打满 IO。
-- 单线程回放（5.7 之后可开并行复制 `replica_parallel_workers`）。
+恢复边界还要考虑误操作类型：能按时间点回退的是数据变更，已经删除的库表结构要从备份里还原；DDL 误操作回滚更复杂，binlog 回放未必能自动撤销结构变更。备份策略结合业务重要性定全备频率，关键库缩短全备间隔，降低丢失窗口。恢复演练安排在隔离环境，使用与生产相近的版本和配置，避免演练通过但生产版本差异导致无法还原。
 
-数据不一致排查（用 pt-table-checksum）：
+恢复前确认 binlog 格式和保留策略与备份时一致，跨时间恢复时注意时区和事件顺序。大库恢复先估全备导入耗时，再叠加 binlog 回放耗时，据此判断是否满足业务容忍的 RTO。演练结束后把恢复步骤、停点判断和核对结果写成手册，真实故障时照流程执行，不临时摸索命令。
 
-```bash
-pt-table-checksum --host=10.10.10.10 --databases=app --replicate=percona.checksums
-pt-table-sync --print --replicate=percona.checksums h=10.10.10.10
-```
+### 常见坑与核对清单
 
-先 `--print` 看差异，别直接执行修复。
+常见坑包括：全备没记录位点，恢复时接不上 binlog；binlog 被过早清理，回放链条断裂；停点设在误操作之后，坏数据被放回；备份从未试恢复，真用时发现文件损坏或无法导入。核对清单：备份是否带位点、binlog 是否覆盖恢复区间、停点是否精确到误操作前、隔离实例恢复后内容是否符合预期。
 
-### xtrabackup 全量 + binlog 时间点恢复
+每次备份后做基础完整性检查，定期做一次完整恢复演练，记录 RTO 和问题。恢复操作前先备份当前隔离状态，防止反复试跑把数据弄乱。权限和账号在恢复实例上单独验证，避免恢复后应用连不上。备份目录和恢复流程文档化，保证换人也能按步骤操作。恢复演练定期轮换参与人，避免只有一个人熟悉回滚流程，真实故障时无人能接手。
 
-```bash
-# 全备（在线，不锁表）
-xtrabackup --backup --target-dir=/backup/full --user=root --password=***
+备份保留周期结合合规要求和存储容量定，过期备份按策略清理但保证最近一个回退窗口完整。每次故障或演练后复盘备份链条的薄弱环节，例如 binlog 断点、导入耗时超预期，反向调整全备频率和保留天数。恢复实例的版本、参数和字符集尽量与生产一致，减少还原后的适配问题。
 
-# 恢复前 prepare（回放 redo，使数据一致）
-xtrabackup --prepare --target-dir=/backup/full
+### 本章要点
 
-# 停库后恢复
-systemctl stop mysqld
-rm -rf /var/lib/mysql/*
-xtrabackup --copy-back --target-dir=/backup/full
-chown -R mysql:mysql /var/lib/mysql
-systemctl start mysqld
-```
-
-假设 14:30 误删了一张表，全备是昨天 02:00：
-
-```bash
-# 1. 恢复到全备点（上面步骤）
-# 2. 用 binlog 回放到 14:29:59
-mysqlbinlog --start-datetime="2026-11-26 02:00:00" \
-            --stop-datetime="2026-11-27 14:29:59" \
-            /backup/binlog/binlog.000012 | mysql -uroot -p
-```
-
-这就是所谓的 **PITR（时间点恢复）**。前提：binlog 没被清、备份介质没和数据库一起挂。
-
-### 备份的三条硬规则
-
-1. **备份必须能恢复**：每月挑一台机器演练一次，记录耗时。
-2. **备份不能和生产在同一存储**：否则一次磁盘故障全没。
-3. **备份失败必须告警**：`xtrabackup` 退出码非 0 就该有人看。
-
-### 检查清单
-
-```bash
-# 备份产物是否完整
-ls -lh /backup/full/xtrabackup_checkpoints
-cat /backup/full/xtrabackup_checkpoints      # 看 backup_type=full-backuped
-
-# binlog 是否在
-mysql -e "SHOW BINARY LOGS;"
-
-# 复制是否健康
-mysql -e "SHOW REPLICA STATUS\G" | egrep 'Running|Seconds_Behind'
-```
-
-数据库运维的核心不是调参，是"**任何一次误操作都能在 30 分钟内回到昨天**"。把这条做到，剩下的优化才有意义。
+- 全备用一致性导出并记录 binlog 位点，作为时间点回放的起点
+- 恢复先导全备基线，再按位点顺序回放 binlog，停在误操作之前
+- 时间停点用 `--stop-datetime`，同刻多事务用 `--stop-position` 更精确
+- 演练造带时间标记的数据，核对恢复前后记录是否符合预期，实测 RTO
+- 可回退窗口取决于全备间隔和 binlog 保留，DDL 误操作回滚要单独评估
+- 定期试恢复并归档流程文档，备份能回滚到指定时刻才算真正可用

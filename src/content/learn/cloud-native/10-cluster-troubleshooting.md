@@ -7,143 +7,151 @@ minutes: 50
 
 ## 一、先弄懂它是什么
 
-排障像急诊分诊：病人先按症状归类，再走对应科室的检查路径。Pod 起不来时，状态列已经给出大类——还没排上、正在拉起、反复崩溃、镜像拉不到、被节点赶走；业务不通时，再沿请求从入口到后端的链路逐段掐断定位。先归类再查命令，比从头到尾翻日志快得多。
+把集群排障想成看病分诊：先看病人挂在哪一科（Pod 处于什么状态），再按科室逐项查，而上来就翻内部器官。Pod 起不来有固定的几类根因；服务"都正常却不通"要沿网络链路逐层验证；控制面与节点异常则看组件状态与日志位置。本章讲分类方法与定位路径，十个具体案例另有章节展开。
 
-一句话定义：本章把集群侧故障分成两类，一是 Pod 生命周期异常，按状态机对照根因；二是 Pod 都 Running 但请求不通，按 Service、Endpoints、端口、策略、Ingress 的链路逐段定位。边界：应用代码级缺陷、业务逻辑错误仍要回到开发环境调试；本章只覆盖集群调度、网络与工作负载层面的问题。
+一句话定义：本章覆盖 Pod 起不来的五类分诊、Service 到 Endpoints 再到 DNS 的链路验证、apiserver/etcd/scheduler 控制面异常表现与日志位置、节点 NotReady 三查，以及排障卡住时的补充手段。边界：不重复案例集，不讲容器运行时底层崩溃修复。
 
-这张表是本节的字典，卡住时回来查一行就行。
+### 排障先归类状态再下钻
 
-| 词 | 一句话解释 |
-| --- | --- |
-| Pending | Pod 还没调度到节点，常见于资源不足、亲和不满足或卷未绑定 |
-| ContainerCreating | 已调度，正在拉镜像、挂卷或配网络，尚未进入运行 |
-| CrashLoopBackOff | 容器启动即退出，被控制器按退避策略反复重启 |
-| ImagePullBackOff | 反复拉取镜像失败后的退避状态，含义是镜像拿不到 |
-| Evicted | 节点出现资源压力时主动把 Pod 驱逐出去 |
-| OOMKilled | 容器内存超过 limits 被内核杀死，原因记在 lastState 里 |
-| Endpoints | Service 选中的就绪后端 Pod 列表，为空说明没有可转发实例 |
-| EndpointSlice | Endpoints 的分片实现，按规模拆分后端实例列表 |
-| NetworkPolicy | 命名空间级网络策略，放行或拦截 Pod 间、Pod 到外部的流量 |
-| readiness 探针 | 就绪检查，失败的 Pod 会被移出后端列表，不接流量 |
-| Events | 集群记录的近期事件，按时间排序能看出调度与拉起过程 |
-| 调试容器 | 临时拉起的工具容器，用于在 Pod 内或网络中做连通性检查 |
+拿到现象先 `kubectl get pods` 看状态列：Pending、ContainerCreating、CrashLoopBackOff、Running 不接流量、ImagePullBackOff 各对应不同根因方向。状态决定第一步查什么，避免在错误方向上翻日志。归类后再 `describe` 看 Events、`logs` 看输出、`get -o wide` 看调度节点。同一工作负载多个 Pod 时，先看是全部异常还是个别异常：全部异常多为配置或控制面问题，个别异常多为节点或实例问题。
+
+### Pod 起不来的五类分诊
+
+第一类 Pending：调度不上去，查资源余量、亲和规则、配额与节点污点。第二类镜像问题：ImagePullBackOff 或 ErrImagePull，查仓库地址、tag、节点拉取凭证与网络。第三类退出码：CrashLoopBackOff，读退出码与启动日志，区分配置错误、依赖未就绪、代码 panic。第四类探针失败：容器在跑但就绪/存活探针不过，被摘除或重启。第五类权限与挂载：RBAC 拒绝、ConfigMap/Secret 不存在、卷挂载失败，Events 里会写明确原因。五类互不重叠，按 Events 提示对号入座最快。
+
+### Service→Endpoints→DNS 三层链路
+
+Pod Running 不代表服务可达。第一层 Service：选路标签是否与 Pod 标签匹配；第二层 Endpoints：是否有就绪 Pod 加入，Endpoint 条目为空通常是标签错或探针不过；第三层 DNS：集群内域名能否解析，解析失败查 CoreDNS 状态与上游配置。验证顺序：先 `get endpoints` 看有没有后端，再进 Pod `nslookup` 或 `curl` 域名，最后核对 Service 选择器。三层中任一层断掉，外部表现都是"连接被拒或超时"，单看 Pod 状态看不出来。
+
+### 控制面组件异常的表现
+
+apiserver 异常：kubectl 命令超时或拒绝，组件间调用失败，日志在 apiserver 容器或节点静态 Pod 日志。etcd 异常：集群状态无法持久化，写操作报错或超时，要看 etcd 健康接口与磁盘空间，磁盘满是常见诱因。scheduler 异常：新 Pod 一直 Pending，即便节点有空闲也不调度。控制面组件多以静态 Pod 或 Deployment 运行，状态用 `kubectl get pods -n kube-system` 与组件日志核对；apiserver 不可用时节点本地 kubelet 仍维持已有 Pod，但新调度与变更无法下发。
+
+### 节点 NotReady 三查
+
+节点 NotReady 先查三件事：kubelet 是否在跑、容器运行时是否正常、节点与控制面网络是否连通。`kubectl describe node` 看 Conditions 与事件，`journalctl -u kubelet` 读 kubelet 日志，核对运行时（containerd 或 docker）状态与节点磁盘压力。NotReady 上的 Pod 会被标记或驱逐；节点网络不通时，kubelet 心跳上报失败，控制面判其失联。磁盘 inode 或空间耗尽、运行时卡死是常见隐蔽原因，不能只看主进程存在就认为节点健康。
+
+### 排障看不出时的补充手段
+
+状态与日志都不明确时，换补充视角：看 Events 时间线还原先后顺序；对比同命名空间正常服务的配置找差异；进 Pod 用 `curl`/`nslookup`/`ps` 直连下游验证；核对网络策略、节点防火墙与安全组是否拦了流量。必要时临时加详细日志或抓包，但验证完记得撤回。排障记录现象、假设与验证结果，避免反复在同一假设上打转。
 
 ## 二、动手：从状态归类走到链路定位
 
-**Step 1｜先看状态列，把故障归到状态机的某一类**
+1. 归类 Pod 状态并读 Events：
 
-为什么：状态是控制器给出的第一手线索，不同状态对应完全不同的排查方向，先归类避免乱翻日志。
+先看状态列，再 describe 取 Events，按五类方向分诊。
 
 ```bash
-kubectl get pods -n app
-# 预期：STATUS 列显示 Pending、ContainerCreating、CrashLoopBackOff、ImagePullBackOff 或 Running
-kubectl get pods -n app -o wide
-# 预期：看到节点分配与 Pod IP；Pending 的 Pod 节点列为空
+kubectl get pods -A
+kubectl describe pod <pod> -n app
+# 预期：Events 写清调度、拉镜像、挂载、探针或权限的具体原因
 ```
 
-状态对照：Pending 查调度资源、亲和与卷绑定；ContainerCreating 查镜像、存储挂载与 CNI；CrashLoopBackOff 查上次退出日志与退出码；ImagePullBackOff 查仓库凭据、镜像名与网络；Evicted 查节点压力条件；Running 但不通则进入链路定位。
+全部异常先怀疑配置与控制面；个别异常先看节点与实例。Events 为空再查 kubelet 日志。
 
-偏差排查：状态在几个值之间快速切换，先抓 `get events` 看完整过程，不要只看某一瞬间的状态列。
+2. 按五类对号入座：
 
-**Step 2｜describe 读 Events，崩溃场景取上次日志**
-
-为什么：describe 的 Events 段记录调度、拉镜像、挂卷的真实报错；崩溃原因常留在上一次进程里，当前容器可能还没输出就退出。
+Pending 查资源与亲和，镜像失败查仓库凭证，退出码查启动日志，探针失败查健康检查，权限挂载查对象是否存在。
 
 ```bash
-kubectl describe pod order-api-0 -n app
-# 预期：Events 段按时间列出调度、拉取、挂载与探针失败等事件及原因
-kubectl logs order-api-0 -n app --previous --tail=50
-# 预期：上一次退出前的日志；先找启动失败的第一行错误，而不是末尾堆栈
+kubectl logs <pod> -n app --previous
+# 预期：上次崩溃的栈或报错；CrashLoopBackOff 必看 --previous
+kubectl get pvc,configmap,secret -n app
+# 预期：核对被引用的卷与配置对象是否存在
 ```
 
-偏差排查：`--previous` 也为空，说明进程没来得及输出就被杀，回 describe 看退出码、探针事件与 lastState 终止原因。
+退出码 1 多为配置或代码错误，137 多为被 OOM 杀；权限拒绝在 Events 与 API 日志里可查。
 
-**Step 3｜业务不通时沿 Service 到 Ingress 逐段定位**
+3. 验证 Service 到 Endpoints：
 
-为什么：Pod 都 Running 不代表流量能到，请求要经过 Service 选择后端、端口匹配、策略放行、入口路由四段，逐段掐断最快定位断点。
+先看选择器与标签是否匹配，再看就绪后端是否加入 Endpoints。
 
 ```bash
-kubectl get endpoints order-api -n app
-# 预期：ENDPOINTS 列出就绪后端地址；为空说明没有可转发的就绪实例
-kubectl get endpointslice -n app -l kubernetes.io/service-name=order-api
-# 预期：分片后的后端列表；与 Endpoints 互为印证
-kubectl get svc order-api -n app -o jsonpath='{.spec.ports[0].targetPort}{"\n"}'
-# 预期：打印后端端口；核对容器实际监听端口是否一致
+kubectl get svc -n app -o wide
+kubectl get endpoints -n app
+# 预期：Endpoints 有后端 IP；为空先核对 Service 选择器与 Pod 标签
 ```
 
 ```bash
-kubectl describe ingress order-ing -n app
-# 预期：列出 host、path、后端 Service 与 IngressClass；404 多为规则未匹配
-kubectl get networkpolicy -n app
-# 预期：列出策略；有策略时核对是否放通了访问该 Service 的来源
+kubectl get pods --show-labels
+# 预期：Pod 标签与 Service selector 对照，探针不过的 Pod 不会进 Endpoints
 ```
 
-链路顺序：先看 Service selector 与 Pod 标签是否一致，再看后端是否通过 readiness 进入列表，接着核对 targetPort 与容器监听端口，然后查 NetworkPolicy 是否拦截，最后看 Ingress 的 host、path 与后端。内部 curl 通而外部 404，问题在入口规则；外部 502，问题在后端无就绪实例。
+4. 验证集群 DNS 解析：
 
-偏差排查：标签对得上但 Endpoints 仍为空，查 readiness 探针是否失败把 Pod 移出了列表。
-
-**Step 4｜describe 看不出时用四种补充手段**
-
-为什么：有些问题 describe 只给表象，需要日志历史、事件全貌、节点侧状态或临时工具容器才能看清。
+进运行中的 Pod 解析服务域名，定位是 DNS 层还是后端层问题。
 
 ```bash
-kubectl logs order-api-0 -n app --previous
-# 手段一：取上次崩溃日志，定位退出前的首行错误
-kubectl get events -n app --sort-by=.lastTimestamp
-# 手段二：按时间排序看事件全貌，补 describe 只显示近期事件的不足
-kubectl describe node 192.0.2.10 | grep -A8 Conditions
-# 手段三：节点侧检查，看 kubelet、运行时、磁盘与网络压力条件
-kubectl run netshoot --image=registry.example.com/netshoot:latest -n app --rm -it -- bash
-# 手段四：临时调试容器，在集群内做 DNS、连通性与端口探测，用完即删
+kubectl exec -it <pod> -n app -- nslookup order-api.app.svc.cluster.local
+# 预期：解析出 Endpoints 地址；解析失败查 CoreDNS 与上游转发
+kubectl get pods -n kube-system -l k8s-app=kube-dns
 ```
 
-四种手段分工：上次日志看进程退出原因；排序事件看调度与拉起全过程；节点侧排除 kubelet、容器运行时与磁盘网络问题；调试容器从集群内部验证服务名解析、端口连通与策略放行。
+解析正常仍不通，回到 Endpoints 与网络策略；解析失败先修 DNS。
 
-偏差排查：调试容器也连不通，再从节点侧与 CNI 插件往下查；调试容器能通而真实 Pod 不通，对比两者标签、命名空间与策略归属。
+5. 查控制面组件与节点状态：
 
-**Step 5｜复现一次标签不匹配，读懂无 Endpoints 的表现**
-
-为什么：Service 选不中后端是最常见的"都正常但不通"，亲手改一次标签能记住现象与核对点。
+控制面异常看 kube-system 组件与日志；节点 NotReady 按 kubelet、运行时、网络三查。
 
 ```bash
-kubectl label pod order-api-0 -n app app=legacy --overwrite
-# 预期：Pod 标签被改掉；稍后 endpoints 中该地址消失
-kubectl get endpoints order-api -n app
-# 预期：ENDPOINTS 为空或少了一个地址，Service 无就绪后端可转发
+kubectl get pods -n kube-system
+kubectl describe node <node>
+# 预期：Conditions 与事件标出 NotReady 原因
+journalctl -u kubelet --no-pager | tail -50
 ```
 
-修回后核对：标签恢复、Pod 通过 readiness、地址重新进入 Endpoints。偏差排查：改标签后 Endpoints 未立刻恢复，先看 readiness 探针是否通过，再等控制器同步。
+etcd 写失败先查磁盘空间；scheduler 缺失会让空闲节点上的 Pod 持续 Pending。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| Pod 一直 Pending，节点列为空 | 资源不足、亲和不满足或卷未绑定 | describe pod 的 Events；`describe node` 看 Allocated resources |
-| ContainerCreating 卡住不动 | 镜像拉取慢、卷挂载失败或 CNI 未就绪 | Events 中拉镜像、挂载与网络相关事件；查 CSI 与 CNI 状态 |
-| CrashLoopBackOff，当前日志为空 | 进程启动即退出，原因在上一次进程 | `logs --previous`；核对退出码、探针与缺环境变量 |
-| ImagePullBackOff，报 unauthorized | 缺私有仓库拉取凭据 | describe pod 看 Failed to pull 字样；核对 imagePullSecret |
-| ImagePullBackOff，报 not found | 镜像名或 tag 不存在 | 核对仓库路径与不可变 tag；`top` 与仓库清单对照 |
-| Service 的 Endpoints 为空 | selector 与标签不匹配，或后端未通过 readiness | 对比 Service selector 与 Pod 标签；查 readiness 探针 |
-| 外部 404，内部 curl 正常 | Ingress 的 host 或 path 未匹配 | describe Ingress 核对规则、IngressClass 与后端端口 |
-| 外部 502，后端 Pod 都 Running | 后端无就绪实例，或策略拦截 | get endpoints；查 NetworkPolicy 与 readiness 状态 |
+| Pod 一直 Pending | 资源不足、亲和不满足或配额打满 | describe Pod Events，查节点余量、污点与 ResourceQuota |
+| ImagePullBackOff | 仓库地址/tag 错，或缺拉取凭证 | 核对镜像名、tag 与节点 imagePullSecrets |
+| CrashLoopBackOff 反复重启 | 启动配置错、依赖未就绪或代码 panic | `logs --previous` 读退出栈，核对配置与依赖顺序 |
+| Running 但不进 Endpoints | 标签不匹配或就绪探针失败 | 对照 selector 与 Pod 标签，读 readiness 探针结果 |
+| 域名解析失败 | CoreDNS 异常或上游转发配置错 | 查 kube-dns Pod 状态，exec 进 Pod 复测 nslookup |
+| 节点 NotReady | kubelet/运行时异常，或心跳网络不通 | describe node Conditions，journalctl 查 kubelet |
+| 新 Pod 不调度但节点有空 | scheduler 异常或未就绪 | 查 kube-system scheduler Pod 与组件日志 |
 
 ## 四、五个坑
 
-1. **CrashLoop 只盯当前日志**：重启后的新进程还没输出，当前日志往往是空的。错了会怎样：对着空日志猜启动命令，方向越偏越远。崩溃场景先带 `--previous` 取上次退出日志，找首行错误再修。
-2. **看到 Running 就认为链路没问题**：Running 只代表容器进程在跑，不代表通过了 readiness、被 Service 选中或策略放行。错了会怎样：在应用代码里反复找原因，实际断点在标签、端口或网络策略。先查 Endpoints 与 targetPort，再碰业务代码。
-3. **把 404 和 502 当成一类问题**：404 是入口规则没匹配上，请求可能根本没到后端；502 是后端没有就绪实例。错了会怎样：404 去改应用接口，502 去调入口路由，两边都修不到点上。按返回码先判断断点在入口还是后端。
-4. **describe 看不出就放弃集群侧**：有些问题 describe 只显示表象，日志历史、事件全貌、节点状态和临时调试容器才给得出线索。错了会怎样：卡在表象反复重启，问题依旧。按四种手段依次补查，不要只依赖一个 describe。
-5. **忽视节点压力导致的 Evicted**：节点磁盘、内存或 PID 压力会主动驱逐 Pod，单看 Pod 状态容易误判成程序崩溃。错了会怎样：在被驱逐的 Pod 里找代码问题，实际根因在节点容量与压力条件。Evicted 先 describe node 看 Conditions，解除压力后再让 Pod 重新调度。
+1. **拿到现象直接翻业务日志**
+   现象：在错误方向上找半天，真正原因在调度或网络层。
+   原因：没先归类 Pod 状态，跳过分诊直接下钻。
+   怎么避免：先 get 看状态列，describe 读 Events，再决定查哪一类。
+
+2. **把 Running 当成服务可达**
+   现象：Pod 在跑，外部连接仍被拒或超时。
+   原因：只看进程状态，没验证 Endpoints 与 DNS 链路。
+   怎么避免：按 Service→Endpoints→DNS 三层逐层验证。
+
+3. **CrashLoopBackOff 不看 --previous**
+   现象：只看当前日志，崩溃现场已被覆盖。
+   原因：重启后新进程日志不含上次崩溃栈。
+   怎么避免：必看 `logs --previous`，结合退出码定位。
+
+4. **节点 NotReady 只看 kubelet 进程**
+   现象：进程在跑但节点仍失联，问题在运行时或心跳网络。
+   原因：把主进程存在等同于节点健康。
+   怎么避免：按 kubelet、容器运行时、节点网络三查，核对磁盘压力。
+
+5. **忽略网络策略与安全组拦截**
+   现象：Pod、Service、DNS 都正常，跨网段流量仍不通。
+   原因：策略或防火墙在链路上默默丢包。
+   怎么避免：链路验证后再查 NetworkPolicy、节点防火墙与安全组规则。
 
 ## 五、检查清单
 
 ```text
-[ ] 会按 Pending、ContainerCreating、CrashLoopBackOff、ImagePullBackOff、Evicted 归类根因
-[ ] 排障先 describe pod 读 Events，崩溃场景记得带 logs --previous
-[ ] 业务不通会沿 selector、Endpoints、targetPort、NetworkPolicy、Ingress 逐段定位
-[ ] 能区分 404（规则未匹配）与 502（后端无就绪实例）
-[ ] describe 看不出时会用上次日志、排序事件、节点侧检查、临时调试容器四种手段
-[ ] 会核对 readiness 探针是否把 Pod 移出后端列表
-[ ] 能从 EndpointSlice 与标签对照判断 Service 是否选中就绪实例
-[ ] 练习目录里保留一份排障命令清单，遇到新案例回填现象、根因与修法
+[ ] 排障先归类 Pod 状态，再 describe 读 Events 按五类分诊
+[ ] 能区分 Pending、镜像失败、退出码、探针失败、权限挂载五类根因方向
+[ ] CrashLoopBackOff 记得看 --previous 日志与退出码
+[ ] 验证 Service 选择器与 Pod 标签是否匹配
+[ ] 检查 Endpoints 是否有就绪后端，空列表先查标签与探针
+[ ] 进 Pod 用 nslookup 验证集群域名解析，定位 DNS 层问题
+[ ] 控制面异常会查 kube-system 的 apiserver、etcd、scheduler 状态
+[ ] 节点 NotReady 按 kubelet、运行时、心跳网络顺序排查
+[ ] 知道 etcd 写失败先看磁盘空间，scheduler 缺失导致空闲不调度
+[ ] 链路正常仍不通时，补查网络策略、防火墙与安全组拦截
 ```

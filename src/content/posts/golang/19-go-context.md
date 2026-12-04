@@ -1,141 +1,95 @@
 ---
 title: Go 的 context：取消怎么一层层传下去
-description: context 取消信号怎么逐层传，两种错误怎么判，cancel 泄漏与 WithoutCancel 何时用。
+description: 讲三种派生取消与 defer 必要性，上下文只向下传，Done 与选择写法，入值边界，三处透传与协程泄漏检测。
 date: 2024-05-20
 tags: [Go,并发,后端]
 ---
 
-### 起因：一个超时接口挂住，下游三个 goroutine 全都没退下来
+### 起因：一个超时接口挂住，下游三个 goroutine 都没退下来
 
-线上排查一个批量导出接口：上游超时返回后，还有三个 goroutine 在跑数据库查询和远程调用，CPU 和连接一直占着。翻代码发现 ctx 只传给了第一层，再往下换成了 context.Background()，取消信号到不了最深处。context 是一条从请求入口铺到最下游的取消链，任何一环断掉，上游取消就传不下去。本篇按传播链、错误判断、来源、反模式和新 API 五块讲清。
+接口超时返回了，启动的下游 goroutine 却还在跑，连接和协程一直挂着，久了资源被占满。根因多是取消信号没沿调用链传下去：上层取消，下游还在等。本篇讲 context 如何承担取消、超时与请求域元数据传递：三种派生区别、defer cancel 的必要、只向下传的方向、Done 与 select 写法、入值边界，以及三处透传和泄漏检测。
 
-### 传播链：WithCancel/Timeout/Deadline 怎么一层层传
+### WithCancel、WithTimeout、WithDeadline 与 defer cancel
 
-context 本身不可变，派生出来的子 ctx 会记录父节点。父 ctx 取消（超时、deadline 到、cancel 被调用）时，所有派生链上的子 ctx 的 Done channel 都会关闭：
-
-```go
-func handle(ctx context.Context) {
-    ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-    defer cancel()
-
-    ctx, cancel = context.WithCancel(ctx)
-    defer cancel()
-
-    // 把这个 ctx 继续传给数据库查询、远程调用、goroutine
-}
-```
-
-三种派生的区别：
-
-- `context.WithCancel(parent)`：手动调 cancel 才取消，用于"这个任务做完就退"。
-- `context.WithTimeout(parent, d)`：到达时长后自动取消，最常用。
-- `context.WithDeadline(parent, t)`：到具体时间点取消，适合全链路共享同一个截止时刻。
-
-父子叠加：父取消子跟着取消，子取消不影响父。`WithTimeout` 内部就是 `WithDeadline(parent, time.Now().Add(d))`。每层都要 `defer cancel()`，不调会泄漏父节点引用，直到子 ctx 自然结束。
-
-### ctx.Err()：Canceled 与 DeadlineExceeded 的判断
-
-ctx 的 `Done()` channel 关闭后，`Err()` 返回错误，只有两种取值：
-
-- `context.Canceled`：被主动 cancel（手动调用、上游请求取消、服务关闭）。
-- `context.DeadlineExceeded`：超时或 deadline 到期。
-
-判断时用 `errors.Is` 而不是直接比字符串：
+三种派生都从父 context 生成子 context。`WithCancel` 手动调用 cancel 取消；`WithTimeout` 到时长自动取消；`WithDeadline` 到指定时间点自动取消。后两者内部也是基于 cancel，到点触发取消。父 context 取消会连带所有子 context 一起取消，形成一棵树。
 
 ```go
-select {
-case <-ctx.Done():
-    switch {
-    case errors.Is(ctx.Err(), context.Canceled):
-        return fmt.Errorf("任务被主动取消: %w", ctx.Err())
-    case errors.Is(ctx.Err(), context.DeadlineExceeded):
-        return fmt.Errorf("超过截止时间: %w", ctx.Err())
-    }
-case res := <-work():
-    return res, nil
-}
+ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+defer cancel()
 ```
 
-语义上要分清：Canceled 是不该继续做了，可安静退出；DeadlineExceeded 往往是慢了，值得打慢日志。未取消的 ctx，`Err()` 返回 nil。
+| 派生方式 | 取消触发 | 适用场景 |
+| --- | --- | --- |
+| WithCancel | 手动调用 cancel | 需要主动撤销一组子任务 |
+| WithTimeout | 按时长到期自动取消 | 给调用设超时上限 |
+| WithDeadline | 按指定时间点到期 | 对齐业务截止时刻 |
+| 父 context | 父取消连带所有子 | 整条链路统一撤销 |
 
-### gRPC/HTTP 请求里 ctx 从哪来，Done 的正确写法
+`defer cancel()` 必须写：即使任务提前结束、没走到超时，也要释放 context 关联的资源，否则订阅取消的内部通道和监听会泄漏。WithTimeout/WithDeadline 的 cancel 即使超时已触发，调用一次也是安全且必要的。派生层级不要把 context 存进结构体长期持有，一般作为函数首参沿调用链传递。多个子任务共享同一个父 context，父取消时全部收到信号。
 
-HTTP 服务里，`*http.Request` 的 `r.Context()` 就是请求级 ctx：客户端断开连接、请求被取消时它会关闭。handler 内部派生的超时 ctx 都要以它为父：
+### context 只能向下传
+
+context 的传播方向是父到子：上层创建，逐层往下传给被调用方。不能让下层反向把自己的 context 传回上层，也不该用 context 回传返回值。请求域的取消和元数据随调用向下流动，子 context 继承父的取消信号和截止时间。结构体方法接收 context 参数，而不是把 context 当字段保存，除非该类型本身就代表一次请求生命周期。
 
 ```go
-func handler(w http.ResponseWriter, r *http.Request) {
-    ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-    defer cancel()
-
-    result, err := query(ctx, arg)
-    if err != nil {
-        http.Error(w, err.Error(), http.StatusGatewayTimeout)
-        return
-    }
-    w.Write(result)
-}
+// 标准签名：ctx 作为第一个参数
+func DoSomething(ctx context.Context, req Request) error
 ```
 
-gRPC 服务端从入参 `ctx context.Context` 拿，客户端用 `context.WithTimeout(context.Background(), ...)` 或从上游透传。正确的等待写法一定是 `select` 同时监听 `ctx.Done()` 和工作 channel；只监听工作 channel，ctx 取消后 goroutine 还是会傻等：
+反向传递常见反模式：在下游 goroutine 里新建 context 再回传，导致上层取消传不到下游。跨goroutine 时把父 context 传进新协程，而不是传一个空的背景 context。`context.Background()` 只用于顶层入口或测试，业务链路里不要随手 new 一个绕开取消。context 不用于传可选参数或配置，那些应走显式参数。
+
+父 context 的截止时间会被子 context 继承，子 context 只能在父的时间范围内再收紧，不能把父已经到期的时间点放宽。这条单向约束保证取消和超时沿调用链逐层生效，不会出现子任务比父任务活得更久。理解了树状结构，排查时就能判断一个子任务没退出是因为它拿到了独立 context，还是父取消信号根本没传到它所在的层级。
+
+### Done 与 select 的标准写法
+
+下游任务通过 `ctx.Done()` 接收取消信号，配合 `select` 在干活和退出之间选择。`Done()` 返回一个通道，关闭时表示 context 已取消；`ctx.Err()` 返回取消原因，便于区分是主动取消、超时还是截止到期。长循环里每一轮都要监听 Done，不能只在入口判断一次。
 
 ```go
 select {
 case <-ctx.Done():
     return ctx.Err()
-case out := <-ch:
-    return out, nil
+case result := <-workCh:
+    return result
 }
 ```
 
-### 不要把 ctx 存进 struct，以及忘记 cancel 的泄漏
+循环执行的任务每轮 select 一次，收到取消就清理并返回，不要继续排队等结果。阻塞在外部调用时，把 ctx 传给支持取消的客户端，让底层 IO 能随 ctx 中断。不要忽略 Done：启动了 goroutine 却不监听取消，就是开头说的退不下来。返回错误时优先透传 `ctx.Err()`，保留取消原因给上层判断。
 
-常见反模式是把 ctx 存进结构体字段再被方法取用。ctx 是请求级的，生命周期跟着调用栈走；存进长寿命 struct（连接池、单例 service）后，请求结束仍被持有，既泄漏又可能让后续请求读到上一个请求的取消状态。正确做法是作为首参显式传递：
+### 把值塞进 context 的边界
 
-```go
-// 不推荐：ctx 进了 struct
-type Repo struct{ ctx context.Context }
-
-// 推荐：ctx 作为方法首参
-func (r *Repo) Find(ctx context.Context, id string) (*Row, error)
-```
-
-忘记调用 cancel 是另一个高频问题：每派生一个 ctx 就分配了一个节点挂到父树上，不 cancel 节点不会释放。`go vet` 能检出部分"创建了 cancel 却没调用"的情况，对应报错 `lostcancel`：
-
-```
-cmd/main.go:28:25: the cancel function returned by context.WithCancel(ctx)
-should be called, not discarded, to avoid a context leak
-```
-
-`go vet` 只覆盖静态可见路径，闭包和接口传递里的泄漏还要靠 pprof 看 goroutine 数量补。
-
-### context.WithoutCancel（Go 1.21+）什么时候用
-
-Go 1.21 引入 `context.WithoutCancel(parent)`：继承父节点 values 但不继承取消和 deadline。典型场景是请求结束后的收尾动作：写审计日志、flush 缓冲、发通知。用原始 ctx 收尾会被一起取消，用 Background 又丢掉 trace 头、request id 等值。
+context 也能带值，但只放请求域的元数据，例如请求 ID、鉴权身份、跟踪标识。不放业务参数、配置对象或可选返回值；这些用显式函数参数更清晰、可编译检查。取值用类型断言，取不到时给出默认或报错，不要把 context 当万能字典。
 
 ```go
-func (h *Handler) finish(ctx context.Context, rec *Record) {
-    // 主流程已返回；收尾用不随请求取消的 ctx，但保留 trace 等值
-    bg := context.WithoutCancel(ctx)
-    go h.audit.Write(bg, rec)
-}
+type ctxKey struct{}
+// 存入请求域标识
+ctx = context.WithValue(ctx, ctxKey{}, requestID)
+// 取出并断言
+v, ok := ctx.Value(ctxKey{}).(string)
 ```
 
-`WithoutCancel` 需要 Go 1.21+；更低版本只能手动拷贝需要的 values。
+用自定义未导出类型作 key，避免不同包的 key 冲突。值沿 context 向下传，适合贯穿全链路的标识；会变的状态、大对象不要塞进去。团队约定哪些字段允许进 context，评审时检查是否有人把业务对象往里堆。上下文值在日志和链路追踪里很有用，但替代不了接口参数的明确性。
 
-### 选型对照
+### HTTP、gRPC、SQL 三处透传与泄漏检测
 
-| 场景 | 用什么 | 注意点 |
-| --- | --- | --- |
-| 任务做完就退出 | WithCancel + defer cancel | 不调 cancel 会泄漏父节点引用 |
-| 给单次调用限时 | WithTimeout | 以请求 ctx 为父，别用 Background 断链 |
-| 全链路同一个截止时刻 | WithDeadline | 分布式链路共享时间点 |
-| 请求结束后的收尾 | WithoutCancel（1.21+） | 保留 values，不继承取消 |
-| 长期运行的后台任务 | context.Background() | 不要挂请求 ctx，避免被提前取消 |
+三处常见调用都支持把 context 传下去：HTTP 用 `req.WithContext(ctx)`，gRPC 在调用上下文里带 ctx，SQL 查询把 ctx 传给查询方法。这样上层超时或取消时，下游请求和数据库查询能一同中断，而不是挂到自己超时。透传一致后，整条链路的取消才能对齐。
+
+```go
+// HTTP 携带 context（示例）
+req, _ := http.NewRequest("GET", url, nil)
+req = req.WithContext(ctx)
+// SQL 携带 context（示例）
+db.QueryContext(ctx, "SELECT ...")
+```
+
+泄漏检测看 goroutine 数量是否随请求只增不减：压测或长期运行后，阻塞等待的协程、未释放的 context 订阅会堆积。用 pprof 看 goroutine 栈，定位卡在哪个下游调用。常见泄漏源是忘记 `defer cancel()`、下游不监听 Done、启动协程却没传入可取消的 ctx。排查时从顶层入口沿调用链核对 ctx 是否一路传到最底层阻塞点。连接池、客户端超时也要和 context 超时配合，避免两层超时不一致。
+
+检测泄漏时先看 goroutine 总量曲线：正常服务的协程数在请求结束后应回落到基线，若台阶式上涨不回落，基本存在未退出的协程。pprof 抓取 goroutine 列表后按阻塞栈聚合，大量协程停在同一个调用上，就是该取消链路没打通。定位后回到代码检查：协程是否拿到了父 ctx、循环里有没有 select Done、派生处 defer cancel 是否齐全。修复后再压测确认协程数能回落，避免只凭感觉判断泄漏已消除。
 
 ### 本章要点
 
-- context 是一条从请求入口铺到最下游的取消链，任何一环换成 Background，上游取消就传不下去
-- 派生 ctx 父子叠加：父取消子跟着取消，子取消不影响父；每层都要 defer cancel
-- Err() 只有 Canceled 和 DeadlineExceeded 两种，用 errors.Is 判断，业务语义要分开记日志
-- HTTP 用 r.Context()、gRPC 用入参 ctx，等待 goroutine 必须 select 监听 Done()
-- ctx 作为首参显式传递，不存进长寿命 struct；1.21+ 收尾动作用 WithoutCancel 保留等值但脱离取消
+- WithCancel 手动取消，WithTimeout 按时长、WithDeadline 按时间点自动取消，父取消连带所有子 context
+- 派生后必须 `defer cancel()` 释放关联资源，超时触发后再调用一次仍安全
+- context 只自上而下传递，作函数首参不存结构体字段，底层不要新建 Background 绕开取消
+- 下游用 `select` 监听 `ctx.Done()`，每轮循环都检查，返回时透传 `ctx.Err()` 保留原因
+- context 只放请求域元数据，用自定义类型 key，业务参数与配置走显式参数
+- HTTP、gRPC、SQL 三处都透传 ctx，用 pprof 看 goroutine 堆积排查泄漏，核对 ctx 是否传到最底层阻塞点

@@ -7,172 +7,183 @@ minutes: 50
 
 ## 一、先弄懂它是什么
 
-把监控想成小区值班室：每栋楼门口挂一块报事牌（exporter），保安定时走过去抄上面的数字（拉取），值周板上画出曲线（Grafana），出现异常就按预案拉警报（Alertmanager）。日志轮转则是定期清理信箱：信件不能一直堆在楼道里，要按天归档、压缩、清掉旧的，信箱才不会塞满。
+自建监控的最小链路是：被监控端跑采集器暴露指标，Prometheus 定时抓取存储，规则引擎判定阈值，Alertmanager 分组去重后通知到人；本机日志则由 logrotate 按大小或时间轮转，避免写满磁盘。本章讲二进制部署 Prometheus、node_exporter、Alertmanager 的目录与 systemd 单元，配置校验、抓取目标、告警到 webhook，以及 logrotate 四段配置与 copytruncate 取舍。备份与快照不在本章展开。
 
-一句话定义：Prometheus 定时拉取各 exporter 的时序指标，按规则判断异常并交给 Alertmanager 告警，Grafana 负责把指标画成面板；logrotate 按策略轮转、压缩、清理日志文件。边界：本章只搭最小可用链路与单机日志轮转，不做长期容量规划平台，也不展开全文检索日志栈。
+### 二进制部署与目录结构
 
-这张表是本节的字典，卡住时回来查一行就行。
+二进制包解压后按职责放目录：主程序放 `/usr/local/bin`，配置放 `/etc/prometheus`，数据与告警规则放 `/var/lib/prometheus` 与规则目录。node_exporter 采集主机指标，Alertmanager 负责告警聚合与通知。各组件以独立用户运行，数据目录权限收窄。
+
+### systemd 单元托管
+
+三个组件各写一个 systemd 单元：`ExecStart` 指向二进制与配置路径，`WorkingDirectory` 指向数据目录，`Restart=on-failure`。`daemon-reload` 后 enable 并启动，用 `systemctl status` 确认常驻。单元里限定用户与资源，不直接用 root 跑采集器；Prometheus 数据目录要单独挂盘，避免和系统分区争抢空间。
+
+### promtool 校验与抓取目标
+
+改配置后先用 `promtool check config` 校验语法与规则，再 reload。`scrape_configs` 里静态目标写 `targets` 地址与端口，`metrics_path` 指定指标路径；抓取间隔与超时配在 job 上。配置错在 reload 前就被校验拦下，不会带病上线。
+
+### 服务发现最小配置
+
+目标多时不靠静态写死，用文件服务发现或云发现：把目标清单写成文件，Prometheus 定期读取；主机标签（instance、role、环境）在发现阶段打标，供规则与面板分组。最小链路可以先静态目标，规模上来再切服务发现；切换时保留同一套标签名，避免面板与规则跟着改。
+
+### 告警规则与 Alertmanager
+
+规则文件用 `groups` 写 `alert` 与 `expr`（PromQL），配 `for` 持续时长避免抖动误报，`labels` 定级、`annotations` 写摘要与链接。Alertmanager 按标签分组、抑制重复、静默维护窗口，再发到 webhook 或邮件。规则先在 Prometheus 里 `expr` 验证阈值，再挂持续时长；同一故障的多条告警要能被分组压成一条，避免告警风暴。
+
+### logrotate 四段与 copytruncate
+
+logrotate 配置四段：`daily/weekly`（周期）、`rotate N`（保留份数）、`compress`（压缩旧日志）、`create` 重建新文件；`size` 按大小轮转。`copytruncate` 先复制再截断原文件，适合不能重启、不能重新打开日志文件的程序；代价是复制瞬间有数据窗口，默认走 create 重建。
+
+这张表是本节字典：
 
 | 词 | 一句话解释 |
 | --- | --- |
-| exporter | 跑在被监控机器上的采集器，把 CPU、内存、磁盘等指标暴露成 `/metrics` 接口 |
-| scrape 拉取 | 服务端定时主动访问 exporter 取指标；目标挂了抓不到，本身就是存活检测 |
-| 标签基数 | 一个标签取值的种类数；取值越多序列越多，内存与磁盘线性上涨 |
-| 黄金信号 | 衡量服务健康的四个角度：延迟、流量、错误、饱和度 |
-| logrotate | 系统自带的日志轮转工具，按配置把旧日志改名、压缩、删除并通知进程 |
+| node_exporter | 暴露主机 CPU、内存、磁盘等指标的采集器 |
+| scrape_configs | Prometheus 抓取任务，定义目标、路径与间隔 |
+| promtool | 校验配置与告警规则语法的命令行工具 |
+| 告警规则 | 用 PromQL 判定阈值、配持续时长与定级的规则 |
+| Alertmanager | 分组、去重、抑制并分发告警的组件 |
+| logrotate | 按周期或大小轮转、压缩、归档日志的工具 |
+| copytruncate | 复制后截断原文件，免重启程序的轮转方式 |
+
+合格自建监控与漏配链路的差别在组件常驻、配置先校验、阈值先验证、告警能到人、日志不写满：
+
+- 合格：三组件 systemd 常驻，promtool 过校验，规则 PromQL 先验，Alertmanager 通知到 webhook，logrotate 按策略轮转。
+- 不合格：配置 reload 后才报错，告警无持续时长抖动，通知链路断在 Alertmanager，日志文件无限增长。
+
+**底线：组件独立用户 systemd 托管；改配置先 promtool 校验；目标静态到发现逐步演进；规则配 for 与定级；告警分组后到人；logrotate 默认 create，不能重启才用 copytruncate。**
 
 ## 二、动手：从装采集器到日志轮转跑通
 
-**Step 1｜装 node_exporter，交给 systemd 托管并自查指标接口**
+1. 解压并规划目录：
 
-为什么：采集器必须常驻、挂了能自动拉起；先确认 `/metrics` 能取到指标，再接服务端，避免链路通了却没有数据。
+程序、配置、数据分目录放置，采集器用独立用户。
 
 ```bash
-sudo useradd -rs /bin/false node_exporter
-sudo tar -xzf node_exporter-*.tar.gz -C /opt
-sudo cp /opt/node_exporter-*/node_exporter /usr/local/bin/
-sudo systemctl daemon-reload
-sudo systemctl enable --now node_exporter
-curl -s 127.0.0.1:9100/metrics | head
-# 预期：输出 node_cpu_seconds_total 等指标行；取不到先看服务状态与 9100 端口
+mkdir -p /etc/prometheus /var/lib/prometheus
+tar -xzf prometheus-*.tar.gz -C /usr/local/bin --strip-components=1
+# 预期：二进制在 /usr/local/bin/prometheus，配置与数据目录就位
 ```
 
-```ini
-# /etc/systemd/system/node_exporter.service
-[Service]
-User=node_exporter
-ExecStart=/usr/local/bin/node_exporter --collector.systemd
-Restart=on-failure
-[Install]
-WantedBy=multi-user.target
-```
-
-偏差排查：`curl` 无返回，先 `systemctl status node_exporter` 与 `journalctl -u node_exporter` 看进程是否起来；端口不通再查防火墙。
-
-**Step 2｜配 Prometheus 抓取目标，校验配置并读 UP/DOWN**
-
-为什么：`scrape_configs` 声明抓哪些 job、哪些 target；配置写完先用 `promtool` 校验，再启动服务。Targets 页面里 `up == 1` 是 UP，`up == 0` 是 DOWN。
+2. 写 Prometheus 抓取任务，加静态 node_exporter 目标：
 
 ```yaml
-global:
-  scrape_interval: 15s
-rule_files:
-  - /etc/prometheus/rules/*.yml
-alerting:
-  alertmanagers:
-    - static_configs:
-        - targets: ['127.0.0.1:9093']
 scrape_configs:
   - job_name: 'node'
+    metrics_path: /metrics
+    scrape_interval: 15s
     static_configs:
-      - targets: ['192.0.2.11:9100', '192.0.2.12:9100']
+      - targets: ['127.0.0.1:9100']
 ```
+
+3. 校验配置与规则再 reload：
 
 ```bash
 promtool check config /etc/prometheus/prometheus.yml
-# 预期：输出 SUCCESS，规则文件与 target 解析无误；报错按行号修
-sudo systemctl enable --now prometheus
+# 预期：SUCCESS, 0 rule file errors；有错先改再 reload
+systemctl reload prometheus
 ```
 
-偏差排查：target 显示 DOWN，依次查 exporter 是否在跑、9100 是否可达、防火墙是否放行；`up` 指标本身就是判断存活的第一条查询。
+4. 写一条主机内存告警规则：
 
-**Step 3｜接 Grafana，面板覆盖四个黄金信号**
-
-为什么：指标存进 Prometheus 后需要可视化；最小面板集围绕黄金信号，不要一上来堆几十个无意义的图。
-
-```bash
-sudo dnf install -y grafana
-sudo systemctl enable --now grafana-server
-# 预期：默认监听 3000，首次登录后立刻改默认管理员密码
-```
-
-在 Grafana 里添加 Prometheus 数据源（地址 `http://127.0.0.1:9090`）：节点资源对应饱和度与流量，错误率对应错误，接口耗时分位数对应延迟，存活状态用 `up` 指标。面板无数据时，先确认数据源连通，再核对 PromQL 标签名与 job 名是否和实际指标一致。
-
-**Step 4｜写告警规则，接 Alertmanager 最小路由**
-
-为什么：没有 `for` 的规则会被一次抖动触发；告警要带分级与持续时长，再由 Alertmanager 分组路由到值班接收人。
+`for` 持续时长压制抖动，标签定级，注解给摘要。
 
 ```yaml
 groups:
-  - name: node
+  - name: host
     rules:
-      - alert: InstanceDown
-        expr: up == 0
-        for: 2m
-        labels:
-          severity: critical
+      - alert: HighMem
+        expr: (1 - node_memory_MemAvailable / node_memory_MemTotal) > 0.9
+        for: 5m
+        labels: { severity: warning }
         annotations:
-          summary: "{{ $labels.instance }} 已离线超过 2 min"
+          summary: '内存占用过高 {{ $labels.instance }}'
 ```
 
-```yaml
-# /etc/alertmanager/alertmanager.yml
-route:
-  receiver: team-oncall
-receivers:
-  - name: team-oncall
-    webhook_configs:
-      - url: 'http://127.0.0.1:9094/hook'
+5. 配置 logrotate 轮转应用日志：
+
 ```
-
-```bash
-promtool check rules /etc/prometheus/rules/node.yml
-# 预期：规则表达式可解析；存盘后 reload Prometheus 使规则生效
-```
-
-偏差排查：告警一直不响，先在 Prometheus 界面手动跑表达式看当前值，再查 `for` 是否过长；一次抖动响一堆，说明缺分组与抑制配置。
-
-**Step 5｜配 logrotate：轮转策略、演练与强制轮转**
-
-为什么：应用日志持续追加，不配轮转会把磁盘写满；先看懂每个指令管什么，用 `-d` 演练确认动作，再正式生效。
-
-```text
 /var/log/app/*.log {
-    daily
-    rotate 14
-    compress
-    postrotate
-        systemctl reload app 2>/dev/null || true
-    endscript
+  weekly
+  rotate 8
+  compress
+  create 0640 app app
+  size 100M
 }
 ```
 
-各指令分工：`daily` 按天轮转；`rotate 14` 保留 14 份旧日志；`compress` 压缩旧日志；`postrotate` 在轮转后执行命令，这里 reload 应用让它重新打开日志文件。默认方式靠 postrotate 发 reload 让进程 reopen 新文件，要求进程能响应 reload；`copytruncate` 先复制再清空原文件，进程一直写原文件、无需重新打开句柄，代价是复制瞬间可能丢少量日志、大文件复制占 IO，进程不能 reload 时才用它。
+程序不能重开日志文件时改用 `copytruncate`，并接受复制瞬间的窗口；跑 `logrotate -d` 预演轮转判断，再正式执行。
 
-```bash
-sudo logrotate -d /etc/logrotate.d/app
-# 预期：debug 模式打印将要执行的动作，不真正落地；核对改名、压缩、保留份数无误
-sudo logrotate -f /etc/logrotate.d/app
-# 预期：强制轮转一次，立刻看到归档后的旧日志文件
+6. 配文件服务发现与告警 webhook：
+
+目标清单写成 JSON 文件，Prometheus 定期读取；Alertmanager 把分组后的告警 POST 到 webhook 接收器。
+
+```yaml
+scrape_configs:
+  - job_name: 'file-discovery'
+    file_sd_configs:
+      - files: ['/etc/prometheus/targets/*.json']
+        refresh_interval: 1m
 ```
+
+```yaml
+receivers:
+  - name: 'webhook'
+    webhook_configs:
+      - url: 'http://127.0.0.1:8080/alerts'
+```
+
+webhook 侧负责把告警转成 IM 消息或工单；规则先在 Prometheus 验证 PromQL 阈值，再挂 Alertmanager 分组与静默。
 
 ## 三、判据表
 
-这张表左边是屏幕上真实会出现的现象，中间是最可能的根因，右边是先敲的命令或先查的检查点。
-
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| Target 页面显示 DOWN，`up == 0` | exporter 没起来、端口不通或被防火墙拦 | `curl -s 127.0.0.1:9100/metrics`，`ss -lntp \| grep 9100`，查服务状态 |
-| 告警从来不触发，或一抖动就响 | 表达式写错，或缺 `for` 持续时长与分级 | `promtool check rules`，在界面手动跑表达式核对当前值 |
-| 磁盘被时序数据快速吃满 | 抓取间隔过短、保留期过长，或标签基数爆炸 | 估算样本数，降 `scrape_interval`、缩 retention，去掉高基数标签 |
-| 单个日志文件涨到占满磁盘 | 没配轮转，或 postrotate 没让进程换到新文件 | 查 `/etc/logrotate.d/`，跑 `logrotate -d` 看规划动作 |
-| 轮转后进程仍往旧文件写 | reopen 方式下没发 reload 信号，句柄没换 | 补 postrotate reload，或改用 `copytruncate` 并接受少量丢失 |
+| Prometheus 启动失败 | 配置语法或规则文件有误 | 先跑 promtool check config，按报错定位行号 |
+| node job 无指标 | 采集器未起或目标端口不通 | systemctl status node_exporter，curl 目标 /metrics |
+| 告警频繁抖动 | 规则没配 for 持续时长 | 给 expr 加 for，观察指标持续越界再触发 |
+| 告警发不到人 | Alertmanager 路由或 webhook 地址错 | 查 Alertmanager 日志与路由配置，手动触发测试告警 |
+| 磁盘被日志写满 | 未配 logrotate 或轮转未生效 | 核对 logrotate 周期/rotate 与 cron，预演 dry-run |
+| 轮转后程序写旧文件 | 程序未重开日志，create 方式不匹配 | 不能重启的程序改用 copytruncate |
+| 目标标签混乱 | 发现阶段没打角色/环境标签 | 在服务发现里补 relabel 与通用标签 |
 
 ## 四、五个坑
 
-1. **监控和被监控挤在同一台机器**：把 Prometheus 和业务部署在同一台主机上，省掉独立机器。后果是这台机器一挂，监控跟着一起没，故障发生时恰恰看不到自己；监控服务要与被监控对象分离部署，至少保留一条独立的存活视角。
-2. **抓取间隔调到很短、标签放高基数字段**：觉得越密越准，把 `scrape_interval` 降到 5s，还把 user_id、完整 url 塞进标签。后果是序列数成倍上涨，内存与磁盘被吃光，查询反而变慢；15s 是常规间隔，高基数字段应放进日志或正文，不当标签。
-3. **告警规则写完不演练**：规则文件直接上线，从不手动跑表达式、不做一次故障演练。后果是表达式写错永远不触发，或者缺 `for` 导致网络抖动就刷一堆告警；规则必须经 `promtool` 校验，并在测试环境触发一次确认链路。
-4. **日志只追加、不配轮转**：应用一直往单个 `.log` 里写，觉得磁盘还够。后果是日志撑满磁盘后业务写不进文件、接连报错；每个有日志输出的服务都要配 logrotate，明确保留份数与压缩策略。
-5. **只收日志和指标，不清理历史，也不监控监控自己**：数据全留着，Prometheus 自身挂了无人知晓。后果是磁盘迟早爆满，而监控盲区里故障已经发生；要按容量估算设保留期，并对 Prometheus、Alertmanager 自身加一条存活告警。
+1. **改完配置直接 reload，没先校验**
+   现象：配置带病上线，Prometheus 起不来或规则不加载。
+   原因：跳过 promtool，语法问题留到运行时暴露。
+   怎么避免：每次改 yml 先 promtool check config，过了再 reload。
+
+2. **告警规则不设持续时长**
+   现象：指标瞬时越界就告警，反复打扰。
+   原因：缺 for，抖动直接触发。
+   怎么避免：按业务加 for 持续窗口，先验 PromQL 阈值再上线。
+
+3. **Alertmanager 只装不通知**
+   现象：规则触发了但没人收到。
+   原因：路由、webhook 地址或分组配置缺失。
+   怎么避免：配路由到 webhook/邮件，手动发测试告警验证到人。
+
+4. **日志只追加不轮转**
+   现象：日志文件无限增大写满磁盘。
+   原因：未配 logrotate 或轮转任务没跑。
+   怎么避免：按周期/大小配 rotate 与 compress，dry-run 预演后挂 cron。
+
+5. **能重启的程序也用 copytruncate**
+   现象：轮转瞬间丢少量日志，或复制窗口造成磁盘波动。
+   原因：不区分程序是否能重开日志文件。
+   怎么避免：默认 create 重建，确认不能重启再用 copytruncate。
 
 ## 五、检查清单
 
 ```text
-[ ] node_exporter 由 systemd 托管，/metrics 能取到 CPU、内存、磁盘指标
-[ ] Prometheus 的 scrape_configs 目标显示 UP，promtool check config 通过
-[ ] Grafana 数据源连通，面板覆盖延迟、流量、错误、饱和度四个黄金信号
-[ ] 告警规则带 for 与 severity 分级，Alertmanager 分组路由到值班接收人，规则经 promtool 校验
-[ ] logrotate 片段含 daily、rotate、compress、postrotate，先 -d 演练再正式生效
-[ ] 有监控自身存活检查，Prometheus 或 Alertmanager 挂掉时能被发现
+[ ] 会规划二进制部署目录，组件用独立用户运行
+[ ] 会为 Prometheus、node_exporter、Alertmanager 写 systemd 单元并常驻
+[ ] 改配置前用 promtool check config 校验
+[ ] 能写静态抓取目标，理解 metrics_path、间隔与超时
+[ ] 理解文件/服务发现逐步替代静态目标的演进路径
+[ ] 会写带 for、labels、annotations 的告警规则并先验 PromQL
+[ ] 理解 Alertmanager 分组、抑制与静默，能配 webhook 通知到人
+[ ] 会写 logrotate 周期、rotate、compress、create 四段配置
+[ ] 说得出 create 与 copytruncate 的适用边界和代价
+[ ] 在练习目录保留抓取配置、告警规则与 logrotate 片段
 ```

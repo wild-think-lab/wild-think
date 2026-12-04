@@ -1,193 +1,95 @@
 ---
 title: Operator 与 CRD：把人的运维知识写成控制器
-description: CRD 与控制器的最小实现、Reconcile 的"期望 vs 实际"循环、finalizer 与状态机、以及"该不该自己写 Operator"的判断。
+description: 自定义资源 spec 与 status 分工，调和循环重排队，事件来源与 RBAC 注解，控制器幂等要求。
 date: 2023-03-29
 tags: [Kubernetes,架构,Go]
 ---
 
-### 为什么需要 Operator
+### 起因：把重复的运维动作固化成控制器，代码结构该怎么拆才站得住
 
-K8s 内置的对象（Deployment、StatefulSet）能表达"跑起来"，但表达不了"如何运维一套有状态系统"：
+手动运维有状态服务要反复盯副本、配置、升级与故障恢复；Operator 把这些知识写成控制器，让集群按期望状态自动收敛。本篇从写代码视角讲最小实现：CRD 的 spec 与 status 分工，Reconcile 骨架与重排队语义，Owns/Watches 事件来源，RBAC 注解、schema 校验与幂等要求；概念一句带过，原理教学另文展开。
 
-- 主从切换、备份、扩缩容、版本升级要按顺序做。
-- 每一步的前置条件与失败恢复都很特殊。
+### CRD schema：spec 与 status 分工
 
-Operator = **CRD（自定义资源）+ 控制器（把它收敛到期望状态）**。
-
-```
-你声明：MyDB 有 3 个副本、每天 2 点备份
-控制器：持续检查实际状态，缺什么补什么
-```
-
-### CRD 的最小定义
+自定义资源分两段：`spec` 是用户声明的期望状态，可被修改；`status` 是控制器上报的实际观测状态，由控制器维护。schema 用 OpenAPI 描述字段类型、默认值与校验规则，必填项、枚举、范围在这里约束。设计上把"想要什么"放 spec，"现在怎样"放 status，不要让用户去改运行态字段。
 
 ```yaml
-apiVersion: apiextensions.k8s.io/v1
-kind: CustomResourceDefinition
+apiVersion: example.com/v1
+kind: AppService
 metadata:
-  name: mydbs.example.com
+  name: demo
 spec:
-  group: example.com
-  names:
-    kind: MyDB
-    plural: mydbs
-    singular: mydb
-  scope: Namespaced
-  versions:
-  - name: v1
-    served: true
-    storage: true
-    schema:
-      openAPIV3Schema:
-        type: object
-        properties:
-          spec:
-            type: object
-            required: [replicas, image]
-            properties:
-              replicas:     { type: integer, minimum: 1, maximum: 5 }
-              image:        { type: string }
-              storageSize:  { type: string, default: "10Gi" }
-          status:
-            type: object
-            properties:
-              ready:     { type: boolean }
-              endpoints: { type: array, items: { type: string } }
-    subresources:
-      status: {}          # 允许更新 status 子资源
-    additionalPrinterColumns:
-    - name: Replicas
-      type: integer
-      jsonPath: .spec.replicas
-    - name: Ready
-      type: boolean
-      jsonPath: .status.ready
+  replicas: 3
+  image: nginx:1.25
+status:
+  readyReplicas: 3
+  phase: Running
 ```
 
-三个要点：
+spec 字段要有稳定演进策略：新增字段给默认值，废弃字段保留兼容，不要随意改类型。status 常用条件（Conditions）表达就绪、可用、升级中这类状态，附最近一次变更原因。`kubectl explain` 读取 CRD schema 展示字段，写控制器前先用它核对字段名与类型，避免代码与定义脱节。
 
-1. **schema 要写校验**（`required`、`minimum`），否则用户可以填任何垃圾。
-2. **`subresources.status`**：让控制器能单独更新状态，不与 spec 冲突。
-3. **`additionalPrinterColumns`**：`kubectl get mydb` 才有可读的列。
+### Reconcile 骨架与 Requeue 语义
 
-### 控制器的核心：Reconcile 循环
+控制器核心是 Reconcile：拿到一个对象的键，比较期望与实际状态，做必要调整后返回。返回 `Requeue` 或带错误与重试间隔，让控制器在条件未满足或出错时再次入队；返回空表示本次已收敛，等待新事件触发。Reconcile 必须幂等——重复执行结果一致，不能在调和过程里叠加创建重复资源。
 
 ```go
-func (r *MyDBReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-    var db examplev1.MyDB
-    if err := r.Get(ctx, req.NamespacedName, &db); err != nil {
+func (r *AppServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+    var app appv1.AppService
+    if err := r.Get(ctx, req.NamespacedName, &app); err != nil {
         return ctrl.Result{}, client.IgnoreNotFound(err)
     }
-
-    // ① 期望状态：spec.replicas
-    desired := int(*db.Spec.Replicas)
-
-    // ② 实际状态：当前 StatefulSet 的副本数
-    var sts appsv1.StatefulSet
-    err := r.Get(ctx, req.NamespacedName, &sts)
-    if apierrors.IsNotFound(err) {
-        return ctrl.Result{}, r.createStatefulSet(ctx, &db)
+    // 对照期望与实际，创建/更新下属资源
+    if err := r.reconcileDeployment(ctx, &app); err != nil {
+        return ctrl.Result{Requeue: true}, err
     }
-
-    actual := int(*sts.Spec.Replicas)
-    if actual != desired {
-        sts.Spec.Replicas = pointer.Int32(int32(desired))
-        if err := r.Update(ctx, &sts); err != nil {
-            return ctrl.Result{}, err
-        }
-        return ctrl.Result{Requeue: true}, nil
-    }
-
-    // ③ 更新 status
-    db.Status.Ready = sts.Status.ReadyReplicas == desired
-    _ = r.Status().Update(ctx, &db)
-    return ctrl.Result{}, nil
+    // 更新 status
+    return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 }
 ```
 
-三条纪律：
+错误处理区分两类：可重试的临时失败返回错误并 Requeue；对象已删除按 finalizer 流程清理后返回。RequeueAfter 用于周期性对账，而不是靠无限重试压集群。每次调和先读最新对象状态，避免基于过期快照做决策。控制器不维护自己的内存状态，状态都落在 API 与下属资源上，重启后可重新收敛。
 
-1. **Reconcile 必须幂等**：会被反复调用（事件、重试、定期 resync）。
-2. **不要在 Reconcile 里做长阻塞操作**（超过几十秒的等待应拆成独立的 Job 或状态机）。
-3. **尽量只"读实际 + 写期望"**，不要保存中间状态到内存（控制器随时可能重启）。
+调和循环的核心是"期望 vs 实际"：先从 API 读取主对象当前 spec，再列出下属资源实际状态，逐项比对缺口后再创建、更新或删除。不要假设上次调和留下的状态一定还在，下属资源可能被手动改动或删除，每次都以集群现状为准。状态更新要避免冲突：先读最新对象，patch 时带资源版本或使用 merge patch，多人或多控制器并发修改时不至于覆盖对方改动。调和结果写回 status，把就绪副本、阶段与失败原因暴露出来，便于上层编排与排查。
 
-### 状态机与 finalizer
+幂等要求贯穿创建、更新与删除全流程：创建前查询是否已存在，存在则比对差异；更新采用声明式 patch，不重建已保留的字段；删除通过 finalizer 先回收外部资源、再移除最终izer，防止云资源、负载均衡或外部副作用残留。事件触发可能合并、迟到或重复，Reconcile 必须能安全地被多次调用而不产生重复对象或重复副作用。控制器代码保持无状态、可重入，业务规则集中在调和函数里，便于单测覆盖各种期望与实际组合。
 
-有状态系统的操作通常要按顺序：`创建 → 初始化 → 主从配置 → 就绪`。
+### 事件来源：Owns 与 Watches
 
-用 `status.phase` 表达：
+控制器靠事件触发调和。`Owns` 监听控制器创建的下属资源（如 Deployment、Service），它们变化时反查所属主对象入队；`Watches` 监听任意指定类型资源，按映射规则关联到主对象。事件来源决定了哪些变化会被感知：只 Watch 主对象，下属资源漂移就发现不了；Owns 覆盖下属资源，副本与配置变动能触发重新调和。
 
 ```go
-switch db.Status.Phase {
-case "":                 // 初始
-    createStatefulSet()
-    db.Status.Phase = "Initializing"
-case "Initializing":
-    if stsReady() { db.Status.Phase = "Ready" }
-case "Ready":
-    if backupDue() { /* 触发备份 Job */ }
-}
+// 监听下属 Deployment，变化时入队所属 AppService
+builder.Owns(&appv1.AppService{}, &appsv1.Deployment{})
 ```
 
-**finalizer**：删除时要先做清理（如先做一次备份、先摘流量）。
+设计事件图时列清：主对象变更、下属资源变更、外部依赖（配置、Secret）变更分别由哪条 Watch 覆盖。过滤函数避免无关对象入队，降低无效调和。事件可能合并或丢失，Reconcile 本身要能在无事件时靠周期对账收敛，不把正确性押在事件必达上。
+
+### RBAC、注解与本地调试
+
+控制器访问 API 需要 RBAC 授权，kubebuilder 用 `// +kubebuilder:rbac` 注解声明权限，生成角色清单。注解同时标注子资源、范围与校验规则。本地调试用 envtest 或连测试集群，在进程里直接跑 Reconcile 断点观察入队与调和结果；先在小范围对象上验证，再推到集群。
 
 ```go
-const finalizer = "example.com/mydb-cleanup"
-
-if db.DeletionTimestamp != nil {
-    if contains(db.Finalizers, finalizer) {
-        doBackup(ctx, &db)                     // 清理动作
-        db.Finalizers = remove(db.Finalizers, finalizer)
-        _ = r.Update(ctx, &db)
-    }
-    return ctrl.Result{}, nil
-}
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update
+func (r *AppServiceReconciler) reconcileDeployment(...) { }
 ```
 
-没有 finalizer，删除 CR 会直接丢掉对象，底层资源（PV、外部实例）变成孤儿。
+幂等要求贯穿创建与更新：创建前查是否已存在，更新用 patch 并容忍字段冲突；删除走 finalizer，先清理外部资源再移除最终izer，避免残留泄漏。调试期打印对象键、调和阶段与结果，上线后用结构化日志记录关键决策。schema 改完用 `kubectl explain` 与示例 YAML 校验，确认必填、默认值与枚举符合预期，再提交控制器代码。
 
-### 事件与限流
+本地调试用 envtest 起临时控制面，或直连测试集群在进程内断点单步 Reconcile，观察入队对象、读取的下属资源与返回结果。控制器测试覆盖期望与实际一致、资源缺失需创建、漂移需纠正、删除需清理等分支，幂等性用重复调和断言无重复资源。版本演进注意 CRD schema 兼容性，存量对象与下属资源在升级后仍能被正确调和，不依赖手工清理。判断是否自建 Operator：重复的人工运维流程、有明确期望状态模型、长期维护价值高时再投入；一次性脚本或简单转发不必封装成控制器。
 
-```go
-func (r *MyDBReconciler) SetupWithManager(mgr ctrl.Manager) error {
-    return ctrl.NewControllerManagedBy(mgr).
-        For(&examplev1.MyDB{}).
-        Owns(&appsv1.StatefulSet{}).      // 拥有关系：STS 变化也触发
-        WithOptions(controller.Options{MaxConcurrentReconciles: 2}).
-        Complete(r)
-}
-```
+| 概念 | 代码/配置位置 | 回答的问题 |
+| --- | --- | --- |
+| spec | CRD 定义 + 用户输入 | 用户期望达到什么状态 |
+| status | 控制器回写 | 当前实际处于什么状态 |
+| Reconcile | 控制器调和函数 | 期望与实际差多少，怎么补 |
+| Owns/Watches | 事件绑定配置 | 哪些资源变化会触发调和 |
+| RBAC 注解 | 控制器源码标记 | 控制器有权访问哪些 API |
 
-`Owns()` 很重要：只有 Owns 了它管理的资源，资源变更才会触发 Reconcile。否则会出现"手动删了 StatefulSet，控制器不知道"。
+### 本章要点
 
-### 该不该自己写
-
-| 条件 | 结论 |
-| --- | --- |
-| 官方/社区已有 Operator（如 postgres-operator、redis-operator） | 直接用 |
-| 只是"部署 + 配置"，无复杂运维流程 | 用 Helm，不需要 Operator |
-| 有"必须按顺序执行的运维动作"，且人工执行易错 | 值得写 |
-| 团队没有 Go/K8s 控制器经验 | 先写脚本/Job，别硬上 Operator |
-
-**Operator 的成本不在写，而在长期维护**（版本升级、API 兼容、边界场景）。
-
-### 调试手段
-
-```bash
-# 看 CR 与状态
-kubectl get mydb -o yaml
-kubectl describe mydb sample
-
-# 看控制器日志
-kubectl logs -n ops deploy/mydb-operator -f
-
-# 触发一次强制 reconcile（改一个 annotation 即可）
-kubectl annotate mydb sample force-reconcile=$(date +%s) --overwrite
-```
-
-### 常见坑
-
-1. **忘了 RBAC**：控制器要读写它管理的资源，需要对应的 ClusterRole。
-2. **status 更新冲突**：用 `Status().Update()`，不要用 `Update()` 改 status。
-3. **CRD 版本变更不兼容**：v1 → v1beta1 之类的迁移要靠 conversion webhook。
-4. **没有 leader election**：多副本控制器会同时 reconcile，产生写冲突。
+- spec 放期望、status 放观测，schema 约束类型与校验；字段演进给默认值、保兼容，`kubectl explain` 核对定义。
+- Reconcile 幂等且可重试，临时失败 Requeue，周期对账用 RequeueAfter；先读最新对象，不依赖内存快照。
+- Owns 覆盖下属资源漂移，Watches 关联外部依赖；事件可能合并丢失，正确性靠对账而非事件必达。
+- RBAC 由注解声明并生成角色，finalizer 保证删除时外部资源先清理。
+- 本地用 envtest 或测试集群断点调试，创建更新走 patch 容忍冲突，避免重复资源。
+- 设计事件图列清主对象、下属资源与外部依赖的触发路径，过滤无关对象减少无效调和。

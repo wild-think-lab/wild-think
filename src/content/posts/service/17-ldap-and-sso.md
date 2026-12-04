@@ -1,193 +1,93 @@
 ---
 title: LDAP 与 SSO：一套账号打通所有系统
-description: LDAP 的模型、SSO 三种协议（OAuth2/OIDC/SAML）的取舍、对接内网系统的步骤，以及"用户能登录但没权限"的排查。
+description: 统一身份：目录树与 OU 结构，命令绑定与过滤语法，目录服务与联邦登录分工，应用接入方式，登出停用传播。
 date: 2023-10-29
 tags: [权限,域控,运维]
 ---
 
-### LDAP 是什么（一句话）
+### 起因：各系统各存一套账号，离职了还要逐个去删
 
-```
-一个"树形"的账号目录数据库，用 DN 定位一个条目，用属性描述它。
-```
+内部系统越接越多，每个平台各存一份用户名密码，账号创建、改密、停用都要重复操作，离职人员在旧系统里仍能登录。想把账号统一收归一处，又分不清目录服务、单点登录与授权各自管什么，接进应用时不知道该走哪种协议。本篇从目录树结构讲起，用命令读懂条目与过滤，再区分 LDAP 与 OIDC/SAML 的认证授权边界，梳理应用接入方式、单点登出与账号停用的传播延迟。
 
-示例 DN：
+### 目录树与 DN、OU 结构
 
-```
-uid=alice,ou=people,dc=example,dc=com
-```
+目录以树状组织条目，每条条目有唯一的可分辨名称 DN，从上到下依次拼接域名组件、组织单元 OU 与条目本身。OU 按部门、环境或职能分组，用户、组与设备作为叶子条目挂在对应 OU 下。组用来批量授权，成员关系挂在组条目里，应用按组成员判断能否访问。
 
-层级：
+```ldif
+dn: ou=dev,dc=example,dc=com
+objectClass: organizationalUnit
+ou: dev
 
-```
-dc=example,dc=com            （根）
-├── ou=people                （人员）
-│   ├── uid=alice
-│   └── uid=bob
-└── ou=groups                （组）
-    └── cn=devops
+dn: uid=wang,ou=dev,dc=example,dc=com
+objectClass: inetOrgPerson
+uid: wang
+cn: 王伟旭
 ```
 
-### LDAP 常见属性
+规划目录时先定好命名规范与 OU 层级，避免后期大量迁移。基 DN 决定搜索起点，过宽会扫到无关条目，过窄又找不到用户。属性区分身份属性（uid、cn、邮件）与组归属，应用展示与授权分别取用。目录结构稳定后再对接各系统，频繁调整 DN 会让已接入应用的搜索基准失效。
 
-| 属性 | 含义 |
-| --- | --- |
-| `uid` | 用户唯一标识 |
-| `cn` | 通用名（显示名） |
-| `mail` | 邮箱 |
-| `memberOf` | 所属组（多数实现支持） |
-| `objectClass` | 类型（person / inetOrgPerson） |
+### ldapsearch：绑定与过滤语法
 
-查询：
+`ldapsearch` 用绑定账号连接目录，按搜索基准、过滤条件与返回属性查询。绑定分匿名绑定与凭据绑定，生产查询用只读服务账号，不用个人管理员凭据。过滤条件用括号组合属性匹配，等于、包含、子串与逻辑与或都有对应写法，先在小范围验证过滤再放宽。
 
 ```bash
-ldapsearch -x -H ldap://ldap.example.com -b "dc=example,dc=com" \
-  -D "cn=admin,dc=example,dc=com" -w 'pass' "(uid=alice)"
+# 绑定服务账号，在 dev OU 下搜索 uid 命中的用户
+ldapsearch -x -H ldap://dir.example.com \
+  -D "cn=svc-reader,ou=system,dc=example,dc=com" -W \
+  -b "ou=dev,dc=example,dc=com" "(uid=wang)" cn mail memberOf
 ```
 
-### 三种 SSO 协议
-
-| 协议 | 典型用途 | 特点 |
+| 过滤写法 | 含义 | 典型用途 |
 | --- | --- | --- |
-| OAuth2 + OIDC | 现代 Web/移动应用 | 基于 JSON/JWT，最容易集成 |
-| SAML 2.0 | 企业老系统（如部分云服务） | XML 签名，配置繁琐但通用 |
-| CAS | 校园/老系统 | 简单，生态较小 |
+| `(uid=wang)` | 属性精确等于 | 按登录名定位单用户 |
+| `(mail=*@example.com)` | 子串通配 | 按邮箱域粗筛 |
+| `(&(uid=*)(memberOf=...))` | 逻辑与 | 在线且属于某组 |
+| `(|(uid=a)(uid=b))` | 逻辑或 | 匹配多个候选 |
 
-**新系统一律用 OIDC**：它是 OAuth2 之上的身份层，标准且工具链丰富。
+返回结果先看 DN 与匹配属性是否符合预期，再核对组成员是否正确。查询慢通常是搜索基准过宽或索引缺失，收敛范围并确认常用属性建索引。绑定失败先区分是账号密码错、账号锁定还是目录服务不可达。
 
-### 选型结构
+### LDAP 与 OIDC/SAML：认证与授权的分工
 
-```
-IdP（身份提供者）：Keycloak / Authentik / 云厂商（阿里云 IDaaS、飞书）
-  ↓ OIDC
-应用们（Grafana、GitLab、Jenkins、Wiki、自研系统）
-```
+LDAP 偏向目录查询与账号核验，应用拿着用户名密码去目录比对身份；OIDC 与 SAML 是联邦单点登录协议，用户在身份提供商登录一次，应用靠令牌或断言获得身份信息。认证回答"你是谁"，授权回答"你能进哪个系统、看到什么"，两者不要混为一谈。
 
-**Keycloak 是最常用的自建方案**：开源、支持 LDAP 联邦（把 LDAP 当用户源）、支持 OIDC/SAML。
+几种方式各有定位：LDAP 负责目录查询与账号核验，多用于内网应用与基础设施登录；OIDC 是基于令牌的身份联邦，适合 Web、移动应用与 API 接入；SAML 面向浏览器联邦单点登录，常见于企业 SaaS 与旧系统集成；本地账号只在无联邦能力的遗留系统上作为过渡保留。
 
-### Keycloak + LDAP 对接步骤
+LDAP 给出目录里的身份与组，上游 SSO 再把身份传递给应用；授权策略在应用或权限平台落地，目录只提供归属信息。选协议看应用支持能力与用户访问入口，新应用优先 OIDC，浏览器企业集成常用 SAML，内网服务可继续用 LDAP。不要要求一个协议同时承担目录管理、认证与全部授权。
 
-```
-① 部署 Keycloak（容器最简单）
-② 建 Realm（如 company）
-③ User Federation → 添加 LDAP
-   - 连接 URL、Bind DN、Bind 密码
-   - Users DN: ou=people,dc=example,dc=com
-   - Username 属性: uid
-④ Test connection / Test authentication
-⑤ 同步用户（可选定时同步）
-⑥ 建 Client（每个应用一个）
-   - Client ID、回调地址、Client 类型（confidential/public）
-⑦ 应用侧配置 OIDC 客户端
-```
+### 应用接入的三种方式
 
-容器启动：
+应用接入统一身份大致三种：直接对接 LDAP 做绑定核验；通过 SSO 回调拿 OIDC 令牌或 SAML 断言；遗留系统暂时保留本地账号并定期与目录同步。第一种改造小但体验是各自登录，第二种一次登录通行各系统，第三种作为过渡，逐步把账号收归上游。
 
-```bash
-docker run -d --name keycloak -p 8080:8080 \
-  -e KEYCLOAK_ADMIN=admin -e KEYCLOAK_ADMIN_PASSWORD=StrongPass \
-  quay.io/keycloak/keycloak:26.0 start-dev
-```
+接入时约定好身份唯一标识，应用用稳定的 uid 或主体 ID 关联本地权限，不要用可改的显示名。组映射在应用侧维护，目录组成员变化后应用及时刷新。回调地址、签发方与受众严格校验，令牌过期与刷新策略按协议配置。接入完成后用新用户、离职用户与组成员变更三种场景验证，而不是只测一次登录成功。
 
-生产要接数据库（Postgres）并启用 HTTPS。
+### 登出、停用与传播延迟
 
-### 应用侧（以 Grafana 为例）
+单点登出要在身份提供商与各应用两侧清理会话，只退门户而应用本地令牌仍有效，等于没有真正登出。账号停用在目录侧禁用后，已签发的令牌与本地会话不一定立刻失效，存在传播延迟：在线会话继续到过期，刷新令牌在下次刷新时被拒。敏感系统缩短会话有效期，停用后主动吊销已发令牌或强制重登。
 
-```ini
-[auth.generic_oauth]
-enabled = true
-name = Company SSO
-client_id = grafana
-client_secret = xxx
-scopes = openid profile email groups
-auth_url = https://sso.example.com/realms/company/protocol/openid-connect/auth
-token_url = https://sso.example.com/realms/company/protocol/openid-connect/token
-api_url = https://sso.example.com/realms/company/protocol/openid-connect/userinfo
-role_attribute_path = contains(groups[*], 'devops') && 'Admin' || 'Viewer'
-```
+离职流程先禁用目录账号，再回收各应用权限与会话；组移除与账号禁用分开记录，便于追溯。传播延迟写入运维预期说明：新账号多久能登录、停用后多久不能再访问，不同系统按能力分级对待。定期对账目录账号与应用账号，找出本地残留的未同步账号。统一身份的价值在于一处维护、各处生效，前提是登出与停用链路闭环可验证。
 
-**`role_attribute_path` 是关键**：把 SSO 里的组映射到应用的角色。
+OU 层级按组织架构或系统用途划分，避免把所有用户堆在一个条目下；组与用户条目命名统一规范，应用按组取归属。基 DN 记录到配置里，新应用接入时复用同一基准，不要各自写死搜索路径。目录复制与冗余在服务端处理，应用只面向统一入口查询，不直接连接单台目录机器。
 
-### "能登录但没权限"的排查
+接入应用时先确认身份标识用哪个稳定字段，本地权限与该标识绑定；登录后刷新用户组信息，避免目录改了组仍沿用旧归属。回调地址登记在身份提供商侧，防止伪造回调。令牌有效期与刷新策略按安全要求设定，敏感系统缩短会话。遗留本地账号设定迁移计划，逐步收归上游目录，不长期保留双份账号。
 
-这是 SSO 集成最常见的现象。
+账号停用除了禁用目录条目，还要清理已发令牌、应用本地会话与缓存的权限映射。定时任务扫描长期有效会话，强制过期重登。新账号开通与权限变更走同一目录流程，应用只接收上游同步结果。定期对账目录账号与应用账号，找出未同步或残留账号，把传播延迟控制在可接受范围内。
 
-| 现象 | 原因 |
-| --- | --- |
-| 能登录，看到空白/无数据 | 角色映射没生效（组名不匹配） |
-| 能登录，提示"无访问权限" | 应用侧有额外白名单（如 `allowed_domains`、`allowed_groups`） |
-| 登录后立刻被踢出 | 回调地址（redirect_uri）不匹配 |
-| 一部分人能进一部分不能 | 组属性没同步（LDAP → IdP 同步延迟） |
-| 令牌里没有 groups | Client 的 scope 没勾 `groups`，或 mappers 没配 |
+目录规划阶段把人员、组与应用归属梳理清楚，避免后期大面积调整 DN。应用接入清单记录每个系统用的协议、标识字段与组映射，便于统一评审。账号生命周期与人事流程衔接，入职开通、转岗改组、离职禁用在同一流程触发。审计登录记录与权限变更，异常访问定期复核。
 
-**检查顺序**：
+联邦登录的体验优势是一次认证通行各系统，但前提是上游身份可靠。身份提供商自身的高可用与会话策略要纳入考虑，单点故障会影响所有接入应用。令牌签名、加密与回调校验按协议安全要求配置。遗留系统逐步迁移到联邦登录，迁移期保留同步映射，迁完再关闭本地双账号。
 
-```
-① 看令牌内容（在 IdP 的 token 预览里看有没有 groups/roles）
-② 看应用的映射配置（属性名是否一致）
-③ 看应用日志（通常是"role not found"或"user not in allowlist"）
-```
+应用接入前盘点现有账号体系，列出系统清单、当前认证方式与遗留本地账号。新系统优先对接统一身份，旧系统排期迁移。身份字段与本地用户映射定期核对，避免人员变更后权限残留。
 
-解码 JWT：
+目录服务本身做高可用与定期备份，应用连接地址指向统一入口，不绑定单台机器；账号变更记录可追溯，便于审计与问题回溯。
 
-```bash
-echo "$TOKEN" | cut -d. -f2 | base64 -d 2>/dev/null | jq
-```
+对接前确认上游目录能提供登录名、邮箱与所属组等基础属性，字段不足时先在目录侧补齐再接入应用。
 
-（base64url 需要补 padding，或用 `jwt-cli`）
+应用侧缓存与会话策略和上游保持一致，登录状态过期后按统一流程重新认证。
 
-### 组与权限的设计
+### 本章要点
 
-```
-① LDAP 组 → IdP 角色 → 应用角色，三层映射
-② 应用内不要再维护一份用户列表（会漂移）
-③ 只给"组"，不给"人"（人员变动只改组）
-```
-
-示例映射：
-
-| LDAP 组 | Keycloak 角色 | Grafana 角色 |
-| --- | --- | --- |
-| cn=devops | devops | Admin |
-| cn=dev | dev | Editor |
-| cn=others | viewer | Viewer |
-
-### 单点退出的现实
-
-```
-OIDC 的"登出"通常只清本应用会话，不清 IdP 会话
-→ 用户点了登出，再访问别的应用仍是登录状态
-```
-
-对策：
-
-```
-① 使用 IdP 的 end_session_endpoint（OIDC RP-Initiated Logout）
-② 接受"单点登录但不单点登出"（很多系统就是这样）
-③ 敏感系统设较短会话有效期（如 8 小时）
-```
-
-### 安全要点
-
-```
-① 强制 HTTPS（OIDC 必须）
-② Client Secret 放密钥管理，不入 Git
-③ 回调地址白名单严格匹配（不要用通配）
-④ 令牌有效期短 + 有刷新令牌
-⑤ 管理后台（Keycloak admin）不暴露公网
-⑥ 开启 MFA（TOTP/WebAuthn）
-```
-
-### 检查清单
-
-```
-□ 新系统统一用 OIDC（不用各搞一套账号）
-□ 用户源在 LDAP/AD，IdP 做联邦
-□ 权限按"组"分配，不按"人"
-□ 令牌里包含 groups（配了 mapper）
-□ 应用侧角色映射已验证
-□ 回调地址严格白名单
-□ Secret 不进 Git
-□ IdP 管理后台不暴露公网
-□ 有 MFA
-```
+- DN 由组件与 OU 拼接，OU 按部门职能分组，组承载批量授权，命名规范先行。
+- ldapsearch 用只读服务账号绑定，过滤按等于、子串、与或组合，先小范围验证。
+- LDAP 管目录核验，OIDC/SAML 做联邦认证，授权在应用侧落地，三者分工清晰。
+- 接入用稳定唯一标识关联权限，组映射本地维护，回调与令牌校验严格配置。
+- 单点登出两侧清会话，停用存在令牌传播延迟，敏感系统缩短有效期并主动吊销。

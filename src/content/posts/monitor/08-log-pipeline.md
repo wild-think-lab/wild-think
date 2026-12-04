@@ -1,102 +1,114 @@
 ---
 title: ClickHouse 做日志存储：表设计、TTL 与物化视图
-description: 围绕日志表的分区与索引、MergeTree 家族选择、TTL 冷热分层、物化视图预聚合、批量写入与正文 LIKE 查询踩坑展开。
+description: 日志表排序键与分区，TTL 分层，物化视图预聚合，LowCardinality 规避高基数，5xx 查询示例。
 date: 2023-07-01
 tags: [ELK,日志,数据库]
 ---
 
-### 起因：日志查一个小时要扫全表，存储两周就被写满
+### 起因：日志量涨到每天几亿条，继续堆在关系库里既慢又贵
 
-选了 ClickHouse 存服务日志之后，初期直接建了一张宽表用默认引擎，把所有字段塞进 String。运行一段时间后，按服务和时间查错误日志越来越慢，分区里堆积大量小片段，两周就写满磁盘。问题不在 ClickHouse 本身，而在表结构、分区策略和写入方式没按日志场景设计。这一篇讲日志表怎么建、TTL 怎么分层、预聚合怎么做；ELK 与 Loki 的选型对比另有专篇，不在此重复。
+应用日志初期可进关系库或简单文件，量上来后写入吞吐、查询延迟与存储成本同时报警。ClickHouse 作为列式分析库，适合承接海量日志的存储与聚合，但表设计照搬关系库思路，排序键、分区键、TTL 与字段类型选得不当，照样会慢会膨胀。这篇围绕日志表展开：排序键与分区怎么选，TTL 如何分层，物化视图怎么预聚合，LowCardinality 与高基数如何取舍，最后给 5xx 统计示例。
 
-### 表结构：分区、类型与跳数索引
+### 日志表的排序键与分区键
 
-日志表的主键与排序键通常以时间为主，分区按天或按小时划分，方便 TTL 清理和时间裁剪。低基数字段（服务名、环境、级别）用 `LowCardinality(String)` 压缩效果好；trace_id、request_id 这类高基数字段用普通 String，不要加进排序键。
+ClickHouse 的查询性能高度依赖排序键（ORDER BY）。日志最常见的检索维度是服务名、日志级别与时间，因此排序键通常按高频过滤字段组织，让查询在排序前缀上命中有序区间。把时间放在排序键末尾，是因为时间范围往往与服务、级别组合出现；若日志主要按时间扫描，再调整键序。
 
-| 字段 | 建议类型 | 设计理由 |
-| --- | --- | --- |
-| ts | DateTime64(3) | 毫秒时间戳，作为分区与排序主字段 |
-| service / env / level | LowCardinality(String) | 取值有限，字典编码压缩比高 |
-| trace_id | String | 高基数，不进排序键，按点查过滤 |
-| msg | String | 正文不建跳数索引，靠时间与服务裁剪 |
-| code | UInt32 | 错误码用整型，便于聚合与范围过滤 |
+分区键（PARTITION BY）决定数据在物理上的切分，常用于按日期分区，便于旧数据按分区整体清理。排序键负责读取效率，分区键负责管理与删除粒度，两者不要混为一谈。
 
 ```sql
-CREATE TABLE logs.service_logs
-(
-    ts          DateTime64(3),
-    service     LowCardinality(String),
-    env         LowCardinality(String),
-    level       LowCardinality(String),
-    trace_id    String,
-    msg         String,
-    code        UInt32,
-    INDEX idx_service service TYPE set(64) GRANULARITY 4
+CREATE TABLE app_logs (
+    service   String,
+    level     LowCardinality(String),
+    ts        DateTime,
+    trace_id  String,
+    message   String,
+    status    UInt16
 )
 ENGINE = MergeTree
 PARTITION BY toDate(ts)
-ORDER BY (service, env, ts)
-TTL toDate(ts) + INTERVAL 30 DAY;
+ORDER BY (service, level, ts)
+TTL ts + INTERVAL 7 DAY
+SETTINGS index_granularity = 8192;
 ```
 
-跳数索引（如 `INDEX ... TYPE set`）适合低基数枚举字段，加速按服务、级别过滤；高基数的 msg 不适合靠索引，查询时先按时间和服务裁剪再扫正文。
-
-### MergeTree 家族怎么选
-
-默认 `MergeTree` 适合大多数日志场景。副本需求高时用 `ReplicatedMergeTree` 配合 ZooKeeper 或 Keeper；如果需要按时间滚动合并、降低碎片，再评估 `SummingMergeTree` 这类聚合引擎——日志一般保留原始明细，不建议一开始就上聚合引擎。家族选择按副本与合并需求来，不要为了"高级"选更重的引擎；明细还在排查时被需要，聚合表只能看趋势，不能还原单次请求。
+分区按天划分后，过期数据可以直接按分区删除，TTL 到期时后台合并移除旧分区，避免逐条删除带来的开销。排序键前缀与实际查询条件对齐，是日志查询提速最直接的手段。
 
 ### TTL 与冷热分层
 
-日志不是账本，保留期按业务定，到期由 TTL 自动删除。冷热分层通过存储策略把热数据放 SSD、冷数据放 HDD 或对象存储：
+日志数据通常"新数据查得多、旧数据只做留档"，TTL 正是利用这种差异做分层。短期高频查询的日志保留在热存储，超过期限后可以转冷存储或直接删除。`TTL ts + INTERVAL 7 DAY` 表示写入七天后到期，到期数据在后台合并时被清除；更长的归档需求可配合对象存储冷分层策略。
 
-```sql
-ALTER TABLE logs.service_logs
-  MODIFY TTL toDate(ts) + INTERVAL 7 DAY TO VOLUME 'ssd',
-             toDate(ts) + INTERVAL 30 DAY TO VOLUME 'cold';
-```
+设计 TTL 前要明确保留口径：哪些日志必须长期留存用于审计，哪些只需短期排障。不要把所有日志设成相同保留期，既浪费存储又让查询扫描过多旧分区。定期评估各分区大小与查询命中，调整保留窗口。
 
-`TO VOLUME` 按时间把数据挪到不同卷，配置在存储策略里定义各卷与磁盘；分层前先估算各段保留天数对应的容量，避免冷卷先被写满。删除分区比逐行删便宜，TTL 按天分区正好匹配这个特性；重要日志在删除前要有归档备份，TTL 只负责在线存储生命周期。
+写入侧还要控制批次大小：日志按固定时间窗口或批量攒够条数后一次性插入，避免逐条小写入产生大量小部件。后台合并需要时间，部件数量异常增多时查询会变慢，应监控活跃部件数与合并进度。对超长 message 可考虑压缩存储或截断，避免单条日志撑大列块影响整列读取。
 
 ### 物化视图做预聚合
 
-明细日志保留全量，但高频统计（错误率、慢请求量、按服务按小时聚合）不用每次扫明细。用物化视图在写入时同步聚合到汇总表：
+明细日志直接做多维聚合，扫描量大、响应慢。对高频统计场景，可以用物化视图在写入时预聚合，把明细汇总成小粒度聚合表，查询时直接读聚合结果。例如按服务、级别、分钟粒度统计请求量与错误数，写入过程中同步更新聚合视图，后台查询不再扫描全量明细。
 
 ```sql
-CREATE MATERIALIZED VIEW logs.error_hourly
+CREATE MATERIALIZED VIEW log_agg_minute
 ENGINE = SummingMergeTree
-PARTITION BY toDate(hour)
-ORDER BY (service, hour)
+PARTITION BY toDate(ts)
+ORDER BY (service, level, minute)
 AS SELECT
-    service,
-    toStartOfHour(ts) AS hour,
-    level,
+    service, level,
+    toStartOfMinute(ts) AS minute,
     count() AS cnt
-FROM logs.service_logs
-GROUP BY service, hour, level;
+FROM app_logs
+GROUP BY service, level, minute;
 ```
 
-看板与告警查汇总表，明细只在排障时按 trace_id 或时间窗查；汇总表同样配 TTL，保留期可以比明细更长或更短，按查询需求定。预聚合字段只覆盖真正反复看的指标，不要把所有维度都塞进汇总表，否则写入和存储压力又上去了。
+物化视图适合稳定的统计维度，维度经常变化时维护成本会上升。预聚合表同样需要 TTL，避免聚合结果无限累积；查询口径要与聚合粒度匹配，不能在分钟聚合上做秒级细节统计。
 
-### 写入批量与 async_insert
+设计预聚合时先列高频查询：哪些服务、哪些级别、按什么时间粒度被反复统计，把这些固定进视图。聚合粒度越粗，表越小、查询越快，但能回答的问题越有限。通常保留明细层承担钻取与排查，聚合层承接报表与大盘，两层按查询场景分工。视图依赖明细表存在，明细表清理或迁移时要同步评估视图。
 
-日志写入量波动大，批量提交比逐条 insert 友好。客户端攒一批再写，或开启 `async_insert` 让服务端缓冲合并；`async_insert` 的批量大小、等待时长按版本与实际压力调，具体默认值以官方文档或 `--help` 为准。
+物化视图在写入过程中增量更新，不能替代对历史数据的一次性补算；上线前若已有历史明细，需要回填聚合表。视图规则变更后，旧聚合数据不会自动按新口径重算，必要时重建视图并补历史数据。维护时关注视图写入是否报错，增量断档会导致聚合结果偏小。
+
+### LowCardinality 与高基数字段
+
+字段类型选择直接影响压缩比与内存占用。取值范围有限的字段，如日志级别、环境、状态类别，适合用 `LowCardinality(String)`，内部以字典编码存储，读取更快、占用更小。低基数字段用字典替换重复值，压缩效果明显。
+
+反过来，高基数字段如 trace_id、请求 ID、完整 message，不适合加 LowCardinality：字典条目过多会削弱编码收益。这类字段应避免参与排序键与分组，message 正文也不适合建高基数索引，全文检索需求应配合专门的检索方案。
+
+类型选择上优先使用窄整数与枚举式字符串，减少列存储体积。时间字段统一使用 DateTime，避免用字符串记录时间导致分区与过滤失效。对固定取值的状态码、环境、级别先盘点取值范围，再决定是否用字典编码。
+
+| 字段类型 | 适合的字段 | 处理要点 |
+| --- | --- | --- |
+| LowCardinality(String) | 级别、环境、状态类别 | 取值有限、重复率高，压缩明显 |
+| 普通 String | trace_id、请求 ID | 高基数，不进排序与分组 |
+| UInt 数值 | 状态码、耗时、计数 | 用窄类型，减少存储 |
+| DateTime | 时间戳 | 分区与 TTL 的基准字段 |
+| 长正文 message | 日志详情 | 避免高基数索引，检索另配方案 |
+
+### 查询示例：按服务统计 5xx
+
+排查错误时，常用视角是按服务汇总 5xx 响应。利用排序键前缀先过滤 service，再按状态码区间聚合，避免全表扫描。
 
 ```sql
-INSERT INTO logs.service_logs FORMAT JSONEachRow ...
--- 会话级开启异步插入（参数名与取值以当前版本文档为准）
-SET async_insert = 1;
+SELECT
+    service,
+    count() AS total,
+    countIf(status >= 500) AS err_5xx,
+    round(err_5xx / total, 4) AS err_ratio
+FROM app_logs
+WHERE ts >= now() - INTERVAL 1 HOUR
+GROUP BY service
+ORDER BY err_ratio DESC;
 ```
 
-逐条高频写入会带来大量小片段，加重合并压力；写入前还要控制单批大小，避免一批过大撑爆内存。批量间隔和批大小要在吞吐与延迟之间取舍：告警类日志要求近实时，批量窗口不能太长；审计类日志可以攒大一点换写入效率。
+实际使用中可结合预聚合表降低扫描量：分钟级统计读聚合结果，需要明细时再回查明细表。写入侧应采用批量插入，避免逐条小写入造成大量小部件；定期检查部件数量与合并状态，防止小部件堆积拖慢查询。
 
-### 查询踩坑：大范围 LIKE
+查询优化上，尽量在排序键前缀上过滤条件，让扫描收敛到少量 granules；避免在 message 正文上做模糊匹配作为常规查询，高基数正文检索应配合专门的文本检索方案。时间范围是日志查询最常见的条件，分区按天裁剪后，跨多天的查询仍会扫多个分区，应避免无条件全表扫描。
 
-日志查询最常见的慢查询是在大时间范围里对 msg 做 `LIKE '%关键词%'` 或正则。列存对这种模糊匹配无法走索引，必须扫描相关片段，时间范围越大越慢。正确姿势是先按时间、服务、级别裁剪，尽量用结构化字段（code、trace_id）过滤；必须正文检索时缩小时间窗，避免全天全表 LIKE。高频关键词可以在采集侧解析成结构化字段，而不是靠入库后模糊搜；发现某条 LIKE 查询反复出现在慢查询里，就把它提到采集侧做成字段。
+容量评估要结合日增日志量、保留天数与压缩比，预估磁盘占用并预留增长余量。监控写入吞吐、查询延迟、部件合并队列与磁盘水位，在容量接近上限前扩容或收紧 TTL。日志表结构上线后改动排序键代价较高，设计初期就应结合典型查询模式确定键序。
+
+定期复盘慢查询与高频报表，反推排序键与聚合视图是否需要调整，让表结构持续匹配实际访问模式。
 
 ### 本章要点
 
-- 日志表按时间分区，服务/环境/级别用 LowCardinality，高基数字段不进排序键
-- 跳数索引用于低基数枚举字段，聚合引擎按需选择，默认 MergeTree 覆盖多数场景
-- TTL 按保留期自动清理，TO VOLUME 把热冷数据分到不同存储卷，删除前先归档
-- 物化视图在写入时预聚合错误与慢请求统计，看板查汇总、排障查明细
-- 批量写入并按需开 async_insert，避免小片段堆积；正文 LIKE 必须先按时间与服务裁剪
+- 日志表排序键按高频过滤字段组织，常用 `(service, level, ts)`，分区键按日期便于整体清理。
+- TTL 依据保留口径做冷热分层，新数据热存、旧数据转冷或删除，避免统一长保留。
+- 物化视图在写入时预聚合高频统计维度，聚合表也要设 TTL 并匹配查询粒度。
+- 低基数字段用 LowCardinality 提升压缩，高基数字段不进排序、分组与索引。
+- 5xx 统计按服务过滤排序前缀再聚合，可结合预聚合表减少扫描。
+- 批量写入、控制小部件数量、定期评估分区与保留窗口，是日志表长期稳定运行的要点。

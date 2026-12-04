@@ -7,214 +7,176 @@ minutes: 55
 
 ## 一、先弄懂它是什么
 
-**数据质量不是"跑完看一眼有没有报错"，而是把业务规则变成可自动执行、可阻断、可追溯的校验，再由调度把整条链路按依赖顺序跑起来。**
+把数据链路想成流水线质检：原料进来先验完整性与合法性，半成品之间对账核对数量与主键，工序之间按完成信号衔接而不是按钟点硬等，出了次品能按批次重跑且不产生重复。质量规则落到可执行校验，调度依赖落到任务关系，告警按影响面分级。
 
-一条数据链路从源到报表，任何一段出问题都会向下游扩散。质量体系要回答三个问题：什么样的数据算合格（规则）、在哪个环节拦住（执行位置）、出了问题谁在什么时间被通知（调度与告警）。调度则负责把任务组织成 DAG，保证上游就绪后下游才跑、失败能重跑、补数有顺序。
+一句话定义：本章讲质量六维（完整性、唯一性、及时性、一致性、准确性、有效性）落成校验规则、行数与主键对账、DAG 依赖与就绪信号、失败重跑与补数幂等、SLA 与告警分级。边界：不讲维度建模与缓慢变化维，那部分另有章节。
 
-### 质量维度与可落地规则
+### 质量六维与校验规则落地
 
-```
-完整性：关键字段空值率低于阈值；必备分区/文件存在
-唯一性：主键不重复，同一业务事件只落一条
-有效性：枚举值在允许集合内；数值落在合理值域（金额非负、年龄区间）
-一致性：跨表关联后能匹配；同一指标口径前后一致
-及时性：数据在 SLA 时间前就绪
-波动性：当日总量/金额相对历史均值偏离不超过阈值（示意阈值，按业务定）
-```
+完整性指该有的字段与记录不缺：非空字段为空、分区缺数据都算不完整。唯一性指主键不重复，同一业务键出现多条要报警。及时性指数据在 SLA 时间内到位。一致性指跨表、跨层口径对得上。准确性指数值与业务事实相符，有效性指取值落在合法范围与格式内。六维各自落成可执行规则：空值率、重复键数、分区到达时间、跨表总量差、枚举越界、格式正则；规则绑定到表与分区，失败阻断下游或进入隔离区。
 
-| 规则类型 | 校验对象 | 典型判据 | 不通过处理 |
-| --- | --- | --- | --- |
-| 空值率 | 主键、外键、核心度量 | 空值条数占比超阈值 | 阻断发布，回查上游 |
-| 主键唯一 | 事实表/维表主键 | 重复键计数 > 0 | 阻断，定位重复批次 |
-| 枚举值域 | 状态、渠道等字段 | 出现集合外取值 | 阻断或隔离到异常表 |
-| 值域范围 | 金额、数量、时间 | 负值、超大值、未来时间 | 告警 + 人工确认 |
-| 总量波动 | 当日条数/金额 | 偏离历史均值超阈值 | 告警复核，必要时阻断 |
-| 跨表对账 | 关联表之间 | 条数、金额对不平 | 阻断下游发布 |
+### 行数与主键对账
 
-**判据**：规则必须绑定具体阈值与处理动作。"检查数据质量"不是规则；"支付金额空值率 > 0.1% 即阻断"才是可落地规则。阈值要结合历史波动定，不能照搬固定数字。
+对账是分层之间的数量与主键核对。行数对账：上游产出行数与下游期望范围比对，骤增骤减触发告警。主键对账：业务键在源端与目标端集合一致，重复键、丢失键、新增键分别统计。对账不只看总量，总量相等也可能主键错位；关键表做主键差集比对。对账结果留痕，超阈值阻断下游消费，避免脏数据流入报表与模型。对账基线要结合业务波动：大促、活动期行数本就偏高，阈值按历史同期与趋势设定，避免正常波动被误判为质量问题。
 
-### 规则执行位置：入库前 vs 入库后
+### DAG 依赖与就绪信号
 
-```
-入库前（源头拦截）：在采集/接入阶段校验格式、必填、枚举
-  优点：脏数据不进仓；缺点：规则有限，复杂关联校验做不了
+调度 DAG 用任务依赖表达工序先后：上游成功产出就绪信号，下游才启动，而不是各任务按固定钟点跑。就绪信号可以是分区落地、文件生成、表分区就绪或上游任务成功状态。依赖关系在 DAG 里显式声明，调度器据此决定是否放行下游。任务失败或未完成时，下游不被触发；补数时沿依赖链重跑受影响的任务，而不是整链盲目重跑。
 
-入库后（分层校验）：ODS 后校验完整性与唯一性，DWD 后校验口径与值域，ADS 前做对账
-  优点：可做跨表、跨层校验；缺点：脏数据已入库，需隔离与回滚手段
-```
+### 时间触发的风险
 
-**边界**：入库前拦不住需要聚合对比的问题（如总量突降），这类规则必须放在入库后。关键报表发布前应有最后一道校验，不通过不发布。
+只按时间触发（如每天固定几点跑）不判断上游是否就绪，上游延迟时下游读到空表或半成品，产出错误结果。时间触发适合无上游依赖的采集类任务；加工与汇总任务应依赖上游就绪信号。上游重跑、迟到数据、跨时区调度都会让固定钟点与实际产出错位。用依赖信号衔接后，下游启动时间随上游完成情况浮动，而不是被时钟绑死。
 
-### 分层对账：条数与金额逐层核对
+### 失败重跑与补数幂等
 
-```
-源 ↔ ODS：源系统导出条数 vs ODS 落地条数，防接入丢失
-ODS ↔ DWD：清洗前后条数、金额对比，记录被过滤/去重的数量与原因
-DWD ↔ ADS：明细汇总 vs 报表指标，口径一致前提下条数、金额应对平
-```
+任务重跑必须幂等：同一分区重跑多次结果一致，不产生重复记录。写入前清理目标分区或用覆盖写，主键 upsert 去重；补数按分区或批次回溯，先补最上游再沿依赖向下。重跑策略区分可重试错误（临时资源、连接抖动）与永久错误（口径错误、脏数据），后者不能靠重试解决。补数范围与批次明确，避免重复加工放大成本。
 
-对账不只核对条数：金额、核心度量也要逐层累加；条数对平但金额不平，往往是单位、币种或退款口径问题，对账结果留痕便于定位差异段。
+### SLA 与告警分级
 
-### 调度 DAG 依赖与并发控制
-
-```
-DAG：任务节点 + 依赖边，上游成功下游才触发
-Sensor：等待外部条件（上游任务完成、文件到达、分区就绪）
-Pool（资源池）：限制同一类任务的并发槽位，防止把集群打满
-依赖配置：跨 DAG 任务依赖、定时调度、超时与重试次数
-补数（backfill）：按历史日期区间批量重跑，必须遵守依赖顺序与幂等
-```
-
-Airflow 侧以 DAG 定义节点与依赖，Sensor 等待上游或外部文件，Pool 控制并发；DolphinScheduler 侧通过任务依赖关系、补数重跑机制组织流程。具体操作名与参数以当前版本文档为准。
-
-### 失败重跑与幂等配合
-
-```
-任务可重跑的前提：同一输入跑多次结果相同（幂等）
-  写入先清目标分区再写；中间结果可覆盖；外部调用带幂等键
-重试只覆盖临时性失败（抖动、超时）；数据本身错误重试无意义，需人工介入
-补数按日期区间串行或受控并发，避免上游未补齐就触发下游
-```
-
-**判据**：任务失败重跑后结果翻倍，说明写入不是幂等；重试十次仍失败，通常不是临时故障，应停止重试转人工排查。
-
-### 告警分级与值班
-
-```
-P0：核心报表断流、对账不平、数据错误对外可见 → 立即电话/呼叫值班
-P1：非核心任务延迟、单规则告警 → 工作时间内处理
-P2：预警性波动、可延后修复 → 工单跟踪
-告警要有明确责任人和升级路径，避免告警泛滥导致关键告警被忽略
-```
+SLA 定义每张关键表的到位时间与质量门槛；告警按影响面分级：核心报表与模型数据延迟高优先级，离线辅助表低优先级。告警带任务名、分区、错误类型与影响范围，避免只发"任务失败"无上下文。质量阻断与延迟告警分开：数据不达标进隔离区并通知负责人，任务超时按 SLA 升级。定期复盘告警误报与漏报，校准阈值。
 
 ## 二、动手：一组 SQL 质量校验 + Airflow DAG 骨架
 
-示意：SQL 以 Hive/Spark SQL 方言为基线；Airflow DAG 需要 Airflow 运行环境，连接与集群任务按实际替换，参数名以当前版本文档为准。
+1. 写完整性与唯一性校验 SQL：
+
+空值率与重复键按规则统计，超阈值返回失败。
 
 ```sql
--- 质量校验 SQL：基于 dwd_order_item_di，按业务日期分区
--- 1) 主键唯一：重复订单明细行计数应为 0
-SELECT order_id, item_id, count() AS cnt
-FROM dwd_order_item_di
-WHERE dt = '${biz_date}'
-GROUP BY order_id, item_id
-HAVING count() > 1;
--- 2) 核心字段空值率：pay_amount 为空的占比
-SELECT count() AS total,
-       count_if(pay_amount IS NULL) AS null_cnt,
-       count_if(pay_amount IS NULL) * 1.0 / count() AS null_ratio
-FROM dwd_order_item_di
-WHERE dt = '${biz_date}';
--- 3) 枚举值域：order_status 必须在允许集合内
-SELECT order_status, count() AS cnt
-FROM dwd_order_item_di
-WHERE dt = '${biz_date}'
-  AND order_status NOT IN ('PAID', 'CANCELLED', 'REFUNDED', 'PENDING')
-GROUP BY order_status;
--- 4) 值域范围：支付金额不应为负
-SELECT count() AS negative_cnt
-FROM dwd_order_item_di
-WHERE dt = '${biz_date}' AND pay_amount < 0;
--- 5) 跨层对账：DWD 当日支付金额 vs DWS 汇总金额
-SELECT 'dwd' AS layer, sum(pay_amount) AS amt
-FROM dwd_order_item_di
-WHERE dt = '${biz_date}' AND order_status = 'PAID'
-UNION ALL
-SELECT 'dws' AS layer, sum(pay_amount) AS amt
-FROM dws_city_pay_1d
-WHERE dt = '${biz_date}';
+-- 完整性：非空字段空值数
+SELECT count(*) AS null_cnt
+FROM dwd_order_detail
+WHERE dt = '${dt}' AND order_id IS NULL;
+
+-- 唯一性：业务键重复数
+SELECT order_id, count(*) AS cnt
+FROM dwd_order_detail
+WHERE dt = '${dt}'
+GROUP BY order_id
+HAVING count(*) > 1;
 ```
+
+```text
+# 判定阈值示例
+# null_cnt > 0 阻断；重复键 cnt > 1 进隔离区并告警
+```
+
+校验绑定到分区；空值与重复键结果留痕，便于回溯。
+
+2. 做行数与主键对账：
+
+跨层比对总量与主键差集，总量相等也要核对键集合。
+
+```sql
+-- 行数对账：dwd 与 ods 当日订单量
+SELECT
+  (SELECT count(*) FROM ods_order WHERE dt = '${dt}') AS ods_cnt,
+  (SELECT count(*) FROM dwd_order_detail WHERE dt = '${dt}') AS dwd_cnt;
+
+-- 主键差集：目标端缺失的源端订单
+SELECT o.order_id
+FROM ods_order o
+LEFT JOIN dwd_order_detail d ON o.order_id = d.order_id
+WHERE o.dt = '${dt}' AND d.order_id IS NULL;
+```
+
+总量差与主键差集分别统计；关键表缺失键超阈值阻断下游消费。
+
+3. 用 DAG 声明任务依赖：
+
+下游依赖上游就绪信号，而不是固定钟点触发。
 
 ```python
-# dq_pipeline_dag.py（示意）：extract → transform → check → publish
-from datetime import datetime, timedelta
+# airflow DAG 骨架
 from airflow import DAG
 from airflow.operators.python import PythonOperator
-from airflow.sensors.external_task import ExternalTaskSensor
 
-default_args = {
-    "owner": "data-team",
-    "retries": 2,
-    "retry_delay": timedelta(minutes=10),
-    "pool": "data_etl_pool",
-}
-def extract(**context):
-    biz_date = context["ds"]
-    print(f"extract ODS partition {biz_date}")
+with DAG('order_daily', schedule='0 2 * * *', catchup=False) as dag:
+    ods = PythonOperator(task_id='ods_extract', python_callable=extract)
+    dwd = PythonOperator(task_id='dwd_clean', python_callable=clean)
+    quality = PythonOperator(task_id='quality_check', python_callable=check)
+    report = PythonOperator(task_id='report_publish', python_callable=publish)
 
-def transform(**context):
-    biz_date = context["ds"]
-    print(f"transform to DWD partition {biz_date}")
-
-def quality_check(**context):
-    biz_date = context["ds"]
-    # 任一阻断规则不通过则抛异常终止下游；示意实现
-    print(f"run DQ checks for {biz_date}")
-
-def publish(**context):
-    biz_date = context["ds"]
-    print(f"publish ADS partition {biz_date}")
-
-with DAG(
-    dag_id="dq_order_pipeline",
-    default_args=default_args,
-    schedule="0 3 * * *",
-    start_date=datetime(2026, 11, 30),
-    catchup=False,
-    max_active_runs=1,
-) as dag:
-
-    wait_upstream = ExternalTaskSensor(
-        task_id="wait_ods_ready",
-        external_dag_id="ods_ingest",
-        external_task_id="ods_done",
-        mode="reschedule",
-        poke_interval=300,
-    )
-
-    t_extract = PythonOperator(task_id="extract", python_callable=extract)
-    t_transform = PythonOperator(task_id="transform", python_callable=transform)
-    t_check = PythonOperator(task_id="quality_check", python_callable=quality_check)
-    t_publish = PythonOperator(task_id="publish", python_callable=publish)
-
-    wait_upstream >> t_extract >> t_transform >> t_check >> t_publish
+    ods >> dwd >> quality >> report
 ```
 
-```bash
-# 示意：在 Airflow 环境中补数（命令以当前版本文档为准）
-# airflow dags backfill dq_order_pipeline -s 2026-11-28 -e 2026-11-29
+`quality` 通过后 `report` 才启动；上游未就绪，下游不被调度。
+
+4. 配幂等写入与补数策略：
+
+目标分区覆盖写或主键 upsert，补数沿依赖链回溯。
+
+```text
+# 幂等写入要点
+# 重跑前清理目标分区，或按主键 upsert 去重
+# 补数按 dt 批次回溯：先 ods 再 dwd 再质量校验最后报表
+# 可重试错误限次重试；口径与脏数据问题转人工处理
 ```
 
-**观察点**：DAG 图上依赖边应为 `wait_ods_ready → extract → transform → quality_check → publish`；人为让 `quality_check` 读到不通过规则抛异常，`publish` 不应被触发，且 `max_active_runs=1` 保证同日不会并发跑两份。
+同一分区多次重跑结果一致；补数范围明确，不整链盲目重跑。
+
+5. 设 SLA 阈值与分级告警：
+
+关键表定到位时间，告警带上下文并按影响面分级。
+
+```text
+# 告警分级示例
+# P1：核心订单/支付数据延迟或质量阻断，立即通知负责人
+# P2：离线辅助表延迟，工作时间内跟进
+# 告警内容：任务名、分区、错误类型、影响范围与阻断状态
+```
+
+质量阻断与超时告警分开；定期复盘误报漏报，校准阈值。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 报表数据突然为空 | 上游分区未就绪，下游被 Sensor 等待或误触发 | 上游任务状态、分区就绪标记、Sensor 日志 |
-| 重跑后条数翻倍 | 写入非幂等，旧分区未清理 | 写入模式、目标分区是否先清后写 |
-| 条数对平但金额不平 | 单位/币种/退款口径不一致 | 金额字段单位、汇率、退款扣减规则 |
-| 任务频繁重试仍失败 | 数据本身错误，非临时抖动 | 报错内容、规则阻断信息，停止重试转人工 |
-| 集群资源被打满 | 并发任务过多未受池限制 | Pool 并发槽位、同时运行的 DAG 数 |
-| 核心告警被淹没 | 告警未分级，预警与故障同级 | 告警分级规则、值班升级路径 |
-| 补数后下游口径错乱 | 补数未按依赖顺序，上游未补齐 | 补数区间、依赖边、重跑顺序 |
+| 下游读到空表或半成品 | 按时间触发，上游尚未就绪 | 核对 DAG 依赖与就绪信号，下游是否被上游完成状态放行 |
+| 总量相等但数据错位 | 只对行数未对主键集合 | 跑主键差集，比对源端与目标端业务键 |
+| 重跑后出现重复记录 | 写入非幂等，未清分区或未去重 | 检查覆盖写/upsert 策略，重跑目标分区是否重复 |
+| 上游延迟连带报表出错 | 加工任务不依赖上游信号 | 把启动条件从钟点改为分区落地或任务成功状态 |
+| 脏数据流入下游 | 质量校验未阻断或阈值过松 | 查校验规则与隔离区，超阈值是否阻断消费 |
+| 补数整链重跑成本失控 | 未按依赖与批次回溯 | 沿 DAG 依赖定位受影响分区，按批次补数 |
+| 告警只有"任务失败" | 缺上下文与分级 | 补任务名、分区、错误类型与影响面，按 P1/P2 分级 |
 
 ## 四、五个坑
 
-1. **只在任务结束后人工看结果**：规则没自动化，问题靠人眼发现，必须把校验写成可阻断的任务节点。
-2. **校验全部放在发布前**：上游脏数据一路带到 ADS 才发现，排查链路长，应分层设校验点。
-3. **任务不做幂等就允许重跑**：失败重试与补数直接叠加重复数据，写入先清后写、外部调用带幂等键。
-4. **所有告警一个级别群发**：关键故障被预警邮件淹没，必须分级并配值班升级路径。
-5. **Sensor 无限等待不设超时**：上游长期不就绪时任务卡住占资源，需配超时与超时告警。
+1. **加工任务按固定钟点跑**
+   现象：上游延迟时下游读到空表，产出错误汇总。
+   原因：用时间触发替代就绪信号，不判断上游是否完成。
+   怎么避免：加工与汇总任务依赖上游成功/分区落地，下游随上游浮动启动。
+
+2. **对账只看总量不对主键**
+   现象：行数对得上，业务键却已经错位或丢失。
+   原因：总量相等掩盖了主键集合差异。
+   怎么避免：关键表做主键差集比对，重复、丢失、新增键分别统计。
+
+3. **重跑不做幂等保护**
+   现象：同一分区重跑后记录翻倍，报表口径混乱。
+   原因：追加写入未去重，目标分区未清理。
+   怎么避免：覆盖写或主键 upsert，重跑前清目标分区，结果多次一致。
+
+4. **可重试错误与永久错误混在一起**
+   现象：口径错误或脏数据被反复重试，故障拉长。
+   原因：不区分错误类型，统一限次重试。
+   怎么避免：临时资源与连接抖动限次重试，口径脏数据转人工处理。
+
+5. **告警不分级别不带上下文**
+   现象：P2 问题刷屏淹没 P1，收到告警不知影响哪张表。
+   原因：缺分级标准与任务、分区、错误信息。
+   怎么避免：按影响面定 P1/P2，告警带任务名、分区、错误类型与阻断状态。
 
 ## 五、检查清单
 
 ```text
-[ ] 核心字段有空值率、主键唯一、枚举值域规则，阈值与动作明确
-[ ] 入库前拦截格式问题，入库后做跨表与跨层对账
-[ ] 源-ODS、ODS-DWD、DWD-ADS 三层条数与金额对账留痕
-[ ] DAG 依赖边完整，Sensor 等待上游就绪，并发受 Pool 控制
-[ ] 写入幂等可重跑，补数按依赖顺序执行
-[ ] 告警按 P0/P1/P2 分级，责任人与升级路径明确
-[ ] 阻断规则不通过时下游发布不会被触发
+[ ] 完整性、唯一性、及时性、一致性、准确性、有效性各有对应校验规则
+[ ] 空值率、重复键、分区到达、跨表总量、枚举与格式规则绑定到表和分区
+[ ] 关键表做行数对账与主键差集比对，超阈值阻断下游消费
+[ ] DAG 任务依赖显式声明，以下游就绪信号为准而非固定钟点
+[ ] 上游失败或未完成时下游不被触发，补数沿依赖链回溯
+[ ] 写入幂等：覆盖写或 upsert，同一分区重跑结果一致无重复
+[ ] 补数按批次与分区定位，不整链盲目重跑
+[ ] 可重试错误限次重试，口径与脏数据问题转人工处理
+[ ] 关键表定 SLA 到位时间，质量阻断与超时告警分开
+[ ] 告警带任务名、分区、错误类型与影响面，按 P1/P2 分级并复盘阈值
 ```

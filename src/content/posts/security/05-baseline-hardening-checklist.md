@@ -1,174 +1,93 @@
 ---
 title: 安全基线加固：从"能跑"到"能过检查"
-description: Linux 与 Windows 主机的 20 项基线检查：账号、SSH、防火墙、SELinux、日志审计、补丁与文件权限，附一键自查脚本思路。
+description: 账号权限、SSH、审计、服务最小化、补丁参数六组基线，判定标准加验证命令与常见开单项，整改优先级与防复发机制。
 date: 2021-12-21
 tags: [安全,加固,合规,SSH]
 ---
 
-### 起因：系统"能跑"不等于"能过检查"，等保问题大多出在基础项
+### 起因：机器能跑不等于能过检查，审计开单往往是基线项一条都没落地
 
-基线是**系统上线前必须满足的最小安全状态**，本质是清单：无弱口令空口令、禁 root 直登、防火墙不全关、日志留够时间、补丁必打。等保检查 80% 的问题都在这些基础项上。
+基线加固最常见的状态是"文档里写了标准，机器上没落地"：账号有遗留、SSH 仍允许口令登录、日志没审计、多余服务在跑。审计按判定标准逐条核对，开单项往往集中在几组反复出现的问题。本篇把基线整理成检查表：账号权限、SSH、日志审计、服务最小化、补丁、内核参数六组，每组给判定标准、一条验证命令和常见开单项，最后讲整改优先级与防复发机制；具体加固操作过程另文展开，本篇聚焦检查与闭环。
 
-### 账号、权限与 SSH 加固
+### 账号与权限基线
+
+账号组看三类：是否存在无用或共享账号、特权账号是否分离、关键文件权限是否过松。判定标准：可登录账号均有归属与用途，无离职与测试遗留；root 不用于日常登录；关键配置文件属主与权限受控。验证命令查账号列表、sudo 授权与最近登录记录，常见开单项是共享账号、空口令、UID 0 重复、家目录权限过宽。
 
 ```bash
-awk -F: '($2==""){print $1}' /etc/shadow
-awk -F: '($3==0){print $1}' /etc/passwd
-grep -v '/sbin/nologin\|/bin/false' /etc/passwd
-grep -r 'NOPASSWD' /etc/sudoers /etc/sudoers.d/
+# 列出可登录账号与特权组成员
+awk -F: '$3==0 {print $1}' /etc/passwd
+getent group wheel sudo
+last -20
 ```
 
-处置：删除无用账号（`userdel -r` 前确认无进程在用）；`NOPASSWD:ALL` 收敛到具体命令；口令策略写入 `/etc/security/pwquality.conf`：长度 8、三类字符、历史 5 次。
+整改先清遗留账号与共享口令，再收敛 sudo 授权到最小必要。账号变更纳入审计，新增账号登记用途与负责人。权限类问题对照文件系统清单逐项核对，避免把整个目录设成 777。检查时区分系统账号与登录账号，系统服务账号不该有交互登录能力。
 
-| 基线项 | 检查命令 | 不合格的处置 |
+特权账号还要核对密码策略：长度、复杂度、有效期与历史重复限制是否达标，空口令与默认口令必须清除。root 与管理员账号的登录来源收敛到堡垒机或指定终端，普通账号不分配提权入口。用户组按职责划分，不把多人塞进同一个高权限组共用身份。离职、转岗账号及时禁用或改权，账号清单定期与人事、业务负责人核对，避免机器上留着早已无人认领的登录名。
+
+关键文件与目录权限是审计高频项：配置文件不含明文口令，家目录、二进制目录、定时任务目录属主受控，可写权限不开放给普通用户。SUID/SGID 程序逐个核对用途，多余的特殊位摘掉。服务运行身份按最小权限，不用 root 跑普通业务进程。这些项既查当前状态，也查是否有审计记录能证明权限是按规范设置的，而不是临时放开后忘了收回。
+
+### SSH 与远程访问
+
+SSH 组看远程暴露面：是否禁止 root 直登、是否禁用口令登录改用密钥、端口与协议版本、空密码与空闲超时。判定标准：root 不可直接 SSH 登录，认证走密钥，旧协议关闭，登录失败有记录。验证命令读 sshd 配置与监听端口，常见开单项是仍允许口令登录、root 可登、协议版本过旧、未设登录超时。
+
+```bash
+# 核对 sshd 关键配置
+sshd -T | grep -Ei 'permitrootlogin|passwordauthentication|protocal|logingracetime'
+ss -lntp | grep ':22'
+```
+
+整改关闭口令登录前先确认密钥已就位并能登录，避免把自己挡在门外。堡垒机或跳板机场景下，本机 SSH 只对内网管理面开放。失败登录次数与锁定策略按合规要求配置，远程访问日志集中收集，不留在本机。配置变更后用新会话验证，不用当前已登录会话判断新规则是否生效。
+
+### 日志审计与服务最小化
+
+日志审计组看关键事件是否留痕：账号变更、登录、特权操作进入日志并集中存储；服务最小化看是否只跑业务必需的监听端口与后台进程。判定标准：审计策略开启，日志保留周期满足要求；非必要服务、端口、定时任务已禁用。验证命令查审计规则、监听端口与启用服务，常见开单项是审计没开、日志只留本机、遗留数据库/测试服务对外监听。
+
+```bash
+# 查看监听端口与已启用服务
+ss -lntup
+systemctl list-unit-files --state=enabled
+auditctl -l
+```
+
+服务最小化按业务清单逐项确认，停掉后观察业务一段时间再禁用。对外暴露的端口逐个问用途，说不清的先收口。审计日志接入集中平台，防止本机被清日志；关键事件（授权变更、特权登录）配告警。定时任务与开机启动项同样清点，遗留脚本常被忽略却可被利用。
+
+### 补丁与内核参数
+
+补丁组看系统更新与安全补丁是否及时；内核参数组看与基线相关的网络、内存、转发设置是否合规。判定标准：有补丁周期与窗口，已知高危漏洞已修复；需要关闭的转发、重定向等参数处于基线值。验证命令查可更新包与 sysctl 状态，常见开单项是长期未打补丁、内核参数沿用默认高危值。
+
+```bash
+# 查看可更新包与关键内核参数
+yum check-update
+sysctl net.ipv4.ip_forward net.ipv4.conf.all.send_redirects
+```
+
+补丁先在测试或低风险机器验证，再进生产窗口；隔离无法升级的老系统。内核参数按基线表逐项核对，不需要的网络功能关闭。参数变更持久化到 sysctl.d，重启后复查。补丁与参数项要记录整改时间、版本与责任人，作为审计证据。
+
+日志审计组还要确认时间同步：各主机时钟一致，日志才有交叉比对价值；审计日志转发到集中平台后，本机日志被篡改也不影响留存。服务最小化逐台核对监听端口，对内对外分开看，数据库、缓存、管理后台只对授权网络开放。定时任务与自启动项同样清点，遗留脚本常作为持久化入口。补丁状态按机器分组看，长期缺补丁的主机单独列清单，能升的排期升，不能升的用网络隔离与访问控制补偿。
+
+整改闭环要区分"已修复"和"待跟进"：每条开单项写明现状缺口、目标标准、责任人和截止时间，高风险项优先消项。防复发不能靠一次性大扫除：新机器初始化镜像就带出基线配置，交付前过一遍检查清单；变更流程约束账号新增、服务开放与配置改动，越权变更进审计。定期复跑自查脚本，输出差距报告给管理层与审计方，基线状态有据可查，而不是检查前临时补做。
+
+### 整改优先级与防复发机制
+
+整改不能一次扫完就结束。优先级先处理直接扩大攻击面的：遗留与共享账号、root/口令登录、对外多余服务、高危未补丁；再收敛权限、审计与参数。每条开单项登记现状、标准、整改动作与截止时间，按风险等级排期。防复发靠三道：基线纳入新机器初始化模板，从源头带出标准；定期自查脚本复跑检查项；变更流程管控账号、服务与配置改动，新问题进入审计闭环。
+
+| 检查组 | 判定标准 | 常见开单项 |
 | --- | --- | --- |
-| 空口令账号 | `awk -F: '($2==""){print $1}' /etc/shadow` | 锁口令或删无用账号，策略写入 pwquality.conf |
-| UID 0 后门 | `awk -F: '($3==0){print $1}' /etc/passwd` | 停用并排查来源，轮换相关密钥 |
-| root 远程登录 | `grep -E '^PermitRootLogin' /etc/ssh/sshd_config` | 改 `no`，只留公钥，先 `sshd -t` 再 reload |
-| 监听端口 | `ss -tulnp` | 关无用端口，管理端口限制来源 IP |
-| 审计日志 | `systemctl is-active auditd` | 开启 auditd 并集中转发，保留 180 天 |
+| 账号权限 | 账号有归属，特权分离，关键文件受控 | 共享/空口令账号，UID 0 重复，家目录过松 |
+| SSH 远程 | 禁 root 直登，密钥认证，旧协议关闭 | 仍开口令登录，root 可登，无超时 |
+| 日志审计 | 关键事件留痕并集中存储 | 审计未开，日志仅本机，事件无告警 |
+| 服务最小化 | 只跑业务必需端口与进程 | 遗留服务对外监听，多余定时任务 |
+| 补丁参数 | 高危漏洞已修，转发重定向合规 | 长期未打补丁，沿用默认高危参数 |
 
-**SSH 加固（收益最高的一步）**
+基线不是静态清单：系统升级、业务接入、人员变动都会引入新偏差，按周期复核账号、服务与补丁。自查结果与审计要求对照打分，长期遗留项排期处理或隔离。把检查命令固化成脚本，定期输出差距报告，避免下次审计再凭记忆翻机器。
 
-```ini
-# /etc/ssh/sshd_config
-PermitRootLogin no
-PasswordAuthentication no
-MaxAuthTries 3
-LoginGraceTime 30
-ClientAliveInterval 300
-ClientAliveCountMax 2
-AllowUsers ops deploy
-Protocol 2
-```
-
-```bash
-sudo sshd -t
-sudo systemctl reload sshd
-```
-
-**reload 前务必确认另一个会话能登录**，这是最常见把自己锁在门外的方式。
-
-### 防火墙最小化与强制访问控制
-
-```bash
-ss -tulnp | sort -k4
-sudo firewall-cmd --list-all
-sudo ufw status verbose
-```
-
-原则：只开业务端口 + 管理端口（管理端口限制来源 IP）。
-
-```bash
-sudo ufw allow from 10.10.10.0/24 to any port 22
-sudo ufw default deny incoming
-sudo ufw enable
-```
-
-**SELinux / AppArmor**
-
-```bash
-getenforce
-sestatus
-aa-status
-```
-
-临时排查可以 `setenforce 0`，但**不允许长期停留在 Permissive**，那等于没开。
-
-### 日志审计与补丁内核加固
-
-```bash
-sudo systemctl status auditd
-sudo auditctl -l
-```
-
-最小要求：`auditd` 开启，记录 `execve`、账号与权限变更；日志经 rsyslog/journald 集中转发，本地被清也不影响取证；保留 180 天。
-
-```bash
--w /etc/passwd -p wa -k user_modify
--w /etc/shadow -p wa -k shadow_modify
--w /etc/sudoers -p wa -k sudoers
--a always,exit -F arch=b64 -S execve -k cmd_exec
-```
-
-**补丁与内核参数**
-
-```bash
-sudo yum update --security -y
-sudo unattended-upgrade -d
-uname -r
-kernel.randomize_va_space = 2
-net.ipv4.tcp_syncookies = 1
-net.ipv4.conf.all.accept_redirects = 0
-net.ipv4.conf.all.send_redirects = 0
-net.ipv4.ip_forward = 0
-fs.suid_dumpable = 0
-sudo sysctl --system
-```
-
-### 文件权限与 Windows 对应项
-
-```bash
-find / -xdev -type d -perm -0002 -print 2>/dev/null
-find / -xdev -type f -perm -0002 -print 2>/dev/null
-find / -xdev \( -nouser -o -nogroup \) -print 2>/dev/null
-find / -xdev -perm -4000 -type f -print 2>/dev/null
-```
-
-`/tmp` 单独分区 + `nosuid,noexec,nodev` 挂载，能挡掉一批提权手法。
-
-**Windows 侧对应项**
-
-```powershell
-Get-LocalGroupMember -Group Administrators
-Get-SmbShare
-Get-NetFirewallProfile | Select Name, Enabled
-Get-HotFix | Sort InstalledOn -Descending | Select -First 5
-Get-Service wuauserv | Select Status
-Get-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication
-```
-
-要点：管理员组只留必要账号；关闭 `C$`/`ADMIN$` 之外的无用共享；RDP 强制 NLA 并限制来源；开启登录与对象访问审核。
-
-### 一键自查脚本思路
-
-不要手抄命令，写脚本汇总报告：
-
-```bash
-#!/usr/bin/env bash
-set -uo pipefail
-report=/var/log/baseline-$(hostname)-$(date +%F).txt
-{
-  awk -F: '($2==""){print $1}' /etc/shadow
-  awk -F: '($3==0){print $1}' /etc/passwd
-  grep -E '^(PermitRootLogin|PasswordAuthentication)' /etc/ssh/sshd_config
-  getenforce 2>/dev/null
-  (firewall-cmd --state || ufw status) 2>/dev/null
-  systemctl is-active auditd
-  ss -tulnp
-  find / -xdev -type d -perm -0002 -print 2>/dev/null | head -20
-} > "$report" 2>&1
-echo "报告: $report"
-```
-
-跑完对照清单逐条修，修完再跑一次直到全绿。
-
-### 加固的顺序（按风险收益）
-
-1. SSH 禁止 root + 只允许公钥。
-2. 防火墙最小开放。
-3. 账号清理 + sudo 收敛。
-4. 补丁。
-5. 日志与审计。
-6. 文件权限与内核参数。
-7. 定期复查（每月一次脚本比对）。
-
-没人复查的基线，三个月后就回到加固前的样子。
+检查脚本只做采集与比对，整改动作仍按变更流程执行；脚本输出的开单项要能追溯到具体主机与配置项。新交付机器在上线前过一遍基线清单，不把未加固的主机直接放进生产网段。Windows 与 Linux 基线分组维护，命令按系统类型选择，报告里区分两类平台的达标情况。每次复核保留历史结果，观察开单项是新增还是反复出现，反复出现的项说明流程或模板有缺口，需要从源头修。
 
 ### 本章要点
 
-- 基线是上线前必须满足的最小安全状态，等保问题多在弱口令、root 直登、防火墙、日志、补丁等基础项
-- 账号清空口令、收敛 UID 0 与 NOPASSWD；SSH 禁 root、只留公钥与白名单，改完先 `sshd -t` 再 reload
-- 防火墙最小开放，只留业务端口和限源管理端口；SELinux/AppArmor 不允许长期停在宽容模式
-- 审计记录账号与命令变更，日志集中转发保留 180 天；及时打安全补丁并核对内核版本与 sysctl 加固项
-- 清理全局可写、无主文件与 SUID 清单，/tmp 单独挂载 nosuid/noexec；按风险收益排序并每月脚本复查
+- 账号组清遗留与共享、分离特权、收敛 sudo；SSH 组禁 root 直登、走密钥、关旧协议，改前先确认密钥可登录。
+- 审计组保证账号、登录、特权操作留痕并集中；服务最小化逐个确认监听端口用途，停后观察再禁用。
+- 补丁按测试到生产的窗口推进，内核参数持久化并重启复查；每项记录整改时间与责任人作为证据。
+- 整改先处理扩大攻击面的高风险项，再做权限审计参数收敛，开单项按风险排期登记。
+- 防复发靠初始化模板带出标准、定期自查脚本复跑、变更流程管控账号与配置改动。
+- 基线随系统与业务变化周期复核，检查命令固化成脚本输出差距报告，不靠记忆翻机器。

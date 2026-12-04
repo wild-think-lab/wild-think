@@ -1,228 +1,125 @@
 ---
 title: 容器镜像瘦身：从 1.2GB 到 90MB 的六个动作
-description: 多阶段构建、基础镜像选择、层合并、.dockerignore、清理缓存、以及"为什么小了却更慢了"。
+description: 容器镜像瘦身：换基础镜像、多阶段构建、合并层清缓存、忽略文件、只装运行依赖、去调试工具，逐层分析与调试镜像补救。
 date: 2024-05-01
 tags: [容器,镜像,性能]
 ---
 
-### 先看一个典型的大镜像
+### 起因：镜像 1.2GB，拉取慢、部署重，却说不清体积堆在哪
 
-```bash
-docker images
-# app    latest   1.2GB
+构建出的镜像超过 1GB，节点拉取慢、存储占用高，镜像里却混着编译工具、源码、包缓存和调试程序，运行时根本用不到。想瘦身又担心删掉必要工具导致线上无法排障。本篇给出六个可落地的瘦身动作，每个配前后体积思路与命令，用 dive 分析层与目录占用，并说明瘦身后排障工具缺失时如何用临时 debug 镜像补救。基础镜像选型、多阶段构建等动作按收益顺序排列。
 
-docker history app:latest
-# 逐层看谁在占空间
-```
+### 六个瘦身动作总览
 
-**常见元凶**：
+镜像体积来自基础层、依赖安装、源码与缓存、调试工具等多层叠加。瘦身思路是：基础层尽量小，构建产物与工具链不进运行镜像，缓存与临时文件随层清理，忽略不需要的上下文，运行时只保留必需依赖，去掉调试与无用程序。每个动作单独评估收益，不把所有清理塞进一条命令。
 
-```
-① 用了 node:20（含完整构建工具链）而不是 node:20-alpine
-② COPY . . 把 .git/ node_modules/ 都带进去
-③ 构建产物与源码都在同一镜像
-④ apt/yum 缓存没清
-⑤ 多阶段构建没用
-```
+| 动作 | 去掉什么 | 典型收益 |
+| --- | --- | --- |
+| 换基础镜像 | 臃肿发行版与多余工具 | 基础层体积下降 |
+| 多阶段构建 | 编译工具链与源码 | 运行镜像只留产物 |
+| 合并层清缓存 | 包缓存、中间文件 | 减少层内冗余 |
+| .dockerignore | 本地无关文件 | 不进构建上下文 |
+| 只装运行时依赖 | 开发/构建依赖 | 依赖包数量下降 |
+| 压掉调试工具 | 调试器、源码符号 | 程序层体积减小 |
 
-### 动作一：多阶段构建（收益最大）
+体积对比以同一应用、同一版本为基准，记录瘦身前总大小与各层占用，改完再量一次。不要只看最终字节，关注层内是否残留可清理内容。下面逐个动作展开命令与注意事项。
+
+### 换基础镜像与多阶段构建
+
+先把完整发行版基础镜像换成精简运行时镜像，对应语言的官方 slim 或 distroless 变体优先。编译阶段用带工具链的镜像，构建出二进制或产物后，在第二阶段只复制产物到精简镜像，编译器、源码与构建中间件不进入运行层。
 
 ```dockerfile
 # 构建阶段
-FROM golang:1.21 AS build
+FROM golang:1.22 AS builder
 WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/app ./cmd/app
+RUN CGO_ENABLED=0 go build -o /app/server ./cmd/server
 
-# 运行阶段
+# 运行阶段：只带产物
 FROM gcr.io/distroless/static-debian12
-COPY --from=build /out/app /app
-ENTRYPOINT ["/app"]
+COPY --from=builder /app/server /server
+ENTRYPOINT ["/server"]
 ```
 
-**结果**：1.2GB → 20MB（Go 静态二进制）。
+多阶段构建后运行镜像不含包管理器与源码，排障时看不到 shell 是预期结果。基础镜像要锁定版本摘要，避免基础层悄悄变动。语言运行时镜像区分开发与运行变体，选运行时变体而不是通用大镜像。
 
-**Node 的例子**：
+### 合并层、清缓存与 .dockerignore
+
+每条 `RUN` 产生一层，安装依赖后留下的包缓存如果留在同一层会被永久计入镜像。在同一层内安装、清理缓存再结束命令，避免缓存被后续层保留。`.dockerignore` 排除本地代码库、测试产物、文档、构建缓存与密钥，这些内容不进构建上下文也不会被 COPY 进去。
 
 ```dockerfile
-FROM node:20-alpine AS build
-WORKDIR /app
-COPY package*.json ./
-RUN npm ci
-COPY . .
-RUN npm run build
-
-FROM nginx:alpine
-COPY --from=build /app/dist /usr/share/nginx/html
-```
-
-**`npm ci` 放在 COPY . . 之前**：依赖不变时能命中缓存（否则每次都要重装）。
-
-### 动作二：选对基础镜像
-
-| 基础镜像 | 大小 | 适用 |
-| --- | --- | --- |
-| alpine | ~5MB | 大多数场景（注意 musl libc 兼容） |
-| distroless | ~20MB | 静态二进制、无 shell、最安全 |
-| debian slim | ~75MB | 需要 glibc 的复杂依赖 |
-| 完整 debian | ~120MB+ | 构建阶段用 |
-
-**alpine 的坑**：
-
-```
-用的是 musl libc，不是 glibc
-→ 某些预编译二进制（如某些 Java/Node 原生模块）不兼容
-→ 需要自己编译或换 debian slim
-```
-
-**distroless 的坑**：
-
-```
-没有 shell，不能 docker exec 进去排查
-→ 需配合 "ephemeral container" 或 sidecar 调试
-```
-
-### 动作三：合并层 + 清理缓存
-
-```dockerfile
-# 差（两个层，缓存留下）
-RUN apt-get update
-RUN apt-get install -y curl
-
-# 好（一层，装完就清）
-RUN apt-get update && apt-get install -y --no-install-recommends curl \
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libssl3 \
  && rm -rf /var/lib/apt/lists/*
 ```
 
-**关键点**：
-
-```
-① 用一条 RUN 完成"更新+安装+清理"（否则清理无效，因为前一层已固化了缓存）
-② --no-install-recommends 少装推荐包
-③ alpine 用 apk add --no-cache
-```
-
-### 动作四：.dockerignore
-
-```
+```text
+# .dockerignore
 .git
-.gitignore
 node_modules
 dist
-*.log
-.env*
-tmp/
-.vscode
-.idea
-test/
-docs/
+*.md
+.env
 ```
 
-**没有 .dockerignore 的后果**：`COPY . .` 会把 `.git`（可能几百 MB）带进镜像，并且破坏缓存（每次改代码都触发重装依赖）。
+合并清理动作时注意顺序：先装再清，不要分开两层删缓存。包管理器缓存目录按发行版确认，删错目录不影响运行但要保证包已安装完成。上下文瘦身同时加快构建上传，排除大目录能显著缩短构建启动时间。密钥与本地配置即使不打包，也应从上下文排除，避免误 COPY。
 
-### 动作五：去掉不必要的工具
+### 只装运行时依赖与压掉调试工具
 
-```
-只在构建阶段需要的：编译器、git、curl、make
-运行阶段不需要 → 不装
-
-例：Java 应用运行只需要 JRE，不需要 JDK
-```
-
-### 动作六：压缩与检查
-
-```bash
-# 看每层大小
-docker history --format "{{.Size}}\t{{.CreatedBy}}" app:latest | head -20
-
-# 看最终镜像里有什么
-docker run --rm -it app:latest sh    # 如果镜像有 shell
-# 或用工具
-dive app:latest
-```
-
-**`dive` 是最好的分析工具**：它按层展示"哪些文件被添加/删除"，能精确找出浪费。
-
-### "镜像小了却更慢了"的四个原因
-
-**① 用了 alpine，触发了兼容问题**
-
-```
-某些库在 musl 下走慢路径，或需要重新编译
-```
-
-**② 冷启动变慢**
-
-```
-镜像小 → 拉取快
-但 distroless/alpine 少了 page cache 预热，首次请求可能慢
-```
-
-**③ 少了编译优化的二进制**
-
-```
-GO 的 -ldflags="-s -w" 去掉调试信息（小 30%），但 panic 栈更难读
-```
-
-**④ 层顺序破坏了缓存**
-
-```
-把 COPY . . 放在 npm ci 之前 → 每次改代码都重装依赖 → 构建慢 5 分钟
-```
-
-**优化镜像不只是"小"，还要"构建快、运行稳"**。
-
-### 一份完整示例（Node + Nginx）
+依赖区分开发依赖与运行依赖：构建测试用的 linter、编译器、头文件只在构建阶段需要，生产镜像只装运行时必需库。调试器、strace、源码符号、示例文档与 man 页在运行镜像中移除；需要排障时用临时方式挂载，而不是常驻镜像。静态编译可进一步去掉动态链接依赖。
 
 ```dockerfile
-# ---- build
-FROM node:20-alpine AS build
-WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci --no-audit --no-fund
-COPY . .
-RUN npm run build
-
-# ---- runtime
-FROM nginx:1.25-alpine
-RUN rm -rf /usr/share/nginx/html/*
-COPY nginx.conf /etc/nginx/conf.d/default.conf
-COPY --from=build /app/dist /usr/share/nginx/html
-EXPOSE 80
-HEALTHCHECK --interval=30s --timeout=3s \
-  CMD wget -qO- http://127.0.0.1/healthz || exit 1
+# 只保留运行时库，不带推荐包与调试符号
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* /usr/share/doc
 ```
 
-**加 `HEALTHCHECK` 是个便宜的好习惯**（非 K8s 环境尤其有用）。
+处理对象按是否进运行镜像区分：编译器与构建工具留在构建阶段，开发依赖与头文件在构建阶段安装，调试器与 strace 不进运行镜像、靠临时 debug 补救，只有运行时必需库精简安装进镜像。
 
-### 安全相关（顺带瘦身）
+删调试工具前确认运行流程不依赖这些命令；镜像内不保留 shell 时，不能在容器里直接排查。符号信息按需要保留版本对照，不把完整调试符号打进生产层。依赖最小化后记录运行所需包清单，后续升级可核对。
 
+### 用 dive 看层与目录占用
+
+`dive` 逐层查看镜像内容与每层新增文件，定位大文件与残留目录。浏览层内目录大小，找出安装缓存、源码副本、旧版本产物等可清理项。对比优化前后同一应用的层分布，确认清理动作真正减少了体积而不是把文件挪到另一层。
+
+```bash
+# 分析镜像各层与文件占用
+dive registry/app:latest
+# 只查看镜像体积概览
+docker history registry/app:latest
 ```
-① 用非 root 用户运行
-   USER 1000:1000
-② 固定基础镜像版本（不要 latest）
-   FROM nginx:1.25.3-alpine
-③ 用 digest 更严格
-   FROM nginx@sha256:xxxxx
-④ 扫描漏洞
-   trivy image app:latest
+
+排查时逐层看：大文件层里单文件异常大就移出运行镜像或压缩；缓存目录对应包管理器缓存，在同层清理；重复 COPY 说明留下多份源码或产物，只保留最终产物；基础层过大就换精简基础镜像。
+
+`docker history` 看每层大小，dive 进一步钻进目录。发现大文件先判断运行时是否需要，属于构建产物就回构建阶段处理。层内残留常来自未清理的缓存与多次 COPY，逐一核对构建指令。
+
+### 瘦身后排障工具缺失的补救
+
+运行镜像没有 shell 与调试命令时，排障不靠往生产镜像里塞工具。需要临时排查时，用一个带工具的 debug 镜像启动并列同一容器命名空间，或把临时工具挂载进目标容器，用完即弃。也可以在排查分支构建一个含调试工具的变体镜像，与精简生产镜像区分。
+
+```bash
+# 用调试镜像加入目标容器的命名空间排障（容器仍在运行）
+docker run -it --rm --network container:target-container \
+  --pid container:target-container debug-tools:latest /bin/sh
 ```
 
-**"小"和"安全"往往是同一个方向**：少装东西=少漏洞面。
+三种补救方式：临时 debug 镜像共享网络与进程命名空间，用来查看连接与进程；挂载工具二进制进容器做轻量命令排查；调试变体镜像单独构建带工具版本，用于复现问题。
 
-### 检查清单
+补救镜像不作为日常运行镜像，权限与留存按临时处理。排完障移除临时容器与挂载。预先记录运行镜像缺哪些工具，紧急时能快速准备 debug 环境。瘦身目标是运行时精简，排障能力通过外部手段补齐，二者不冲突。
 
-```
-□ 多阶段构建（构建与运行分离）
-□ 基础镜像用 alpine/distroless/slim
-□ 依赖安装放在 COPY . . 之前（缓存）
-□ 一条 RUN 完成 装+清
-□ 有 .dockerignore
-□ 运行阶段不装构建工具
-□ 用 dive 或 history 检查过层
-□ 非 root 运行
-□ 固定版本（不用 latest）
-□ trivy 扫过
-```
+瘦身前后用同一应用版本对比镜像体积与层分布，确认每个动作确实减少了占用而不是把文件换个位置。基础镜像锁定版本摘要，避免基础层随上游变动。构建缓存与上下文清理后，多阶段产物只复制运行必需文件，不带源码与测试资源。瘦身后在干净环境跑一遍启动与健康检查，确认精简镜像功能完整。
+
+多阶段构建注意只复制最终产物与运行所需，中间层的源码、测试与缓存不会进入最终镜像。构建指令合并排序，减少层数与重复安装。
+
+最终镜像启动后验证健康检查与关键接口，确认剥离调试工具后运行路径完整。
+
+镜像分层与体积纳入构建检查，基础层过大或缓存残留时回构建指令调整，而不是在最终层硬塞清理命令。
+
+### 本章要点
+
+- 六动作按基础层、构建分离、缓存清理、上下文排除、运行依赖、去调试逐层推进。
+- 多阶段构建把工具链与源码留在构建阶段，运行镜像只复制产物。
+- 同层安装并清缓存，.dockerignore 排除无关上下文与密钥。
+- dive 与 history 定位大文件和残留层，按运行必要性决定去留。
+- 缺工具时用临时 debug 镜像共享命名空间排查，不把调试程序常驻生产镜像。

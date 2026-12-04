@@ -1,169 +1,104 @@
 ---
 title: PostgreSQL 运维要点：和 MySQL 不一样的那些地方
-description: 连接与内存模型、vacuum 与表膨胀、WAL 与归档、复制与逻辑订阅、以及 PG 上最容易误判的三个指标。
+description: 认证与角色，标识符大小写与搜索路径，扩展安装，WAL 归档与备份，autovacuum 与膨胀，连接数模型要点。
 date: 2022-07-24
 tags: [PostgreSQL,数据库,运维,性能]
 ---
 
-### 与 MySQL 的结构差异
+### 起因：从 MySQL 转过来，几个老习惯在 PG 上就踩了坑
 
-| | MySQL | PostgreSQL |
-| --- | --- | --- |
-| 并发模型 | 每连接一线程 | 每连接一进程 |
-| MVCC 实现 | undo log（就地更新） | 多版本行（旧版本留在表里） |
-| 清理机制 | purge 线程 | autovacuum |
-| 复制 | binlog（语句/行） | WAL 物理 + 逻辑解码 |
-| 默认端口 | 3306 | 5432 |
+有 MySQL 经验转 PostgreSQL，常用操作大体相似，但认证、命名、扩展安装、空间回收、连接模型都有差异，照搬旧习惯容易踩坑：连不上库不知在哪改认证，建表大小写对不上查不到，装功能还要先建扩展，表变慢才发现膨胀没回收。这篇按运维顺序讲关键差异：认证与角色、标识符与搜索路径、扩展、WAL 归档与备份、autovacuum 为何要盯、连接数模型；vacuum 机制与选型对比另文展开。
 
-两条直接影响运维的结论：
+### 认证与角色：pg_hba.conf 决定谁从哪连
 
-1. **PG 连接更贵**（每连接一个进程），必须用连接池（PgBouncer）。
-2. **PG 会"表膨胀"**（旧版本行不被清理就占空间），必须管 autovacuum。
+PG 的连接认证不只看账号密码，`pg_hba.conf` 按"来源地址、数据库、用户、认证方式"逐条匹配。连接被拒先查这份文件：来源网段是否放行、用户是否允许、认证方式是密码还是信任、是否要求 TLS。配置改完重载生效。角色体系分登录角色、组角色，权限通过角色继承授予，不直接把一堆权限堆给个人账号。
 
-### 连接与内存
-
-```conf
-max_connections = 200
-shared_buffers = 4GB              # 通常取内存 25%
-effective_cache_size = 12GB       # 告诉优化器"可用缓存"，不是真分配
-work_mem = 16MB                   # 每排序/哈希操作，注意是"每连接每操作"
-maintenance_work_mem = 512MB      # vacuum/建索引用
+```text
+# pg_hba.conf 一行：来源 数据库 用户 认证方式
+host    appdb    appuser    10.0.0.0/8    scram-sha-256
 ```
 
-`work_mem` 的陷阱：它不是"每连接"而是"每个操作节点"。一个复杂查询有 3 个排序 → 3 × work_mem × 连接数。设太大容易 OOM。
+认证方式区分：`trust` 免密只用于本地隔离环境；`scram-sha-256` 加密存密码；`peer` 按操作系统用户匹配本地连接。密码改密与角色属性在数据库内管理，`ALTER ROLE` 设密码、登录权限、连接数上限。排障连接问题用 `psql -h ... -U ... -d ... -v`  verbose 看握手到哪一步被拒。
 
-连接池：
+角色最小授权：应用账号只连业务库、只授所需表权限，超级密码不进应用配置。组角色按业务模块聚合权限，成员加入组角色继承。定期审计角色与授权，清理离职账号与多余权限。pg_hba 与数据库内权限两层配合：前者控能不能连进来，后者控连进来能做什么。
 
-```ini
-# pgbouncer.ini
-[databases]
-app = host=127.0.0.1 port=5432 dbname=app
+### 标识符大小写与 search_path
 
-[pgbouncer]
-pool_mode = transaction        # 事务级复用，效率最高
-max_client_conn = 1000
-default_pool_size = 50
-```
-
-`pool_mode=transaction` 的限制：不能用会话级特性（prepared statement 跨事务、临时表、`SET` 持久化）。需要这些时用 `session` 模式。
-
-### vacuum 与表膨胀
-
-PG 的更新是"写新行 + 旧行标记死"，死行要靠 vacuum 回收。
+PG 对标识符大小写的处理和 MySQL 不同：不加引号的标识符会被折叠成小写，加双引号才保留原样。建表时写 `"UserTable"`，查询时不引双引号或写成 `usertable` 就找不到对象，报"关系不存在"。迁移脚本里混用引号与大写是常见坑，统一约定：对象名一律小写加下划线，避免引号标识符。
 
 ```sql
--- 看死行比例
-SELECT relname, n_live_tup, n_dead_tup,
-       round(n_dead_tup::numeric / greatest(n_live_tup,1) * 100, 1) AS dead_pct,
-       last_autovacuum
-FROM pg_stat_user_tables
-ORDER BY n_dead_tup DESC LIMIT 10;
+-- 未加引号折叠为小写；加引号保留原样，查询必须一致
+CREATE TABLE orders (id bigint);
+SELECT * FROM Orders;   -- 等价 orders，可命中
+CREATE TABLE "OrderLog" (id bigint);
+SELECT * FROM OrderLog; -- 找不到，需写成 "OrderLog"
 ```
 
-死行占比 > 20% 就该关注。
+`search_path` 决定不带模式名时先去哪个 schema 找对象。默认顺序含 `public`，自建 schema 要把目录加进 `search_path`，否则查询要写全限定名。同名对象在多个 schema 存在时，按路径顺序取第一个，注意避免遮蔽。排障"表明明在却查不到"，先看大小写与 schema 路径。
 
-```conf
-autovacuum = on
-autovacuum_naptime = 30s
-autovacuum_vacuum_scale_factor = 0.1      # 20% 死行触发（默认 0.2 太松）
-autovacuum_vacuum_cost_limit = 2000       # 加快清理速度
-```
+应用连接配置里显式设置 `search_path`，不要依赖默认值。跨 schema 视图与函数引用写清模式，避免环境间路径不同导致找不到对象。命名规范写进团队约定，新对象不加引号、全小写。
 
-**长事务是 vacuum 的天敌**：一个开了 3 小时的只读事务会阻止旧版本回收，导致表持续膨胀。
+### 扩展：CREATE EXTENSION 打开功能
+
+PG 很多能力以扩展形式提供，不像 MySQL 内置在核心里。常用扩展补充类型、索引、函数与能力，比如全文检索、数组与 JSON 增强、地理信息等。使用前先确认扩展已安装在服务器上（包管理器装好共享库），再在数据库内 `CREATE EXTENSION` 创建。扩展有版本，升级用 `ALTER EXTENSION ... UPDATE`。
 
 ```sql
--- 找出长事务
-SELECT pid, now() - xact_start AS dur, state, query
-FROM pg_stat_activity
-WHERE xact_start IS NOT NULL
-ORDER BY dur DESC LIMIT 5;
+-- 查看已装扩展并创建常用扩展
+\dx
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
 ```
 
-需要彻底回收空间时用 `VACUUM FULL`（会锁表，生产慎用）或 `pg_repack`（在线重写）。
+安装扩展需要对应权限，生产环境先在测试库验证。扩展依赖系统包，迁移环境要确认两边扩展版本一致，否则 dump 恢复可能报错。不是所有扩展都适合生产：部分仅用于调试或分析，装上后留意开销。卸载扩展前确认没有对象依赖它。
 
-### WAL 与归档
+扩展是 PG 生态灵活的一面，也是运维差异点：别人脚本用到某个函数，先确认对应扩展已建。数据库模板里预装常用扩展，避免新库缺能力。升级大版本时核对扩展兼容性。
 
-```conf
-wal_level = replica
-archive_mode = on
-archive_command = 'test ! -f /archive/%f && cp %p /archive/%f'
-```
+### WAL 归档与 pg_basebackup
 
-`archive_command` 返回非 0 会让 WAL 堆积填满磁盘——这是 PG 最经典的磁盘打满原因。
-
-检查：
-
-```sql
-SELECT * FROM pg_stat_archiver;   -- failed_count 应长期为 0
-```
-
-备份组合：
+WAL（预写日志）记录所有数据变更，是时间点恢复与流复制的基础。MySQL 靠 binlog，PG 对应 WAL。归档配置把 WAL 段持续复制到持久存储，配合基础备份做 PITR：先取一份基础备份，再归档后续 WAL，可恢复到任意时间点。`pg_basebackup` 在线做物理基础备份，不中断业务。
 
 ```bash
-# 基础备份
-pg_basebackup -h 127.0.0.1 -D /backup/base -Ft -z -P
-# 恢复：基础备份 + 重放 WAL 到目标时间点
-restore_command = 'cp /archive/%f %p'
-recovery_target_time = '2026-11-27 10:30:00'
+# 在线取物理基础备份
+pg_basebackup -h pg-host -U replicator -D /backup/base -Fp -Xs -P
 ```
 
-这就是 PITR：能把数据库恢复到"误删之前那一秒"。
+归档要确认 WAL 真的持续落盘：检查归档目录段文件在增长、归档无报错。WAL 堆积不清理会占满磁盘，配置保留策略与清理。基础备份与归档是两套东西：备份是某一时刻的数据快照，归档是之后的增量日志，恢复时两者配合。备份可用性定期演练，不能只看任务跑成功。
 
-### 复制与逻辑订阅
+流复制同步关系与归档互补：同步做高可用，归档做恢复。跨机房备份把归档异地留存。排障恢复需求时，先确认备份时点与可用 WAL 范围。WAL 相关参数（段大小、保留数量）按数据量与恢复目标调整。
 
-**物理复制**（流复制）：
+### autovacuum 与表膨胀：必须主动管
 
-```conf
-# 主库
-wal_level = replica
-max_wal_senders = 10
-# 备库
-primary_conninfo = 'host=10.0.0.1 port=5432 user=repl password=...'
-hot_standby = on
-```
-
-**逻辑复制**（选择性同步某几张表）：
+PG 删除、更新数据不立即物理回收空间，死元组由 vacuum 清理；`autovacuum` 后台自动跑，但参数不当或大表更新频繁时，清理跟不上就出现表膨胀：表体积虚大、索引臃肿、查询变慢。这是 PG 与 MySQL 差异最明显的运维点之一，需要监控膨胀程度与 autovacuum 运行情况，必要时手动干预或调参。vacuum 的内部机制另文专讲，这里只讲运维判断。
 
 ```sql
--- 发布端
-CREATE PUBLICATION pub_order FOR TABLE orders, order_items;
--- 订阅端
-CREATE SUBSCRIPTION sub_order
-  CONNECTION 'host=publisher dbname=app'
-  PUBLICATION pub_order;
+-- 观察表与索引膨胀、autovacuum 运行状态
+SELECT relname, n_live_tup, n_dead_tup, last_autovacuum
+FROM pg_stat_user_tables ORDER BY n_dead_tup DESC;
 ```
 
-逻辑复制的用途：跨版本升级、只同步部分表、多主写入（需谨慎）。
+判断信号：`n_dead_tup` 持续高位、表与索引体积远大于实际行数、查询扫描变慢，说明回收跟不上。大表 autovacuum 触发慢，可按表调 autovacuum 阈值与缩放因子。膨胀严重时评估在线重建或清理，先备份再操作。不要长期关闭 autovacuum，否则膨胀会累积到难以回收。
 
-限制：不复制 DDL、序列、大对象；主键冲突会卡住复制。
+监控把死元组量、autovacuum 耗时与频率纳入看板。批量更新后关注是否触发清理。长事务会阻止 vacuum 回收旧版本，排查是否有悬挂事务。表结构变更与大批量删除后观察空间回收情况。
 
-### 三个容易误判的指标
+### 连接数模型与并发
 
-**① `pg_stat_activity` 里大量 idle**
+PG 每个连接对应一个后端进程，不是线程复用，连接数吃内存明显。连接过多会争抢内存与 CPU，性能反而下降。应用侧用连接池控制并发连接数，不要每个请求新建连接。最大连接数按内存评估，配合连接池复用，而不是一味调大 `max_connections`。
 
-不是"空闲就没事"。要看 `state_change` 时间：idle 很久的连接可能是连接池泄漏；`idle in transaction` 是危险状态（占锁 + 阻止 vacuum）。
+| 关注点 | PG 特点 | 运维动作 |
+| --- | --- | --- |
+| 认证 | pg_hba 按地址库用户匹配方式 | 排障先查放行与认证方式，最小授权 |
+| 命名 | 无引号折叠小写，引号保留原样 | 统一小写命名，避免引号标识符 |
+| 扩展 | 功能按需 CREATE EXTENSION | 确认系统包已装，迁移核对版本 |
+| 备份 | 基础备份加 WAL 归档做 PITR | 验证归档持续落盘，定期演练恢复 |
+| 膨胀 | 死元组靠 autovacuum 回收 | 监控死元组与膨胀，大表调参干预 |
+| 连接 | 一连接一进程，吃内存 | 连接池控并发，别盲目调大上限 |
 
-**② 缓存命中率 99% 就健康**
+连接排队与空闲连接：空闲连接占内存但不干活，设置空闲超时回收。慢查询占着连接不放会耗尽池，配合查询超时与慢日志定位。高并发场景用连接池复用，池大小按后端承载定，留余量。
 
-命中率由 `shared_buffers` 与访问模式决定。全表扫描多时命中率天然低，不代表有问题。要看的是**慢查询与 IO 等待**。
+### 本章要点
 
-**③ `pg_stat_user_tables.seq_scan` 高就是坏事**
-
-小表全扫比走索引快。要结合表大小看：`seq_scan` 高 + 表很大 + `seq_tup_read` 巨大才是问题。
-
-### 慢查询定位
-
-```conf
-log_min_duration_statement = 500      # 记录 > 500ms
-log_lock_waits = on
-```
-
-```sql
--- 需要 pg_stat_statements 扩展
-SELECT calls, round(mean_exec_time::numeric,2) AS avg_ms,
-       round(total_exec_time::numeric) AS total_ms, query
-FROM pg_stat_statements
-ORDER BY total_exec_time DESC LIMIT 10;
-```
-
-按 `total_exec_time` 排序比按平均耗时更有价值：**总时间才是用户感受到的慢**。
+- 连接认证先查 `pg_hba.conf` 的来源、库、用户与方式；权限靠角色继承最小授予
+- 标识符无引号折叠小写，引号标识符必须一致引用；`search_path` 显式设置，避免 schema 遮蔽
+- 扩展先装系统包再 `CREATE EXTENSION`，迁移与升级核对版本与依赖
+- WAL 归档加 `pg_basebackup` 基础备份做时间点恢复；确认归档持续落盘并演练恢复
+- autovacuum 必须盯：死元组高位、表索引膨胀是回收跟不上，按表调参，长事务会阻碍回收
+- 一连接一进程吃内存，用连接池控并发，按内存评估连接上限，配空闲回收与查询超时

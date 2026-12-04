@@ -1,130 +1,109 @@
 ---
 title: 实验：Redis 三主三从集群从零搭
-description: 单机起六个实例，用 redis-cli 建三主三从集群，验证槽位分配、MOVED 重定向与主节点掉线后的自动切换。
+description: 单机起六实例建三主三从集群，验证槽位分配、MOVED 重定向、主节点掉线自动切换与集群健康校验。
 date: 2025-07-23
 tags: [实验,Redis,Kubernetes,高可用]
 ---
 
-### 目标：六个实例、三个分片、杀掉一个主节点后仍能读写
+### 起因：要亲手看到槽位迁移和主从切换才算懂集群
 
-这个实验要验证三件事，缺一件就不算做完：
+文档里集群分片、主从切换讲得多，不亲手搭一遍，对槽位归属、重定向和故障转移始终是抽象概念。这个实验在单机上起六个 Redis 实例，组成三主三从集群，验证三件事：16384 个槽分到三个主节点、写入时按槽路由并出现 MOVED 重定向、杀掉一个主节点后对应从节点自动升主。运维层面的槽迁移、扩容缩容另篇已讲，这里聚焦从零搭通和故障切换的动手过程，每一步都给出可复核的命令与判读方法。
 
-1. 16384 个哈希槽分到三个主节点上，每个主节点各带一个从节点；
-2. 客户端拿到 `MOVED` 之后能落到真正持有该键的节点上；
-3. `kill` 掉一个主节点，它的从节点在 `cluster-node-timeout` 内升主，集群仍为 `cluster_state:ok`。
+### 准备六个实例与端口规划
 
-为了省机器，六个实例起在同一台机器上，端口 7000–7005。这只是实验做法：生产里一个物理机上放两个以上节点，等于一台机器故障带走多个分片，集群照样不可用。
-
-### 环境与前提
+单机模拟六节点，用不同端口区分，通常取 7001 到 7006。每个实例独立配置文件，开启集群模式，指定端口、集群端口、持久化目录和后台运行。目录按端口分开，避免 RDB、AOF 和集群文件互相覆盖。实验前确认本机没有占用这些端口，实例配置里 `cluster-enabled yes` 是组成集群的前提。
 
 ```text
-Redis 6.x 及以上，redis-server 与 redis-cli 在同一台机器
-/data/redis 可写，7000-7005 与 17000-17005 未被占用
-可用内存能同时容纳六个实例（每个几十 MB 起，看数据集）
+# 单节点配置片段（以 7001 为例，其余端口类推）
+# port 7001
+# cluster-enabled yes
+# cluster-config-file nodes-7001.conf
+# cluster-node-timeout 5000
+# daemonize yes
+# dir /data/redis/7001/
 ```
 
-集群模式除了客户端端口，还会监听"客户端端口 + 10000"的总线端口用于节点间通信，所以 17000–17005 也要能连。单机实验不用管防火墙，跨机器时必须两边都放通。
+六个实例分三组，预期每组一主一从。启动后先逐个 `ping` 确认实例存活，再进入建群步骤。端口规划在实验记录里写清哪个端口对应预期主或从，后续看集群节点输出时能对得上。实验目录用完即清，避免残留的集群文件影响下次搭建。若机器内存有限，按最小持久化配置跑通即可，重点验证协议与切换，不追求数据量。
 
-### 步骤一：六个实例的配置
+### 用 --cluster create 起三主三从
 
-```bash
-for p in 7000 7001 7002 7003 7004 7005; do
-  mkdir -p /data/redis/$p
-  cat > /data/redis/$p/redis.conf <<EOF
-port $p
-bind 127.0.0.1
-protected-mode no
-cluster-enabled yes
-cluster-config-file nodes-$p.conf
-cluster-node-timeout 15000
-appendonly yes
-dir /data/redis/$p
-logfile /data/redis/$p/redis.log
-EOF
-  redis-server /data/redis/$p/redis.conf --daemonize yes
-done
-
-redis-cli -p 7000 ping
-```
-
-几个参数必须写清楚，少一个都建不起来：
-
-- `cluster-enabled yes`：打开集群模式，节点才会参与槽分配。
-- `cluster-config-file nodes-<port>.conf`：节点自己维护的集群状态文件，**不能手改**，删了会让该节点忘记自己的身份。
-- `cluster-node-timeout 15000`：判定节点失联的毫秒数，也是从节点升主的等待上限。
-- `appendonly yes`：实验里开着方便观察数据落盘；生产按持久化策略定。
-- `protected-mode no` 只有在 `bind 127.0.0.1` 这种受控环境下才写，公网机器必须配合密码与防火墙。
-
-### 步骤二：建集群
+`redis-cli --cluster create` 把六个地址交给集群命令，`--cluster-replicas 1` 表示每个主节点带一个从节点。命令会先算出三个主的槽位分配，再把剩余实例挂为从，交互确认后开始建群。创建过程中节点互相握手、分配槽位、建立主从复制，完成后输出各主从关系。
 
 ```bash
+# 创建三主三从集群（示例，本机六端口）
 redis-cli --cluster create \
-  127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 \
-  127.0.0.1:7003 127.0.0.1:7004 127.0.0.1:7005 \
+  127.0.0.1:7001 127.0.0.1:7002 127.0.0.1:7003 \
+  127.0.0.1:7004 127.0.0.1:7005 127.0.0.1:7006 \
   --cluster-replicas 1
 ```
 
-命令会先打印一份槽位与主从配对方案，要求输入 `yes` 确认。`--cluster-replicas 1` 表示每个主节点配一个从：前三个当主，后三个按反序配对（7005 跟 7000、7004 跟 7001、7003 跟 7002）。如果想固定谁跟谁，就先只建三个主节点，再用 `redis-cli --cluster add-node <新节点> <任一现有节点> --cluster-slave --cluster-master-id <主节点ID>` 逐个挂从。
+命令输出里能看到槽范围如何切到三个主节点，以及哪个从复制哪个主。创建失败常见原因：实例没开集群模式、端口或集群端口不通、残留旧集群配置文件。`--cluster-replicas 1` 下六个实例正好三主三从；实例数不能被主从关系整除时命令会提示无法配对。建群完成前不要急于写数据，等节点握手和槽位分配都结束。记录初始主从拓扑，便于后续对照故障切换后的变化。
 
-### 步骤三：验证槽位与状态
+### cluster info 与 cluster nodes 判读
 
-```bash
-redis-cli --cluster check 127.0.0.1:7000
-redis-cli -p 7000 cluster info | grep -E 'cluster_state|cluster_slots_assigned|cluster_known_nodes'
-```
-
-预期看到 `cluster_state:ok`、`cluster_slots_assigned:16384`、`cluster_known_nodes:6`。三个主节点各有约 5461 个槽，16384 除以 3 除不尽，前几个节点会多一个 5462，这属于正常分配。
-
-若看到 `cluster_slots_assigned` 小于 16384，说明有槽没分出去，`--cluster check` 会指出来是哪个节点。
-
-### 步骤四：验证重定向行为
+连上任意节点，用 `cluster info` 看集群整体状态，`cluster nodes` 看逐节点角色、地址、主从关系和槽位。`cluster_state` 为 ok 表示槽位都已覆盖、集群可用；`cluster_slots_assigned` 应接近 16384。`cluster nodes` 输出里 `master` 与 `slave` 标明角色，从节点后跟复制的主节点 ID，行内带该主负责的槽段。
 
 ```bash
-redis-cli -c -p 7000 set order:1001 paid
-redis-cli -p 7000 set order:1002 paid
+# 查看集群状态与节点拓扑（示例）
+redis-cli -p 7001 cluster info
+redis-cli -p 7001 cluster nodes
 ```
 
-第一条带 `-c`，客户端自动跟随重定向，返回 `OK`。第二条不带 `-c`，如果这个键不归 7000 管，会看到：
+判读时先看整体是否 ok，再核对三个主各自槽段是否连续且不重叠，每个主是否都有在线从节点。节点状态 `fail`、`handshake`、`noflags` 异常时要回看对应实例。`cluster nodes` 里节点 ID 长期不变，是后续定位主从切换的依据。把初始拓扑和槽段记下来，杀主实验后再对比，能清楚看到从升主和槽位跟随的结果。集群时间不同步会影响节点超时判断，实验机保证系统时间一致。
 
-```text
-(error) MOVED 9189 127.0.0.1:7002
-```
-
-`MOVED` 不是故障，意思是"这个键在 7002"。应用侧要么用支持集群协议的客户端（会自己跟随），要么解析 `MOVED` 后重连目标节点。另一种回复 `ASK` 出现在槽迁移过程中，语义不同：`ASK` 只对当前这一次查询有效，客户端要先向目标节点发 `ASKING` 再发命令，别和 `MOVED` 混为一谈。
-
-### 步骤五：故障演练
-
-先看清谁是谁：
-
-```bash
-redis-cli -p 7000 cluster nodes
-```
-
-每行格式是 `节点ID 地址@总线端口 角色 主节点ID 槽位 连接状态`。挑一个主节点，直接杀进程：
-
-```bash
-redis-cli -p 7002 shutdown nosave
-redis-cli -p 7000 cluster nodes | grep fail
-```
-
-观察三件事：7002 被标记 `fail`；它原来的从节点角色从 `slave` 变成 `master` 并接手槽位；`cluster info` 仍返回 `cluster_state:ok`。再把 7002 拉起来，它会以从节点身份重新加入，并开始同步新主的数据。
-
-演练的通过判据只有一条：**杀掉一个主之后，读写还能落到别的节点继续工作**。如果集群直接整体不可用，通常是可用主节点不足（只剩不到半数主节点活着），或者从节点压根没和主节点配上。
-
-### 判断表：这些现象怎么读
-
-| 现象 | 含义 | 下一步 |
+| 命令 | 作用 | 判读要点 |
 | --- | --- | --- |
-| `cluster_state:fail` | 可用槽不足，写入被拒绝 | 先看 `cluster nodes` 有几个 fail，再决定恢复还是重建 |
-| 只有 `MOVED`，没有报错 | 正常重定向 | 客户端改用集群模式，或按提示重连 |
-| 某个键总是打到同一节点 | 只用了单键、没有分片 | 用键前缀分散热点，别指望集群自动均衡 |
-| 从节点长期 `connecting` | 节点间总线端口不通 | 检查 17000+ 端口与 `bind`，不是改密码能解决的 |
-| 加了节点但槽没迁 | 只加节点没做重分片 | `redis-cli --cluster reshard` 指定迁多少槽、给谁 |
+| cluster info | 集群整体状态 | state 是否 ok、槽覆盖数 |
+| cluster nodes | 节点角色与槽位 | 主从关系、槽段归属 |
+| cluster keyslot | 计算 key 槽号 | 对照槽位落在哪个主 |
+| 集群校验 | 健康检查 | 槽位遗漏、主从一致性 |
+
+### 写入分片验证与 MOVED 重定向
+
+集群按 key 的哈希槽路由，key 落到哪个槽由 CRC16 算出，槽归哪个主就由哪个主负责。直连某节点写不属于它的 key，节点返回 MOVED 重定向，告知该 key 实际所在节点。用 `redis-cli -c` 进入集群模式，客户端会自动跟随重定向；不加 `-c` 则只看到 MOVED 提示。
+
+```bash
+# 集群模式写入，客户端自动跟随 MOVED（示例）
+redis-cli -c -p 7001
+> set user:1001 hello
+> get user:1001
+# 直连节点可能返回：(error) MOVED 槽号 目标节点:端口
+```
+
+验证时多写几个不同 key，观察它们分散到不同主节点，再用 `cluster keyslot` 算某个 key 的槽号，对照 `cluster nodes` 里该槽归属，确认路由一致。重定向不是错误，而是集群分片的正常机制；应用侧要支持重定向或走集群客户端。同一逻辑相关的 key 若要落到同一节点，用哈希标签 `{}` 包裹，但实验阶段先看默认分片行为。读从节点还是读主节点取决于读写配置，实验默认从主读。
+
+### 杀主看从升主与 cluster check 校验
+
+故障转移实验：选一个主节点，停掉它对应的进程，观察其从节点在超时后自动升主，集群状态恢复 ok。新主接管原槽位，旧主重启后以从节点身份回群。用 `cluster nodes` 对比角色变化，确认原来的从变成 master，旧主变回 slave。`redis-cli --cluster check` 遍历各节点，核对槽位覆盖、主从配对和一致性。
+
+```bash
+# 停掉某主节点（示例，按端口）
+# redis-cli -p 7001 shutdown nosave
+# 等待故障转移后复查
+redis-cli -p 7002 cluster nodes
+redis-cli --cluster check 127.0.0.1:7002
+```
+
+杀主后短时间内集群可能处于不可写状态，等选举完成再验证。观察切换耗时与 `cluster-node-timeout` 设置的关系：超时越短越快触发，但误判风险越高。`cluster check` 报告槽位是否有遗漏或重复、是否存在孤立主从。旧主回群后确认它重新成为新主的从，数据以新主为准。实验中产生的写入数据在切换后抽查是否仍可访问，理解主从复制 eventual 一致的窗口。整个过程记录切换前后拓扑和耗时，作为高可用认知的实证。
+
+### 实验清理
+
+实验结束清理六实例进程、数据目录和集群配置文件，避免下次搭建读到旧的 nodes 文件导致拓扑错乱。先依次关停实例，再删除各端口目录下的 RDB、AOF 和 nodes 配置。清理后确认端口释放、无残留 redis 进程。
+
+```bash
+# 清理步骤（示例）
+# redis-cli -p 7001 shutdown nosave  # 其余端口类推
+# rm -rf /data/redis/7001 /data/redis/7002 ...
+# ps -ef | grep redis | grep -v grep
+```
+
+清理要彻底：只停进程不删集群文件，下次启动节点会试图加入旧集群。把实验命令和观察结果整理成记录，包含初始拓扑、写入分片、切换前后角色、check 结论。若要复现，按配置模板重新起六实例即可。生产环境的持久化、备份和槽位迁移不在本实验范围，另行参照运维专篇。
 
 ### 本章要点
 
-- 三主三从最少六个实例，槽固定 16384，按主节点数均分
-- `cluster-enabled yes` 与 `cluster-config-file` 是集群模式的开关与身份文件
-- `MOVED` 是重定向不是故障，客户端要能跟随；`ASK` 只对单次查询有效
-- 杀主后看从节点是否升主、`cluster_state` 是否仍为 ok
-- 单机六实例只适合实验，生产必须跨机器分散节点
+- 单机六实例分端口规划，`cluster-enabled yes` 是建群前提，目录独立避免集群文件串扰
+- `--cluster create --cluster-replicas 1` 自动分三主三从，命令输出核对槽段与主从配对
+- `cluster info` 看整体 ok 与槽覆盖，`cluster nodes` 看角色、节点 ID 和槽归属
+- key 按哈希槽路由，MOVED 是分片重定向而非错误，`-c` 让客户端自动跟随
+- 停主后从节点超时自动升主，旧主回群降为从，`--cluster check` 核对槽位与一致性
+- 实验后关停实例并删除数据与 nodes 配置，记录拓扑与切换过程便于复现

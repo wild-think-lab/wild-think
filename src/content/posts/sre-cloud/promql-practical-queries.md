@@ -1,163 +1,135 @@
 ---
 title: PromQL 实用手册：告警表达式写错，比不监控更危险
-description: rate 用错窗口、increase 当成计数器、label 匹配写成全等——PromQL 的坑几乎都集中在"区间选择器"和"标签匹配"两处。给出一套能直接抄的告警表达式。
+description: 告警表达式对照：六组错误到正确写法，计数器未取速率、聚合丢标签、分位缺分桶、分母为零、缺持续窗口与实例消失修正。
 date: 2026-11-20
 tags: [Prometheus,监控,SRE]
 ---
 
-监控系统最贵的不是采集，是**误报**。一条 `rate()` 窗口写错的告警，能让值班同学在两周内学会忽略所有告警。
+### 起因：一条误报告警，两周后所有人都学会了忽略告警
 
-## 一、四个必须分清的概念
+监控系统最贵的不是采集，是误报。一条表达式写错的告警反复抖动、无法定位、永远不触发，值班同学两周内就会把所有告警关掉不看，真正出问题时反而漏掉。本篇不重复速率算子的基础定义，只做错误对照：每组给出错误写法、为什么错、正确写法，覆盖计数器直接聚合、聚合丢标签、分位缺分桶、分母为零、缺持续窗口、实例消失判断这几类高频事故。写告警前先在查询界面跑稳，再进规则。
 
-| 类型 | 例子 | 能否直接做聚合 |
-| --- | --- | --- |
-| Counter（只增） | `http_requests_total` | 必须 `rate()` / `increase()` 后才能求和 |
-| Gauge（可增可减） | `node_memory_MemAvailable_bytes` | 可直接聚合 |
-| Histogram | `http_request_duration_seconds_bucket` | 用 `histogram_quantile` |
-| Summary | `http_request_duration_seconds_sum/count` | 相除得平均值 |
+### 案例一：计数器直接聚合，缺速率
 
-Counter 直接 `avg()` 得到的是"历史累计量的均值"，没有任何意义。这是新手最常见的第一类错误。
+**错误写法**：`avg(http_requests_total)` 或 `sum(http_requests_total) > 1000`。
 
-## 二、区间选择器：窗口至少是抓取间隔的 4 倍
+**为什么错**：计数器是只增的累计量，保存的是从进程启动到现在的总次数，不是当前频率。直接对累计值求均值或求和，得到的是历史累计量的平均值，既不反映当前请求速率，也会随运行时间单调上涨，阈值永远对不上。
+
+**正确写法**：先取区间速率再聚合，按实例或接口分组后比较。
 
 ```promql
-# 抓取间隔 15s → 窗口用 1m 起步，别用 30s
-rate(http_requests_total[1m])
+# 错误：直接对累计计数器聚合
+avg(http_requests_total)
+
+# 正确：先算速率再聚合
+sum by (instance) (rate(http_requests_total[5m]))
 ```
 
-`rate()` 需要区间内至少两个样本才能算斜率。窗口太小（如 `[30s]` 配 15s 抓取）只要有一次采集抖动，结果就是 `NaN` 或 0，告警开始抽风。
+判断指标类型先看命名与语义：只增计数器结尾常带 `_total`，可增可减的 gauge 才能直接聚合。区间窗口按抓取间隔与告警节奏选择，窗口内要有足够样本算出斜率。
 
-经验值：
+### 案例二：聚合丢掉实例标签，告警无法定位
 
-- 抓取 15s → 告警用 `[2m]` 或 `[5m]`；
-- 抓取 30s → 用 `[5m]`；
-- 长周期趋势（日环比）才用 `[1h]` 以上，用 `rate` 而不是 `irate`。
+**错误写法**：`sum(rate(http_requests_total[5m])) > 0.01`。
 
-`irate()` 只看最后两个点，适合"当下速率"，**不适合做告警**——它会把尖刺放大成告警。
+**为什么错**：`sum` 不带 `by` 会把所有实例、所有接口、所有环境压成一条时间序列，结果里 `instance`、`path`、`env` 标签被聚合掉。告警一旦触发，通知里看不到是哪台机器、哪个接口出问题，值班只能全局翻查；多环境混算还会把 dev、staging、prod 的数据揉在一起，误报频繁。
 
-## 三、延迟分位：histogram_quantile 的正确姿势
+**正确写法**：按需要定位的维度分组，保留实例、接口、环境等标签。
 
 ```promql
-# P95 请求延迟（按接口分组）
+# 错误：聚合后标签全丢，告警无法定位
+sum(rate(http_requests_total[5m]))
+
+# 正确：按实例与接口分组，告警带得上定位标签
+sum by (instance, path) (rate(http_requests_total[5m]))
+```
+
+分组维度和告警处置粒度对齐：需要定位到实例就保留 instance，需要定位到接口就保留 path。聚合时确认哪些标签必须留，哪些只是辅助维度，别为了让表达式"干净"把定位信息抹平。
+
+### 案例三：分位计算前未按分桶聚合
+
+**错误写法**：`histogram_quantile(0.99, rate(http_request_duration_seconds_bucket[5m]))`。
+
+**为什么错**：直方图分位依赖 `le` 分桶标签。先在原始分桶上算速率，再做分位估算时，如果没有按 `le` 保留分桶边界，或速率放在聚合外层，分桶语义就被破坏，算出来的 P99 要么失真要么报错。`le` 标签必须留在聚合的 `by` 里，分桶上界还要覆盖真实长尾。
+
+**正确写法**：速率在聚合内层，`le` 与分组维度一起保留。
+
+```promql
+# 错误：分位输入缺 le 分桶
+histogram_quantile(0.99, rate(http_request_duration_seconds_bucket[5m]))
+
+# 正确：先按 le 与 path 聚合速率，再算分位
 histogram_quantile(
-  0.95,
+  0.99,
   sum by (le, path) (rate(http_request_duration_seconds_bucket[5m]))
 )
 ```
 
-三个细节：
+分桶上界覆盖不到长尾时，高百分位会恒等于最大桶上界。对照接口实际延迟分布确认桶边界，而不是只看表达式语法正确。
 
-1. `rate` 必须在 `sum` **里面**，顺序反了会先求和再算速率，分桶语义就废了；
-2. `le` 标签必须留在 `by` 里，否则分位计算失去桶边界；
-3. 分桶的上界要覆盖真实长尾（默认 `+Inf` 桶会让 P99 恒等于最大桶上界）。
+### 案例四：分母为零产生 NaN，告警误触发
 
-## 四、一套可以直接用的告警表达式
+**错误写法**：`sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m])) > 0.01`。
 
-**主机层**
+**为什么错**：当某段时间没有任何请求，分母速率为 0，分子除以 0 得到 `NaN`；`NaN > 0.01` 的比较结果不稳定，配合规则评估可能误触发或反复抖动。低流量接口尤其容易踩：平时请求少，分母偶尔为零，错误率表达式就开始抽风。
 
-```promql
-# 内存可用低于 10%（排除缓存影响用 MemAvailable）
-node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
-
-# 磁盘将在 4 小时内写满（用线性预测，比固定阈值靠谱）
-predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}[6h], 4*3600) < 0
-
-# CPU 满载持续 10 分钟
-avg by (instance) (rate(node_cpu_seconds_total{mode!="idle"}[5m])) > 0.9
-
-# 负载高于核数 2 倍
-node_load5 / count by (instance) (node_cpu_seconds_total{mode="idle"}) > 2
-```
-
-**应用层**
+**正确写法**：用 `or` 与阈值保护，或先判断分母样本量，避免除零参与比较。
 
 ```promql
-# 5xx 占比超 1%
-sum(rate(http_requests_total{status=~"5.."}[5m))
-  /
-sum(rate(http_requests_total[5m])) > 0.01
+# 错误：分母为零得到 NaN
+sum(rate(http_requests_total{status=~"5.."}[5m]))
+  / sum(rate(http_requests_total[5m])) > 0.01
 
-# 某接口 P99 超过 800ms
-histogram_quantile(0.99, sum by (le, path) (rate(http_request_duration_seconds_bucket[5m]))) > 0.8
-
-# 队列积压持续增长
-deriv(queue_length[10m]) > 0
+# 正确：分母为零时不产生错误率序列
+sum by (instance, path) (rate(http_requests_total{status=~"5.."}[5m]))
+  / sum by (instance, path) (rate(http_requests_total[5m])) > 0.01
 ```
 
-**可用性**
+低流量业务另设最小样本量门槛，样本不足时不计算错误率，而不是硬除。发布停流、定时任务间隔性请求都要在阈值与样本条件里考虑到。
 
-```promql
-# 实例掉线（连续 3 分钟无数据，配 absent() 更稳）
-absent(up{job="api"} == 1)
-```
+### 案例五：缺 for 持续窗口，单点抖动就报警
 
-`absent()` 只能在**整个向量为空**时触发，用于"target 彻底消失"；单个实例掉线用 `up == 0`，但要配 `for: 3m` 防抖。
+**错误写法**：规则只写表达式阈值，不设 `for`，瞬时超阈值立刻页面。
 
-## 五、标签匹配的三个陷阱
+**为什么错**：抓取抖动、一次 GC 停顿、网络瞬断都会让指标瞬间越过阈值，没有持续窗口过滤，告警会被尖刺触发又很快恢复，通知反复弹出。值班被抖动训练到忽略告警，真正持续故障反而被淹没。
 
-```promql
-# 1. PromQL 的正则是"全匹配"，不是"包含"
-{job=~"api"}          # 只匹配 job 恰为 api 的，安全
-{job=~"api.*"}        # 会匹配 api-gateway、api-v2，也匹配 api 本身
-{job=~"api-.*"}       # 想只看派生服务就这样写
-
-# 2. 忽略环境标签，把多个环境混在一起算
-sum(rate(http_requests_total[5m]))              # dev、staging、prod 全算进来
-sum by (env) (rate(http_requests_total[5m]))    # 显式分组，告警才能定位
-
-# 3. 用 != 过滤反而扩大集合
-{status!="200"}       # 会包含 301、404、5xx，通常不是你要的
-{status=~"5.."}       # 明确范围
-```
-
-第三点最隐蔽：`status!="200"` 在告警表达式里常被当成"错误率"，实际上把 304 缓存命中也算了进去，错误率虚高十倍。
-
-## 六、告警规则工程
+**正确写法**：除极端 P0 外，告警规则都配 `for`，让条件持续一段时间满足才触发。
 
 ```yaml
 groups:
-  - name: host
-    interval: 30s
+  - name: app
     rules:
-      - alert: HostDiskFillingUp
-        expr: predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}[6h], 4*3600) < 0
-        for: 15m
+      - alert: HighErrorRate
+        expr: sum by (instance, path) (rate(http_requests_total{status=~"5.."}[5m]))
+          / sum by (instance, path) (rate(http_requests_total[5m])) > 0.01
+        for: 5m
         labels:
           severity: warning
-        annotations:
-          summary: "{{ $labels.instance }} {{ $labels.mountpoint }} 预计 4 小时内写满"
-          runbook: "https://wiki.example.com/runbook/disk"
 ```
 
-三条硬规则：
+`for` 时长和故障等级匹配：需要立刻介入的硬故障窗口短，趋势类、资源类告警窗口长。窗口太短过滤不掉抖动，太长又会掩盖快速恶化，按指标抖动幅度与处置时效调整。
 
-1. **每条告警必须有 `for`**（除极端 P0），否则抖动会淹没页面；
-2. **必须有 runbook 链接**，否则接手的人只能重启服务；
-3. **severity 分层不超过三级**（critical/warning/info），级别越多越没人当真。
+### 标签匹配、absent 与上线前验证
 
-## 七、验证告警的方法
+除了上面五组，标签匹配与实例消失判断也常写错。`absent()` 只有在整个向量为空、目标彻底消失时才返回结果，适合判断某个 job 或指标是否完全不存在；拿它判断单个实例掉线会失效，因为向量里仍有其他成员。反过来，单个实例不在线用 `up == 0` 并配 `for` 防抖；实例抓不到时指标可能直接缺失而不是返回 0，整组消失才交给 `absent`，两种场景不要混用。
 
-写完不要直接上线，用 `promtool` 做单元测试：
+PromQL 正则是全匹配而非包含：`job=~"api"` 只匹配恰好为 api 的值，想匹配派生服务要写 `api-.*`。用 `!=` 排除常会扩大集合，例如 `status!="200"` 把 304、301、404 都算进去，错误率虚高；要错误范围应明确写 `status=~"5.."`。
 
-```bash
-promtool test rules test.yml
-```
+| 错误写法 | 为什么错 | 正确写法方向 |
+| --- | --- | --- |
+| 计数器直接 avg/sum | 累计量无速率意义，随时间单调涨 | 先取区间速率再聚合 |
+| sum 不带 by 分组 | 实例接口标签被抹掉，无法定位 | 按处置粒度 by 保留定位标签 |
+| 分位前缺 le 分桶聚合 | 桶边界丢失，分位估算失真 | 速率内层聚合，by 保留 le |
+| 错误率分母为零 | 除零得 NaN，比较结果不稳定 | 加样本量保护，除零不产出序列 |
+| 规则不设 for | 尖刺抖动直接触发页面 | 按故障等级配持续窗口 |
+| absent 判断单实例掉线 | 向量非空时 absent 不触发 | 整组消失用 absent，单实例用 up==0 |
 
-```yaml
-rule_files: [alerts.yml]
-evaluation_interval: 1m
-tests:
-  - interval: 1m
-    input_series:
-      - series: 'node_filesystem_avail_bytes{instance="a",mountpoint="/",fstype="ext4"}'
-        values: '1000 900 800 700 600 500'
-    alert_rule_test:
-      - eval_time: 10m
-        alertname: HostDiskFillingUp
-        exp_alerts:
-          - exp_labels: {severity: warning, instance: a, mountpoint: /, fstype: ext4}
-```
+表达式写完先在查询界面跑足够长时间，确认该响时响、不该响时安静；上线前用规则单元测试喂固定样本，验证"永远不触发"和"永远触发"两类问题。每条告警带处置链接与分级，级别不超过三级，避免告警泛滥到没人当真。
 
-这是唯一能在上线前抓到"表达式永远不触发"或"永远触发"的手段。
+### 本章要点
 
-> 一句经验：**告警表达式写完先在 Grafana 里跑 24 小时**，确认它在该响的时候响、不该响的时候安静。上线前能省下的误报，比多写十条指标更有价值。
+- 计数器是累计量，必须先取速率再聚合；可增可减的 gauge 才能直接聚合
+- 聚合 `sum` 要按处置粒度 `by` 保留 instance、path、env 等标签，否则告警触发后无法定位
+- 直方图分位前先按 `le` 与分组维度聚合速率，分桶上界覆盖长尾，否则 P99 失真
+- 比率表达式注意分母为零，低流量接口加最小样本量保护，避免 NaN 抖动
+- 除极端 P0 外告警都配 `for` 持续窗口过滤尖刺，时长按故障等级与抖动幅度调整
+- 整组消失用 absent，单实例掉线用 up==0 配 for；正则全匹配，排除条件用明确范围而非 !=；上线前跑长周期并做规则单测

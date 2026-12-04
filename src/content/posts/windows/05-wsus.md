@@ -1,163 +1,95 @@
 ---
 title: WSUS 补丁管理：从审批环到"补丁打不上"的排查
-description: WSUS 角色部署、组策略下发、审批环与维护窗口怎么定、磁盘与清理、PowerShell 报表，以及常见失败码对应的处理办法。
+description: WSUS 上游同步，GPO 指向四项设置，测试到生产审批环，客户端刷新上报，补丁打不上五查定位。
 date: 2023-03-31
 tags: [Windows,域控,部署]
 ---
 
-### 手工打补丁的问题在哪
+### 起因：补丁统一下发后，有的机器始终打不上，先查策略、端口还是客户端日志
 
-每个月第二个周二（Patch Tuesday）之后，微软会放出一批更新。如果靠"每台机器自己点更新"：
+WSUS 承担内网补丁集中分发：管理员在服务器审批更新，客户端按策略拉取安装。故障常见表现是客户端一直检测不到更新、审批过的补丁不安装，或报告状态长期不变。本篇讲 WSUS 角色与上游同步、GPO 指向的四项设置、审批环与截止时间、客户端刷新命令，以及补丁打不上的五项排查；域控与组策略基础另文展开。
 
-- 一批机器装了、一批没装，版本长期处于"半补丁"状态；
-- 有台机器装完重启失败，没人知道；
-- 补丁把某个业务系统弄崩了，也没法追溯到"哪天哪台先装"。
+### WSUS 角色与上游同步
 
-WSUS 的价值：**集中下载一次、按组审批、控制重启时间、记录状态**。
-
-### 部署角色
+WSUS 服务器从 Microsoft Update 或上游 WSUS 同步元数据与更新内容，按产品、分类、语言选择同步范围，避免无关补丁占用磁盘。同步分元数据与内容文件，首次同步量大，后续增量更新。下游服务器向上游同步，层级按网络与管理划分。服务器侧定期看同步状态、待审批更新与磁盘占用，内容存储路径空间不足会导致下载失败。
 
 ```powershell
-Install-WindowsFeature -Name UpdateServices -IncludeManagementTools
-& "C:\Program Files\Update Services\Tools\WsusUtil.exe" postinstall CONTENT_DIR=D:\WSUS
+# 查看 WSUS 同步状态与待审批更新
+Get-WsusSynchronizationInfo
+Get-WsusUpdate -Approval Unapproved
 ```
 
-`CONTENT_DIR` 必须放在有空间的独立盘上。经验值：**每 1000 台客户端约 30–60GB**（取决于保留多少分类与语言）。
+上游选择连接公网或层级上级；隔离内网环境通过下游 replicas 承接。同步失败先查出口网络、代理与证书信任。产品与分类范围按实际系统收敛，同步越宽，元数据与磁盘压力越大。服务器清理过期更新与旧版本内容，长期不清理会让数据库与存储膨胀。
 
-IIS 侧不需要额外配置，但要确认 `WsusPool` 的专用内存限制被设成了 0（否则大同步会 503）：
+WSUS 部署先规划层级与容量：上游集中对接微软更新，下游按站点或部门分流；内容存储路径选在空间充足的卷，数据库与内容盘分开更稳妥。同步计划避开业务高峰，首次全量同步后走增量。产品分类只勾选实际存在的操作系统与组件，驱动、定义更新等不需要的分类关闭，减少元数据堆积。定期运行服务器清理向导，删除过期更新、旧版本与未使用内容，回收磁盘与数据库空间。
+
+客户端从 WSUS 拿更新元数据与安装包，服务器按审批状态分发；未审批更新不下发。上游同步只更新目录与文件，不等于客户端已经安装，两者状态在报表里分开看。代理环境在 WSUS 服务与客户端都配置访问上游的代理，证书用于 HTTPS 场景下的身份与加密。服务器侧按计算机组查看状态：已安装、需要安装、失败与未报告，未报告机器单独排查连通与策略。
+
+### GPO 指向 WSUS 的四项设置
+
+客户端靠组策略指向 WSUS，关键四项：更新服务地址（检测与下载同源）、配置自动更新、指定 intranet 统计服务器、计划安装时间。策略下发后客户端读取注册表对应项，地址必须是可访问的 HTTP/HTTPS 端点，统计服务器与更新服务器按策略配对。GPO 没生效或地址写错，客户端会回退到默认 Windows Update 或直接检测不到企业源。
+
+```text
+# 组策略/注册表关键项
+Computer Policy\Administrative Templates\Windows Components\Windows Update
+- Configure Automatic Updates: 已启用，按计划安装
+- Specify intranet Microsoft update service location:
+  http://wsus.contoso.com
+  统计服务器: http://wsus.contoso.com
+- Automatic Updates detection frequency: 检测间隔
+- 部署截止时间: 超过截止强制安装
+```
+
+注册表核对路径在 `HKLM\Software\Policies\Microsoft\Windows\Update\AU`，`UseWUServer=1` 与 `AUOptions` 是否落地。多 GPO 叠加时注意后写覆盖，rsop 结果看最终生效策略。客户端时间与域时间偏差过大，也会影响策略应用与认证。
+
+四项设置互相配套：自动更新方式决定下载与安装节奏，更新服务地址指向 WSUS，统计服务器用于上报状态，检测频率控制轮询间隔。地址用 HTTP/HTTPS 主机名加 8530/8531 端口，不要只写主机名导致走默认端口。客户端策略刷新后读取注册表确认，仍指向默认 Windows Update 说明 GPO 未应用或被覆盖。离线或隔离机器不适合 WSUS 分发，单独走离线补丁包流程。
+
+组策略按 OU 链接到计算机组，测试环与生产环用不同 GPO 或不同目标分组。客户端标识可在 WSUS 控制台按组查看，未加入对应组的机器收不到该环审批。策略排障先用 `gpresult` 看应用了哪条 GPO，再查注册表项，最后看更新客户端服务状态。代理、防火墙拦截 8530 端口会让策略看似生效却连不上服务器。
+
+### 审批环与截止时间
+
+审批按环推进：先测试组小范围安装验证兼容性，稳定后再推生产组，避免高危补丁直接全量铺开。每个更新在测试环观察重启、业务报错与回滚情况；审批不是一键全选，要按系统版本与业务分组。截止时间（deadline）到点后客户端强制安装并按策略重启，平衡安全时效与业务窗口。
 
 ```powershell
-# 已知问题：WSUS 应用池默认私有内存上限 5MB 左右，会在同步时崩
-Import-Module WebAdministration
-Set-ItemProperty IIS:\AppPools\WsusPool -Name recycling.periodicRestart.privateMemory -Value 0
+# 批准测试组所需更新（示例）
+Get-WsusUpdate -Classification Security | Approve -Action Install -ComputerGroup Test
 ```
 
-### 分类与产品：先做减法
+分组策略与 OU、客户端标识对应：新机器先进测试组，验证后转生产。紧急安全补丁可缩短测试环，但仍留观察时间。审批记录保留：哪批补丁、何时推到哪组、是否有回滚。截止时间避开业务高峰，重启窗口在计划内；强制安装前确认关键服务可容忍重启。
 
-新手最容易犯的错是全选。分类里只勾：
+审批粒度按系统版本与补丁类型区分：安全更新、累积更新、定义更新分开推进，功能更新单独评估。测试环观察重启、业务报错、性能变化与兼容性问题，出现不兼容补丁先拒绝并记录原因，不强行推生产。生产环分批放量，每批确认失败率与回滚情况，再继续下一批。截止时间到点后客户端按策略安装并重启，未配置截止的更新只在用户允许时安装，适合需要人工确认的环境。
 
-- `Critical Updates`、`Security Updates`、`Definition Updates`（可选）、`Service Packs`（可选）、`Update Rollups`
-- 产品只勾你实际在用的：Windows Server 2016/2019/2022、Windows 10/11、Office 对应版本、SQL Server 对应版本
+补丁报表按计算机与更新两个维度看：哪些机器缺哪些补丁，哪些更新安装失败。长期未上报的机器先解决连通与策略，再谈补丁合规。紧急漏洞补丁走快速通道，但仍在测试机验证不破坏业务。审批与安装状态定期导出留档，作为合规审计依据；过期与被取代的更新在服务器侧清理，避免清单膨胀。
 
-`Drivers`、`Feature Packs`、`Tools` 一律不勾——它们体积大且容易出兼容问题。
+### 客户端刷新与补丁打不上五查
 
-同步计划设成每天凌晨一次，自动审批规则只用于"定义更新"，其余全部手动。
-
-### 组策略下发
-
-```
-计算机配置 → 管理模板 → Windows 组件 → Windows 更新
-```
-
-四行关键配置：
-
-```ini
-# 指定 Intranet Microsoft 更新服务位置
-WUServer        = http://wsus.corp.local:8530
-WUStatusServer  = http://wsus.corp.local:8530
-
-# 自动更新行为：3 = 自动下载并通知安装（最可控）
-NoAutoUpdate    = 0
-AUOptions       = 3
-
-# 客户端目标组名（WSUS 侧建同名组）
-TargetGroupName = "Ring1-Pilot"
-```
-
-命令行等效（便于脚本化）：
+策略改完客户端先 `gpupdate /force` 刷新组策略，再触发检测与上报：`wuauclt /detectnow` 检测更新，`wuauclt /reportnow` 上报状态。状态不更新时按五项排查：一是 8530/8531 端口可达性（HTTP/HTTPS WSUS 端口）；二是证书与信任，HTTPS 场景客户端要信任 WSUS 证书；三是组策略缓存，注册表项是否被旧策略覆盖；四是 `WindowsUpdate.log` 报错码与阶段；五是磁盘空间，空间不足下载与解压失败。
 
 ```powershell
-$wsus = "http://wsus.corp.local:8530"
-Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -Name WUServer -Value $wsus
-Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -Name WUStatusServer -Value $wsus
+# 刷新策略并触发检测上报
+gpupdate /force
+wuauclt /detectnow
+wuauclt /reportnow
+
+# 端口连通性测试
+Test-NetConnection wsus.contoso.com -Port 8530
 ```
 
-**端口注意**：WSUS 走 8530（HTTP）/ 8531（HTTPS），不是 80/443。防火墙只放 80 是常见的第一坑。
-
-### 审批环（Ring）
-
-别一次性全推。分三环：
-
-| 环 | 成员 | 审批时间 | 目的 |
-| --- | --- | --- | --- |
-| Ring 0 | 测试机、IT 自己 | 周三 | 先踩坑 |
-| Ring 1 | 非关键业务服务器 | 周五 | 观察 48h |
-| Ring 2 | 生产核心、域控 | 下周二+维护窗口 | 最后推 |
-
-域控单独走一环，且**不要和其他角色同批重启**。
-
-审批用 PowerShell 批量做，比在控制台点快得多：
-
-```powershell
-$wsus = Get-WsusServer
-$group = $wsus.GetComputerTargetGroups() | Where-Object Name -eq 'Ring1-Pilot'
-$updates = $wsus.GetUpdates() | Where-Object { $_.Title -match '2026-11' -and $_.IsApproved -eq $false }
-
-foreach ($u in $updates) {
-    $u.Approve($group, 'Install')
-}
-```
-
-### 清理：不打理一定会爆盘
-
-WSUS 的日志和过期更新会越积越多。每月做一次：
-
-```powershell
-# 1. 拒绝已过期/被取代的更新（先看清单再执行）
-Get-WsusUpdate | Where-Object { $_.UpdateClassificationTitle -ne 'Critical Updates' } |
-  Where-Object { $_.IsSuperseded -eq $true } | ForEach-Object { $_.Update.Approve('Declined') }
-
-# 2. 服务端清理向导（等价于 UI 里的 Server Cleanup Wizard）
-Invoke-WsusServerCleanup -CleanupObsoleteUpdates -CleanupUnneededContentFiles `
-  -CompressUpdates -DeclineExpiredUpdates -DeclineSupersededUpdates
-```
-
-清理前**先备份 WSUS 数据库**（WID 或 SQL 都行），清理向导偶尔会把正在用的内容文件一起删掉，之后客户端会重新下载（不至于出错，但会突然流量暴涨）。
-
-### 客户端状态报表
-
-```powershell
-# 哪台机器多久没上报了（超过 30 天基本是掉线）
-$wsus = Get-WsusServer
-$wsus.GetComputerTargets() |
-  Select-Object FullDomainName, LastReportedStatusTime, LastSyncTime,
-    @{n='Days';e={[int]((Get-Date) - $_.LastReportedStatusTime).TotalDays}} |
-  Where-Object Days -gt 30 | Sort-Object Days -Descending | Format-Table -AutoSize
-```
-
-生产上建议把这个变成每日邮件报表，比每月临时查一次有效得多。
-
-### "补丁打不上"按失败码查
-
-客户端 `Get-WUHistory` / `Get-WUInstall` 的报错码：
-
-| 错误码 | 含义 | 处理 |
+| 排查项 | 检查点 | 异常表现 |
 | --- | --- | --- |
-| 0x8024401C | 连不上 WSUS（超时） | 检查 8530 端口、代理、`WUServer` 拼写 |
-| 0x8024402C | 名称解析失败 | DNS 里没有 `wsus.corp.local` 记录 |
-| 0x80240034 | 下载失败 | 检查 `CONTENT_DIR` 空间与 IIS 应用池状态 |
-| 0x80248007 | 元数据缺失 | 客户端 `wuauclt /resetauthorization /detectnow` 重新注册 |
-| 0x80070005 | 权限被拒 | 客户端对 `%windir%\SoftwareDistribution` 无权限，或 GPO 冲突 |
-| 0x8024D007 | 客户端版本过低 | 先装最新的 Windows Update Agent |
+| 端口连通 | 8530/8531 可达性 | 连接被拒，客户端连不上 WSUS |
+| 证书信任 | HTTPS 证书链与根信任 | TLS 协商失败，下载中断 |
+| 策略缓存 | 注册表 AU 项与 rsop 结果 | 地址回退默认源，UseWUServer 未生效 |
+| 更新日志 | WindowsUpdate.log 错误码阶段 | 检测、下载、安装某一步失败 |
+| 磁盘空间 | 系统盘剩余容量 | 下载解压失败，补丁回滚 |
 
-现场排查手势：
+日志定位到具体阶段：检测不到更新多为策略或端口；下载失败多为网络、证书或空间；安装失败看补丁依赖与系统组件。错误码对照微软说明区分环境问题与补丁本身兼容问题。客户端长期未上报，检查代理设置、后台服务（wuauserv）是否被禁用。WSUS 服务器侧按计算机组查看未达标机器，批量定位共性问题。
 
-```powershell
-Get-WUHistory -MaxEvents 20 | Select Date, Title, Result
-Get-Service wuauserv, bits
-Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' | Select WUServer
-# 强制重新检测
-wuauclt /resetauthorization /detectnow
-# 还是不行就清缓存（会重新下载，慎用）
-net stop wuauserv; net stop bits
-Remove-Item "$env:windir\SoftwareDistribution" -Recurse -Force
-net start wuauserv; net start bits
-```
+### 本章要点
 
-### 补丁装完为什么要重启两次
-
-很多"Critical"更新是**分两阶段**的：先替换文件到 pending 状态，重启后进入第二阶段完成注册。只重启一次会出现"已安装但状态仍为 pending"，配合 `Get-WUHistory` 看起来像没装成功。维护窗口至少要留两次重启的时间，或者用 `-ForceRestart` 分两次执行。
-
-### 一句话总结
-
-WSUS 的可用性不在"能推补丁"，而在**审批环、维护窗口、掉线监控**这三件事的纪律。
+- WSUS 从上游同步元数据与内容，按产品分类收敛范围，定期清理过期更新，保证内容存储空间。
+- GPO 四项：自动更新、更新服务地址、统计服务器、检测频率；注册表核对 `UseWUServer` 与 AUOptions，注意多策略覆盖。
+- 审批走测试环到生产环，观察兼容性与回滚，截止时间避开业务高峰，分组与 OU 对应。
+- 客户端先 `gpupdate /force`，再 `detectnow`/`reportnow` 触发检测上报。
+- 打不上五查：端口、证书、策略缓存、更新日志错误码、磁盘空间；按检测/下载/安装阶段定位。
+- 错误码区分环境问题与补丁兼容问题，服务被禁用或代理错误会导致长期不上报，服务器侧按组定位共性。

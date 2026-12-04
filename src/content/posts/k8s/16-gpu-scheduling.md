@@ -1,210 +1,99 @@
 ---
 title: K8s 里的 GPU：调度、共享与利用率幻觉
-description: 为什么 GPU 利用率常年只有 20%、三种共享方案（MIG/时间片/vGPU）、调度约束与显存不足的排查。
+description: K8s GPU：插件注册资源，请求限额对齐，MPS 与 MIG 共享粒度，利用率高吞吐低三因，混部亲和约束。
 date: 2024-07-20
 tags: [Kubernetes,GPU,AI,调度]
 ---
 
-### 先看一个现实
+### 起因：申请了 GPU，调度不上或者跑起来利用率很难看
 
-```
-买了 8 张 A100，K8s 里跑推理服务
-nvidia-smi 显示 GPU 利用率平均值 18%
-→ 钱花了 8 张，用出 1.5 张的效果
-```
+在 Kubernetes 里跑 GPU 任务，先要搞清节点 GPU 资源怎么暴露给调度器，容器怎么声明用量，一张卡能否被多任务共享。常见困惑：资源没出现在节点容量上、requests 与 limits 不一致导致调度异常、利用率很高但吞吐上不去，不同型号混部时任务被调到不合适节点。本篇围绕调度、共享与利用率幻觉展开。
 
-**GPU 利用率低是 AI 集群最贵的浪费**。
+### device plugin 与 nvidia.com/gpu 资源
 
-### 三个原因
-
-```
-① 显存占用高但算力利用率低（模型加载完就占着显存）
-② 请求稀疏（在线推理低峰期没有流量）
-③ 一个 Pod 独占整卡（哪怕它只用 10GB 显存、20% 算力）
-```
-
-**K8s 的默认行为是③**：`nvidia.com/gpu: 1` 表示"整卡独占"，不可分割。
-
-### 三种共享方案
-
-| 方案 | 隔离级别 | 显存隔离 | 需要什么 |
-| --- | --- | --- | --- |
-| MIG（多实例） | 硬件分区 | 是（硬隔离） | A100/H100 等支持 MIG 的卡 |
-| 时间片共享 | 软共享（无显存隔离） | 否 | 默认支持（`nvidia.com/gpu` 可超卖） |
-| vGPU | 硬件虚拟化 | 是 | NVIDIA vGPU 授权 + 支持的卡 |
-
-**MIG 是"最正经"的方案**：
-
-```
-A100 80GB 可以切成 7 个 10GB 实例（或 2×40GB 等组合）
-每个实例有独立显存与算力分区
-→ 可以给 7 个 Pod 用，互不影响
-```
-
-**时间片共享的实现**：
+节点上 GPU 通过 device plugin 向 kubelet 注册，把显卡数量上报为可分配资源，资源名通常是 `nvidia.com/gpu`。调度器按这个资源匹配节点，容器在 `resources` 里声明申请量。节点是否可见 GPU 资源，先核对 device plugin 是否正常运行、驱动与容器运行时是否就绪，而不是只看物理卡存在。
 
 ```yaml
-# 1. 让节点上报"可共享"的资源
-# configmap 里配置（DCGM-exporter / device-plugin 的共享策略）
-# 2. 声明使用共享
 resources:
   limits:
     nvidia.com/gpu: 1
-    nvidia.com/gpu.shared: 1     # 共享模式
+  requests:
+    nvidia.com/gpu: 1
 ```
 
-**注意**：时间片共享**没有显存隔离**，一个 Pod 显存打爆会 OOM 掉同卡的其他 Pod。
+查看节点可分配资源确认 GPU 数量已上报；Pod 处于 Pending 时描述事件，常见原因是没有节点有空闲卡、申请数量超过单卡或驱动未就绪。device plugin 以 DaemonSet 方式部署在 GPU 节点，插件异常会导致整批节点资源不上报。节点标签与资源配合，便于区分 GPU 节点与普通节点。
 
-### 调度约束
+节点上的 GPU 由设备插件在启动时上报给 kubelet，再以扩展资源形式出现在节点容量里。插件未就绪、驱动版本不匹配或节点标签缺失时，资源不会出现在可分配列表。先从节点容量确认 GPU 是否被识别，再排查 Pod 申请是否匹配资源名。容器通过挂载设备与驱动访问显卡，运行时还要保证节点上的库与镜像内版本兼容。
+
+### requests 与 limits 为什么要对齐
+
+GPU 属于可压缩性特殊资源：显存与算力不能像 CPU 那样超卖，因此 GPU 的 `requests` 与 `limits` 应当设成相同值。只设 limits 不设 requests，或两者不一致，调度与运行时行为容易不符合预期；整数张卡申请按整卡分配，不能申请半张（除非用共享方案）。申请数量写清是 1 张还是多卡，多卡任务对节点拓扑有额外要求。
 
 ```yaml
-spec:
-  containers:
-  - name: infer
-    resources:
-      limits:
-        nvidia.com/gpu: 2          # 2 张整卡
-  nodeSelector:
-    gpu-type: a100
-  tolerations:
-  - key: nvidia.com/gpu
-    operator: Exists
-    effect: NoSchedule
+# 申请一张 GPU，requests 与 limits 一致
+resources:
+  requests:
+    nvidia.com/gpu: 1
+  limits:
+    nvidia.com/gpu: 1
 ```
 
-**GPU 节点通常打污点**（避免普通 Pod 占资源）：
+不要用 CPU 的超卖思路对待 GPU：显存超限会导致任务被 OOM 终止，算力争抢影响性能。任务实际占用显存与算力在容器内通过监控观察，调整申请量避免浪费或不足。多卡任务调度到同一节点时，核对节点卡数与互联拓扑，跨节点多卡通信另有网络要求。
+
+### MPS 与 MIG：共享方式与调度粒度
+
+一张卡分给多个任务有两类思路。MPS 在驱动层让多进程共享同一 GPU，时间片复用，调度粒度仍是整卡或按插件能力暴露切片；MIG 把物理卡硬切分成多个独立实例，每个实例有独立显存与算力边界，调度按实例分配。共享提升利用率，但隔离性与性能干扰要评估，推理小任务适合共享，训练任务通常独占。
+
+| 共享方式 | 隔离程度 | 适合场景 |
+| --- | --- | --- |
+| 整卡独占 | 强 | 训练、大模型推理 |
+| MPS 共享 | 弱，互相干扰 | 小推理、低负载任务 |
+| MIG 切分 | 较强，显存算力隔离 | 多租户推理 |
+| 多卡任务 | 取决于拓扑 | 分布式训练 |
+
+共享方案由节点配置与 device plugin 能力决定，Pod 声明对应共享资源。MIG 实例规格在节点侧划分，调度时匹配可用实例类型。共享后仍要监控各任务干扰，利用率提升不能以关键任务性能下降为代价。
+
+GPU 属于不可压缩资源，调度按整数卡分配，requests 与 limits 不一致时容易出现预留与实际占用脱节。固定成相同值能让调度器准确判断剩余可分配数量，避免多个 Pod 挤到同一节点。资源超卖在 GPU 场景风险远高于 CPU，显存与算力被争抢会导致任务失败。声明数量后核对节点可分配数，确认申请的卡数能被满足。
+
+### 利用率高但吞吐低：三种常见原因
+
+`nvidia-smi` 的利用率是采样瞬间的占用率，不等于有效算力产出。利用率高但吞吐低，常见三类原因：一是大量时间花在数据预处理、CPU 等待或数据加载上，GPU 空转等数据；二是小 batch 串行提交，GPU 核没喂满，利用率数字波动但吞吐上不去；三是显存占用高、模型频繁在 CPU 与 GPU 间搬运，或同步等待拖慢流水线。要结合吞吐指标、batch 大小与数据管线判断，不能只看利用率百分比。
 
 ```bash
-kubectl taint nodes gpu-node-1 nvidia.com/gpu=present:NoSchedule
-```
-
-**关键约束**：
-
-```
-- GPU 资源只能是整数（不能 0.5 张卡），除非用共享方案
-- GPU 资源必须在 limits 里（requests 可不写，会自动等于 limits）
-- 不能超卖（除非开了共享）
-```
-
-### 利用率幻觉：为什么监控显示 90% 却没产出
-
-```
-有些监控把 "GPU 有进程占用" 当成 "利用率"
-实际 SM（流处理器）利用率可能只有 15%
-```
-
-**要看对指标**：
-
-```bash
-# DCGM 的指标（推荐）
-DCGM_FI_DEV_GPU_UTIL         # SM 利用率
-DCGM_FI_DEV_MEM_COPY_UTIL    # 显存带宽利用率
-DCGM_FI_DEV_FB_USED          # 显存使用（MB）
-DCGM_FI_DEV_POWER_USAGE      # 功耗（最诚实：功耗低=真没用）
-```
-
-**功耗是最好的"真相指标"**：
-
-```
-A100 满载约 250W，空闲约 50W
-如果显示 60W，那"90% 利用率"是假的
-```
-
-### 显存不足（OOM）的排查
-
-```bash
-# 看节点上的 GPU 情况
+# 查看 GPU 利用率、显存与进程
 nvidia-smi
-nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu --format=csv
-
-# 看谁在用
-nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv
-
-# 在 Pod 里
-kubectl exec -it <pod> -- nvidia-smi
+# 容器内观察任务吞吐与排队
 ```
 
-**常见原因**：
+有效指标是单位时间完成的样本数或请求数，辅以显存占用、SM 占用与数据加载耗时。利用率读数高可能只是瞬间繁忙，持续分析要看时间序列。数据管线瓶颈先补数据加载与预处理，再谈调 batch；显存接近上限时优化模型与 batch，避免反复换入换出。
 
-```
-① 模型本身超显存（量化或换小模型）
-② batch size 太大（调小）
-③ 显存碎片（PyTorch 的 caching allocator，设 PYTORCH_CUDA_ALLOC_CONF）
-④ 多进程各自加载一份模型（用共享内存或统一服务）
-```
+共享方式各有边界：整卡独占隔离最好但利用率低，MPS 在进程间分时共享，干扰明显，MIG 把硬件切成分离实例，隔离较好但切分粒度固定。选择方式按任务类型与租户隔离要求决定，小推理可共享，训练与敏感任务优先独占。共享时调度器看到的仍是整卡或切分单元，能否进一步细分取决于插件与配置。混部前先验证不同方式下的稳定性与显存隔离效果。
 
-**PyTorch 显存碎片处理**：
+### 节点亲和与型号混部的坑
 
-```bash
-export PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:128
-```
+集群里混有不同型号、不同代际 GPU 时，仅凭 `nvidia.com/gpu` 数量调度可能把任务调到型号不兼容的节点。用节点标签（如型号、算力架构）配合 `nodeAffinity` 或节点选择器，把任务约束到匹配型号。驱动版本、CUDA 兼容性也要核对，新卡跑旧镜像或旧驱动跑新模型都会失败。
 
-### 部署 GPU 环境的四步
-
-```bash
-# 1. 节点装驱动（版本要与 CUDA 匹配）
-nvidia-smi
-
-# 2. 装 NVIDIA Container Toolkit
-nvidia-ctk --version
-
-# 3. 部署 device-plugin（让 K8s 看到 GPU）
-kubectl apply -f https://raw.githubusercontent.com/NVIDIA/k8s-device-plugin/main/deployments/static/nvidia-device-plugin.yml
-
-# 4. 部署 DCGM-exporter（监控）
-# 通常用 GPU Operator 一把装完
+```yaml
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: gpu-model
+              operator: In
+              values: ["A100", "V100"]
 ```
 
-**GPU Operator** 把驱动、toolkit、device-plugin、DCGM 全打包了，推荐用它：
+混部时为不同型号打标签，调度任务先声明架构要求；节点容量与标签在节点池层面维护。多卡任务还要考虑卡间互联，同节点内高速互联与跨节点网络差异明显。上线前在目标型号节点上验证镜像与驱动兼容，避免调度成功后运行时报错。
 
-```bash
-helm repo add nvidia https://helm.ngc.nvidia.com/nvidia
-helm install gpu-operator nvidia/gpu-operator -n gpu-operator --create-namespace
-```
+混部时用节点标签与亲和约束把任务调度到匹配型号的节点上，避免新版框架被排到老卡、老镜像依赖特定算力。不同型号驱动与显存能力差异大，调度前先盘点节点 GPU 型号、驱动版本与可分配数量。多卡任务还要考虑卡间拓扑与节点规模，把副本约束在合适节点内。利用率指标不能替代业务吞吐，评估效果要结合任务完成时间、显存占用与排队情况，而不是只看显卡占用率数字。
 
-**注意**：GPU Operator 默认会自己装驱动（可能与宿主已装的驱动冲突）。已有驱动的节点要设 `driver.enabled=false`。
+节点 GPU 资源异常时先查驱动与设备插件日志，确认节点是否识别到显卡、插件是否上报成功。申请 GPU 的 Pod 长时间 Pending，看节点可分配资源是否不足、节点亲和是否限制了可调度范围。镜像内的运行时版本要与宿主驱动兼容，版本错位会出现设备可见但初始化失败。评估共享方案时同时看隔离、性能开销与调度支持，按任务稳定性要求取舍，不为了利用率牺牲训练任务的确定性。
 
-### 一个"提高利用率"的实际做法
+### 本章要点
 
-**① 在线推理用小卡 + 共享**
-
-```
-低峰期：多个模型共享一张卡（时间片）
-高峰期：各自独占
-```
-
-**② 离线批处理排队**
-
-```
-把所有离线任务放一个队列（如 Volcano/Kueue）
-有卡就调度，没卡就等
-→ 比"每个任务申请一张卡然后闲置"利用率高得多
-```
-
-**③ 保证 GPU 不被"占着不用"**
-
-```
-设 GPU 空闲超时（进程 30 分钟无请求 → 释放）
-或用 serverless 推理（按请求起停，冷启动换利用率）
-```
-
-**④ 用 MIG 做小模型**
-
-```
-7B 以下的模型用 10GB MIG 实例足够
-一张 A100 可以跑 7 个
-```
-
-### 检查清单
-
-```
-□ 节点有驱动 + toolkit + device-plugin
-□ 有 DCGM 监控（含功耗与显存）
-□ GPU 节点打了污点
-□ 明确是整卡独占还是共享
-□ 共享方案有显存隔离（否则会互相 OOM）
-□ 离线任务走队列（不各自占卡）
-□ 有空闲检测与释放机制
-□ PyTorch 显存碎片参数（如需要）
-□ 用功耗判断真实利用率
-```
+- device plugin 把显卡上报为 `nvidia.com/gpu` 资源，插件、驱动与运行时就绪后节点容量才可见。
+- GPU 不超卖，requests 与 limits 对齐整卡申请，显存超限会被终止，多卡任务核对节点拓扑。
+- MPS 进程共享隔离弱，MIG 硬切隔离强，按任务大小与隔离要求选共享方式，共享后监控干扰。
+- 利用率高不等于吞吐高：数据喂不饱、小 batch 串行、显存与数据搬运是三类常见原因，看吞吐与管线指标。
+- 型号混部用节点标签加 nodeAffinity 约束，核对驱动与 CUDA 兼容，多卡任务考虑卡间互联。

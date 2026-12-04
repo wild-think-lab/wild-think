@@ -1,146 +1,90 @@
 ---
 title: Kafka 上手：分区、消费组与"积压了怎么办"
-description: 用 KRaft 模式起一套单机集群、生产与消费的最小命令、可靠性三件套（acks/副本/幂等）、消费组与 offset 的关系，以及 lag 飙高时的排查路径。
+description: 讲主题、分区、偏移、副本概念，生产者分区与键顺序，消费组重平衡与轮询间隔，积压三种处置和积压量查看。
 date: 2022-06-14
 tags: [Kafka,消息队列,运维,排障]
 ---
 
-### 它到底解决什么问题
+### 起因：先把消息从哪来、分到哪、谁在消费这件事讲清
 
-三个典型场景：
+刚接触 Kafka 易被分区、副本、偏移量、消费组名词绕住，积压时又不知该加消费者还是加分区。本篇从上手角度串起基础概念：topic、partition、offset、replica 各自含义，生产者选分区与 key 顺序，消费组扩缩容和重平衡，轮询间隔为何触发重平衡，最后聚焦积压处置并用 consumer-groups --describe 看 LAG。集群运维与副本调优另篇展开。
 
-1. **解耦**：下单服务只负责"发一条事件"，积分、库存、短信各自订阅，谁挂了都不影响下单。
-2. **削峰**：秒杀瞬时 5 万 QPS，写进队列慢慢消费，数据库只承受恒定压力。
-3. **回溯**：日志、埋点先落 Kafka 再入湖，出问题可以重放。
+### topic、partition、offset、replica 四概念
 
-不适合的：需要严格"发一条立刻处理完再返回"的同步调用，或者消息体特别大（单条建议 < 1MB）。
+topic 是消息的逻辑分类，一类消息一个主题。partition 是 topic 的分片，一个 topic 拆成多个分区并行读写，是扩展并发的基本单位。offset 是消息在分区内的编号，单调递增，消费者用它记录消费到哪。replica 是分区的副本，leader 负责读写，follower 同步 leader，副本提供容错。四者关系：topic 下分多个 partition，每个 partition 有若干 replica，消息在各自分区内靠 offset 定位。
 
-### 三个核心概念，别混
+```text
+# 概念对应（示例）
+# topic：订单消息
+# partition：订单主题的若干分片
+# offset：某条消息在分片内的编号
+# replica：分区 leader 与同步 follower
+```
 
-- **Topic / Partition**：主题是逻辑概念，分区是并行单位。一个分区在同一个消费组里**只能被一个消费者消费**——所以分区数就是消费并行度的上限。
-- **Offset**：每条消息在分区内的位置编号，单调递增。消费者不是"删除消息"，而是提交 offset 表示"我读到哪了"。
-- **Consumer Group**：同一个 group 内的消费者分摊分区；不同 group 各自独立消费全量。`group.id` 换个名字，等于换了一队人重新读。
+分区数决定并行上限，副本数决定容错能力。同一个分区内消息有序，跨分区不保证全局顺序。消费者在分区上提交 offset，提交位置决定重启后从哪里继续。理解这四个概念后，再看生产、消费和积压才有共同语言。下面分别看生产者怎么选分区，消费者怎么成组消费。
 
-### KRaft 模式下起一套单机
+副本分布在不同 broker 上，leader 负责对外读写，follower 保持与 leader 同步；leader 所在 broker 故障时，同步副本被选为新 leader，这是分区高可用的基础。offset 只在单个分区内有意义，跨分区不能用编号比较先后。新建 topic 时分区数和副本数要结合预期吞吐和容错需求设定，分区太少限制并发，太多则增加元数据和管理开销。这些概念是后续理解生产路由、消费分配和积压处置的前提，遇到具体问题先回到这四层对应关系上看。
 
-ZooKeeper 时代已经过去（3.9 之后 KRaft 是默认路线）。本地练手用一份配置起单节点：
+### 生产者分区策略与 key 顺序
+
+生产者发消息到 topic 时要选分区。不带 key 时按轮询或黏性分区在分区间均匀分布；带 key 时按 key 哈希选分区，相同 key 落到同一分区，从而保证同一业务实体的消息顺序。key 设计决定顺序粒度：按订单号分组，同一订单有序，不同订单之间不排序。分区数变更会改变哈希取模结果，key 到分区的映射随之变化，扩容前要评估顺序影响。
 
 ```bash
-# 生成集群 ID
-kafka-storage.sh random-uuid
-
-# 格式化存储目录（注意：这会清空数据目录）
-kafka-storage.sh format -t <CLUSTER_ID> -c config/kraft/server.properties
-
-# 启动
-kafka-server-start.sh -daemon config/kraft/server.properties
+# 生产消息带 key（示例，控制台工具）
+# kafka-console-producer --topic orders --bootstrap-server <broker>:9092
+# 输入：key:value 形式，按 key 哈希分区
 ```
 
-关键配置（`config/kraft/server.properties`）：
+不要为了顺序把所有消息塞一个分区，那样并发上不去。需要严格顺序的实体用统一 key，无顺序要求的消息不必强加 key。分区不均会导致个别分区数据倾斜，发生产侧可观察各分区消息量。消息键和载荷设计要区分：键用于路由分组，载荷是业务内容。顺序语义是单分区内有序，回答面试或排查时不要夸大成全局有序。
 
-```properties
-process.roles=broker,controller
-node.id=1
-controller.quorum.voters=1@127.0.0.1:9093
-listeners=PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
-advertised.listeners=PLAINTEXT://192.168.1.20:9092
-log.dirs=/data/kafka-logs
-num.partitions=3
-default.replication.factor=1        # 单机只能是 1
-offsets.topic.replication.factor=1
-transaction.state.log.replication.factor=1
-transaction.state.log.min.isr=1
+设计 key 时结合业务并发量选择分组粒度：粒度过粗会让少数分区承载大部分消息，粒度过细则失去同实体有序的意义。上线前观察各分区消息量是否均衡，倾斜明显时调整 key 规则或分区数。分区数一经确定，后续扩容会改变 key 到分区的映射，需要在业务低峰评估顺序影响，避免扩容后同一实体散落到多个分区。
+
+### 消费组 rebalance 与 max.poll.interval.ms
+
+消费组由一组消费者实例共同消费一个 topic，组内每个分区同一时刻只被一个实例消费。消费者加入、离开或分区变化时触发 rebalance，分区在组成员间重新分配。处理太慢、两次轮询间隔超过 `max.poll.interval.ms`，消费者会被认为失效而踢出组，引发重平衡。拉取批次过大或下游处理过慢，都可能让轮询间隔超标。
+
+```text
+# 消费组关键点（示例）
+# 组内一分区一消费者
+# 成员变化 / 分区变化触发 rebalance
+# max.poll.interval.ms：两次 poll 之间允许的最长处理时间
 ```
 
-**`advertised.listeners` 是最常错的一行**：客户端先连 `bootstrap.servers`，拿到 broker 返回的"我是 xxx:9092"，再去连那个地址。如果这里是 `localhost`，远程客户端就会一直连不上——很多人第一次部署都栽在这。
+避免频繁重平衡：控制单次处理批次大小，下游慢时不要在轮询线程里做长任务；按处理能力调整轮询间隔和批次。消费者实例数超过分区数时多出的实例空闲，扩并发先看分区够不够。重平衡期间消费短暂停顿，频繁发生会表现为积压波动。排查 rebalance 反复触发时，先看是实例频繁上下线，还是处理超时被踢出。
 
-### 生产与消费的最小命令
+### 积压的三种处置
+
+积压说明消费速度赶不上生产速度，处置分三类。第一类加消费者实例：分区还有空闲时，扩组成员提高并行消费。第二类加分区：分区数已经等于消费者数、且未来要继续扩并发时，先扩分区再扩消费者，但加分区会改变 key 映射。第三类优化下游：瓶颈在数据库、接口或处理逻辑时，加消费者也没用，要先把下游处理提速或异步化。
+
+| 处置方向 | 适用条件 | 注意点 |
+| --- | --- | --- |
+| 加消费者 | 分区尚有空闲 | 实例数不超过分区数 |
+| 加分区 | 分区已满且需扩容 | 改变 key 哈希映射 |
+| 优化下游 | 瓶颈在处理逻辑 | 先定位慢在哪一环 |
+| 削峰限流 | 生产瞬时超过承载 | 临时缓冲、不替代提速 |
+
+不要一积压就盲目加机器：先看 LAG 集中在哪些分区、消费速率和下游耗时。下游依赖拖慢时，扩容消费者只会把压力同时压到下游。积压持续增长要评估是否需要临时削峰或限流生产。处置后观察消费速率是否追上生产速率，LAG 是否回落。分区和消费者的对应关系在扩容后重新核对，避免出现空转实例。
+
+### consumer-groups --describe 看 LAG
+
+`kafka-consumer-groups --describe` 列出消费组每个分区的当前 offset、最新 offset 和差值 LAG。LAG 持续增长是积压直接信号，小范围波动通常正常。先看积压是全组一起涨还是个别分区涨：整体涨多为消费能力不足或下游变慢，个别分区涨可能是数据倾斜或对应消费者卡住。
 
 ```bash
-# 建 topic：3 分区 1 副本
-kafka-topics.sh --bootstrap-server localhost:9092 \
-  --create --topic order-events \
-  --partitions 3 --replication-factor 1
-
-kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic order-events
-
-# 生产（带 key 才能保证同一 key 落在同一分区，从而有序）
-kafka-console-producer.sh --bootstrap-server localhost:9092 \
-  --topic order-events \
-  --property parse.key=true --property key.separator=:
-
-# 消费（从头读、带 group）
-kafka-console-consumer.sh --bootstrap-server localhost:9092 \
-  --topic order-events --from-beginning \
-  --group debug-reader \
-  --property print.key=true --property print.partition=true
+# 查看消费组积压（示例）
+# kafka-consumer-groups --bootstrap-server <broker>:9092 \
+#   --group order-consumer --describe
+# 关注 CURRENT-OFFSET、LOG-END-OFFSET 与 LAG 列
 ```
 
-**有序性只保证在单分区内**。想要"同一订单的事件有序"，就用 `orderId` 做 key；想要全局有序，只能单分区，代价是吞吐。
+输出里 current 是已提交位移，end 是分区最新位移，差值即 LAG。结合消费速率和下游耗时判断瓶颈：是消费线程处理慢、下游依赖阻塞，还是个别分区 key 倾斜。位移提交方式影响重复消费判断，排查时确认自动还是手动提交。积压恢复前不要随意重启消费者，重启只会重新分配分区，处理能力不变积压很快回来。把积压趋势、分区分布和下游耗时记录下来，作为扩容或优化依据。
 
-### 可靠性三件套
+看 LAG 时同时对比生产速率和消费速率：生产持续高于消费，LAG 单调上升属于能力缺口；消费能跟上但偶发尖刺回落，多为瞬时流量峰值。个别分区 LAG 远高于其他分区，优先查该分区对应 key 是否倾斜、该分区消费者是否卡住。描述输出里还能看到消费者实例和所属主机，便于定位哪个实例处理慢。把峰值积压、持续时长和恢复时间记成趋势，容量规划时据此判断是常态能力不足还是偶发流量冲击。
 
-```properties
-# 生产者
-acks=all                     # 等所有 ISR 副本落盘
-enable.idempotence=true      # 幂等，防重发
-max.in.flight.requests.per.connection=5   # 幂等开启后可放宽
-retries=2147483647
+### 本章要点
 
-# Broker
-min.insync.replicas=2        # 3 副本时设 2，允许挂一台还能写
-unclean.leader.election.enable=false      # 宁可不可用也不要数据错乱
-
-# 消费者
-enable.auto.commit=false     # 手动提交，处理成功后再 commit
-isolation.level=read_committed
-```
-
-`acks=all` + `min.insync.replicas=2` + 3 副本，是"能扛一台机器故障且不丢消息"的标准组合。三者要一起调：只把 `acks=all` 打开而 `min.insync.replicas` 还是 1，等于没开。
-
-### 积压了，按这个顺序查
-
-```bash
-# 1. 看每个 group 每个分区的 lag
-kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
-  --describe --group order-consumer
-
-# 2. 看分区分布是否倾斜（某个分区 lag 特别大 = key 设计有问题）
-kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic order-events
-
-# 3. 看是不是有消费者掉线
-kafka-consumer-groups.sh --bootstrap-server localhost:9092 --list
-```
-
-lag 持续上涨，按可能性排序：
-
-1. **消费逻辑变慢**：加了远程调用、DB 慢查询。先看消费端 P99 耗时，不要在 Kafka 上找原因。
-2. **分区数不够**：3 个分区最多 3 个消费者并行，扩到 6 个消费者有 3 个在空转。加分区能解决，但**加分区会打破 key 到分区的映射**，顺序语义要重新评估。
-3. **key 倾斜**：99% 的消息都是同一个 key，全压在一个分区上。解法是加随机后缀（代价是局部无序）。
-4. **rebalance 风暴**：消费者频繁上下线，每次 rebalance 期间全组暂停消费。查 `max.poll.interval.ms` 是否小于单批处理时间——处理太慢被踢出组，然后再回来，来回震荡。
-5. **ISR 收缩**：某台 broker 磁盘慢，副本追不上，写入被限速串联。
-
-### 消费端两个必设参数
-
-```properties
-max.poll.records=500          # 单次拉取条数，太大容易超时被踢
-max.poll.interval.ms=300000   # 必须大于"一批消息最坏处理时间"
-session.timeout.ms=10000
-heartbeat.interval.ms=3000
-```
-
-`max.poll.interval.ms` 与新版本的心跳是分开的：心跳线程还在跳，但你处理太慢不 poll，照样被判定失联并触发 rebalance。这个坑排查起来特别费劲，因为它表现为"消费者一直在线，但 lag 不降"。
-
-### 磁盘与保留策略
-
-```properties
-log.retention.hours=72
-log.segment.bytes=1073741824
-log.retention.check.interval.ms=300000
-```
-
-按时间保留最常用。要注意 Kafka 删除的是**整段 segment 文件**，所以实际保留时间可能比配置略长（一段没写满就不会被删）。
-
-### 一句话总结
-
-Kafka 的难点不在装，而在**分区数、key 设计、消费速度**这三件事的匹配。lag 是结果，不是原因。
+- topic 分类、partition 分片并发、offset 分区内定位、replica 容错，单分区内有序而跨分区无序
+- 不带 key 均匀分布，带 key 哈希到同一分区保证实体顺序，扩分区会改变 key 映射
+- 消费组一分区一消费者，成员或分区变化触发 rebalance，处理超时被踢也会引发重平衡
+- 积压先看 LAG 分布与下游耗时，再加消费者、加分区或优化下游，避免盲目扩容
+- 实例数不超过分区数，分区已满才考虑加分区，key 倾斜会造成个别分区积压
+- `--describe` 看 current、end 与 LAG，整体涨查能力与下游，个别涨查倾斜与卡死实例

@@ -1,310 +1,98 @@
 ---
 title: 实验报告：用 kubeadm 搭一个能用的 Istio 实验环境
-description: 从零到"两条服务互相调用 + 灰度 + 熔断"的完整实验，含节点规划、安装步骤、验证方法与五个必踩的坑。
+description: 安装 Istio、命名空间注入标签、配置体检，Bookinfo 网关访问，边车状态核对、Kiali 拓扑与清理。
 date: 2024-07-19
 tags: [实验,服务网格,Kubernetes]
 ---
 
-### 一、实验目的
+### 起因：要在本地集群跑通服务网格，先搭一个能验证的实验环境
 
-1. 在单机/多机上搭出一个可用的 Istio 环境。
-2. 验证三个能力：流量路由（按 header 分流）、熔断、可观测（拓扑图）。
-3. 记录踩坑，形成可复用的步骤。
+学习服务网格时直接上生产风险高，也缺可回退的实验环境。本实验在 kubeadm 集群装 Istio demo profile，注入 sidecar，部署 Bookinfo，经网关访问并确认边车生效，用 Kiali 看拓扑，最后卸载。目标是打通安装、注入、访问、观测、清理链路；网格价值代价在课程文章讨论，mTLS 模式另见专文，本文不展开。
 
-### 二、环境规划
+### 安装 Istio：demo profile 与组件状态
 
-| 角色 | 规格 | 说明 |
-| --- | --- | --- |
-| master | 2C 4G | 控制面 |
-| worker | 4C 8G | 跑 Istio 与业务 |
-| OS | Ubuntu 22.04 | 内核 ≥ 4.x |
-
-**资源提醒**：
-
-```
-Istio 的控制面（istiod）约需 1–2GB 内存
-注入 sidecar 后，每个 Pod 多约 100MB
-→ 8G 的 worker 只适合跑几个业务 Pod
-```
-
-### 三、前置：K8s 集群
+先准备好可用的 Kubernetes 集群与 CNI，Pod 网络不通时 Istio 后续全部受阻。下载 Istio 发行版并把 `istioctl` 加入 PATH，用 `istioctl x precheck` 做环境预检，再用 demo profile 安装。demo profile 包含 istiod 与 ingressgateway，适合实验；default 偏向生产基础，minimal 只留 istiod。安装后看 `istio-system` 命名空间 Pod 状态，并用 `istioctl analyze` 做配置体检，列出异常的资源与命名空间问题。
 
 ```bash
-# 1. 关 swap、加载模块
-swapoff -a
-sed -i '/swap/d' /etc/fstab
-modprobe br_netfilter
-cat > /etc/sysctl.d/k8s.conf <<'EOF'
-net.bridge.bridge-nf-call-iptables=1
-net.ipv4.ip_forward=1
-EOF
-sysctl --system
-
-# 2. 装容器运行时（containerd）
-apt install -y containerd
-mkdir -p /etc/containerd
-containerd config default > /etc/containerd/config.toml
-sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
-systemctl restart containerd
-
-# 3. 装 kubeadm/kubelet/kubectl
-apt install -y kubelet kubeadm kubectl
-apt-mark hold kubelet kubeadm kubectl
-
-# 4. 初始化
-kubeadm init --pod-network-cidr=10.244.0.0/16
-
-# 5. 配置 kubeconfig
-mkdir -p $HOME/.kube
-cp /etc/kubernetes/admin.conf $HOME/.kube/config
-
-# 6. 装 CNI（Istio 需要 CNI 支持）
-kubectl apply -f https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml
-
-# 7. 单机实验：允许 master 跑 Pod
-kubectl taint nodes --all node-role.kubernetes.io/control-plane-
-```
-
-**为什么强调 CNI**：Istio 的网络依赖 K8s 的 Pod 网络，CNI 没装好后面全会失败。
-
-### 四、安装 Istio
-
-```bash
-# 1. 下载
 curl -L https://istio.io/downloadIstio | sh -
-cd istio-*/
+cd istio-*
 export PATH=$PWD/bin:$PATH
-
-# 2. 检查环境（会告诉你缺什么）
 istioctl x precheck
-
-# 3. 安装（demo profile 适合实验）
 istioctl install --set profile=demo -y
-
-# 4. 确认
 kubectl get pods -n istio-system
-# 应有 istiod、ingressgateway
+istioctl analyze
 ```
 
-**profile 的差别**：
+预期 `istiod` 与 `istio-ingressgateway` 都 Running；analyze 无 Error 级别告警。资源上 istiod 约需 1–2GB 内存，每个注入 sidecar 的 Pod 额外占用约百兆内存，实验机内存不足会导致控制面反复重启。安装前确认 kubeconfig 指向目标集群、istioctl 版本与 Kubernetes 版本兼容，避免控制面启动后与 API 版本对不上。
 
-```
-demo     ：装得多，便于实验（含 ingressgateway）
-default  ：生产基础
-minimal  ：只装 istiod（自己管网关）
-empty    ：什么都不装
-```
+### 命名空间注入标签
 
-**实验用 demo，生产用 default + 自定义**。
-
-### 五、部署两个示例服务
+sidecar 不是自动给所有 Pod 加的：目标命名空间要打 `istio-injection=enabled` 标签，之后创建的 Pod 才会注入 istio-proxy。已经存在的 Pod 不会被回溯注入，打标签后需要重建 Deployment 触发重新拉起。先创建实验命名空间并打标签，再部署业务，顺序不能反。
 
 ```bash
-kubectl create ns demo
-kubectl label ns demo istio-injection=enabled
-
-kubectl -n demo apply -f - <<'EOF'
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: web
-spec:
-  replicas: 2
-  selector:
-    matchLabels: { app: web }
-  template:
-    metadata:
-      labels: { app: web, version: v1 }
-    spec:
-      containers:
-      - name: web
-        image: hashicorp/http-echo
-        args: ["-text=hello from v1", "-listen=:8080"]
-        ports:
-        - containerPort: 8080
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: web
-spec:
-  selector: { app: web }
-  ports:
-  - port: 80
-    targetPort: 8080
-EOF
-
-kubectl -n demo get pods
-# 应看到每个 Pod 有 2 个容器（业务 + istio-proxy）
+kubectl create ns bookinfo
+kubectl label ns bookinfo istio-injection=enabled
+kubectl get ns bookinfo --show-labels
 ```
 
-**验证注入成功**：
+### 部署 Bookinfo 与网关访问
+
+Bookinfo 是 Istio 官方示例，包含 productpage、reviews、ratings、details 多个服务，适合观察服务间调用。用官方清单部署到 bookinfo 命名空间，等待 Pod 全部就绪；再配置或确认 ingressgateway 路由，通过网关地址访问 productpage。访问入口通常经 `kubectl get svc -n istio-system istio-ingressgateway` 取地址，用 Host 或端口映射访问；多次刷新页面，reviews 版本交替出现，说明多服务链路已连通。
 
 ```bash
-kubectl -n demo get pod -o jsonpath='{.items[0].spec.containers[*].name}'
-# 输出应包含 istio-proxy
+kubectl -n bookinfo apply -f samples/bookinfo/platform/kube/bookinfo.yaml
+kubectl -n bookinfo get pods
+kubectl -n bookinfo apply -f samples/bookinfo/networking/bookinfo-gateway.yaml
+kubectl -n bookinfo get gateway virtualservice
 ```
 
-### 六、验证三个能力
+| 实验步骤 | 命令/对象 | 验证标准 |
+| --- | --- | --- |
+| 控制面安装 | `kubectl get pods -n istio-system` | istiod 与 ingressgateway Running |
+| 注入准备 | 命名空间 istio-injection 标签 | 标签存在，新 Pod 带 sidecar |
+| 业务部署 | Bookinfo 清单与网关 | 各服务 Pod 就绪，页面可访问 |
+| 边车生效 | `istioctl proxy-status` | 每个 Pod 代理已连接 istiod |
+| 拓扑观测 | Kiali 仪表盘 | 看到服务间调用与流量 |
 
-**① 流量路由（按 header 分流到 v2）**
+### 验证 sidecar 是否注入
+
+部署完成后核对每个业务 Pod 是否包含 istio-proxy 容器：`kubectl get pods` 看 READY 列是否为 2/2，`istioctl proxy-status` 列出各边车代理与 istiod 的同步状态，缺代理或状态未同步时回到命名空间标签与 Pod 创建时间排查。若 Pod 是在打注入标签之前创建的，删掉重建即可；代理启动慢导致就绪探针失败时，调整探针宽限期再观察。
 
 ```bash
-# 先起一个 v2
-kubectl -n demo scale deploy web --replicas=1
-# （为了区分，通常再建一个 v2 的 Deployment 并打上 version: v2 标签）
-
-# 定义路由
-kubectl -n demo apply -f - <<'EOF'
-apiVersion: networking.istio.io/v1beta1
-kind: VirtualService
-metadata:
-  name: web
-spec:
-  hosts: [web]
-  http:
-  - match:
-    - headers:
-        x-version:
-          exact: v2
-    route:
-    - destination:
-        host: web
-        subset: v2
-  - route:
-    - destination:
-        host: web
-        subset: v1
----
-apiVersion: networking.istio.io/v1beta1
-kind: DestinationRule
-metadata:
-  name: web
-spec:
-  host: web
-  subsets:
-  - name: v1
-    labels: { version: v1 }
-  - name: v2
-    labels: { version: v2 }
-EOF
+kubectl -n bookinfo get pods
+istioctl proxy-status
+kubectl -n bookinfo get pod -o jsonpath='{.items[*].spec.containers[*].name}'
 ```
 
-**测试**：
+proxy-status 中 `SYNCED` 表示代理已拿到配置；列空或缺少对应 Pod，说明注入未发生或边车没起来，不要直接继续配路由规则。
+
+### Kiali 看调用拓扑
+
+产生一些访问流量后，用 `istioctl dashboard kiali` 打开 Kiali 界面（或端口转发后浏览器访问）。在命名空间视图选择 bookinfo，能看到 productpage 调用 details、reviews、ratings 的拓扑边，边上有请求量、错误率与延迟。拓扑是确认服务链路是否走边车、调用关系是否符合预期的直观手段；先制造多次请求再看，否则边上没有流量数据。除 Kiali 外，实验也可配合 Prometheus 看指标，本实验以拓扑连通性验证为主。
 
 ```bash
-kubectl -n demo run curl --rm -it --image=curlimages/curl -- \
-  curl -s -H "x-version: v2" http://web/
-# 应返回 v2 的文本
-```
-
-**② 熔断（连续错误后摘除）**
-
-```bash
-kubectl -n demo apply -f - <<'EOF'
-apiVersion: networking.istio.io/v1beta1
-kind: DestinationRule
-metadata:
-  name: web
-spec:
-  host: web
-  trafficPolicy:
-    outlierDetection:
-      consecutive5xxErrors: 3
-      interval: 10s
-      baseEjectionTime: 30s
-EOF
-```
-
-**验证**：把 v1 的 Pod 改成返回 500，连续 3 次后该实例会被摘除 30 秒。
-
-**③ 可观测（拓扑图）**
-
-```bash
-kubectl -n demo run curl --rm -it --image=curlimages/curl -- \
-  curl -s http://web/ >/dev/null
+# 持续产生访问流量
+kubectl -n bookinfo run curl --rm -it --image=curlimages/curl -- curl -s http://productpage:9080/
 
 istioctl dashboard kiali
-# 或端口转发后在浏览器打开
 ```
 
-**Kiali 里能看到**：
+### 实验清理
 
-```
-服务之间的调用关系、请求量、错误率、延迟
-```
-
-### 七、五个必踩的坑
-
-**① Pod 没有 sidecar**
-
-```
-原因：命名空间没打 istio-injection=enabled 标签（且 Pod 在打标签之前创建）
-处理：打标签后重建 Pod（sidecar 在创建时注入）
-```
-
-**② 注入后启动失败（探针失败）**
-
-```
-原因：sidecar 启动比业务慢，或 readiness 探针在注入后行为变化
-处理：给业务加启动宽限期（initialDelaySeconds）
-```
-
-**③ 出不了网**
-
-```
-原因：Istio 的 sidecar 拦截所有出站流量，未注册的外部服务被拦（REGISTRY_ONLY 模式）
-处理：配置 ServiceEntry，或设 outboundTrafficPolicy.mode=ALLOW_ANY（仅实验）
-```
-
-**④ 端口/协议不对**
-
-```
-原因：Istio 只识别特定端口（如 80/443/8080）与协议
-处理：非标准端口要显式声明（Service 的 ports 里写 name: http）
-```
-
-**⑤ 资源不足导致 istiod 反复重启**
-
-```
-原因：8G 单机同时跑 K8s + Istio + 业务
-处理：至少 16G，或减少组件（用 minimal profile）
-```
-
-### 八、清理
+实验结束后按顺序清理：先删业务清单与命名空间，再用 `istioctl uninstall` 卸载控制面与 CRD。`istioctl x uninstall` 按提示确认删除；实验环境可用 `--purge` 清掉全部 Istio 相关资源，生产环境不要随意 purge。卸载后复查 `istio-system` 命名空间、残留 CRD 与注入标签，确认环境回到安装前状态，避免影响后续其他实验。
 
 ```bash
-istioctl uninstall --purge -y
-kubectl delete ns istio-system demo
+kubectl -n bookinfo delete -f samples/bookinfo/platform/kube/bookinfo.yaml
+kubectl delete ns bookinfo
+istioctl x uninstall --purge -y
+kubectl get crd | grep istio
 ```
 
-**`--purge`** 会删掉所有 Istio 相关 CRD 与配置（实验环境用，生产慎用）。
+### 本章要点
 
-### 九、实验结论
-
-```
-① VirtualService + DestinationRule 是实现"路由 + 分组"的最小组合
-② 熔断靠 DestinationRule 的 outlierDetection，不需要额外组件
-③ Kiali 的价值在"看得见调用关系"，排障时很有用
-④ 资源是最大的现实约束：Istio 不轻
-```
-
-**"该不该上 Istio"的判断**：
-
-```
-服务数 > 20 且有跨语言 → 有收益
-服务数 < 10 且单一语言 → 用 SDK/框架内解决更省
-```
-
-### 附录：一键脚本
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-export PATH=$PWD/bin:$PATH
-istioctl x precheck
-istioctl install --set profile=demo -y
-kubectl create ns demo || true
-kubectl label ns demo istio-injection=enabled --overwrite
-echo "ready. deploy your app into ns demo"
-```
+- demo profile 装 istiod 与网关，precheck 预检、get pods 看组件、analyze 做配置体检。
+- 命名空间打 istio-injection=enabled 后新建 Pod 才注入 sidecar，旧 Pod 需重建。
+- Bookinfo 多服务部署后经 ingressgateway 访问，网关与 VirtualService 路由就位。
+- proxy-status 与 READY 2/2 核对边车注入和配置同步，未同步先查标签与 Pod 重建。
+- 先产生流量再用 Kiali 看服务调用拓扑、流量、错误率与延迟。
+- 清理先删业务再 uninstall，purge 只用于实验环境，卸载后复查 CRD 与残留标签。

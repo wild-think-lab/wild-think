@@ -1,215 +1,113 @@
 ---
 title: OpenResty：用 Lua 把 Nginx 变成一台可编程的边缘网关
-description: 为什么用 OpenResty 而不是写 Nginx 模块、11 个阶段模型、四个能立刻用上的场景（鉴权、限流、灰度、聚合）、共享字典与坑。
+description: access 与 content 阶段差异，请求变量取值，共享字典限流，JWT 鉴权骨架，调试方式与阻塞红线。
 date: 2022-10-03
 tags: [Nginx,网关,高可用]
 ---
 
-### 什么时候该用它
+### 起因：Nginx 配置表达不了的鉴权、限流与灰度，用 Lua 在边缘可编程实现
 
-Nginx 原生配置能做的事（反代、缓存、限流、重写），不要用 Lua。需要 Lua 的典型场景：
+纯 Nginx 配置擅长静态转发与缓冲，但按身份鉴权、动态限流、灰度分流、聚合上游这类逻辑需要编程能力。OpenResty 把 Lua 嵌入 Nginx 各处理阶段，可以在请求链路上写判断、计数与转发规则，而不必写原生 Nginx 模块。本篇讲阶段差异、请求取值、共享字典限流、上游鉴权与 JWT 骨架、调试方式与性能红线；场景围绕边缘网关，不展开 Lua 语言基础。
 
-1. 鉴权逻辑复杂（多来源 token、按用户查权限）。
-2. 响应要动态拼装（多个上游聚合、按参数裁剪字段）。
-3. 按业务维度限流（租户配额、按 token 计费）。
-4. 灰度要按"用户 ID 哈希 + 白名单"决定。
+### 阶段模型：access 与 content 的差异
 
-这些用 Nginx 配置写不出来，写 C 模块成本太高。
-
-### 阶段模型：先搞清"在哪执行"
-
-```
-rewrite_by_lua      → 重写阶段（可改 URI）
-access_by_lua       → 访问控制（鉴权、限流最佳位置）
-content_by_lua      → 生成响应（替代 proxy_pass）
-header_filter_by_lua→ 处理响应头
-body_filter_by_lua  → 流式处理响应体
-log_by_lua          → 记录日志（打点、计费）
-balancer_by_lua     → 自定义上游选择（动态负载均衡）
-```
-
-最常踩的坑：**在 `content_by_lua` 里想做限流，但此时请求已经进来了**，正确位置是 `access_by_lua`。
-
-### 场景一：统一鉴权
+Lua 代码挂在不同 Nginx 处理阶段，时机与职责不同。`access_by_lua_block` 在访问控制阶段执行，适合鉴权、限流、黑名单判断，决定放行还是拒绝；`content_by_lua_block` 在内容生成阶段执行，适合直接响应内容或组织上游调用。阶段顺序固定，access 先于 content，不要在 access 里生成业务响应，也不要把鉴权判断拖到 content 才做。
 
 ```nginx
-location /api/ {
-  access_by_lua_block {
-    local token = ngx.req.get_headers()["authorization"]
-    if not token then
-      return ngx.exit(401)
+# access 阶段：鉴权与限流
+access_by_lua_block {
+    local allow = require("auth").check()
+    if not allow then
+        ngx.exit(ngx.HTTP_FORBIDDEN)
     end
+}
 
-    -- 共享字典缓存鉴权结果，避免每次都查
-    local cache = ngx.shared.auth
-    local key = "auth:" .. token
-    local hit = cache:get(key)
-    if hit then
-      return
-    end
-
-    local http = require "resty.http"
-    local client = http.new()
-    client:set_timeout(200)
-    local res, err = client:request_uri("http://auth-svc/verify", {
-      method = "POST",
-      body = "token=" .. token,
-      headers = { ["Content-Type"] = "application/x-www-form-urlencoded" },
-    })
-    if not res or res.status ~= 200 then
-      return ngx.exit(503)     -- 鉴权服务不可用时"快速失败"
-    end
-    cache:set(key, true, 60)   -- 缓存 60 秒
-  }
-  proxy_pass http://backend;
+# content 阶段：组织响应或转发
+content_by_lua_block {
+    ngx.say("hello from openresty")
 }
 ```
 
-关键设计：
+理解阶段是写对 OpenResty 的前提：rewrite、access、content、log 各有职责，跨阶段共享数据靠上下文或共享字典。同一逻辑放错阶段，可能出现鉴权被绕过、重复执行或响应提前发出。新增 Lua 代码先判断它属于控制决策还是内容生成，再挂到对应阶段。
 
-- **缓存鉴权结果**，否则每个请求都打一次鉴权服务。
-- **鉴权服务不可用时返回 503 而不是放行**（fail-closed）。放行是安全漏洞。
+### 取变量与请求：ngx.var 与 ngx.req
 
-### 场景二：按租户限流
+`ngx.var` 读取 Nginx 变量与请求字段，如 `ngx.var.uri`、`ngx.var.http_authorization`、`ngx.var.remote_addr`；`ngx.req` 操作请求体、方法与头。读头注意大小写与命名约定，取请求体要先读取或启用缓冲。变量访问有开销，热路径避免重复读取同一变量，先取到局部变量再用。
+
+```lua
+local var = ngx.var
+local token = var.http_authorization
+local ip = var.remote_addr
+local uri = var.uri
+
+ngx.req.read_body()
+local body = ngx.req.get_body_data()
+```
+
+请求头与参数区分来源：URL 参数、表单、JSON 体分别用对应接口解析。修改请求头转发给上游用 `ngx.req.set_header`，设置响应头用 `ngx.header`。取值阶段要在请求体可读之后，提前读体会拿到空值。日志记录关键判断结果，便于事后追溯放行或拒绝的原因。
+
+### 共享字典做计数限流
+
+`lua_shared_dict` 是 worker 间共享的内存字典，可存计数、开关与缓存。做限流时按标识（IP、用户、接口）在字典里计数，超过阈值拒绝；字典原子操作保证并发计数不丢。共享字典有容量上限，要设淘汰策略，避免热数据把字典占满。计数设置过期时间，区分窗口限流与固定额度。
 
 ```nginx
 http {
-  lua_shared_dict limits 10m;
-
-  server {
-    location /v1/ {
-      access_by_lua_block {
-        local limit = require "resty.limit.count"
-        local tenant = ngx.var.http_x_tenant_id or "anon"
-
-        -- 每租户每分钟 600 次
-        local lim, err = limit.new("limits", 600, 60)
-        local key = "tenant:" .. tenant
-        local delay, excess = lim:incoming(key, true)
-        if not delay then
-          if excess == "exceed" then
-            ngx.header["X-RateLimit-Remaining"] = 0
-            return ngx.exit(429)
-          end
-          return ngx.exit(500)
-        end
-      }
-      proxy_pass http://backend;
-    }
-  }
+    lua_shared_dict rate_limit 10m;
 }
-```
 
-为什么要 `lua_shared_dict`：多 worker 进程共享计数，否则每个 worker 各算一份，实际限流是 N 倍。
-
-按 token 计费的场景更适合 `resty.limit.req`（令牌桶）+ 权重。
-
-### 场景三：灰度分流
-
-```nginx
 access_by_lua_block {
-  local uid = ngx.var.arg_uid or ngx.var.cookie_uid or "0"
-  local pct = 10   -- 10% 流量
-
-  -- 白名单直接命中
-  local whitelist = ngx.shared.gray
-  if whitelist:get(uid) then
-    ngx.var.upstream = "backend_new"
-    return
-  end
-
-  -- 稳定哈希（同一用户始终一致）
-  local hash = ngx.crc32_short(uid)
-  if hash % 100 < pct then
-    ngx.var.upstream = "backend_new"
-  else
-    ngx.var.upstream = "backend_old"
-  end
+    local limit = ngx.shared.rate_limit
+    local key = "rl:" .. ngx.var.remote_addr
+    local count = limit:incr(key, 1, 0, 60)
+    if count > 100 then
+        ngx.exit(ngx.HTTP_TOO_MANY_REQUESTS)
+    end
 }
 ```
 
-要点：**必须用稳定哈希**，不能随机——否则同一用户会来回切，体验割裂且难以复现问题。
+限流阈值按接口重要性调整：登录、支付等敏感接口更严，静态接口放宽。字典计数是网关单机视角，多节点全局限流要配合集中存储。定期看字典占用与淘汰情况，key 设计避免无限增长。共享字典也可放配置开关，热更新不必重载 Nginx。
 
-配合 `set $upstream` 与 `proxy_pass http://$upstream`，或 `balancer_by_lua`。
+### 上游鉴权与 JWT 校验骨架
 
-### 场景四：多上游聚合
-
-```nginx
-location /dashboard/ {
-  content_by_lua_block {
-    local http = require "resty.http"
-
-    -- 并行请求三个上游
-    local function fetch(url)
-      local c = http.new()
-      c:set_timeout(300)
-      local res = c:request_uri(url)
-      return res and res.body or "null"
-    end
-
-    -- 简化：实际用 ngx.thread.spawn 并发
-    local threads = {
-      ngx.thread.spawn(fetch, "http://svc-a/stats"),
-      ngx.thread.spawn(fetch, "http://svc-b/stats"),
-      ngx.thread.spawn(fetch, "http://svc-c/stats"),
-    }
-    local results = {}
-    for i, th in ipairs(threads) do
-      local ok, body = ngx.thread.wait(th)
-      results[i] = ok and body or "null"
-    end
-
-    ngx.header["Content-Type"] = "application/json"
-    ngx.say('{"a":', results[1], ',"b":', results[2], ',"c":', results[3], '}')
-  }
-}
-```
-
-价值：**把 3 次串行 RTT 变成 1 次并行**，前端页面加载从 900ms 降到 320ms。代价是网关承担了聚合逻辑，能力边界要从"转发"变成"轻业务"——要克制，不要在网关里写业务规则。
-
-### 必须知道的三个坑
-
-**① 阻塞式 API 不能用**
-
-`os.execute`、`io.open`（同步文件读）、`socket` 的阻塞调用会**卡住整个 worker**，相当于把 Nginx 变成单线程。
-
-用 `ngx.pipe`、`resty.http`、`ngx.timer.at` 代替。
-
-**② `ngx.shared.DICT` 不是持久存储**
-
-重启即丢，且容量固定（超出会返回 nil 并需要 `flush` 策略）。它适合做计数与短缓存，不能当数据库。
+边缘鉴权常见两类：调内部鉴权服务确认身份，或本地校验 JWT 签名与声明。JWT 校验用 `resty.jwt` 之类库验签、核对过期时间与受众，不验签直接信任声明是严重漏洞。鉴权结果注入请求头传给上游，上游不再重复校验；失败在 access 阶段直接拒绝，不把未认证请求放过后端。
 
 ```lua
-local dict = ngx.shared.limits
-local ok, err = dict:safe_set(key, val, 60)   -- 不覆盖已有值
+local jwt = require("resty.jwt")
+local token = ngx.var.http_authorization:gsub("^Bearer ", "")
+local ok = jwt:verify("secret", token)
+if not ok or jwt:is_expired() then
+    ngx.exit(ngx.HTTP_UNAUTHORIZED)
+end
+ngx.req.set_header("X-User", jwt.payload.sub)
 ```
 
-**③ 变量作用域**
+密钥管理不走代码硬编码，从环境或配置中心读取；多环境密钥分离。校验顺序：签名有效 → 未过期 → 声明符合要求，任一不过即拒绝。上游信任网关注入的身份头，但要确保外部无法伪造该头直达后端。鉴权失败与放行都记日志，包含标识与失败原因。
 
-```lua
--- 错：每次请求都会重新 require 一次方法，虽然缓存但仍有开销
-local ok = require("cjson")
--- 对：模块级 require
+### 调试方式与性能红线
+
+调试可用 `resty` 命令行跑 Lua 逻辑做单元验证，不必每次起 Nginx；日志用 `ngx.log` 按级别输出，错误进入 error log。性能红线要牢记：不要在 Lua 里做阻塞系统调用（同步 DNS、本地重计算、长循环），OpenResty 靠事件驱动，阻塞会占住 worker；`ngx.sleep` 是让出事件循环的非阻塞等待，不能当成普通阻塞延时滥用。
+
+```bash
+# resty 命令行调试 Lua 片段
+resty -e 'local c=require("resty.jwt"); print("ok")'
 ```
 
-把 `require` 放在 `init_by_lua`，每次请求只做业务逻辑。
+热路径避免频繁创建重对象，复用字典与连接；上游调用走 cosocket 非阻塞接口并设超时。Lua 代码保持短小，复杂逻辑拆模块，按阶段组织。上线前压测观察 worker 占用、延迟与错误率，确认没有阻塞调用拖垮事件循环。OpenResty 是在 Nginx 模型上编程，违背阶段与非阻塞原则会把高性能网关写成瓶颈。
 
-### 一个可用的性能基线
+模块拆分按职责：鉴权、限流、灰度、响应组织各自成文件，入口阶段只做调用与判断。共享字典设置容量上限与淘汰，计数 key 带过期，避免长期堆积。调试先在 `resty` 命令行验证纯逻辑，再挂回 Nginx 阶段观察真实请求变量与头。错误处理返回明确状态码与日志，不把 Lua 异常泄漏成上游默认响应；版本发布沿用 Nginx 配置 reload 流程，先在测试环境验证阶段顺序与分支。
 
-| 场景 | 建议 |
-| --- | --- |
-| 纯转发 | 不用 Lua，直接 proxy_pass |
-| 加鉴权 | 必须有共享字典缓存 |
-| 加聚合 | 控制在 3 个上游内，单次超时 < 500ms |
-| 限流 | 用 resty 库，不要自己用 `incr` + `expire`（有竞态） |
+| 阶段 | 执行时机 | 适用动作 |
+| --- | --- | --- |
+| access_by_lua | 访问控制阶段 | 鉴权、限流、黑名单放行拒绝 |
+| content_by_lua | 内容生成阶段 | 组织响应、调用上游、生成内容 |
+| 共享字典 | worker 间内存共享 | 计数限流、开关、短缓存 |
+| 上游鉴权 | 请求进入后端前 | JWT 验签或调鉴权服务，注入身份头 |
 
-最后一条尤其重要：手写 `INCR` + `EXPIRE` 在并发下会出现"永远不重置的计数器"，因为 `EXPIRE` 只在第一次执行，且 `INCR` 与 `EXPIRE` 不是原子操作。
+### 本章要点
 
-```lua
--- 反例：有竞态的限流
-local n = redis:incr(key)
-if n == 1 then redis:expire(key, 60) end
--- n 在 60 秒后被重置，但极强的并发下可能漏设 expire
-```
-
-用 `resty.limit` 系列库，或 Redis 的 `SET key 1 EX 60 NX` + `INCR` 组合（Lua 脚本保证原子）。
+- access 阶段做控制决策，content 阶段生成内容；阶段顺序固定，鉴权不放 content，响应不拖到 access。
+- `ngx.var` 取请求变量，`ngx.req` 读体改头，热路径先存局部变量，按来源解析参数与体。
+- `lua_shared_dict` 原子计数做窗口限流，设容量与过期，多节点全局限流另用集中存储。
+- JWT 必须验签并核对过期与声明，密钥从配置读取，身份头传给上游并防止外部伪造直达。
+- `resty` 命令行先验证逻辑，`ngx.log` 分级记录；禁止阻塞系统调用与长循环，`ngx.sleep` 非阻塞不滥用。
+- 上游调用走非阻塞 cosocket 并设超时，压测看 worker 占用与延迟，遵循 Nginx 阶段与事件模型。

@@ -1,291 +1,96 @@
 ---
 title: K8s 自动扩缩容：HPA、VPA 与"扩容了但没用"
-description: 指标怎么选、扩容为什么会滞后、VPA 与 HPA 的冲突、以及五个"扩了还是慢"的真实原因。
+description: metrics-server 前提，HPA 算法与稳定窗，VPA/HPA 的 CPU 冲突，扩容无效五类原因。
 date: 2024-11-28
 tags: [Kubernetes,调度,容量]
 ---
 
-### 三种"扩缩容"
+### 起因：配了自动扩缩容，指标上去了副本也加了，业务还是慢
 
+HPA/VPA 看似配置几行 YAML 就能自动伸缩，但实战中常出现"扩容了但没用"：副本增加，延迟没降，甚至资源更紧张。问题往往不在扩缩容本身，而在指标选择、容量余量、就绪速度与下游瓶颈。本篇讲清 metrics-server 前提、HPA 扩缩算法与稳定窗、VPA 与 HPA 的冲突边界，以及扩容无效的五类真实原因；不展开各云厂商托管组件细节。
+
+### metrics-server 前提与指标来源
+
+HPA 靠指标驱动，集群里要先有 metrics-server 采集 Pod CPU、内存等资源指标，否则 HPA 拿不到数据、无法计算副本数。自定义指标（QPS、队列长度）需要接入相应指标管道。先确认 `kubectl top pod` 能出数据，再谈扩缩容策略；指标链路不通，HPA 只会停在初始副本或报缺少指标。
+
+```bash
+kubectl top pod -l app=api
+kubectl get deployment order -o jsonpath='{.spec.replicas}'
 ```
-HPA（Horizontal Pod Autoscaler）：加/减 Pod 副本数
-VPA（Vertical Pod Autoscaler）  ：调单个 Pod 的 CPU/内存 request
-Cluster Autoscaler              ：加/减节点
-```
 
-**顺序很重要**：先 HPA 扩副本，仍不够再加节点。
+指标口径要和瓶颈对齐：CPU 高不代表请求积压，内存高也不一定是吞吐瓶颈。业务真正卡住可能在下游数据库、缓存或外部接口，这些资源不在 Pod 指标里。上线 HPA 前先观察基线：空闲、高峰、峰值各是什么指标水平，避免按默认百分比拍脑袋定目标值。
 
-### HPA 的基本结构
+除资源指标外，HPA 还可接自定义与外部指标，如 QPS、队列长度、并发连接数；这类指标需要对应的指标适配器暴露给 HPA。选指标先回答瓶颈在哪：计算密集型看 CPU，内存敏感看内存，吞吐与排队更适合用请求数或队列深度。指标采样有间隔，突增流量在采集周期内不会立刻反映到副本数，短时尖峰要靠应用自身缓冲与限流吸收，不能指望 HPA 实时跟上。
+
+指标缺失或适配器未就绪时，HPA 事件会报缺少 metric，副本保持初始值；排查先确认 metrics-server 或自定义指标管道健康，`kubectl top` 与 HPA 描述里能看到当前指标值。目标利用率不是越低越好：过低副本数虚高、浪费资源，过高则高峰来不及扩容。结合容量基线定目标值，留出应对突发的余量，再用压测验证伸缩响应是否跟得上业务曲线。
+
+### HPA 扩缩算法与稳定窗
+
+HPA 按公式计算期望副本：`desiredReplicas = ceil(currentReplicas * currentMetric / desiredMetric)`，同时受最小最大副本与指标类型约束。扩缩通过 `behavior` 配置稳定窗口：扩容可以较快响应，缩容用较长稳定窗避免抖动——指标短暂回落就缩副本，指标再涨又扩容，副本数来回横跳。
 
 ```yaml
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: api
+  name: order
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: api
+    name: order
   minReplicas: 2
-  maxReplicas: 20
+  maxReplicas: 10
   metrics:
   - type: Resource
     resource:
       name: cpu
       target:
         type: Utilization
-        averageUtilization: 70
+        averageUtilization: 60
   behavior:
-    scaleUp:
-      stabilizationWindowSeconds: 0
-      policies:
-      - type: Percent
-        value: 100
-        periodSeconds: 60
     scaleDown:
       stabilizationWindowSeconds: 300
-      policies:
-      - type: Percent
-        value: 50
-        periodSeconds: 60
 ```
 
-**`behavior` 是"为什么扩容会抖"的答案**：
+算法只看当前指标与目标比例，不感知队列积压与下游能力。扩缩速率可设 `selectPolicy` 与窗口，扩容过快会把压力瞬间转移到下游，缩容过慢又占着资源。调参先在压测下观察副本曲线、指标回落与延迟变化，找到不抖动也不滞后的区间。
 
-```
-scaleUp.stabilizationWindowSeconds: 0 → 想扩立刻扩
-scaleDown.stabilizationWindowSeconds: 300 → 想缩要观察 5 分钟（防抖）
-```
+稳定窗分别作用于扩容与缩容：扩容窗口短一些，让流量上来时尽快加副本；缩容窗口拉长，避免指标短暂回落就撤副本、再次上涨又扩容形成抖动。窗口内取指标最值或平均值按策略计算，副本数变化还受 minReplicas、maxReplicas 上下限约束。HPA 每次调和基于当前观测值，历史趋势不参与预测，持续爬坡的流量要靠提前容量规划，而不是等指标触顶再扩。
 
-**默认行为是"快速扩、缓慢缩"**，这个方向是对的。
+扩缩容事件记录在 HPA 状态与事件里，能看到为什么加副本、加了多少。排查滞后先看指标采集间隔、稳定窗设置与副本上限是否触顶，再看新副本就绪时间。多指标并存时 HPA 按各自计算取期望副本的较大值，配置前确认哪条指标是主瓶颈，避免互相干扰。
 
-### 指标怎么选（关键）
+### VPA 与 HPA 的冲突边界
 
-```yaml
-# 只用 CPU
-metrics:
-- type: Resource
-  resource: { name: cpu, target: { averageUtilization: 70 } }
-
-# CPU + 内存（取"需要最多副本"的那个）
-metrics:
-- type: Resource
-  resource: { name: cpu, target: { averageUtilization: 70 } }
-- type: Resource
-  resource: { name: memory, target: { averageUtilization: 80 } }
-
-# 自定义指标（推荐：用业务指标）
-metrics:
-- type: Pods
-  pods:
-    metric: { name: http_requests_per_second }
-    target: { type: AverageValue, averageValue: 100 }
-```
-
-**为什么 CPU 指标不好用**：
-
-```
-① CPU 使用率对"IO 密集"服务没有意义（服务在等数据库，CPU 很低）
-② 突发时 CPU 上去了，但真正瓶颈在别处
-③ JVM 预热期 CPU 高，会误触发扩容
-```
-
-**用"业务指标"更准**：
-
-```
-队列长度 / 待处理请求数 / P99 延迟 / 每秒请求
-→ 这些直接反映"用户感受"
-```
-
-### 扩容滞后的真相
-
-```
-HPA 每 15s 检查一次（默认）
-+ 决策 + 创建 Pod + 调度 + 镜像拉取 + 启动 + 就绪探针
-= 从"需要扩容"到"真正能扛"通常 30–120 秒
-```
-
-**所以**：
-
-```
-① 秒杀/突发场景，HPA 根本来不及（要预置容量）
-② 扩容期间部分请求会排队/超时（要配合理的超时与降级）
-```
-
-**"用 HPA 应对秒杀"是个误区**。
-
-### VPA 的定位与冲突
-
-```yaml
-apiVersion: autoscaling.k8s.io/v1
-kind: VerticalPodAutoscaler
-metadata:
-  name: api-vpa
-spec:
-  targetRef:
-    apiVersion: "apps/v1"
-    kind: Deployment
-    name: api
-  updatePolicy:
-    updateMode: "Off"     # Off / Initial / Auto
-```
-
-**三种模式**：
-
-```
-Off    ：只给建议，不改（推荐先观察）
-Initial：只在创建时设一次
-Auto   ：持续调整（会重启 Pod！）
-```
-
-**VPA 最大的问题**：**调 request 需要重建 Pod**（K8s 不支持原地改 request）。
-
-**所以**：
-
-```
-① 生产上普遍用 Off 模式收集建议，人工采纳
-② Auto 模式会导致 Pod 频繁重启（有状态服务绝对不能用）
-```
-
-**HPA + VPA 同时基于 CPU 会冲突**（互相抵消）：
-
-```
-规则：同一工作负载，VPA 和 HPA 不要都基于 CPU/内存
-可以：HPA 按业务指标扩副本，VPA 按 Off 模式给资源建议
-```
-
-### Cluster Autoscaler
-
-```
-触发条件：有 Pod 因"资源不足"无法调度（Pending）
-动作：向云厂商申请新节点
-```
-
-**关键参数**：
-
-```
---scale-down-delay-after-add=10m     # 加完后 10 分钟才允许缩
---scale-down-unneeded-time=10m
---node-group-auto-discovery=...
-```
-
-**"扩容了但节点没加"的常见原因**：
-
-```
-① 云账号配额/权限
-② 节点组的 min/max 设置
-③ 节点模板镜像有问题（新节点起不来）
-④ 有 taint 导致新节点不可调度
-```
-
-### 五个"扩了还是慢"的真实原因
-
-**① 瓶颈在数据库**
-
-```
-Pod 从 2 扩到 20 → 数据库连接数暴涨 → 数据库被打挂
-```
-
-**检查**：扩容前先算"每 Pod 的连接数 × 最大副本数 < 数据库上限"。
-
-**② 瓶颈在共享资源**
-
-```
-所有 Pod 抢同一个 Redis / 同一个锁 / 同一个下游 API 的配额
-→ 加 Pod 只是让排队更长
-```
-
-**③ 就绪探针配错**
-
-```
-readinessProbe 太宽松 → 新 Pod 还没准备好就接流量 → 报错
-readinessProbe 太严格 → 新 Pod 迟迟不 Ready → 扩容无效
-```
-
-**④ request 设置不合理**
-
-```
-CPU request 设 100m，实际用 800m
-→ 节点超卖 → 所有 Pod 都慢
-```
-
-**⑤ 没有"最小副本"兜底**
-
-```
-minReplicas: 1 → 缩容时可能只剩 1 个 → 单点
-```
-
-**建议 `minReplicas ≥ 2`（或多可用区各 1）**。
-
-### 一个"稳妥"的 HPA 模板
-
-```yaml
-spec:
-  minReplicas: 3
-  maxReplicas: 30
-  metrics:
-  - type: Pods
-    pods:
-      metric: { name: http_inflight_requests }
-      target: { type: AverageValue, averageValue: 50 }
-  behavior:
-    scaleUp:
-      stabilizationWindowSeconds: 30
-      policies:
-      - type: Pods
-        value: 4
-        periodSeconds: 60
-    scaleDown:
-      stabilizationWindowSeconds: 600
-      policies:
-      - type: Percent
-        value: 25
-        periodSeconds: 60
-```
-
-**设计意图**：
-
-```
-① 按"并发请求数"扩（直接反映压力）
-② 每分钟最多加 4 个（避免瞬间打爆下游）
-③ 缩容要观察 10 分钟（防抖）
-④ 最小 3 个（留冗余）
-```
-
-### 观察与调试
+VPA 调整的是 Pod 资源 requests/limits，HPA 调整副本数。两者同时基于 CPU 伸缩会互相打架：VPA 改 requests 改变 CPU 利用率计算，HPA 据此再加副本，目标反复漂移。官方建议：按 CPU 维度不要 HPA 与 VPA 同时用；VPA 更适合固定副本下的资源配额修正，HPA 适合靠加副本分摊负载的场景。
 
 ```bash
-kubectl get hpa -w                 # 实时看副本变化
-kubectl describe hpa api           # 看最近决策原因
-kubectl top pods                   # 实际用量
+kubectl get vpa
+kubectl describe hpa order
 ```
 
-**`describe` 里的 Events 很重要**：
+VPA 改资源配额可能触发 Pod 重建，重建期间有短暂中断；自动模式下要评估驱逐频率。选型判断：负载靠横向加实例分担用 HPA；单实例资源长期配错、需要自动修 requests 用 VPA。混合架构里可以分层：不同工作负载各选一种，而不是同一个 Pod 同时接两套伸缩。
 
-```
-"New size: 5; reason: cpu resource utilization above target"
-"Failed to get pods metric: ..."   ← 指标拿不到，HPA 会卡住
-```
+VPA 分初始、自动、推荐三种模式：自动直接改 requests 并重建 Pod，推荐只给建议不改动，初始只在 Pod 创建时设置。它依据历史观测调整配额，不保证响应突发峰值；配额修得过高会浪费节点资源，过低仍会被 OOM。结合 HPA 使用时，通常让 VPA 管资源、HPA 管副本，但不要让两者都基于 CPU 同时动作，否则目标反复漂移、伸缩振荡。
 
-**自定义指标要先确认 adapter 正常**：
+判断某个工作负载该用哪种：无状态、可水平复制、瓶颈在计算吞吐的，HPA 加实例更直接；单实例内存或 CPU 长期偏离合理值、副本不宜随意扩的，先用 VPA 修配额。控制器侧同时记录 VPA 推荐值与实际 requests，定期复核推荐是否被业务接受。两者边界不清时，先压测看瓶颈落在单实例资源还是实例数量，再选伸缩方向。
 
-```bash
-kubectl get --raw /apis/custom.metrics.k8s.io/v1beta1 | jq
-```
+### 扩容了但没用的五个原因
 
-### 检查清单
+第一，requests 没设或设错：HPA 按利用率计算，资源配额缺失导致指标失真，副本加了也分不到实际容量。第二，指标选错：用 CPU 指标扩一个卡在 I/O 或下游等待的服务，CPU 不高但请求在排队。第三，就绪慢：新 Pod 启动、探针通过、加载缓存需要时间，副本数先上去，流量还接不住。第四，节点无余量：集群节点 CPU/内存已满，新 Pod Pending，HPA 想扩也排不上。第五，下游瓶颈：数据库、缓存、外部接口已打满，前端加副本只会把更多并发压到同一个瓶颈上。
 
-```
-□ HPA 用业务指标（不只是 CPU）
-□ minReplicas ≥ 2（避免单点）
-□ scaleUp 有速率上限（防打爆下游）
-□ scaleDown 有稳定窗口（防抖）
-□ 扩容前评估下游容量（数据库/Redis）
-□ 就绪探针准确（能真实反映"可用"）
-□ request 接近实际用量（避免超卖）
-□ VPA 用 Off 模式先观察
-□ 不用 VPA+HPA 同时基于 CPU
-□ 知道 HPA 有 30–120s 滞后（突发靠预置容量）
-□ 自定义指标 adapter 正常
-```
+| 环节 | 关键点 | 常见误区 |
+| --- | --- | --- |
+| 指标链路 | metrics-server 出数据后 HPA 才可算 | top 无数据就配 HPA，停在初始副本 |
+| 扩缩算法 | 按当前/目标比例算期望副本 | 以为 HPA 能感知队列积压 |
+| 稳定窗 | 缩容长窗口防抖动 | 指标一回落就缩，副本来回横跳 |
+| 伸缩方式 | HPA 加副本，VPA 修配额 | 同一 Pod 同时用两套 CPU 伸缩 |
+
+排查扩容无效先看新副本是否真就绪、是否 Pending，再看指标是否对应真实瓶颈，最后压下游依赖。容量规划要给节点留余量，HPA 最大副本不能超过集群可承载。扩缩容是把已有能力水平铺开，不能突破下游与节点的硬上限；副本曲线、延迟、下游指标一起看，才能判断扩容是否真的缓解了压力。
+
+### 本章要点
+
+- 先确认 metrics-server 出指标，`kubectl top pod` 有数后 HPA 才有计算依据；指标口径要对齐真实瓶颈。
+- HPA 按 `current * currentMetric/desiredMetric` 算副本，behavior 稳定窗防止缩容抖动，扩容过快会压垮下游。
+- VPA 修资源配额、HPA 加副本，不要对同一 Pod 同时按 CPU 用两套；VPA 重建 Pod 要评估中断。
+- 扩容无效五因：requests 缺失、指标选错、就绪慢、节点无余量、下游瓶颈。
+- 排查顺序：副本是否就绪/Pending → 指标是否对应瓶颈 → 压下游依赖，容量留节点余量。
+- HPA 只铺开已有能力，突破不了下游与节点上限；副本曲线、延迟、下游指标结合判断效果。

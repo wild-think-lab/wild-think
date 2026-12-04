@@ -1,143 +1,108 @@
 ---
 title: Terraform 与 IaC：从"手点控制台"到可复现的基础设施
-description: state 到底是什么、plan/apply 的流程与安全边界、目录与模块怎么拆、remote backend 与锁、和 Ansible 的分工，以及几个真实踩过的坑。
+description: 基础设施即代码的工作流与计划审阅要点，状态后端与锁，变量模块化，导入纳管存量资源，漂移检测方法。
 date: 2022-04-30
 tags: [IaC,云原生,DevOps,自动化]
 ---
 
-### 为什么不能继续手点控制台
+### 起因：在云控制台点了三年资源，换机之后谁也说不清环境到底长什么样
 
-手点控制台的问题不是"慢"，而是**不可复现**：没人记得半年前那台机器加了哪个安全组、改过哪条路由。出故障时靠回忆，扩容时靠照抄，审计时靠截图。
+手点控制台搭环境的问题不在当下能用，而在不可复现：资源清单散落在记忆与截图里，换机扩容重做只能凭感觉，配置漂移无人知晓，出问题也无法回溯。基础设施即代码把资源定义写成版本化配置，让环境可描述、可审阅、可重复创建。Terraform 是这类工具的代表，这篇围绕工作流展开：init/plan/apply 怎么配合，plan 审什么，state 与后端锁怎么选，模块怎么拆，存量如何纳管，漂移如何检测。
 
-IaC 的本质是把"基础设施的期望状态"写成代码，然后由工具去**收敛**到那个状态。
+### init、plan、apply 的基本工作流
 
-### state 是 Terraform 的心脏
-
-`terraform.tfstate` 记录的是"我创建的资源和云上真实资源之间的对应关系"，里面有资源 ID、属性、依赖关系。
-
-三条铁律：
-
-1. **state 不能进 Git**（里面有敏感信息，且多人并行会冲突）。
-2. **state 不能丢**（丢了工具就以为资源不存在，会重新创建一遍）。
-3. **state 不能多人同时写**（要靠锁）。
-
-丢了 state 的补救：
+Terraform 的常规工作流分三步。`terraform init` 初始化工作目录，下载所需 provider 与模块、配置后端；`terraform plan` 对照现有 state 与目标配置，生成将要执行的变更计划，列出会新建、修改还是销毁的资源；`terraform apply` 经确认后按计划落地变更。
 
 ```bash
-terraform import aws_instance.web i-0abc123def456
-# 或者从备份恢复，再 terraform refresh 校准
-```
-
-### 一次标准的改动流程
-
-```bash
-terraform init          # 下载 provider，初始化 backend
-terraform fmt -recursive
-terraform validate
-terraform plan -out=tfplan       # 一定要落盘，apply 时用同一个 plan
+# 典型工作流
+terraform init
+terraform plan -out=tfplan
+terraform show tfplan
 terraform apply tfplan
+# 仅检测漂移、不改动资源
+terraform refresh-only
 ```
 
-`plan` 的输出要当成"变更评审单"来看：`+ create`、`- destroy`、`~ update in-place`、`-/+ replace`。
+plan 是这套流程里安全边界的核心。apply 之前应把 plan 当作一次代码评审来审：看新增了哪些资源、哪些会被销毁、配置参数是否与预期一致，尤其关注被删除或替换的资源。`-out` 保存的计划文件保证 apply 严格按审阅过的内容执行，避免计划在审阅后被悄悄改动。
 
-**看到 `-/+` 要停一下**。in-place 更新和替换是两回事：改一个 `user_data` 可能触发整台机器重建，生产上就是一次事故。想避免，就给关键参数加：
+### plan 审阅的关注点
 
-```hcl
-lifecycle {
-  create_before_destroy = true
-  prevent_destroy       = true    # 保护数据库等关键资源
-  ignore_changes        = [tags, user_data]
-}
-```
+审阅 plan 时，重点不只是资源数量，而是变更性质。先看是否有意外的销毁或替换：某些参数变更会导致资源整体重建，这类操作要确认业务可承受。再看配置值是否正确，实例规格、磁盘大小、网络放行规则、标签等是否符合规划。还要核对变更影响范围：本次计划是否触及了不属于当前任务的资源，state 与配置是否出现不该有的差异。
 
-### 目录与模块怎么拆
+经验上，plan 输出里出现"destroy"或"replace"时必须逐条解释原因；来源不明的变更不应直接 apply。团队协作中，plan 结果应进入代码评审流程，由他人确认后再执行落地。
 
-小团队别上"大一统"。一个可维护的结构：
+### state：后端、存储与锁
 
-```
-infra/
-├── modules/
-│   ├── network/          # vpc、子网、安全组
-│   ├── compute/          # 实例、镜像、启动脚本
-│   └── k8s-cluster/
-├── envs/
-│   ├── dev/  main.tf  backend.tf  terraform.tfvars
-│   ├── staging/
-│   └── prod/
-└── versions.tf
-```
+state 是 Terraform 记录资源与配置对应关系的状态文件，保存着每个受管资源的标识与当前属性。没有 state，工具无法判断资源是新建还是已有。state 可以存在本地，但团队协作与生产环境应使用远程后端（如对象存储或专用状态服务），让多人共享同一份状态。
 
-原则：
+后端配合锁机制，避免两人同时 apply 造成状态冲突。分布式锁在获取锁期间阻塞其他操作，提交后释放。配置上要注意 state 的访问权限最小化，含敏感信息的 state 不得提交到代码仓库；后端存储应具备版本与备份能力，状态损坏时有恢复途径。
 
-- **modules 里不写具体值**，全用变量；`envs/*` 里只放"这个环境不同的部分"。
-- 每个 env 独立 state，独立后端目录，互不影响。
-- provider 版本必须锁定（`required_version` + `provider` 的 `version`），否则半年后 `init` 会给你一个惊喜。
+多环境管理时，通常按环境拆分 state 与目录：测试、预发、生产各自独立状态，避免一份状态混管所有环境导致互相影响。状态文件里记录了资源真实 ID 与属性，一旦丢失或损坏，工具将无法准确区分已有资源与新建资源，因此后端的备份与历史版本不是可选项。团队还应约定谁有权执行 apply，生产变更经过评审后再落地，防止状态被随意改动。
 
-### remote backend 与锁
+与配置管理工具分工上，Terraform 偏资源供给，负责创建网络、计算、存储等基础设施；操作系统与应用配置的批量下发可由专门的配置管理工具承接。两者边界划清，避免在一套工具里同时追求两类职责，导致状态与配置都难维护。
 
-S3 后端（最常见的组合）：
+选择 IaC 工具时按职责划分：资源生命周期用 Terraform 管理，节点配置与应用部署交给配置管理工具，配合使用而不是互相替代。
 
-```hcl
-terraform {
-  backend "s3" {
-    bucket         = "acme-tfstate"
-    key            = "prod/network/terraform.tfstate"
-    region         = "ap-northeast-1"
-    encrypt        = true
-    dynamodb_table = "acme-tfstate-lock"   # 加锁，防并发 apply
-  }
-}
-```
-
-不加锁的后果：两个人同时 apply，后一个会把前一个的改动覆盖成"不存在的资源"，然后引发一连串删了又建。
-
-### 和 Ansible 的分工
-
-一句话：**Terraform 管"机器存在不存在"，Ansible 管"机器里面长什么样"**。
-
-| | Terraform | Ansible |
+| 后端形态 | 适用场景 | 主要取舍 |
 | --- | --- | --- |
-| 对象 | 云资源、网络、DNS、IAM | 包、服务、配置文件、用户 |
-| 幂等 | 靠 state 比对 | 靠模块自身的幂等 |
-| 变更粒度 | 资源级（可能重建） | 任务级（原地改） |
-| 典型用法 | `apply` 建好机器 | `playbook` 初始化机器 |
+| 本地 state | 个人学习、单机试验 | 无共享无锁，易丢失冲突 |
+| 远程对象存储 | 团队协作、常规环境 | 需额外配置锁与访问控制 |
+| 托管状态服务 | 生产、多团队大型环境 | 权限隔离与审计更完整 |
+| 不带锁后端 | 仅隔离实验 | 禁止多人同时操作 |
 
-也有人用 Terraform 的 `user_data` 跑 cloud-init 代替 Ansible 首次配置，这是合理的：一次性动作交给 cloud-init，持续收敛交给 Ansible。
+### 变量与模块化
 
-### 五个真实踩过的坑
+随着配置增多，把所有资源写在一个文件里会难以维护。Terraform 用变量承接环境差异，用模块封装可复用的资源组合。变量按环境区分取值，同一套模块在测试、生产传入不同参数；模块对外暴露清晰的输入与输出，内部细节隐藏。
 
-**1. count 与 for_each 的删除顺序。** 用 `count` 建 3 台机器，删掉中间那台，后面两台的索引会变，Terraform 会认为"第 2 台改了配置"而不是"删了一台"。改用 `for_each` + map：
+拆分时按职责边界组织：网络模块、计算模块、数据库模块各自独立，顶层配置负责组装。模块版本应固定，避免上游自动升级带来不可预期变更。变量命名与类型明确，敏感变量通过环境或专用密钥渠道注入，不硬写在配置文件里。
 
 ```hcl
-resource "aws_instance" "web" {
-  for_each = toset(["a", "b", "c"])
-  ami      = var.ami
-  instance_type = "t3.small"
-  tags = { Name = "web-${each.key}" }
+# 变量与模块调用示意
+variable "env" {
+  type    = string
+  default = "test"
+}
+
+module "web" {
+  source  = "./modules/web"
+  version = "1.4.0"
+  env     = var.env
+  replicas = var.env == "prod" ? 3 : 1
 }
 ```
 
-**2. 循环依赖。** A 引用 B 的输出，B 又引用 A 的变量，plan 直接报 cycle。拆一个中间层，或把可变部分挪到变量。
+模块对外输出需要被引用的属性，如实例 ID、访问地址，供顶层配置或其他模块使用。嵌套层级不宜过深，否则排查资源归属时要在多层模块间跳转。共享模块应配合版本标签与变更说明，下游升级前先在隔离环境验证。
 
-**3. 敏感值写进 tfvars 并提交。** state 和 tfvars 都可能泄露密钥。用环境变量 + provider 的默认读取，或者接 Vault/SSM。
+### import 纳管存量资源
 
-**4. provider 升级导致属性改名。** 老版本 `aws_instance.ebs_optimized` 之类字段在新 provider 里语义变了，`validate` 能过但 plan 会给出意外 diff。锁版本，升级单独一个 PR。
+很多环境是先用控制台或其他方式建好的，迁入 IaC 时不能直接 apply，否则会重复创建资源。Terraform 提供 `import` 把已存在的资源纳入 state 管理：先在配置里写出对应资源定义，再用 import 命令将真实资源关联到配置块，随后通过 plan 核对差异。
 
-**5. destroy 之前不 plan。** `terraform destroy` 会删掉 state 里的**所有**资源，包括你以为"不在这个目录"的东西。永远先 `plan -destroy` 看清单。
-
-### CI 里怎么跑
-
-```yaml
-# 伪代码：PR 阶段只 plan，merge 后 main 分支才 apply
-- run: terraform init
-- run: terraform plan -out=tfplan -no-color
-- run: terraform show -json tfplan > plan.json   # 存档，便于审计与自动检查
-- if: branch == main
-  run: terraform apply -auto-approve tfplan
+```bash
+# 纳管一个已存在的实例（示意）
+terraform import aws_instance.web i-0abcd1234
+terraform plan
+# 对比配置与真实资源，补齐属性后再 apply
 ```
 
-PR 阶段把 plan 输出贴到评论里，评审就看这个 diff。别让"随手 apply"变成个人习惯。
+纳管后要逐项核对 plan 显示的差异，确保配置与真实状态一致；对于无法通过配置表达的外部规则，要记录在模块说明中。存量迁移是渐进过程，可按资源类别分批纳入，不必一次性全部重写。
 
-### 一句话总结
+import 之前先在配置里写出对应资源块并匹配参数，避免纳管后 state 记录的属性与配置脱节。纳管完成的资源应纳入常规 plan 检查，后续改动都从配置仓库发起。对确实无法用 Terraform 管理的外部依赖，在文档中标注边界，防止被误认为已受代码管控。
 
-Terraform 的价值不在"能建资源"，而在**plan 那一屏 diff**——它把基础设施变更变成了可评审的代码改动。
+### 漂移检测与 refresh-only
+
+配置漂移指线上资源被手动改动，与代码定义不一致。定期运行 `terraform refresh-only` 或 plan，可以对照 state 与真实资源发现漂移。发现漂移后先判断改动是否有意为之：若是临时手工调整，应把它回写到配置；若是误操作，则按配置恢复。
+
+漂移检测应进入日常运维节奏，避免线上长期处于"代码一套、实际一套"的状态。IaC 的价值在于可复现与可回溯，一旦允许手工改动长期游离在配置之外，这套价值就被逐步侵蚀。
+
+团队层面要明确规则：生产资源变更必须走配置仓库，不允许直接在控制台调整；确需应急改动的，事后补回配置并记录原因。定期导出 state 与实际资源做对比，把漂移发现纳入巡检。对尚未纳管的存量资源，分批 import 纳入，逐步缩小游离在配置之外的范围。
+
+配置评审与代码评审同样对待：plan 输出、变量定义、模块边界都应经过他人复核，再进入 apply。这样基础设施变更与应用变更一样可追溯、可回退。
+
+### 本章要点
+
+- init 初始化下载 provider 与后端，plan 生成变更计划，apply 按计划落地，plan 是关键安全边界。
+- 审阅 plan 重点识别意外销毁与替换、配置值正确性、变更范围是否越界。
+- state 维护资源与配置的对应关系，团队与生产场景应使用远程后端并配合锁机制。
+- 含敏感信息的 state 不进代码仓库，后端需做好权限隔离、版本与备份。
+- 变量承接环境差异，模块封装复用组合，模块版本固定、输入输出边界清晰。
+- 存量资源用 import 纳管并以 plan 核对，定期 refresh-only 检测漂移并回写配置。

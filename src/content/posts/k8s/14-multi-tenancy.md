@@ -1,30 +1,49 @@
 ---
 title: 多租户 K8s：怎么让两个团队共用一个集群还不互相踩
-description: 三种隔离级别、命名空间隔离的四个必配、ResourceQuota 与 LimitRange 的实际效果，以及"多租户"做不到的三件事。
+description: 四层隔离 namespace、RBAC、配额限额与网络策略，配额与限额配合，跨租户默认拒绝，共享组件边界。
 date: 2024-03-11
 tags: [Kubernetes,云原生,安全,调度]
 ---
 
-### 三种隔离级别
+### 起因：两个团队挤一个集群，一个应用刷爆内存，另一个的 Pod 也跟着被挤走
 
-| 级别 | 手段 | 隔离强度 | 成本 |
-| --- | --- | --- | --- |
-| 弱（命名空间） | Namespace + RBAC + Quota | 逻辑隔离 | 低 |
-| 中（节点池） | 命名空间 + 节点污点/亲和 | 资源隔离 | 中 |
-| 强（独立集群） | 一租户一集群 | 完全隔离 | 高 |
+多团队共用集群能节省资源与运维成本，但隔离做不好，会出现互相挤占资源、越权查看配置、跨空间随意访问等问题。多租户不是"划两个 namespace"就完事，要在访问权限、资源限额、网络可达性几层分别设防。这篇梳理四层隔离：namespace 逻辑划分，RBAC 控制操作权限，配额与限额约束总量和单实例规格，NetworkPolicy 控制互通；并说明默认拒绝原则与共享组件边界。
 
-**判断**：内部团队之间 → 弱或中；对外客户（多租户 SaaS）→ 强（独立集群或虚拟集群如 vCluster）。
+### 第一层：namespace 做逻辑划分
 
-### 命名空间隔离的四个必配
+namespace 是多租户的逻辑边界，每个团队（租户）分配独立命名空间，工作负载、配置、密钥按空间归集。namespace 本身只做分组，不提供安全隔离：默认情况下，不同 namespace 的 Pod 网络互通，账号也可能被授予跨空间权限。因此 namespace 是后续三层隔离的挂载点，而不是隔离措施本身。
 
-**① 创建命名空间与配额**
+规划命名空间时要与团队、环境对应，避免一个空间混放多个团队的负载。标签用于标识租户、环境与业务，便于后续配额、网络策略与监控按标签批量匹配。
+
+### 第二层：RBAC 控制访问权限
+
+RBAC 决定用户或服务账号能对哪些资源执行什么操作。按租户授予本命名空间内的角色权限，限制其只能操作自己空间的工作负载、配置与密钥，不授予集群级管理员或跨空间权限。
 
 ```yaml
-apiVersion: v1
-kind: Namespace
+# 命名空间内角色示例：仅允许管理本空间应用
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
 metadata:
-  name: team-a
----
+  namespace: team-a
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "services", "configmaps"]
+    verbs: ["get", "list", "watch", "create", "update"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "update", "rollout"]
+```
+
+角色绑定到对应团队的用户组或服务账号，避免把集群角色直接绑给租户。定期复核权限，清理离职人员与不再使用的服务账号权限。密钥属于敏感资源，读取权限要严格限制，防止跨租户通过 ConfigMap、Secret 泄露配置。
+
+服务账号权限随工作负载最小化：只授予该应用运行所需的资源与动作，不给默认的宽泛角色。租户通过 API 或命令行操作集群时，其身份仍受 RBAC 约束，不能因为来自内部网络就放宽校验。权限变更走评审与审计，定期导出角色绑定清单复核，发现越权绑定及时回收。
+
+### 第三层：ResourceQuota 与 LimitRange 配合
+
+ResourceQuota 限制一个命名空间的资源总量，防止某租户把集群 CPU、内存、存储或 Pod 数量占满；LimitRange 约束单个 Pod 或容器的规格上下限，并可为未显式设置 requests/limits 的容器补默认值。两者配合才能既控总量又防单实例失控。
+
+```yaml
+# 配额：限制 team-a 空间总量
 apiVersion: v1
 kind: ResourceQuota
 metadata:
@@ -32,173 +51,62 @@ metadata:
   namespace: team-a
 spec:
   hard:
-    requests.cpu: "20"
-    requests.memory: 40Gi
-    limits.cpu: "40"
-    limits.memory: 80Gi
-    pods: "100"
-    services: "20"
-    persistentvolumeclaims: "10"
-```
-
-**ResourceQuota 的实际效果**：**超过配额时，新的 Pod 创建会直接被拒绝**（不是慢慢限制）。
-
-**② 默认资源限制（LimitRange）**
-
-```yaml
+    requests.cpu: "8"
+    requests.memory: 16Gi
+    limits.cpu: "16"
+    limits.memory: 32Gi
+    pods: "50"
+---
+# 限额：单容器默认与上下限
 apiVersion: v1
 kind: LimitRange
 metadata:
-  name: team-a-limits
+  name: team-a-limit
   namespace: team-a
 spec:
   limits:
-  - type: Container
-    default:
-      cpu: 500m
-      memory: 512Mi
-    defaultRequest:
-      cpu: 200m
-      memory: 256Mi
-    max:
-      cpu: "4"
-      memory: 8Gi
+    - type: Container
+      defaultRequest: { cpu: "100m", memory: "256Mi" }
+      default: { cpu: "500m", memory: "512Mi" }
+      max: { cpu: "2", memory: "4Gi" }
 ```
 
-**没有 LimitRange 的后果**：某个 Pod 不写 limits → 可能吃掉整个节点。
+只配配额不配 LimitRange，可能出现单个超大 Pod 挤占空间内其余负载；只配限额不配配额，总量仍可能被多副本累积占满。配额不足时 Pod 会被拒绝调度，需要提前规划容量并监控各空间用量。
 
-**③ RBAC：只给本命名空间的权限**
+存储资源也要纳入配额：按 PVC 申请量限制可占用的存储类容量，防止某租户创建大量卷耗尽集群存储。配额按空间统计，跨空间共享的节点级资源（如节点 CPU、内存总量）还需要结合调度策略与节点池划分，避免配额只在空间内生效、节点层面仍被打满。
 
-```yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: team-a-dev
-  namespace: team-a
-rules:
-- apiGroups: ["", "apps", "batch"]
-  resources: ["pods", "deployments", "jobs", "services", "configmaps"]
-  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: team-a-dev
-  namespace: team-a
-subjects:
-- kind: Group
-  name: team-a-devs
-  apiGroup: rbac.authorization.k8s.io
-roleRef:
-  kind: Role
-  name: team-a-dev
-  apiGroup: rbac.authorization.k8s.io
-```
+### 第四层：NetworkPolicy 控制网络互通
 
-**关键**：用 `Role`（命名空间级）而不是 `ClusterRole`（集群级）。
+网络层隔离通过 NetworkPolicy 实现。默认策略应遵循跨租户拒绝原则：命名空间之间默认不通，只放行业务明确需要的访问路径，如经共享 Ingress 的入口流量、指定的上下游调用。未选入策略的流量按插件配置放行，因此要确认网络插件支持默认拒绝，并在每个租户空间落基础策略。
 
-**④ NetworkPolicy：默认隔离**
+| 隔离层 | 控制对象 | 缺失时的风险 |
+| --- | --- | --- |
+| namespace | 逻辑分组与归集 | 多团队负载混杂、难以管理 |
+| RBAC | 账号可操作的资源与动作 | 越权读写配置与密钥 |
+| 配额/限额 | 空间总量与单实例规格 | 资源被挤占、单实例失控 |
+| NetworkPolicy | 跨空间网络可达性 | 跨租户随意访问与横向移动 |
 
-```yaml
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: deny-from-other-ns
-  namespace: team-a
-spec:
-  podSelector: {}
-  policyTypes: [Ingress]
-  ingress:
-  - from:
-    - podSelector: {}
-    - namespaceSelector:
-        matchLabels: { tenant: team-a }
-```
+### 共享组件的边界与升级节奏
 
-给命名空间打标签（需要先给 namespace 加 label）：
+集群里有些组件天然是共享的：Ingress 控制器承接各租户入口，CoreDNS 提供服务发现，监控与日志采集跨空间汇聚。共享组件要明确边界：Ingress 按域名或路径路由到对应空间，避免规则串扰；DNS 记录命名规范统一，防止服务名冲突；共享组件的资源与稳定性要单独保障，避免被某租户的流量拖垮。
 
-```bash
-kubectl label namespace team-a tenant=team-a
-```
+升级节奏上，共享组件属于集群级变更，影响所有租户，应在低峰窗口操作并提前通知；租户自己的工作负载可按各自节奏发布。集群版本升级、网络插件与 Ingress 变更前，要评估对各租户的兼容性，保留回退预案。
 
-### 中级别隔离：节点池
+可观测性也要按租户隔离展示：监控面板与日志按 namespace 或标签划分，避免一个团队翻阅另一个团队的运行数据；告警按空间路由到对应负责人，共享组件的告警则通知平台团队。资源用量报表定期推送给各租户，使其了解配额占用与增长趋势，提前规划扩容而不是等配额耗尽被拒调度。
 
-```yaml
-# 给租户节点打污点
-kubectl taint nodes node5 node6 tenant=team-a:NoSchedule
+命名与规范统一是共享集群的隐性基础：Ingress 域名、服务名、标签前缀约定好，防止不同租户的规则与记录互相覆盖。平台团队应提供基线模板与默认策略，租户在约束内自助部署，既降低越权与冲突概率，也减轻平台侧反复沟通的成本。对违反隔离规则的配置，通过准入校验在部署阶段拦截，而不是事后补救。
 
-# Pod 里加容忍
-spec:
-  tolerations:
-  - key: tenant
-    operator: Equal
-    value: team-a
-    effect: NoSchedule
-  nodeSelector:
-    tenant: team-a
-```
+### 多租户做不到的事
 
-**好处**：一个租户的 Pod 不会影响别人的节点。
-**代价**：节点利用率下降（每个租户要预留容量）。
+需要明确边界：namespace 与网络策略属于软隔离，适合信任度较高的内部团队；对安全等级要求极高、互不信任的租户，软隔离不足以防范内核漏洞或节点级攻击，此时应考虑按租户划分独立集群或节点池。多租户方案要与租户信任级别匹配，不能把共享集群当作强隔离手段使用。
 
-### 多租户做不到的三件事
+### 本章要点
 
-**① 真正的安全隔离**
+- 多租户隔离分 namespace、RBAC、配额限额、NetworkPolicy 四层，namespace 只是分组不是安全隔离。
+- RBAC 按空间授予最小权限，限制跨空间与集群级操作，严格管控 Secret 读取。
+- ResourceQuota 控总量，LimitRange 控单实例规格并补默认值，两者必须配合使用。
+- 网络层遵循跨租户默认拒绝，只放行明确需要的入口与上下游路径。
+- Ingress、DNS、监控日志等共享组件要划清路由与命名边界，升级在低峰窗口并通知租户。
+- 软隔离适合内部可信团队，高安全或互不信任场景需独立集群或节点池。
 
-```
-同一集群内的容器共享内核
-→ 容器逃逸（内核漏洞）可跨命名空间
-→ 强隔离必须用独立集群或 gVisor/Kata 等沙箱运行时
-```
-
-**② 完全的资源公平**
-
-```
-ResourceQuota 限制"总量"，不限制"瞬时抢占"
-一个租户的 Pod 可能瞬间把节点的 CPU 抢光（如果没设 limits）
-```
-
-对策：必须有 LimitRange + 节点预留（`kube-reserved`/`system-reserved`）。
-
-**③ 各租户的 CRD 与 Operator 独立性**
-
-```
-两个租户都装同名 CRD → 冲突
-同一 Operator 服务多个租户 → 权限与数据隔离复杂
-```
-
-现实做法：**CRD 与 Operator 由平台团队统一管理**，租户只用不装。
-
-### 一个实用的落地顺序
-
-```
-① 先做命名空间 + 配额 + LimitRange（1 天）
-② 加 RBAC（按组授权，不按人）
-③ 加 NetworkPolicy 默认隔离
-④ 关键租户移到独立节点池
-⑤ 对外的租户 → 独立集群
-```
-
-### 配额设置的坑
-
-```
-❌ 配额设得太小 → 业务正常扩容被拒，报警不断
-❌ 配额等于节点容量 → 一个租户能把整节点占满
-✅ 配额 = 业务峰值 × 1.5，且节点总配额 < 节点容量 × 0.9
-```
-
-**建议留 10% 给系统组件**（kubelet、CNI、监控）。
-
-### 检查清单
-
-```
-□ 每个租户独立命名空间
-□ 有 ResourceQuota（requests + limits + 对象数量）
-□ 有 LimitRange（默认值 + 上限）
-□ RBAC 用 Role（命名空间级）
-□ NetworkPolicy 默认拒绝跨租户
-□ 对外租户用独立集群
-□ CRD/Operator 由平台统一管理
-□ 配额 = 峰值 × 1.5，总配额留 10% 余量
-□ 节点有 kube-reserved/system-reserved
-```
+评估隔离方案时先明确租户信任级别：内部团队共享集群可接受软隔离，外部客户或强合规场景则应按租户拆分控制面与节点资源。隔离强度与成本成正比，按实际信任关系选择，不必为所有场景上最强隔离，也不能把软隔离当强隔离使用。

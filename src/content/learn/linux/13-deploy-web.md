@@ -7,172 +7,175 @@ minutes: 50
 
 ## 一、先弄懂它是什么
 
-把 Nginx 想成小区门口的收发室：外部访客先到前台，前台要么直接把现成传单递给访客（返回静态文件），要么把访客领到里面的办公室（转发给后端应用）。慢连接、证书、并发接待、统一登记这些杂事，都由前台统一处理。
+把 Nginx 想成门店前台：静态资料直接从货架取给客人，动态请求转交给后厨（后端服务），前台按地址与路径决定交给谁。配置按"全局 worker 设定 → 站点 server 块 → 路径 location"三层组织，改完先校验再重载，避免把语法错误带进线上。
 
-一句话定义：Nginx 是一款 HTTP 前置服务，接住外部连接，自己返回静态文件，或把请求反向代理给后端应用。边界：它不写业务逻辑，也替不了后端；后端慢导致的 504 是后端问题，不是 Nginx 能在网关层修好的。
+一句话定义：本章讲官方源与编译两条安装路径、`nginx.conf` 的 `user`/`worker`/`include` 结构、`server` 与 `location` 匹配顺序、静态站点与 `try_files`、`systemctl` 托管与 `nginx -t` 热加载，以及对外可达的五层检查。边界：不讲 Lua 扩展、性能压测调参与多站点证书自动化。
 
-这张表是本节的字典，卡住时回来查一行就行。
+### 两条安装路径取舍
 
-| 词 | 一句话解释 |
-| --- | --- |
-| server block | 一个虚拟主机配置块，按 listen 端口与 server_name 域名区分不同站点 |
-| root 与 index | root 指定站点文件所在目录，index 指定默认首页文件名 |
-| proxy_pass | 反向代理指令，把当前请求转发给后面的后端服务地址 |
-| X-Forwarded-For | 代理链上记录客户端 IP 的请求头，X-Real-IP 则单独记录最外层客户端 IP |
-| fastcgi_pass | 把 PHP 请求转发给 php-fpm 的指令，可指向 socket 文件或 127.0.0.1:9000 |
+官方源安装走包管理器，版本受仓库约束，依赖与服务托管由包管理处理，升级卸载干净，适合大多数业务。编译安装从源码加模块与编译参数，版本与功能可控，但要自己维护升级、依赖与 systemd 单元。取舍看需求：只是反代与静态站点，官方源足够；需要第三方模块、特定版本或裁剪编译选项才上编译。编译路径把二进制、配置与日志路径规划清楚，避免和包管理器安装的实例混在一台机器上。
+
+### nginx.conf 的三层结构
+
+主配置顶层是全局设定：`user` 指定 worker 运行用户，`worker_processes` 设工作进程数，`include` 把站点配置目录引入主文件。`events` 块管连接模型，`http` 块放 MIME、日志、gzip 与各 `server` 站点。站点独立写在 conf.d 目录，主文件用 include 收拢，避免把所有站点堆在一个长配置里。worker 数量一般按 CPU 核数设定；运行用户权限要能读到站点文件、能绑监听端口。
+
+### server 与 location 匹配顺序
+
+一个 `server` 块对应一个域名与端口组合，按 `listen` 与 `server_name` 匹配请求。`location` 匹配分前缀、精确匹配与正则：精确 `=` 优先，其次最长前缀，最后按顺序匹配正则。同名路径下静态文件优先于反代规则。匹配顺序记错会导致请求落到错误的 location，调试时用默认站点日志看实际命中的规则，不要凭配置位置猜。
+
+### 静态站点与 try_files
+
+静态站点把 root 指向文件目录，浏览器路径拼到 root 下找文件。`try_files` 按顺序找文件，找不到再落到指定 location 或回退页；单页应用常用 `try_files $uri $uri/ /index.html` 把前端路由交回入口文件。文件权限、目录遍历权限与 root 路径是 403 的常见来源；后端接口路径与静态路径在 location 上分开，避免静态规则吞掉动态请求。
+
+### 服务托管与热加载
+
+Nginx 由 systemd 托管，`nginx -t` 只校验配置语法与文件存在性，通过后 `systemctl reload` 热加载，不断开已有连接；修改进程数、监听端口这类需要重建 worker 的变更，reload 才生效。配置校验失败不要 reload，先修语法。改配置后在服务端本机 `curl` 验证站点，再从外部访问；日志级别与错误路径先确认，方便排 502、403。
+
+### 对外可达的五层检查
+
+请求从外部到后端要穿过五层：监听端口是否在听、防火墙是否放行、SELinux/权限是否允许读文件与连后端、反代 upstream 是否可达、DNS 是否把域名解析到本机。任一层断掉，外部表现都是打不开或 502。排查从本机监听开始，逐层向外：先 `ss` 看端口，再防火墙与权限，再 upstream 连通性，最后 DNS 解析与域名指向，不要跳过中间层直接怀疑后端。
 
 ## 二、动手：把 Nginx 从装到能对外跑通
 
-**Step 1｜确认前提，按系统装上 Nginx**
+1. 安装并确认版本：
 
-为什么：先确认包管理器与系统版本，再选对应安装路径；装完要确认服务真的在 80 端口监听，而不是只看包安装成功。
+官方源安装后核对版本与编译模块，编译路径则确认二进制路径与服务单元。
 
 ```bash
-# Debian/Ubuntu
-sudo apt-get update
-sudo apt-get install -y nginx
-# RHEL/CentOS/Fedora
-sudo dnf install -y nginx
-sudo systemctl enable --now nginx
-# 预期：enable 写入开机自启，now 立即启动；下面能看到 80 端口在监听、本机有应答
-ss -lntp | grep ':80'
-curl -I http://127.0.0.1
+nginx -v
+# 预期：打印版本号；命令找不到先确认安装路径或 PATH
+systemctl status nginx
+# 预期：服务处于 enabled/running，单元文件由包管理或自建提供
 ```
 
-偏差排查：`ss` 查不到 80 说明服务没起来，先 `systemctl status nginx` 看报错；`command not found` 说明包名或软件源不对，核对发行版与源配置。
+编译安装要把 `/usr/local/nginx/sbin/nginx` 写入 PATH 或建软链，并提供对应 systemd 单元。
 
-**Step 2｜看懂配置包含关系，写第一个静态站点**
+2. 写静态站点 server 块与 try_files：
 
-为什么：主配置 `nginx.conf` 用 `include` 把站点配置拉进来；站点配置放独立文件，改一个站不影响其它站，也避免把所有规则塞进主配置。
+站点配置放 conf.d，root 指向站点目录，前端路由用 try_files 回退入口。
 
 ```nginx
-# /etc/nginx/conf.d/example.conf
-# 主配置 include conf.d/*.conf；Debian 系还 include sites-enabled/*，二选一别重复
+# /etc/nginx/conf.d/site.conf
 server {
-    listen 80;
-    server_name example.com;
-    root /var/www/example;
-    index index.html;
-    location / {
-        try_files $uri $uri/ =404;
-    }
+  listen 80;
+  server_name site.example.com;
+  root /var/www/site;
+  index index.html;
+
+  location / {
+    try_files $uri $uri/ /index.html;
+  }
 }
 ```
 
 ```bash
-sudo mkdir -p /var/www/example
-echo 'hello example' | sudo tee /var/www/example/index.html
-# 预期：目录与首页文件就位；带 Host 头访问能取回首页内容
-curl -H "Host: example.com" http://127.0.0.1
-sudo chown -R nginx:nginx /var/www/example 2>/dev/null || sudo chown -R www-data:www-data /var/www/example
+nginx -t
+# 预期：syntax ok；报错按行号修 root 与路径
+systemctl reload nginx
+curl -H "Host: site.example.com" http://127.0.0.1/
+# 预期：返回入口页面；403 先查目录权限与 root 路径
 ```
 
-偏差排查：返回 403 多为目录权限不足或缺 index 文件；返回 404 多为 `root` 路径与文件实际位置不一致，用 `ls -l` 对照配置。
+3. 配反向代理 location：
 
-**Step 3｜配反向代理，并透传真实客户端信息**
-
-为什么：后端应用只监听本机或内网端口，Nginx 在前面接 80；必须把真实客户端 IP 透传过去，否则后端日志里的来源全是 Nginx 的地址，无法审计。
+动态路径转交后端，带上原始 Host 与客户端信息，upstream 写后端地址。
 
 ```nginx
-# /etc/nginx/conf.d/app.conf
-upstream app_backend {
-    server 192.0.2.11:8080 max_fails=3 fail_timeout=10s;
-    server 192.0.2.12:8080 max_fails=3 fail_timeout=10s;
-    keepalive 32;
+location /api/ {
+  proxy_pass http://127.0.0.1:8080/;
+  proxy_set_header Host $host;
+  proxy_set_header X-Real-IP $remote_addr;
+  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  proxy_set_header X-Forwarded-Proto $scheme;
 }
-server {
-    listen 80;
-    server_name app.example.com;
-    location / {
-        proxy_pass http://app_backend;
-        proxy_http_version 1.1;
-        proxy_set_header Connection "";
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_connect_timeout 3s;
-        proxy_read_timeout 30s;
-    }
-}
-```
-
-偏差排查：后端日志里来源 IP 全是上游地址，说明 `X-Forwarded-For`、`X-Real-IP` 没配，或后端没有解析这两个头；`proxy_http_version 1.1` 配合 `Connection ""` 才能复用长连接，否则每次请求都新建连接。
-
-**Step 4｜先校验再平滑重载，排查 80/443 被拦**
-
-为什么：改完配置必须先 `nginx -t` 校验语法，再 `systemctl reload` 平滑生效；reload 不断已有连接，restart 会把现有连接全部切断。
-
-```bash
-sudo nginx -t
-# 预期：输出 syntax ok 与 test is successful；有报错先按行号修，不要 reload
-sudo systemctl reload nginx
-# 预期：reload 无报错；ss -lntp 仍显示 80 在监听，已有连接不被切断
 ```
 
 ```bash
-# 外部不通时再查防火墙；RHEL/Firewalld
-sudo firewall-cmd --permanent --add-service=http
-sudo firewall-cmd --permanent --add-service=https
-sudo firewall-cmd --reload
-# Ubuntu/ufw：sudo ufw allow 80/tcp && sudo ufw allow 443/tcp
+nginx -t && systemctl reload nginx
+curl -H "Host: site.example.com" http://127.0.0.1/api/health
+# 预期：回后端健康检查结果；502 先看后端是否在 8080 监听
 ```
 
-SELinux 拦截的典型现象：站点目录在 `/data` 等非默认位置时 Nginx 返回 403，审计日志里有 avc denied。先 `sudo ausearch -m avc -ts recent` 看记录，再用 `semanage fcontext` 配合 `restorecon` 恢复上下文，不要直接整体关闭 SELinux。本机 curl 通、外部不通先查防火墙与安全组；本机就不通，先查服务是否起来与配置语法。
+`proxy_pass` 末尾带不带斜杠会改变路径拼接；反代前确认后端端口、协议与允许的来源地址。
 
-**Step 5｜接 php-fpm 组成 LNMP，读懂 502 的三种根因**
+4. 校验重载与服务托管：
 
-为什么：PHP 页面要交给 php-fpm 处理；`fastcgi_pass` 指向 socket 文件还是 `127.0.0.1:9000`，必须和 php-fpm 实际监听位置一致，写错就是 502。
+改配置先走 `nginx -t`，通过再 reload；服务开机自启由 systemd 管理。
 
-```nginx
-server {
-    listen 80;
-    server_name php.example.com;
-    root /var/www/php;
-    index index.php index.html;
-    location ~ \.php$ {
-        fastcgi_pass unix:/run/php-fpm/www.sock;
-        # 若 php-fpm 监听 TCP，则写 fastcgi_pass 127.0.0.1:9000;
-        fastcgi_index index.php;
-        include fastcgi_params;
-        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-    }
-}
+```bash
+nginx -t
+systemctl reload nginx
+systemctl enable nginx
+# 预期：重载不中断现有连接；enable 保证开机拉起
 ```
 
-先 `sudo systemctl status php-fpm` 确认 active (running)，并用 `ls /run/php-fpm/www.sock` 看到 socket 文件，再往下判断。
+进程数或监听端口变更后 reload 重建 worker；配置里的注释与 include 目录也要纳入校验。
 
-502 的三种根因：一是 php-fpm 没起，`systemctl status php-fpm` 不是 active，先启动并 enable；二是 socket 路径写错，用 `ls -l` 对比 Nginx 配置与 fpm 配置里的 listen 路径；三是权限不足，socket 文件属主或 SELinux 上下文不允许 Nginx 读写，看 error.log 与 avc 记录。
+5. 五层对外可达排查：
+
+从监听、防火墙、SELinux、反代、DNS 逐层核对外部链路。
+
+```bash
+ss -ltnp | grep ':80'
+# 预期：80 端口在听，进程为 nginx
+firewall-cmd --list-ports
+# 预期：80/443 已放行；SELinux 状态用 getenforce 核对
+curl -I http://site.example.com
+# 预期：外部域名访问；解析不到先查 DNS A 记录指向
+```
+
+502 多在反代层：后端没起、端口错或被 SELinux 拦；403 多在静态层：目录权限或 root 路径不对。
 
 ## 三、判据表
 
-这张表左边是屏幕上真实会出现的现象，中间是最可能的原因，右边是先查的命令或检查点。
-
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| `nginx -t` 报 directive 行号错误 | 配置语法、分号或括号写错 | 按报错行号改完再跑 `nginx -t`，通过后才 reload |
-| 本机 curl 通，外部访问不到 | 防火墙或安全组没放 80/443 | `sudo firewall-cmd --list-all` 或 `sudo ufw status`，核对端口规则 |
-| 静态页面返回 403 | 目录权限不足、缺 index 或 SELinux 拦截 | 查 `root` 目录属主与 `index` 指令，`ausearch -m avc -ts recent` 看拦截 |
-| 静态页面返回 404 | root 路径与文件实际位置不一致 | `ls -l /var/www/example` 对照配置里的 `root` |
-| 反代后端返回 502 | 后端没监听、地址端口错或被防火墙拦 | 看 `/var/log/nginx/error.log` 的 `connect() failed`，先 `ss -lntp` 确认后端在听 |
-| PHP 页面返回 502 | php-fpm 没起、socket 路径错或权限不足 | `systemctl status php-fpm`，对比 fastcgi_pass 路径与 fpm listen，查 error.log |
+| 重载后配置不生效 | 改的文件未被 include，或校验失败未重载 | 主配置 include 目录，`nginx -t` 输出与实际命中站点 |
+| 静态页面 403 | root 路径错或目录/文件权限不足 | 核对 root 拼接路径，检查目录读与遍历权限 |
+| 前端路由刷新 404 | 缺 try_files 回退，子路径找不到文件 | location 加 `try_files $uri $uri/ /index.html` |
+| 反代 502 | 后端未监听、端口错或被策略拦截 | 本机连后端端口，核对 upstream 地址与 SELinux |
+| 路径被静态规则吞掉 | location 匹配顺序先命中静态前缀 | 按 =、最长前缀、正则顺序核对 location 写法 |
+| 外部域名打不开 | DNS 未指向或防火墙未放行 | 查 A 记录、80/443 放行与监听地址 |
+| 编译与包管理实例冲突 | 两套安装混在同一台机器 | 区分二进制、配置与日志路径，避免端口与进程混淆 |
 
 ## 四、五个坑
 
-1. **改完直接 restart，不先 `nginx -t` 校验**：配置里一个分号漏写，restart 会让服务带着错误配置起来，甚至起不来；就算语法侥幸通过，restart 也会切断所有已有连接。后果是发布瞬间正在访问的用户全部掉线。正确顺序是先 `nginx -t` 通过，再 `systemctl reload` 平滑生效。
-2. **站点配置写进主配置，或被两处重复包含**：把多个站点规则全堆在 `nginx.conf` 里，改一次要动主配置；更常见的是同一站点既写在 `conf.d` 又写在 `sites-enabled`，两套规则互相覆盖。后果是行为与预期不符，排查时不知道哪份配置在生效。站点一律放独立文件，每个站一份。
-3. **反代只写 `proxy_pass`，不透传客户端头**：后端拿不到真实来源 IP，日志、限流、风控全部基于 Nginx 地址判断。后果是攻击与异常请求无法按真实来源定位，后端按 IP 做的限流也会误伤整段代理流量。`Host`、`X-Real-IP`、`X-Forwarded-For` 必须一起配。
-4. **80/443 不通就关防火墙或关 SELinux**：被拦时图省事把防火墙放开、把 SELinux 切到关闭，确实能临时访问，但防护层同时消失。后果是主机暴露在扫描与越权访问之下，后续出问题也没有拦截记录。应先定位是哪条规则、哪条 avc 记录在拦，做精确放行。
-5. **`fastcgi_pass` 凭经验写死 9000，不核对 fpm 实际监听**：不同发行版的 php-fpm 默认监听位置不同，有的走 socket，有的走 TCP；照抄教程写 9000，而本机 fpm 听的是 socket，连接自然失败。后果是 PHP 页面一律 502。动手前先 `systemctl status php-fpm` 与 `ls` 确认监听方式，两边路径对齐。
+1. **不校验就 reload 带语法错误**
+   现象：配置写错后重载失败，站点按旧配置或直接不可用。
+   原因：跳过 `nginx -t`，把未经验证的配置推上线。
+   怎么避免：每次改配置先 `nginx -t`，通过后再 `systemctl reload`。
+
+2. **把所有站点堆在主配置里**
+   现象：配置文件过长，改一个站点牵一发动全身。
+   原因：没用 conf.d 分站点与 include 收拢。
+   怎么避免：站点独立写文件，主文件只留全局设定与 include。
+
+3. **proxy_pass 斜杠写法随意**
+   现象：转发后路径多一截或少一截，后端 404。
+   原因：`proxy_pass` 末尾斜杠改变了 location 路径替换规则。
+   怎么避免：按需要的拼接方式写斜杠，改完用本机 curl 核对实际路径。
+
+4. **静态目录权限过严导致 403**
+   现象：文件存在但浏览器无权限访问。
+   原因：worker 用户读不到文件或目录无遍历权限。
+   怎么避免：按运行用户核对目录与文件权限，必要时调整属主属组。
+
+5. **排障跳过中间层直接怀疑后端**
+   现象：监听、防火墙或 DNS 问题被当成后端故障反复重启。
+   原因：没有按五层顺序逐层排除。
+   怎么避免：从端口监听、防火墙、权限、反代到 DNS 逐层验证。
 
 ## 五、检查清单
 
 ```text
-[ ] 能用 apt 或 dnf 装上 Nginx，enable --now 后 80 端口在监听，本机 curl 有应答
-[ ] 说清 nginx.conf 与 conf.d/sites-enabled 的 include 关系，站点配置放在独立文件里
-[ ] 静态站点配了 root 与 index，try_files 兜底 404，目录属主与权限正确
-[ ] 反代配了 proxy_pass，并透传 Host、X-Real-IP、X-Forwarded-For 与 Proto
-[ ] 改配置先 nginx -t 校验，通过后 systemctl reload，不用 restart 切断连接
-[ ] 遇到 80/443 被拦会先查防火墙规则，再看 SELinux 审计记录做精确放行
-[ ] 能分清 php-fpm 502 的三种根因：服务没起、socket 路径错、权限不足
+[ ] 安装路径明确，版本与编译模块核对过，包管理与编译实例不混装
+[ ] nginx.conf 顶层 user、worker_processes 与 include 配置目录正确
+[ ] 站点独立写在 conf.d，server_name 与 listen 匹配请求
+[ ] location 匹配顺序清楚，静态与动态路径规则分开
+[ ] 静态站点 root 与权限正确，前端路由配了 try_files 回退
+[ ] 反代带齐 Host、X-Real-IP、X-Forwarded-For 与 Proto 头
+[ ] 每次改配置先 nginx -t，通过后 reload，服务由 systemd 托管
+[ ] 80/443 监听、防火墙放行与 SELinux 状态核对过
+[ ] 外部域名 DNS 指向正确，本机 curl 与外部访问都验证过
+[ ] 502 先查后端连通性，403 先查目录权限与 root 路径
 ```
