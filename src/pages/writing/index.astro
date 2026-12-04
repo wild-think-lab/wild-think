@@ -2,10 +2,11 @@
 import BaseLayout from '../../layouts/BaseLayout.astro';
 import Icon from '../../components/Icon.astro';
 import { u } from '../../lib/url';
-import { allPosts, postHref, postTopicId, fmtDate } from '../../lib/posts';
+import { allPosts, allTags, postHref, postTopicId, fmtDate } from '../../lib/posts';
 import { topicById, TOPICS } from '../../lib/site';
 
 const posts = await allPosts();
+const tags = await allTags();
 
 // 按专题分组计数，右侧用来做"从哪看起"的导航
 const counts = new Map<string, number>();
@@ -39,9 +40,33 @@ const rest = posts.slice(6);
           <span>覆盖专题</span>
         </div>
         <div class="ss-item">
-          <b>{latest.length}</b>
-          <span>最近更新</span>
+          <b>{tags.length}</b>
+          <span>个标签</span>
         </div>
+      </div>
+
+      <div class="w-guide">
+        <div class="wg-head">
+          <h2>这 {posts.length} 篇，三种读法</h2>
+          <span class="mono">HOW TO PICK ONE</span>
+        </div>
+        <div class="wg-grid">
+          <div class="wg-col">
+            <h3>眼前有报错</h3>
+            <p>别从头翻。用顶部搜索打报错里的关键词（错误码、进程名、配置项），或者先去「速查表」找到对应领域，再从速查表里的链接跳进来。</p>
+          </div>
+          <div class="wg-col">
+            <h3>想搞懂一整块</h3>
+            <p>从右侧「按专题看」进。每个专题页开头有一段「这一块怎么读」，写清先看哪篇、按什么顺序、哪三个误区最容易踩。</p>
+          </div>
+          <div class="wg-col">
+            <h3>准备面试或转岗</h3>
+            <p>按「阅读路径」走，一条路径四段，每段有过关标准。文章负责讲透单点，路径负责告诉你先学哪个、学到什么程度可以往下走。</p>
+          </div>
+        </div>
+        <p class="wg-note">
+          每篇文章末尾都有「相关阅读」：同专题挑三篇、共享标签挑两篇。读完之后顺着往下点，比回到列表页重新找要省事。
+        </p>
       </div>
 
       <div class="w-layout">
@@ -155,6 +180,72 @@ const rest = posts.slice(6);
     font-size: 13px;
     line-height: 1.85;
     color: var(--muted);
+  }
+
+  .w-guide {
+    margin: 22px 0 6px;
+    padding: 18px 20px 16px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--bg-soft);
+  }
+
+  .wg-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 14px;
+    margin-bottom: 12px;
+  }
+
+  .wg-head h2 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 650;
+    color: var(--text);
+  }
+
+  .wg-head .mono {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    color: var(--dim);
+  }
+
+  .wg-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 18px;
+  }
+
+  .wg-col h3 {
+    margin: 0 0 6px;
+    font-size: 12.8px;
+    font-weight: 620;
+    color: var(--text);
+  }
+
+  .wg-col p {
+    margin: 0;
+    font-size: 12.2px;
+    line-height: 1.78;
+    color: var(--muted);
+  }
+
+  .wg-note {
+    margin: 14px 0 0;
+    padding-top: 12px;
+    border-top: 1px dashed var(--line);
+    font-size: 12px;
+    line-height: 1.75;
+    color: var(--dim);
+  }
+
+  @media (max-width: 860px) {
+    .wg-grid {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+    }
   }
 
   .stat-strip {
