@@ -32,6 +32,17 @@ const older = idx >= 0 && idx < all.length - 1 ? all[idx + 1] : null;
 const toc = headings.filter((h) => h.depth === 2 || h.depth === 3);
 const updated = post.data.updated;
 
+// 专题内位置：同专题按日期正序，用来显示「第 x / N 篇」与专题内上下篇
+const topicPosts = all
+  .filter((p) => postTopicId(p) === postTopicId(post))
+  .sort((a, b) => (a.data.date > b.data.date ? 1 : a.data.date < b.data.date ? -1 : 0));
+const topicPos = topicPosts.findIndex((p) => p.id === post.id);
+const topicPrev = topicPos > 0 ? topicPosts[topicPos - 1] : null;
+const topicNext = topicPos >= 0 && topicPos < topicPosts.length - 1 ? topicPosts[topicPos + 1] : null;
+// 与时间轴上下篇重复的就不再显示，避免同一篇文章出现两次
+const railPrev = topicPrev && topicPrev.id !== older?.id && topicPrev.id !== newer?.id ? topicPrev : null;
+const railNext = topicNext && topicNext.id !== older?.id && topicNext.id !== newer?.id ? topicNext : null;
+
 // 相关阅读：同专题 + 共享标签打分，取前三，避免和上一篇/下一篇重复
 const myTags = post.data.tags as string[];
 const myTopic = postTopicId(post);
@@ -81,6 +92,12 @@ const related = all
                 <span>更新 {fmtDate(updated)}</span>
               </>
             )}
+            {topic && topicPos >= 0 && (
+              <>
+                <span class="sep">·</span>
+                <span class="topic-pos">本专题第 {topicPos + 1} / {topicPosts.length} 篇</span>
+              </>
+            )}
           </div>
           {post.data.description && <p class="article-lead">{post.data.description}</p>}
         </header>
@@ -116,6 +133,33 @@ const related = all
               <div />
             )}
           </div>
+
+          {(railPrev || railNext) && topic && (
+            <div class="topic-rail">
+              <div class="tr-head">
+                <span>沿「{topic.name}」继续读</span>
+                <a href={u(`/topics/${topic.id}`)}>专题地图 →</a>
+              </div>
+              <div class="tr-pair">
+                {railPrev ? (
+                  <a class="tr-item" href={u(postHref(railPrev))}>
+                    <small>同专题上一节</small>
+                    <span>{railPrev.data.title}</span>
+                  </a>
+                ) : (
+                  <div />
+                )}
+                {railNext ? (
+                  <a class="tr-item tr-next" href={u(postHref(railNext))}>
+                    <small>同专题下一节</small>
+                    <span>{railNext.data.title}</span>
+                  </a>
+                ) : (
+                  <div />
+                )}
+              </div>
+            </div>
+          )}
 
           {related.length > 0 && (
             <div class="art-related">
@@ -158,6 +202,86 @@ const related = all
   </div>
 
   <style>
+    .topic-pos {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--dim);
+    }
+
+    .topic-rail {
+      margin-top: 26px;
+      padding: 14px 16px 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--bg-soft);
+    }
+
+    .tr-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.08em;
+      color: var(--dim);
+    }
+
+    .tr-head a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    .tr-pair {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 12px;
+    }
+
+    .tr-item {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: var(--panel);
+      text-decoration: none;
+      transition: border-color 0.15s;
+    }
+
+    .tr-item:hover {
+      border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+    }
+
+    .tr-item small {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      letter-spacing: 0.08em;
+      color: var(--dim);
+    }
+
+    .tr-item span {
+      font-size: 12.8px;
+      line-height: 1.55;
+      color: var(--text);
+    }
+
+    .tr-next {
+      text-align: right;
+    }
+
+    @media (max-width: 640px) {
+      .tr-pair {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .tr-next {
+        text-align: left;
+      }
+    }
+
     .art-related {
       margin-top: 34px;
       padding: 18px 20px 16px;

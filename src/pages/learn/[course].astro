@@ -76,6 +76,21 @@ const first = items[0];
         )
       }
 
+      <div class="cm-how">
+        <div class="cm-how-col">
+          <h3>怎么推进</h3>
+          <p>一次只开一章：读完立刻在机器上照做一遍，做完再开下一章。同时开三章的结果通常是三章都停在「看懂了」。</p>
+        </div>
+        <div class="cm-how-col">
+          <h3>一章怎么算学完</h3>
+          <p>合上页面，能独立完成本章的动手部分，并能用自己的话说清「这一步为什么这么做」。说不清就回去看原理那段。</p>
+        </div>
+        <div class="cm-how-col">
+          <h3>卡住时的顺序</h3>
+          <p>先看命令有没有打错 → 再看版本与路径 → 最后回本章原理段对一遍概念。三步都过了还不行，去对应专题查更深的文章。</p>
+        </div>
+      </div>
+
       <div class="cm-list-note">
         一章一页，读完一章再进下一章。左边目录可以随时跳到任意一章。
       </div>
@@ -88,6 +103,11 @@ const first = items[0];
               <h2>{m.name}</h2>
               <span class="cm-module-count">{m.items.length} 章</span>
             </div>
+
+            <p class="cm-module-gate">
+              <b>本模块过关</b>
+              不看步骤，独立把这一模块最后一章的练习做完；能说出这 {m.items.length} 章之间是怎么接上的。
+            </p>
 
             <div class="cm-chapters">
               {m.items.map((it) => (
@@ -130,6 +150,50 @@ const first = items[0];
     font-size: 10.5px;
     color: var(--dim);
     letter-spacing: 0.04em;
+  }
+
+  .cm-how {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 18px;
+    margin: 0 0 26px;
+    padding: 16px 18px 14px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--bg-soft);
+  }
+
+  .cm-how-col h3 {
+    margin: 0 0 6px;
+    font-size: 12.6px;
+    font-weight: 620;
+    color: var(--text);
+  }
+
+  .cm-how-col p {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.78;
+    color: var(--muted);
+  }
+
+  .cm-module-gate {
+    margin: 6px 0 14px;
+    padding: 9px 12px;
+    border-left: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+    background: color-mix(in srgb, var(--accent) 6%, transparent);
+    border-radius: 0 5px 5px 0;
+    font-size: 12px;
+    line-height: 1.72;
+    color: var(--muted);
+  }
+
+  .cm-module-gate b {
+    margin-right: 8px;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    letter-spacing: 0.08em;
+    color: var(--accent);
   }
 
   .cm-can {
@@ -290,6 +354,13 @@ const first = items[0];
     .course-wrap {
       grid-template-columns: minmax(0, 1fr);
       gap: 18px;
+    }
+  }
+
+  @media (max-width: 860px) {
+    .cm-how {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
     }
   }
 </style>
