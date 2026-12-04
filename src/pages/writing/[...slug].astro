@@ -31,6 +31,25 @@ const older = idx >= 0 && idx < all.length - 1 ? all[idx + 1] : null;
 
 const toc = headings.filter((h) => h.depth === 2 || h.depth === 3);
 const updated = post.data.updated;
+
+// 相关阅读：同专题 + 共享标签打分，取前三，避免和上一篇/下一篇重复
+const myTags = post.data.tags as string[];
+const myTopic = postTopicId(post);
+const skip = new Set([post.id, older?.id, newer?.id].filter(Boolean) as string[]);
+const related = all
+  .filter((p) => !skip.has(p.id))
+  .map((p) => {
+    const shared = (p.data.tags as string[]).filter((t) => myTags.includes(t)).length;
+    const sameTopic = postTopicId(p) === myTopic ? 1 : 0;
+    return { p, score: shared * 2 + sameTopic * 3 };
+  })
+  .filter((x) => x.score >= 5)
+  .sort((a, b) =>
+    b.score - a.score ||
+    (a.p.data.date < b.p.data.date ? 1 : a.p.data.date > b.p.data.date ? -1 : 0)
+  )
+  .slice(0, 3)
+  .map((x) => x.p);
 ---
 <BaseLayout
   title={post.data.title}
@@ -98,6 +117,23 @@ const updated = post.data.updated;
             )}
           </div>
 
+          {related.length > 0 && (
+            <div class="art-related">
+              <div class="ar-head">
+                <h3>相关阅读</h3>
+                <span>RELATED</span>
+              </div>
+              <ul>
+                {related.map((r) => (
+                  <li>
+                    <a href={u(postHref(r))}>{r.data.title}</a>
+                    <span class="ar-desc">{r.data.description}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           <div style="margin-top:26px;font-family:var(--font-mono);font-size:11.5px;color:var(--dim);letter-spacing:.04em">
             // 如需转载，注明来源即可 · {topic?.name ?? 'wild-think'}
           </div>
@@ -120,6 +156,67 @@ const updated = post.data.updated;
       }
     </div>
   </div>
+
+  <style>
+    .art-related {
+      margin-top: 34px;
+      padding: 18px 20px 16px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--panel);
+    }
+    .ar-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 14px;
+      margin-bottom: 12px;
+    }
+    .ar-head h3 {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 650;
+      color: var(--text);
+    }
+    .ar-head span {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.08em;
+      color: var(--dim);
+    }
+    .art-related ul {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: grid;
+      gap: 12px;
+    }
+    .art-related li {
+      display: grid;
+      gap: 4px;
+      padding-top: 12px;
+      border-top: 1px solid var(--line);
+    }
+    .art-related li:first-child {
+      padding-top: 0;
+      border-top: 0;
+    }
+    .art-related a {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+      text-decoration: none;
+      transition: color 0.16s;
+    }
+    .art-related a:hover {
+      color: var(--accent);
+    }
+    .ar-desc {
+      font-size: 12.5px;
+      line-height: 1.7;
+      color: var(--muted);
+    }
+  </style>
 
   <script>
     // 阅读进度
