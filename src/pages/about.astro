@@ -7,8 +7,50 @@ import { allPosts, allTags } from '../lib/posts';
 
 const posts = await allPosts();
 const tags = await allTags();
+
+const avoids = [
+  {
+    t: '不写没跑过的参数',
+    d: '每一条命令都在自己的机器或靶机上验证过；版本差异会导致行为不同时，会写明「在哪个版本上成立」。',
+  },
+  {
+    t: '不写攻击与绕过',
+    d: '安全内容只讲防御、检测与合规处置：怎么看日志、怎么加固、出事怎么按流程处理，不讲怎么打进去。',
+  },
+  {
+    t: '不写厂商软文',
+    d: '不接推广，不把某个产品的宣传语当结论。涉及选型时写取舍条件，让读者按自己的约束判断。',
+  },
+  {
+    t: '不追热点新闻',
+    d: '一篇内容的价值应该在半年后还在。新闻会过期，排错顺序和判断依据不会。',
+  },
+];
+
+const reads = [
+  {
+    n: '01',
+    t: '带着一个问题来',
+    d: '最有效的读法是先有你自己的现场：一台报错的机器、一条慢查询、一个起不来的 Pod。带着现场去搜，读到的东西才会落地。',
+  },
+  {
+    n: '02',
+    t: '按路径走完一段',
+    d: '完全没有方向时，去「阅读路径」挑一条，按四段走。每段末尾有过关标准，做不到就回头补，不要一路读完再回头。',
+  },
+  {
+    n: '03',
+    t: '卡住时看速查表',
+    d: '速查表不是教程，是「已经会了但记不住细节」时用的：命令组合、输出怎么读、五个最常见坑。',
+  },
+  {
+    n: '04',
+    t: '面试前刷题库',
+    d: '题库按主题分文件，每题带追问。不要背答案，先自己答一遍，再对照追问看自己在哪一层就断了。',
+  },
+];
 ---
-<BaseLayout title="关于本站" description="野生思考是一个面向底层技术实践者的知识库：讲原理、可复现、重排错。" active="about">
+<BaseLayout title="关于本站" description="野生思考是一个面向底层技术实践者的知识库：讲原理、可复现、重排错。这里写清它的定位、写作原则、不写什么，以及怎么读才不白读。" active="about">
   <div class="container">
     <div class="page-head">
       <div class="kicker">ABOUT</div>
@@ -26,12 +68,46 @@ const tags = await allTags();
             它们不成体系地被记下来，再被整理成体系——这就是「野生」的含义。
           </p>
 
+          <h2>它想解决的三个具体问题</h2>
+          <p>
+            写这个站不是为了「再多一个技术博客」，而是因为下面这三种情况反复消耗时间：
+          </p>
+          <ul>
+            <li>
+              <strong>搜索出来的答案只有命令，没有判断。</strong>
+              照抄一条命令能跑通，但换个环境就失效，因为你不知道它在依赖什么。
+              本站的每篇都要求写清「什么时候该用这条、什么现象说明它没生效」。
+            </li>
+            <li>
+              <strong>教程只写顺利路径，不写失败路径。</strong>
+              真实排障 80% 的时间花在「试了没用，那下一步看哪」。
+              所以这里的文章保留报错原文、判断依据和回滚方式，而不是只给一个大团圆结局。
+            </li>
+            <li>
+              <strong>知识点散落，串不起来。</strong>
+              单独看「VLAN 配置」和「K8s 网络不通」都懂，真出事时却不知道该先查哪一层。
+              专题页和学习路径的作用就是把它们按「出问题的顺序」串起来。
+            </li>
+          </ul>
+
           <h2>写内容的三条原则</h2>
           <ul>
             <li><strong>先讲原理，再给命令。</strong>命令谁都会抄，能解释「为什么这样配」才算掌握。</li>
             <li><strong>必须可复现。</strong>实验类文章会写清环境、版本、拓扑与验证方式，照着做能得到同样结果。</li>
             <li><strong>写清失败路径。</strong>踩坑记录和成功步骤同样重要，报错原文、判断依据、回滚方式都会保留。</li>
           </ul>
+
+          <h2>一篇典型的文章长什么样</h2>
+          <p>
+            结构基本固定，因为固定的结构能让你在赶时间时快速定位：
+            开头「起因」说明这个问题是怎么被触发的；中间两到三个小节按「现象 → 判断 → 动手」推进，
+            至少包含一段可直接复制的命令；然后是一张三列的判断表（现象 / 常见原因 / 先查什么）；
+            最后「本章要点」用五到六条把这次学到的东西压缩成能带走的形式。
+          </p>
+          <p>
+            课程章节则是另一套结构：五段式，从「这一章解决什么问题」到「课后练习」，
+            适合从头学而不是救火。两者不要混着读——救火时读课程会太慢，学基础时读文章会太碎。
+          </p>
 
           <h2>{TOPICS.length} 个专题的关系</h2>
           <p>
@@ -42,11 +118,36 @@ const tags = await allTags();
             想按顺序走，去「学习中心」；想按职业阶段走，去「能力路线」。
           </p>
 
+          <h2>明确不写的东西</h2>
+          <ul>
+            {avoids.map((a) => (
+              <li><strong>{a.t}。</strong>{a.d}</li>
+            ))}
+          </ul>
+
           <h2>关于本站的技术实现</h2>
           <p>
             纯静态站点，Astro 构建，无后端、无第三方统计脚本、无广告。全文搜索在浏览器端完成，
             索引随站点一起发布，所以你的搜索词不会被发送到任何服务器。
+            内容以 Markdown 存在仓库里，改一个字就是一次提交，历史可追溯——写错了能被指出来，也能改。
           </p>
+          <p>
+            这也意味着它没有评论区、没有账号体系、没有推荐算法。想讨论就去 GitHub 开 issue，
+            想订阅就加 RSS。慢一点，但不会有东西追着你看。
+          </p>
+        </div>
+
+        <div class="about-reads">
+          <h2>四种读法，选一种现在能用的</h2>
+          <div class="ar-grid">
+            {reads.map((r) => (
+              <div class="ar-card">
+                <span class="ar-no">{r.n}</span>
+                <h3>{r.t}</h3>
+                <p>{r.d}</p>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -58,6 +159,7 @@ const tags = await allTags();
           <div class="kv"><span>专题</span><b>{TOPICS.length} 个</b></div>
           <div class="kv"><span>标签</span><b>{tags.length} 个</b></div>
           <div class="kv"><span>自建</span><b>2026</b></div>
+          <div class="kv"><span>形态</span><b>静态 / 无后端</b></div>
         </div>
 
         <div class="about-card">
@@ -71,11 +173,66 @@ const tags = await allTags();
 
         <div class="about-card">
           <h3>从这里开始</h3>
-          <a class="kv" href={u('/topics')}><span>01</span><b>知识库专题</b></a>
-          <a class="kv" href={u('/writing')}><span>02</span><b>全部文章</b></a>
-          <a class="kv" href={u('/archive')}><span>03</span><b>时间归档</b></a>
+          <a class="kv" href={u('/paths')}><span>01</span><b>阅读路径</b></a>
+          <a class="kv" href={u('/topics')}><span>02</span><b>知识库专题</b></a>
+          <a class="kv" href={u('/writing')}><span>03</span><b>全部文章</b></a>
+          <a class="kv" href={u('/cheatsheets')}><span>04</span><b>速查表</b></a>
         </div>
       </aside>
     </div>
   </div>
+
+  <style>
+    .about-reads {
+      max-width: 66ch;
+      margin: 8px 0 40px;
+    }
+
+    .about-reads h2 {
+      margin: 0 0 14px;
+      font-size: 15px;
+      font-weight: 650;
+      color: var(--text);
+    }
+
+    .ar-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .ar-card {
+      padding: 14px 16px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--panel);
+    }
+
+    .ar-no {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.1em;
+      color: var(--accent);
+    }
+
+    .ar-card h3 {
+      margin: 4px 0 6px;
+      font-size: 13px;
+      font-weight: 620;
+      color: var(--text);
+    }
+
+    .ar-card p {
+      margin: 0;
+      font-size: 12.2px;
+      line-height: 1.72;
+      color: var(--muted);
+    }
+
+    @media (max-width: 860px) {
+      .ar-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+  </style>
 </BaseLayout>
