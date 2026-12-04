@@ -18,6 +18,23 @@ const rank = (g: string) => { const i = GROUP_ORDER.indexOf(g); return i === -1 
 const groupList = Array.from(groups.entries())
   .sort((a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0]))
   .map(([g, list]) => [g, list.sort((a, b) => a.data.title.localeCompare(b.data.title, 'zh-Hans-CN'))] as [string, typeof list]);
+
+const GROUP_USE: Record<string, string> = {
+  'Linux 系统': '登录一台陌生机器、查进程与端口、看磁盘与权限时最先翻的一组。命令按「看什么」而不是按字母排。',
+  网络: '怀疑网络问题时用：先确认地址与路由，再看端口通不通，最后才抓包。顺序反了会白抓半天。',
+  安全: '做基线加固、查异常登录与进程、准备应急时翻。每条加固项都标了它挡的是什么，别整段照抄。',
+  '容器与 K8s': '写 Dockerfile、排 Pod 起不来、查 Service 不通时用。对象字段多，这里只留改错代价最大的那些。',
+  '数据与存储': '慢查询、连接打满、磁盘写满这三类问题的高频命令与判断口径。',
+  '监控与日志': '配采集、写查询语句、定位告警风暴时用。重点是「这条指标异常意味着什么」，不是语法。',
+  开发工具: 'Git 救火、正则调试、包管理与版本切换的高频操作，多数是「知道有这回事但记不住参数」。',
+  交付与自动化: 'CI 卡住、发布回滚、流水线变量不生效时翻。命令与配置文件混排，注意看清是改哪个文件。',
+  '中间件与服务': 'Redis、MQ、Nginx 这类组件的常用操作与排错入口。',
+};
+
+const codeBlocks = sorted.reduce((n, s) => {
+  const body = s.body ?? '';
+  return n + Math.floor((body.match(/^```/gm) ?? []).length / 2);
+}, 0);
 ---
 <BaseLayout
   title="速查表"
@@ -37,7 +54,28 @@ const groupList = Array.from(groups.entries())
       <div class="sheet-stats">
         <div><b>{all.length}</b><span>张速查表</span></div>
         <div><b>{groupList.length}</b><span>个分组</span></div>
-        <div><b>{sorted.reduce((n, s) => n + (s.body?.split('\n').length ?? 0), 0)}</b><span>行内容</span></div>
+        <div><b>{codeBlocks}</b><span>段可复制命令</span></div>
+      </div>
+
+      <div class="cs-how">
+        <div class="cs-how-head">
+          <h3>速查表怎么用才不出错</h3>
+          <span class="mono">HOW TO USE</span>
+        </div>
+        <div class="cs-how-grid">
+          <div class="cs-col">
+            <h4>先对版本，再抄命令</h4>
+            <p>同样是 <code>ss</code>、<code>ip</code>、<code>kubectl</code>，不同版本参数会变。抄之前先看一眼自己机器上的版本，参数不认识就先 <code>--help</code>。</p>
+          </div>
+          <div class="cs-col">
+            <h4>抄「判断」而不是只抄「命令」</h4>
+            <p>每张表里都有一栏写「输出怎么读」。命令只能告诉你现象，能不能定位靠的是这一栏。</p>
+          </div>
+          <div class="cs-col">
+            <h4>危险操作先看有没有回滚</h4>
+            <p>带 <code>rm</code>、<code>kill -9</code>、<code>DROP</code>、<code>flush</code> 的行，执行前先想好怎么退回来。表里标了「不可逆」的，先在测试环境跑一遍。</p>
+          </div>
+        </div>
       </div>
 
       {groupList.map(([g, list]) => (
@@ -46,6 +84,7 @@ const groupList = Array.from(groups.entries())
             <h2>{g}</h2>
             <em>{list.length}</em>
           </div>
+          {GROUP_USE[g] && <p class="sheet-group-use">{GROUP_USE[g]}</p>}
           <div class="sheet-grid">
             {list.map((s) => (
               <a class="sheet-card" href={u(`/cheatsheets/${s.id.replace(/\.md$/, "")}`)}>
@@ -65,4 +104,80 @@ const groupList = Array.from(groups.entries())
       ))}
     </div>
   </section>
+
+  <style>
+    .cs-how {
+      margin: 0 0 30px;
+      padding: 18px 20px 16px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--bg-soft);
+    }
+
+    .cs-how-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 14px;
+      margin-bottom: 12px;
+    }
+
+    .cs-how-head h3 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 650;
+      color: var(--text);
+    }
+
+    .cs-how-head .mono {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.12em;
+      color: var(--dim);
+    }
+
+    .cs-how-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .cs-col h4 {
+      margin: 0 0 6px;
+      font-size: 12.6px;
+      font-weight: 620;
+      color: var(--text);
+    }
+
+    .cs-col p {
+      margin: 0;
+      font-size: 12.2px;
+      line-height: 1.78;
+      color: var(--muted);
+    }
+
+    .cs-col code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 4px;
+      border-radius: 3px;
+      background: var(--panel);
+      color: var(--accent);
+    }
+
+    .sheet-group-use {
+      margin: -2px 0 14px;
+      max-width: 74ch;
+      font-size: 12.4px;
+      line-height: 1.78;
+      color: var(--muted);
+    }
+
+    @media (max-width: 860px) {
+      .cs-how-grid {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 12px;
+      }
+    }
+  </style>
 </BaseLayout>
