@@ -5,6 +5,15 @@ import { u } from '../lib/url';
 import { allPosts, postHref, postTopicId } from '../lib/posts';
 import { topicById } from '../lib/site';
 
+type Stage = {
+  name: string;
+  en: string;
+  from: number;
+  to: number;
+  desc: string;
+  gate: string;
+};
+
 type PathDef = {
   id: string;
   name: string;
@@ -13,6 +22,11 @@ type PathDef = {
   accent: string;
   goal: string;
   weeks: string;
+  audience: string;
+  outcome: string[];
+  prep: string[];
+  stages: Stage[];
+  stuck: string[];
   topics: string[];
 };
 
@@ -27,8 +41,57 @@ const paths: PathDef[] = [
     accent: '#ff8a3d',
     goal: '从看不懂命令行，到能在一台线上机器上部署服务、排查故障、做备份与回滚。',
     weeks: '约 6 周',
+    audience: '会装系统、会敲几个命令，但没独自扛过一台线上机器；或者一直只碰过 Windows 图形界面。',
+    outcome: [
+      '能在陌生 Linux 上从零把 Nginx + 应用跑起来，并配好开机自启与端口放行',
+      '服务挂了能按「先看现象、再看资源、再看日志」的顺序定位到具体一层',
+      '改配置前会备份、改完会验证、出错会回滚，而不是重装系统',
+    ],
+    prep: [
+      '一台能随便折腾的虚拟机（快照能回滚），不要用生产机练手',
+      '一个 SSH 客户端，能熟练用密钥登录',
+      '一个记事本，把每次踩的坑和对应命令记下来——这条线上的所有进步都来自复盘',
+    ],
+    stages: [
+      {
+        name: '先能进去，再谈别的',
+        en: 'GET IN',
+        from: 1,
+        to: 5,
+        desc: '这一段的唯一目标是不再怕黑框：知道自己在哪、文件在哪、命令打错了会怎样。看不懂就照抄一遍再改参数，不要停在「大概明白」。',
+        gate: '合上文章，能不看提示完成：登录机器、看目录结构、找到日志文件、改一个配置并让它生效。',
+      },
+      {
+        name: '把服务装起来并让它活着',
+        en: 'MAKE IT RUN',
+        from: 6,
+        to: 12,
+        desc: '开始接触包管理、服务管理、反向代理、端口与防火墙。这一段的坑最密集，因为「装上了」和「能访问」之间隔着权限、网络、SELinux 三道墙。',
+        gate: '能独立把任意一个 Web 服务从安装到外网可访问走通，并能说出每一层卡住时该看哪个日志。',
+      },
+      {
+        name: '出事的时候找得到原因',
+        en: 'FIND THE CAUSE',
+        from: 13,
+        to: 19,
+        desc: '排障是运维真正的分水岭。这一段练的是顺序感：先确认范围（只有我这样还是所有人都这样），再分层缩小（网络/进程/配置/磁盘），最后才动手改。',
+        gate: '给一个「网页 502」的现场，能在十分钟内给出三种可能原因，并各有一个验证命令。',
+      },
+      {
+        name: '让它长期稳定，且换人也能接',
+        en: 'KEEP IT STABLE',
+        from: 20,
+        to: 24,
+        desc: '最后一段是从「能修」到「不用修」：备份、监控、定时任务、变更记录。这部分不出彩，但决定你是救火队员还是负责人。',
+        gate: '能给一台机器写出「备份在哪、怎么恢复、出问题谁收到告警」三句话说明，且别人照着你写的能复现。',
+      },
+    ],
+    stuck: [
+      '命令报错先读最后一行，再往上找第一条 error，不要从第一行开始读',
+      '配置不生效先确认改的是不是正在被加载的那份文件，用 `nginx -T` 这类命令看合并后的结果',
+      '完全没头绪就回退到快照重来一遍，第二遍通常十分钟就通了',
+    ],
     topics: ['starter', 'linux', 'shell', 'network', 'service', 'monitor'],
-
   },
   {
     id: 'cloud-native',
@@ -38,8 +101,57 @@ const paths: PathDef[] = [
     accent: '#7aa2f7',
     goal: '从虚拟机与容器基础，走到 K8s 上做发布、观测、排障与容量规划。',
     weeks: '约 8 周',
+    audience: '已经会部署单机服务，开始被要求「上容器」「上 K8s」，但不清楚容器和虚拟机的边界在哪。',
+    outcome: [
+      '能讲清楚一个请求从 Ingress 到 Pod 经过了哪些组件，卡在哪一层就查哪一层',
+      '能独立写 Deployment / Service / ConfigMap，并解释每个字段为什么这么填',
+      'Pod 起不来、频繁重启、访问不通三类问题有固定的排查顺序，不靠猜',
+    ],
+    prep: [
+      '一台 4C8G 以上的机器或云主机，本地跑 kind / minikube 会明显更省事',
+      '会看 YAML 缩进，知道 `kubectl explain` 能查字段含义',
+      '先把 Docker 的镜像分层与网络模式弄明白，否则后面全是玄学',
+    ],
+    stages: [
+      {
+        name: '先分清虚拟化和容器不是一回事',
+        en: 'LAYERS',
+        from: 1,
+        to: 5,
+        desc: '这一段解决「为什么要容器」。虚拟化是切机器，容器是切进程，理解这一点之后，资源隔离、启动速度、镜像体积这些差异才有解释。',
+        gate: '能说出一台 8G 机器上跑 20 个容器和跑 5 台虚拟机的差别，以及各自适合什么场景。',
+      },
+      {
+        name: '镜像、编排、发布这条流水线',
+        en: 'BUILD & SHIP',
+        from: 6,
+        to: 12,
+        desc: '从写 Dockerfile 到用 Compose 编排，再到 CI 里构建与推送。这一段的目标是让「本地能跑」和「线上能跑」尽量是同一件事。',
+        gate: '能把自己的一个服务打成镜像，用 Compose 一键起停，并说明镜像为什么这么大、怎么瘦下来。',
+      },
+      {
+        name: 'K8s 的对象模型与调度',
+        en: 'K8S CORE',
+        from: 13,
+        to: 19,
+        desc: 'Pod、Deployment、Service、Ingress 这几类对象是主干。学的时候不要背字段，而是问「这个对象在替谁解决什么问题」。',
+        gate: '不看文档写出一个带健康检查、资源限制、滚动更新策略的 Deployment，并解释每个参数调大会怎样。',
+      },
+      {
+        name: '观测、排障与容量',
+        en: 'OBSERVE & SCALE',
+        from: 20,
+        to: 24,
+        desc: '集群能跑起来之后，问题会变成「为什么变慢」「为什么被驱逐」「为什么扩容没用」。这一段是把 K8s 当生产系统而不是玩具。',
+        gate: '面对一个 OOMKilled 的 Pod，能给出「限制太小 / 内存泄漏 / 突发流量」三种假设和各自的验证方式。',
+      },
+    ],
+    stuck: [
+      'Pod 异常先 `kubectl describe` 看 Events，再看容器日志，最后才 exec 进去',
+      '网络不通先确认是「解析不到」还是「连不上」，两者排查路径完全不同',
+      '所有「偶发」问题先怀疑资源限制和探针配置，这两处最常见',
+    ],
     topics: ['virtual', 'devops', 'k8s', 'service', 'monitor', 'sre-cloud'],
-
   },
   {
     id: 'security',
@@ -49,8 +161,57 @@ const paths: PathDef[] = [
     accent: '#f7768e',
     goal: '先能把系统按基线加固，再能判断"是不是被入侵"，最后能按流程完成处置。',
     weeks: '约 5 周',
+    audience: '负责系统运维、要过等保或客户安全审查，或者机器疑似被入侵但不知道从哪下手。',
+    outcome: [
+      '能按一套基线把 Linux / Windows 主机加固到位，并说清每条加固项防的是什么',
+      '看到异常进程、异常登录、异常外联，能判断是误报还是真事',
+      '出事时知道先隔离还是先取证、哪些东西不能动、报告该怎么写',
+    ],
+    prep: [
+      '一切练习只在自己的靶机或授权环境里做，不碰任何未授权的系统',
+      '准备一台可回滚的虚拟机，加固练废了能立刻还原',
+      '先读一遍《网络安全法》相关条款，知道红线在哪',
+    ],
+    stages: [
+      {
+        name: '先知道资产和边界在哪',
+        en: 'ASSETS',
+        from: 1,
+        to: 5,
+        desc: '安全的起点不是工具，是资产清单：有哪些机器、开了哪些端口、谁能登进来。这一段练的是「看得见」。',
+        gate: '能在一台陌生机器上列出对外开放端口、可登录账号、计划任务与自启项四张清单。',
+      },
+      {
+        name: '按基线加固',
+        en: 'HARDEN',
+        from: 6,
+        to: 12,
+        desc: '账号、权限、SSH、日志、补丁、防火墙，逐项收紧。注意每条加固都要能解释「挡的是什么攻击」，否则容易做成形式主义。',
+        gate: '能给出一份可执行的加固清单，并说明哪几条会影响现有业务、需要先沟通。',
+      },
+      {
+        name: '识别入侵痕迹',
+        en: 'DETECT',
+        from: 13,
+        to: 19,
+        desc: '这一段是重点：正常和异常的区别往往很细微。看的是「时间线是否自洽」——进程启动时间、文件修改时间、登录时间对不上，就是线索。',
+        gate: '给一份 `ps`、`netstat`、`last` 的输出，能指出可疑项并说明理由。',
+      },
+      {
+        name: '处置与复盘',
+        en: 'RESPOND',
+        from: 20,
+        to: 24,
+        desc: '处置顺序错了会毁掉证据。这一段讲隔离、取证、清除、恢复、复盘的先后，以及怎么写成别人能看懂的报告。',
+        gate: '能写出一次事件的五段式报告：发现、影响范围、处置动作、根因、后续改进。',
+      },
+    ],
+    stuck: [
+      '拿不准是不是入侵时，先保全证据（内存、网络连接、日志副本），再动手清理',
+      '不要凭「进程名奇怪」就判定木马，先看可执行文件路径、签名和父进程',
+      '加固导致业务不通时，先确认是哪一条策略拦的，用日志验证而不是逐条回退',
+    ],
     topics: ['linux', 'network', 'security', 'tools', 'windows'],
-
   },
   {
     id: 'data-perf',
@@ -60,8 +221,57 @@ const paths: PathDef[] = [
     accent: '#9ece6a',
     goal: '把"慢"和"丢数据"这两类最贵的问题，变成可定位、可恢复的工程能力。',
     weeks: '约 6 周',
+    audience: '写过 SQL、跑得动业务，但一遇到慢查询、主从延迟、磁盘写满就只能加机器或找 DBA。',
+    outcome: [
+      '一条慢 SQL 能看懂执行计划，判断是缺索引、索引失效还是数据量问题',
+      '能设计一套「备份 + 验证恢复」的流程，而不是只备份不验证',
+      '磁盘 IO、内存、连接数这类资源问题能定位到具体进程与具体文件',
+    ],
+    prep: [
+      '本地装一个 MySQL / PostgreSQL，能随意建表造数据',
+      '会用 `EXPLAIN` 和 `EXPLAIN ANALYZE`，知道两者的区别',
+      '准备一份百万行级的测试数据，小表上看不出性能差异',
+    ],
+    stages: [
+      {
+        name: '先把数据模型和索引想清楚',
+        en: 'MODEL',
+        from: 1,
+        to: 6,
+        desc: '大部分性能问题在设计阶段就埋下了：字段类型、索引顺序、范式与反范式。这一段慢一点，后面省很多事。',
+        gate: '能给一张业务表设计出主键、联合索引，并说明每个索引服务哪类查询。',
+      },
+      {
+        name: '看懂数据库在干什么',
+        en: 'EXPLAIN',
+        from: 7,
+        to: 13,
+        desc: '执行计划、锁、事务隔离级别，这三样决定了你能不能解释「为什么慢」「为什么卡住」。',
+        gate: '拿到一条慢 SQL，能指出它走了什么索引、扫了多少行、瓶颈在哪个阶段。',
+      },
+      {
+        name: '存储与文件系统这层',
+        en: 'STORAGE',
+        from: 14,
+        to: 19,
+        desc: '数据库之下是磁盘。inode 满、IO 等待高、RAID 降级、LVM 扩容，这些问题的现象和数据库慢非常像。',
+        gate: '能用 `iostat`、`df -i`、`du` 区分「空间满」和「inode 满」，并给出各自处理方式。',
+      },
+      {
+        name: '备份、恢复与容量',
+        en: 'RECOVER',
+        from: 20,
+        to: 24,
+        desc: '最后一段是最容易被跳过、出事时最要命的部分：备份能不能恢复、恢复要多久、容量什么时候会满。',
+        gate: '能说出你们现在的备份策略、RPO/RTO 大概是多少，以及上一次验证恢复是什么时候。',
+      },
+    ],
+    stuck: [
+      '慢查询先看 `rows` 估算和实际差多少，差一个数量级通常是统计信息或索引选择问题',
+      '「突然变慢」优先怀疑数据量增长、统计信息过期、执行计划变化，而不是先加索引',
+      '磁盘满先分清是数据满、日志满还是 inode 满，处理方式完全不同',
+    ],
     topics: ['db', 'storage', 'linux', 'golang', 'monitor'],
-
   },
 ];
 
@@ -75,12 +285,17 @@ const built = paths.map((p) => {
       return a.id.localeCompare(b.id, 'en', { numeric: true });
     })
     .slice(0, 24);
-  return { ...p, list };
+  const stages = p.stages.map((s) => ({
+    ...s,
+    items: list.slice(s.from - 1, s.to),
+  }));
+  return { ...p, list, stages };
 });
 ---
+
 <BaseLayout
   title="阅读路径"
-  description="把散落在各专题的文章串成由易到难的顺序：零基础运维、云原生、安全、数据与性能四条路径，照着读就不会中途放弃。"
+  description="把散落在各专题的文章串成由易到难的顺序：零基础运维、云原生、安全、数据与性能四条路径，每段有目标、有过关标准、有卡住时的自救办法。"
   active="paths"
 >
   <section class="section">
@@ -89,7 +304,10 @@ const built = paths.map((p) => {
         <div class="kicker">PATHS · 阅读路径</div>
         <h1>不知道从哪读？<br />按一条路走完</h1>
         <p>
-          专题是按知识领域切的，路径是按"先学什么后学什么"切的。每条路径都是一条从基础到实战的线，读完一条，你就有一块完整的能力。
+          专题按知识领域切，路径按"先学什么后学什么"切。每条路径分成四段，每段都写明这一段在解决什么问题、读完后应该能做什么、以及卡住时先查哪里。
+        </p>
+        <p class="ph-note">
+          用法：不要顺着读完全部再动手。每读完一段，就照「过关标准」做一次，做不到就回头补——路径的价值在于顺序，不在于数量。
         </p>
       </div>
 
@@ -102,26 +320,67 @@ const built = paths.map((p) => {
               <h2>{p.name}</h2>
               <p>{p.goal}</p>
             </div>
-            <span class="ph-meta">{p.weeks} · {p.list.length} 篇</span>
+            <span class="ph-meta">{p.weeks} · {p.list.length} 篇 · 4 段</span>
           </div>
 
-          <ol class="path-steps">
-            {p.list.map((post, i) => {
-              const t = topicById(postTopicId(post));
-              return (
-                <li>
-                  <a href={postHref(post)}>
-                    <span class="ps-no">{String(i + 1).padStart(2, '0')}</span>
-                    <span class="ps-body">
-                      <span class="ps-title">{post.data.title}</span>
-                      <span class="ps-meta">第 {String(i + 1).padStart(2, '0')} 步 · {t?.name ?? postTopicId(post)}</span>
-                    </span>
-                    <Icon name="arrowRight" size={14} />
-                  </a>
-                </li>
-              );
-            })}
-          </ol>
+          <div class="path-intro">
+            <div class="pi-col">
+              <h4>适合谁</h4>
+              <p>{p.audience}</p>
+              <h4>开工前准备</h4>
+              <ul>
+                {p.prep.map((s) => <li>{s}</li>)}
+              </ul>
+            </div>
+            <div class="pi-col">
+              <h4>走完你会</h4>
+              <ul class="pi-out">
+                {p.outcome.map((s) => <li>{s}</li>)}
+              </ul>
+            </div>
+          </div>
+
+          {p.stages.map((s, si) => (
+            <div class="stage">
+              <div class="stage-head">
+                <span class="st-no">{String(si + 1).padStart(2, '0')}</span>
+                <div class="st-main">
+                  <span class="st-en">{s.en}</span>
+                  <h3>{s.name}</h3>
+                </div>
+                <span class="st-range">第 {s.from}–{s.to} 篇</span>
+              </div>
+              <p class="stage-desc">{s.desc}</p>
+
+              <ol class="path-steps">
+                {s.items.map((post, i) => {
+                  const t = topicById(postTopicId(post));
+                  const no = s.from + i;
+                  return (
+                    <li>
+                      <a href={postHref(post)}>
+                        <span class="ps-no">{String(no).padStart(2, '0')}</span>
+                        <span class="ps-body">
+                          <span class="ps-title">{post.data.title}</span>
+                          <span class="ps-meta">第 {String(no).padStart(2, '0')} 步 · {t?.name ?? postTopicId(post)}</span>
+                        </span>
+                        <Icon name="arrowRight" size={14} />
+                      </a>
+                    </li>
+                  );
+                })}
+              </ol>
+
+              <p class="stage-gate"><b>过关标准</b>{s.gate}</p>
+            </div>
+          ))}
+
+          <div class="path-stuck">
+            <h4>卡住了怎么办</h4>
+            <ul>
+              {p.stuck.map((s) => <li>{s}</li>)}
+            </ul>
+          </div>
 
           <div class="path-foot">
             {p.topics.map((tid) => {
@@ -135,3 +394,180 @@ const built = paths.map((p) => {
   </section>
 </BaseLayout>
 
+<style>
+  .ph-note {
+    margin-top: 14px;
+    padding: 12px 14px;
+    border-left: 2px solid var(--accent);
+    background: color-mix(in srgb, var(--accent) 7%, transparent);
+    border-radius: 0 6px 6px 0;
+    font-size: 12.6px;
+    line-height: 1.8;
+    color: var(--muted);
+  }
+
+  .path-intro {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 26px;
+    padding: 18px 0 6px;
+    border-bottom: 1px solid var(--line-soft, var(--line));
+    margin-bottom: 22px;
+  }
+
+  .pi-col h4 {
+    margin: 0 0 6px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    font-weight: 600;
+    color: var(--dim);
+  }
+
+  .pi-col h4 + p,
+  .pi-col p {
+    margin: 0 0 12px;
+    font-size: 12.6px;
+    line-height: 1.8;
+    color: var(--muted);
+  }
+
+  .pi-col ul {
+    margin: 0;
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .pi-col li {
+    font-size: 12.2px;
+    line-height: 1.72;
+    color: var(--muted);
+  }
+
+  .pi-out li::marker {
+    color: var(--acc);
+  }
+
+  .stage {
+    margin-bottom: 26px;
+  }
+
+  .stage-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 8px;
+  }
+
+  .st-no {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--acc);
+    padding: 3px 7px;
+    border: 1px solid color-mix(in srgb, var(--acc) 38%, transparent);
+    border-radius: 4px;
+  }
+
+  .st-main {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .st-en {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    letter-spacing: 0.14em;
+    color: var(--dim);
+  }
+
+  .stage-head h3 {
+    margin: 2px 0 0;
+    font-size: 14.5px;
+    font-weight: 650;
+    color: var(--text);
+  }
+
+  .st-range {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--dim);
+    white-space: nowrap;
+  }
+
+  .stage-desc {
+    margin: 0 0 12px;
+    font-size: 12.6px;
+    line-height: 1.85;
+    color: var(--muted);
+  }
+
+  .stage-gate {
+    margin: 10px 0 0;
+    padding: 10px 12px;
+    border-left: 2px solid var(--acc);
+    background: color-mix(in srgb, var(--acc) 7%, transparent);
+    border-radius: 0 6px 6px 0;
+    font-size: 12.3px;
+    line-height: 1.75;
+    color: var(--text);
+  }
+
+  .stage-gate b {
+    margin-right: 8px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    color: var(--acc);
+  }
+
+  .path-stuck {
+    margin: 0 0 16px;
+    padding: 14px 16px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+  }
+
+  .path-stuck h4 {
+    margin: 0 0 8px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    font-weight: 600;
+    color: var(--dim);
+  }
+
+  .path-stuck ul {
+    margin: 0;
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .path-stuck li {
+    font-size: 12.2px;
+    line-height: 1.72;
+    color: var(--muted);
+  }
+
+  @media (max-width: 860px) {
+    .path-intro {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+    }
+
+    .stage-head {
+      flex-wrap: wrap;
+    }
+
+    .st-range {
+      width: 100%;
+      padding-left: 2px;
+    }
+  }
+</style>
