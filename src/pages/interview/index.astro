@@ -69,10 +69,35 @@ const totalHigh = mods.reduce((s, m) => s + m.high, 0);
         }
       </div>
 
-      <div class="iv-tip">
-        <b>怎么用这份题库</b>
-        <p>
-          先按目标岗位挑 2~3 个模块精读，把每个"速记"那一行练到能脱口而出；人力面单独过一遍——技术面决定能不能进，人力面决定给你什么级别。
+      <div class="iv-how">
+        <div class="iv-how-head">
+          <h3>四遍刷法：从「看过」到「说得出口」</h3>
+          <span class="mono">HOW TO PRACTICE</span>
+        </div>
+        <div class="iv-how-grid">
+          <div class="iv-step">
+            <span class="iv-step-no">01</span>
+            <h4>按岗位挑模块</h4>
+            <p>翻一遍目标岗位的 JD，把里面出现的技术词记下来，再回来对模块。SRE 岗必看运维基础、监控、K8s；开发岗至少过一遍语言与数据库。</p>
+          </div>
+          <div class="iv-step">
+            <span class="iv-step-no">02</span>
+            <h4>只练速记那一行</h4>
+            <p>每道题最后都有一句可以直接说出口的话。先把它练到不看稿能说，再回头补原理——顺序反了，考场上只会背出一长串没有重点的解释。</p>
+          </div>
+          <div class="iv-step">
+            <span class="iv-step-no">03</span>
+            <h4>按「结论→依据→验证」作答</h4>
+            <p>面试官要听的是判断路径。先给结论，再说依据（原理或现象），最后补一句「如果不对，我会怎么验证」。不会的题也按这个结构说思路。</p>
+          </div>
+          <div class="iv-step">
+            <span class="iv-step-no">04</span>
+            <h4>答崩的题写成三行</h4>
+            <p>复盘只记三行：问的是什么、我当时怎么答的、正确的判断路径是什么。三行写不出来，说明这题还没真会，下一轮重点看它。</p>
+          </div>
+        </div>
+        <p class="iv-how-note">
+          人力面单独过：技术面决定能不能进，人力面决定给你什么级别。人力题别背模板，准备两三个真实项目里的冲突与取舍，比任何话术都管用。
         </p>
       </div>
     </div>
@@ -211,33 +236,81 @@ const totalHigh = mods.reduce((s, m) => s + m.high, 0);
     color: var(--iv-accent);
   }
 
-  .iv-tip {
+  .iv-how {
     margin-top: 34px;
-    padding: 18px 20px;
+    padding: 18px 20px 16px;
     border: 1px solid var(--line);
     border-left: 3px solid var(--accent);
     border-radius: var(--v3-radius-sm);
     background: var(--v3-card);
   }
 
-  .iv-tip b {
-    display: block;
-    font-size: 13px;
-    margin-bottom: 6px;
+  .iv-how-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 14px;
+    margin-bottom: 14px;
+  }
+
+  .iv-how-head h3 {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 650;
     color: var(--v3-fg);
   }
 
-  .iv-tip p {
+  .iv-how-head .mono {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    color: var(--dim);
+  }
+
+  .iv-how-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px 24px;
+  }
+
+  .iv-step-no {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    color: var(--accent);
+  }
+
+  .iv-step h4 {
+    margin: 3px 0 5px;
+    font-size: 12.8px;
+    font-weight: 620;
+    color: var(--v3-fg);
+  }
+
+  .iv-step p {
     margin: 0;
-    font-size: 12.5px;
-    line-height: 1.75;
+    font-size: 12.2px;
+    line-height: 1.78;
     color: var(--muted);
+  }
+
+  .iv-how-note {
+    margin: 14px 0 0;
+    padding-top: 12px;
+    border-top: 1px dashed var(--line);
+    font-size: 12.1px;
+    line-height: 1.75;
+    color: var(--dim);
   }
 
   @media (max-width: 760px) {
     .iv-stats {
       grid-template-columns: repeat(2, 1fr);
       gap: 16px;
+    }
+
+    .iv-how-grid {
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 </style>
