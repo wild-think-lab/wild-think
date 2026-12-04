@@ -4,6 +4,7 @@ import Icon from '../../components/Icon.astro';
 import { u } from '../../lib/url';
 import { getCollection } from 'astro:content';
 import { COURSES } from '../../data/courses';
+import { COURSE_EXTRAS } from '../../data/course-extras';
 
 const all = await getCollection('learn');
 
@@ -20,7 +21,7 @@ for (const e of all) {
 
 <BaseLayout
   title="学习中心"
-  description="野生思考学习中心：按顺序学的技术路线。Linux、Python、网络三门课，每门分模块、按章节推进，讲清原理再动手验证。"
+  description={`野生思考学习中心：${COURSES.length} 门课、${all.length} 章，按模块顺序推进。每门课写明开工前要准备什么、学完能做什么、接下来接哪门。`}
   active="learn"
 >
   <section class="section learn-page">
@@ -54,6 +55,10 @@ for (const e of all) {
                   ))}
                 </ul>
 
+                {COURSE_EXTRAS[c.id]?.need && (
+                  <p class="cc-need"><b>开工前</b>{COURSE_EXTRAS[c.id].need}</p>
+                )}
+
                 <div class="cc-foot">
                   <span class="cc-meta">
                     {s.modules.size} 个模块 · {s.chapters} 章
@@ -63,6 +68,17 @@ for (const e of all) {
                     <Icon name="arrowRight" size={14} />
                   </span>
                 </div>
+
+                {(() => {
+                  const nx = COURSE_EXTRAS[c.id]?.next;
+                  const target = nx ? COURSES.find((x) => x.id === nx) : null;
+                  return target ? (
+                    <div class="cc-next">
+                      <span>学完接着</span>
+                      <b>{target.name}</b>
+                    </div>
+                  ) : null;
+                })()}
               </a>
             );
           })
@@ -239,6 +255,43 @@ for (const e of all) {
     gap: 6px;
     font-size: 12px;
     color: var(--card-accent);
+  }
+
+  .cc-need {
+    position: relative;
+    z-index: 1;
+    margin: 12px 0 0;
+    padding: 9px 11px;
+    border-left: 2px solid color-mix(in srgb, var(--card-accent) 60%, transparent);
+    background: color-mix(in srgb, var(--card-accent) 6%, transparent);
+    border-radius: 0 5px 5px 0;
+    font-size: 11.6px;
+    line-height: 1.7;
+    color: var(--muted);
+  }
+
+  .cc-need b {
+    margin-right: 7px;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    letter-spacing: 0.08em;
+    color: var(--card-accent);
+  }
+
+  .cc-next {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    margin-top: 10px;
+    font-size: 11.4px;
+    color: var(--dim);
+  }
+
+  .cc-next b {
+    font-weight: 550;
+    color: var(--muted);
   }
 
   .learn-note {
