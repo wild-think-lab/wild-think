@@ -1,32 +1,26 @@
 ---
 title: Jenkins 速查
-summary: 流水线语法、常用 step、凭据与 agent 配置、排错要点，以及"Jenkins 慢"的四个原因。
+summary: 流水线语法、常用 step、凭据与 agent 配置、排错要点，以及 Jenkins 慢的四个原因。
 group: 交付与自动化
 order: 1
 tags: [jenkins, ci, 流水线]
 ---
 
-## 一、架构与目录
+### 架构与流水线骨架
 
 ```
 Jenkins Controller（调度、UI、配置）
-  ├── Agent（执行机，label 匹配）
+  ├── Agent（执行机，按 label 匹配）
   └── 凭据（Credentials Store）
 ```
 
 ```bash
-# 主目录
-/var/lib/jenkins                # 常见路径
-JENKINS_HOME=/var/lib/jenkins
-
-# 关键文件
+/var/lib/jenkins                # JENKINS_HOME 常见路径
 config.xml                      # 全局配置
 jobs/<name>/config.xml          # 任务配置
 credentials.xml                 # 凭据（加密）
 plugins/                        # 插件
 ```
-
-## 二、Declarative 流水线骨架
 
 ```groovy
 pipeline {
@@ -45,47 +39,22 @@ pipeline {
   }
 
   stages {
-    stage('Checkout') {
-      steps { checkout scm }
-    }
-
-    stage('Lint') {
-      steps { sh 'make lint' }
-    }
-
+    stage('Checkout') { steps { checkout scm } }
+    stage('Lint')     { steps { sh 'make lint' } }
     stage('Test') {
-      steps {
-        sh 'make test'
-      }
-      post {
-        always {
-          junit 'reports/**/*.xml'
-          archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: true
-        }
-      }
+      steps { sh 'make test' }
+      post { always { junit 'reports/**/*.xml' } }
     }
-
     stage('Build Image') {
-      steps {
-        sh """
-          docker build -t $IMAGE:$TAG .
-          docker push $IMAGE:$TAG
-        """
-      }
+      steps { sh "docker build -t $IMAGE:$TAG . && docker push $IMAGE:$TAG" }
     }
-
     stage('Deploy') {
       when { branch 'main' }
-      input {
-        message "部署到生产?"
-        ok "确认"
-      }
+      input { message "部署到生产?"; ok "确认" }
       steps {
         withCredentials([sshUserPrivateKey(credentialsId: 'deploy-key',
                                            keyFileVariable: 'KEY')]) {
-          sh '''
-            ssh -i "$KEY" -o StrictHostKeyChecking=no deploy@prod "cd /srv && ./deploy.sh"
-          '''
+          sh 'ssh -i "$KEY" deploy@prod "cd /srv && ./deploy.sh"'
         }
       }
     }
@@ -93,60 +62,42 @@ pipeline {
 
   post {
     success { echo "构建成功 ${env.BUILD_URL}" }
-    failure {
-      echo "构建失败 ${env.BUILD_URL}"
-      // slackSend / mail 等
-    }
+    failure { echo "构建失败 ${env.BUILD_URL}" }
     always { cleanWs() }
   }
 }
 ```
 
-## 三、常用 step
+### 常用 step 与凭据
 
 ```groovy
-// shell
 sh 'make build'
 sh script: 'echo $X', returnStdout: true
 
-// 归档与报告
 archiveArtifacts artifacts: 'dist/**', fingerprint: true
 junit '**/TEST-*.xml'
-publishHTML target: [reportDir: 'coverage', reportFiles: 'index.html', reportName: 'Coverage']
 
-// 凭据
+// 用户名密码凭据注入环境变量，日志自动打码
 withCredentials([usernamePassword(credentialsId: 'docker-hub',
                                   usernameVariable: 'U', passwordVariable: 'P')]) {
   sh 'echo $P | docker login -u $U --password-stdin'
 }
 
-// 参数
+// 参数、并行、重试
 parameters {
   string(name: 'BRANCH', defaultValue: 'main')
   choice(name: 'ENV', choices: ['dev', 'staging', 'prod'])
-  booleanParam(name: 'SKIP_TEST', defaultValue: false)
 }
-
-// 并行
 stage('Tests') {
   parallel {
     stage('unit') { steps { sh 'make test-unit' } }
     stage('integration') { steps { sh 'make test-integration' } }
   }
 }
-
-// 重试
 retry(3) { sh './flaky.sh' }
-
-// 循环
-for (envName in ['dev', 'staging']) {
-  sh "./deploy.sh ${envName}"
-}
 ```
 
-## 四、凭据类型与用法
-
-| 类型 | 用途 |
+| 凭据类型 | 用途 |
 | --- | --- |
 | Secret text | token、密码字符串 |
 | Username with password | 基础认证 |
@@ -154,43 +105,23 @@ for (envName in ['dev', 'staging']) {
 | Secret file | kubeconfig、证书 |
 | Certificate | PKCS#12 |
 
-```groovy
-withCredentials([file(credentialsId: 'kubeconfig', variable: 'KCFG')]) {
-  sh 'kubectl --kubeconfig "$KCFG" get pods'
-}
-```
+安全要点：不在 Groovy 字符串里拼接密码（会显示在日志）；用 `withCredentials` 注入环境变量；凭据定期轮换。
 
-**安全要点**：
-
-```
-① 不在 Groovy 字符串里拼接密码（会显示在日志）
-② 用 withCredentials 注入环境变量（Jenkins 会打码）
-③ 定期轮换（凭据泄露很难发现）
-```
-
-## 五、agent 配置
+### agent 配置
 
 ```groovy
-// 全局
 agent any
 agent { label 'linux && docker' }
 
-// 单 stage 指定
-stage('Build') {
-  agent { label 'builder' }
-  steps { ... }
-}
+// 单 stage 指定执行机
+stage('Build') { agent { label 'builder' }; steps { /* ... */ } }
 
-// 容器内
+// 容器内执行
 agent {
-  docker {
-    image 'golang:1.21'
-    args '-v /var/run/docker.sock:/var/run/docker.sock'
-    reuseNode true
-  }
+  docker { image 'golang:1.21'; args '-v /var/run/docker.sock:/var/run/docker.sock'; reuseNode true }
 }
 
-// Kubernetes 动态 agent
+// Kubernetes 动态 agent：每个构建起一个 Pod，用完就删
 agent {
   kubernetes {
     yaml '''
@@ -205,126 +136,58 @@ agent {
 }
 ```
 
-**K8s 动态 agent 的好处**：每个构建起一个 Pod，用完就删（不污染长期 agent）。
-
-## 六、Webhook 触发
-
-```
-GitHub/GitLab → Jenkins：
-① Jenkins 装 Git plugin + GitHub plugin
-② 任务里勾 "GitHub hook trigger for GITScm polling"
-③ GitHub 仓库设 webhook：http://jenkins/github-webhook/
-```
-
-**内网 Jenkins 收不到公网 webhook** 的解法：
-
-```
-① 用公网可达的反向代理（带鉴权）
-② 或轮询（pollSCM，延迟 1 分钟，但配置简单）
-```
-
-## 七、"Jenkins 慢"的四个原因
-
-**① agent 不足**
-
-```
-排队时间 >> 构建时间
-看：任务页面的 "Pending" 状态与队列
-```
-
-**② 每次都全新拉代码 + 装依赖**
-
-```
-没有缓存 workspace 或依赖目录
-→ 在 Docker agent 里每次 npm ci 要 2 分钟
-```
-
-对策：挂载缓存卷，或用 `reuseNode`。
-
-**③ Controller 上跑构建**
-
-```
-Controller 只应调度，构建在 agent
-"built-in node" 上跑构建会让 UI 卡
-```
-
-**④ 历史构建太多**
-
-```
-默认保留所有构建 → 磁盘满 + UI 慢
-```
+### 常用组合
 
 ```groovy
-options { buildDiscarder(logRotator(numToKeepStr: '30', artifactNumToKeepStr: '10')) }
-```
-
-## 八、常见报错
-
-| 报错 | 原因 |
-| --- | --- |
-| `No such DSL method` | 插件缺失或拼错 |
-| `script returned exit code 1` | 命令失败（看前面输出） |
-| `java.io.NotSerializableException` | Groovy 里用了不可序列化对象（用 `@NonCPS`） |
-| `Could not find credentials` | 凭据 ID 拼错或作用域不对 |
-| `Permission denied (publickey)` | SSH 私钥格式/权限 |
-| `Timeout has been exceeded` | 检查 `options.timeout` |
-| `Docker: command not found` | agent 没装 docker 或没挂 socket |
-
-**`NotSerializableException` 的处理**：
-
-```groovy
+// ① 排查"慢"：先看排队时间还是构建时间，再查依赖缓存、controller 负载、历史构建
+// ② 失败定位：No such DSL method 查插件；NotSerializableException 加 @NonCPS；凭据 ID 核对作用域
 @NonCPS
-def parseJson(String s) {
-  new groovy.json.JsonSlurper().parseText(s)
-}
+def parseJson(String s) { new groovy.json.JsonSlurper().parseText(s) }
 ```
 
-## 九、Shared Library
+```bash
+# ③ 备份：整目录停服打包；配置备份要带上 secret.key，否则凭据不可用
+systemctl stop jenkins
+tar czf jenkins-backup.tar.gz /var/lib/jenkins
+systemctl start jenkins
+tar czf cfg.tar.gz /var/lib/jenkins/{config.xml,jobs,credentials.xml,users}
+```
 
-```groovy
-// vars/buildImage.groovy（在共享库仓库里）
-def call(Map cfg) {
-  sh """
-    docker build -t ${cfg.image}:${cfg.tag} .
-    docker push ${cfg.image}:${cfg.tag}
-  """
-}
+### 输出怎么读
+
+- **Executor 与 Agent**：Agent 是执行机节点，Executor 是节点上的并发槽位；一台 agent 可配多个 executor。排队是等 executor 空闲，不是等新机器。
+- **Pending 队列**：任务一直 `Pending` 说明没有匹配 label 的空闲 agent；先核对 label 表达式与在线节点。
+- **`NotSerializableException`**：流水线 CPS 序列化要求，在 `@NonCPS` 方法里用不可序列化对象（如 JsonSlurper）即可，别在主线程直接持有。
+- **日志打码**：`withCredentials` 注入的变量在日志里显示为 `****`；若密码出现在明文日志，说明是在 Groovy 字符串里拼了凭据。
+- **构建历史拖慢 UI**：默认保留全部构建，磁盘涨且页面卡；用 `buildDiscarder` 限制保留条数与产物数。
+
+### 触发与共享库
+
+```
+GitHub/GitLab → Jenkins：装 Git/GitHub 插件，任务勾 hook 触发，仓库配 webhook
+内网收不到公网 webhook：走带鉴权的反代，或用 pollSCM 轮询（延迟约 1 分钟）
 ```
 
 ```groovy
-// Jenkinsfile 里
+// 共享库：把标准流程固化成 vars/*.groovy，各项目复用
 @Library('my-shared-lib') _
 buildImage(image: 'app', tag: env.GIT_COMMIT.take(7))
 ```
 
-**用途**：把"标准流程"固化成库，各项目复用（也便于统一升级）。
+### 判据表
 
-## 十、备份与恢复
+| 现象 | 先看什么 | 结论 |
+| --- | --- | --- |
+| 任务一直排队 | 队列与 agent label | 无匹配空闲 executor，不是构建本身慢 |
+| 命令退出码 1 | 步骤前面的输出 | 脚本失败，先看具体报错再谈重试 |
+| 凭据找不到 | credentialsId 与作用域 | ID 拼错或凭据限定了别的范围 |
+| 构建占满 controller | 内置节点上的步骤 | 构建必须下放到 agent，controller 只调度 |
+| 依赖每次重装 | workspace/缓存卷 | 挂缓存卷或 `reuseNode`，别每次全新拉依赖 |
 
-```bash
-# 最简单：整个 JENKINS_HOME（停服务后拷）
-systemctl stop jenkins
-tar czf jenkins-backup.tar.gz /var/lib/jenkins
-systemctl start jenkins
+### 五个坑
 
-# 只备份配置（不含构建历史）
-tar czf cfg.tar.gz /var/lib/jenkins/{config.xml,jobs,credentials.xml,users}
-```
-
-**注意**：`credentials.xml` 里的密钥依赖 `$JENKINS_HOME/secret.key`（要一起备份，否则凭据不可用）。
-
-## 十一、检查清单
-
-```
-□ Controller 不跑构建（只用 agent）
-□ 有 timeout（防卡死占用 agent）
-□ 有 buildDiscarder（限制历史）
-□ 凭据用 withCredentials（不拼字符串）
-□ agent 有 label 区分（builder / docker）
-□ 失败有通知
-□ 关键分支有 input 审批
-□ 依赖有缓存（不每次重装）
-□ 配置有备份（含 secret.key）
-□ Shared Library 固化标准流程
-□ 定期清理 workspace
-```
+1. **Controller 上跑构建**：内置节点执行重步骤会让 UI 与调度一起卡；Controller 只做调度，构建一律走 agent。
+2. **executor 与 agent 混淆**：扩容要分清是加执行机（agent）还是加并发槽（executor）；单 agent 多 executor 能提并发，但受机器资源上限约束。
+3. **Groovy 拼凭据进日志**：把密码写进字符串会被记录到构建日志；必须用 `withCredentials` 注入，且定期轮换泄露风险高的凭据。
+4. **备份漏 `secret.key`**：`credentials.xml` 里的密文依赖 `$JENKINS_HOME/secret.key`，只备凭据文件不带密钥，恢复后凭据全部不可用。
+5. **`@NonCPS` 用错位置**：不可序列化对象只在 `@NonCPS` 方法内使用；在流水线主线程直接持有会抛 `NotSerializableException`，不要靠关序列化校验绕过。

@@ -1,6 +1,6 @@
 ---
 title: tcpdump 抓包速查
-summary: 五个必备参数、常用过滤表达式、按方向抓、存盘与读盘、以及"抓了但看不出问题"的三个原因。
+summary: 必备参数与过滤表达式，主机端口抓包，存盘读盘与 SYN/RST 重传判读，缓冲与权限，抓错位置看不出问题五个坑。
 group: 网络
 order: 5
 tags: [tcpdump, 网络, 排障]
@@ -8,32 +8,31 @@ tags: [tcpdump, 网络, 排障]
 
 ### 五个必备参数
 
+抓包先把基础参数配好：指定网卡、关闭解析、抓完整包、限制数量、写文件。下面一条命令覆盖最常用组合。
+
 ```bash
 tcpdump -i eth0 -nn -s0 -c 100 -w out.pcap
 ```
 
-| 参数 | 作用 |
-| --- | --- |
-| `-i eth0` | 指定网卡（`any` 表示所有） |
-| `-nn` | 不做 DNS/端口名解析（快，且不产生额外流量） |
-| `-s0` | 抓完整包（默认可能截断） |
-| `-c 100` | 抓 100 个就停（防止文件爆炸） |
-| `-w out.pcap` | 写文件而不是打印 |
+| 参数 | 作用 | 说明 |
+| --- | --- | --- |
+| `-i eth0` | 指定网卡 | `any` 表示所有网卡；不确定网卡先 `ip link` 看 |
+| `-nn` | 不做 DNS/端口名解析 | 解析慢且会产生额外流量，排障一律加 |
+| `-s0` | 抓完整包 | 默认可能截断，取内容必须设 0 |
+| `-c 100` | 抓 100 个就停 | 防止文件无限膨胀 |
+| `-w out.pcap` | 写二进制文件 | 不打印到屏幕，留待 Wireshark/tshark 分析 |
 
-读包：
+`-i any` 能收多网卡流量，但部分抓包细节不如指定网卡；容器、虚拟机流量常落在 `veth`、`br0` 等虚拟接口上。只做实时观察可以不写 `-w`，直接打印；要复盘或转交分析务必存盘。
 
-```bash
-tcpdump -nn -r out.pcap | head -20
-tcpdump -nn -r out.pcap 'tcp port 8080'
-```
+### 常用过滤表达式
 
-### 常用过滤
+过滤条件按主机、端口、网络组合，用 `and`/`or`/`not` 连接；多词条件加引号避免被 shell 拆开。
 
 ```bash
 # 按主机
 tcpdump -nn host 10.0.0.5
-tcpdump -nn src 10.0.0.5
-tcpdump -nn dst 10.0.0.5
+tcpdump -nn src 10.0.0.5          # 源地址
+tcpdump -nn dst 10.0.0.5          # 目的地址
 
 # 按端口
 tcpdump -nn port 8080
@@ -43,73 +42,103 @@ tcpdump -nn src port 443
 tcpdump -nn net 10.0.0.0/24
 tcpdump -nn 'not net 10.0.0.0/24'
 
-# 组合
+# 组合条件
 tcpdump -nn 'host 10.0.0.5 and tcp port 8080'
 
 # 只看 SYN（判断有没有连上来）
 tcpdump -nn 'tcp[tcpflags] & tcp-syn != 0'
-
 # 只看 RST（判断是否被拒绝）
 tcpdump -nn 'tcp[tcpflags] & tcp-rst != 0'
-
-# HTTP 请求行（需要未加密）
-tcpdump -nn -A -s0 'tcp port 80 and tcp[((tcp[12]&0xf0)>>2):4] = 0x47455420'
 
 # ICMP（丢包/MTU 问题）
 tcpdump -nn icmp
 tcpdump -nn icmp6
 ```
 
-### 常用场景
+表达式里 `src`/`dst` 修饰主机或端口；`not` 排除内网或已知噪音。HTTP 请求行过滤只对未加密流量有效，HTTPS/QUIC 看不到明文内容。复杂过滤先在小流量样本上验证，确认命中预期再上生产抓。
+
+### 存盘与读盘
+
+存盘用 `-w`，读盘用 `-r`；大文件交给 tshark/Wireshark 做字段提取比纯文本翻包高效。
 
 ```bash
-# ① 服务"连不上"：抓 SYN 与 RST
-tcpdump -nn -i eth0 'host 10.0.0.9 and tcp port 8080'
+# 存盘后回读
+tcpdump -nn -r out.pcap | head -20
+tcpdump -nn -r out.pcap 'tcp port 8080'
 
-# ② 丢包：看有没有重传
-tcpdump -nn -i eth0 'tcp port 8080' | grep -c retrans
-
-# ③ DNS 解析慢
-tcpdump -nn udp port 53
-
-# ④ MTU 问题（ICMP frag needed）
-tcpdump -nn 'icmp and icmp[icmptype] == 3'
-
-# ⑤ 大量抓包后分析（用 wireshark/tshark）
+# 用 tshark 提取 HTTP 主机与路径（需装 tshark）
 tshark -r out.pcap -Y 'http.request' -T fields -e http.host -e http.request.uri | head
 ```
 
-### 判断口诀
+读盘时过滤表达式与实时抓包一致。`-r` 不产生网络流量，可离线反复分析。pcap 文件大小与包量、包长相关，生产抓包先限定端口与主机，避免文件过大。需要把包拷出分析时注意包里可能含敏感明文，按内部规定留存与转交。
 
-| 抓到什么 | 说明 |
-| --- | --- |
-| SYN 有，SYN-ACK 无 | 服务没监听 / 防火墙 DROP |
-| SYN 有，RST 回 | 端口关闭或明确拒绝 |
-| SYN 重传多次 | 对端不可达或被丢 |
-| 数据包有 retrans | 链路质量差或拥塞 |
-| 只有单向流量 | 路由/回程问题 |
-| `Frag needed` | MTU 不匹配 |
+在线抓包只做初步判断，真正的字段提取与会话追踪放到离线工具：`tshark` 按显示过滤表达式筛包、按流追踪，Wireshark 能图形化看 TCP 时序与重传。两端同时抓包时先对齐时钟，时间戳误差会让来回会话对不上；必要时在包里记录采集时刻与采集主机，避免事后无法还原现场。环回流量用 `-i lo`，本机自测服务之间的调用要在环回口抓。
 
-### 三个"抓了但看不出问题"的原因
-
-1. **抓错网卡**：容器/虚拟机流量在 `veth`/`br0` 上，不在 `eth0`。
-2. **被加密**：HTTPS/QUIC 看不到内容，只能看握手与流量大小。
-3. **抓的位置不对**：在客户端抓只能证明"发出去了"，证明不了"对端收到了"——要两端同时抓。
-
-### 权限与性能
+### 常用组合
 
 ```bash
-# 需要 root 或 CAP_NET_RAW
-sudo tcpdump ...
+# ① 服务"连不上"：抓 SYN 与 RST，看握手走到哪一步
+tcpdump -nn -i eth0 'host 10.0.0.9 and tcp port 8080'
 
-# 高流量下加缓冲，避免丢包
-tcpdump -i eth0 -nn -B 4096 -w out.pcap
-```
+# ② 判断有没有丢包：统计重传次数
+tcpdump -nn -i eth0 'tcp port 8080' | grep -c retrans
 
-`-B` 设置缓冲区（KB），流量大时不加会因内核缓冲满而丢包——**抓包工具自己丢包，会让你误判**。
+# ③ DNS 解析慢：抓 UDP 53 看查询与响应往返
+tcpdump -nn udp port 53
 
-生产上抓包要限时：
+# ④ MTU 问题：抓 ICMP 不可达（frag needed）
+tcpdump -nn 'icmp and icmp[icmptype] == 3'
 
-```bash
+# ⑤ 限时抓包留证，避免文件与缓冲堆积
 timeout 30 tcpdump -i eth0 -nn -s0 -w /tmp/cap.pcap 'port 8080'
 ```
+
+场景①先看 SYN 有没有发出、SYN-ACK 有没有回来；场景②重传多指向链路质量或拥塞；场景③慢在解析还是上游 DNS；场景④分片不可达对应 MSS/MTU 不匹配。每条场景先收敛过滤条件，再扩大抓包范围。
+
+抓包定位链路问题时，把一次完整交互的请求与响应按时间串起来：先确认 SYN 握手成功，再看应用层请求包是否发出、响应包是否回来。握手正常但应用超时，多半不是连通性问题，要回到服务端日志与处理耗时；握手就不通，才继续往防火墙、路由、监听方向查。判断单向还是双向异常，一定要同时记录源目地址端口，避免把回程问题当成前端故障。
+
+### 输出怎么读
+
+每行抓包记录含时间、源主机端口、目的主机端口与 flags。TCP flags 决定连接状态，是判断握手与异常的关键。
+
+| 抓到什么 | flags / 现象 | 说明 |
+| --- | --- | --- |
+| SYN 有，SYN-ACK 无 | `[S]` 单向 | 服务没监听或防火墙 DROP |
+| SYN 有，RST 回 | `[R]` | 端口关闭或明确拒绝 |
+| SYN 多次重传 | `[S]` 重复出现 | 对端不可达或中间被丢 |
+| 数据包带 retrans | 重传标记 | 链路质量差或网络拥塞 |
+| 只有单向流量 | 缺回程包 | 路由或回程路径问题 |
+| Frag needed | ICMP type 3 | MTU 不匹配，分片被拒 |
+
+`[S]` SYN、`[S.]` SYN-ACK、`[P.]` PSH 数据、`[F.]` FIN 正常关闭、`[R]` RST 拒绝。完整三次握手应看到 `[S]` → `[S.]` → `[P.]`；只有 `[S]` 没有回应，问题在对端或防火墙。
+
+### 权限与缓冲性能
+
+抓包需要 root 或 `CAP_NET_RAW` 能力；普通用户直接跑会报权限错误。高流量链路要加大内核缓冲，否则缓冲满了抓包工具自己丢包，会让人误判成网络丢包。
+
+```bash
+sudo tcpdump ...                          # 需要 root 或 CAP_NET_RAW
+tcpdump -i eth0 -nn -B 4096 -w out.pcap  # -B 设缓冲区（KB），防缓冲满丢包
+```
+
+`-B` 单位是 KB，流量大时适当调大；缓冲不足时 tcpdump 会在统计里报 dropped 计数。生产抓包务必限时（`timeout`）、限包量（`-c`）、限条件（端口/主机），不要在高流量网卡上裸抓全量。抓包本身占 CPU 与磁盘，高峰时段谨慎操作。
+
+看抓包统计可在命令结束后留意 dropped 与 captured 计数：captured 是抓到的包数，dropped 是缓冲不足被内核丢弃的包；两者差距大说明缓冲或条件不够，结论不能只基于已抓到的部分。抓不到期望包时先回过滤条件，确认协议、方向、端口与地址都没写反，再怀疑链路本身。
+
+### 判据表
+
+| 现象 | 首查 | 结论方向 |
+| --- | --- | --- |
+| 包抓不到 | 网卡与过滤条件 | 抓错接口或条件把目标包排除了 |
+| 握手只到 SYN | 服务监听与防火墙 | 未监听或被 DROP |
+| 频繁重传 | 链路与拥塞 | 质量差、带宽满或中间设备丢包 |
+| 看不到明文 | 加密协议 | HTTPS/QUIC 只能看握手与流量大小 |
+| 包量对不上 | 缓冲 dropped | 工具自身丢包，加大 `-B` 或收窄条件 |
+
+### 五个坑
+
+1. **抓错网卡**：容器/虚拟机流量在 `veth`、`br0` 上，不在 `eth0`；先 `ip link` 与 `ip addr` 确认流量走哪个接口，再 `-i` 指定。
+2. **被加密仍想看内容**：HTTPS、QUIC 加密后抓不到明文，只能看握手、证书与包大小；内容问题要在服务端日志或 TLS 解密环境里查。
+3. **抓的位置不对**：在客户端抓只能证明"发出去了"，证明不了对端收到；判断双向链路要两端同时抓包对齐时间戳。
+4. **不加 `-s0` 截断包**：默认 snaplen 可能只留包头，应用层内容被切掉；要看报文内容必须 `-s0`。
+5. **高流量裸抓不限量**：不加 `-c`、`timeout` 与过滤条件，pcap 迅速膨胀、缓冲丢包；先收敛条件，限时限包再落盘。

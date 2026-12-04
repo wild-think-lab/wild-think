@@ -1,143 +1,113 @@
 ---
 title: K8s 排障速查
-summary: 按"Pod 起不来、网络不通、服务 502、节点异常、存储挂不上"五类现象直接跳到对应命令，附判断依据。
+summary: 按 Pod 起不来、网络不通、服务 502、节点异常、存储挂不上五类现象跳命令，附状态对症表与端点判读。
 group: 容器与 K8s
 order: 7
 tags: [k8s, 排障, kubectl]
 ---
 
-## 一、Pod 起不来
+### 基础命令
 
 ```bash
-kubectl get pods -A -o wide | grep -v Running
-kubectl describe pod <pod> -n <ns>          # 看 Events，90% 的答案在这里
-kubectl logs <pod> -n <ns> --previous       # 崩溃前的日志
-kubectl get events -n <ns> --sort-by=.lastTimestamp | tail -20
+kubectl get pods -A -o wide | grep -v Running      # 先看哪些 Pod 不在跑
+kubectl describe pod <pod> -n <ns>                  # Events 是最直接的线索
+kubectl logs <pod> -n <ns> --previous               # 崩溃前一个容器的日志
+kubectl get events -n <ns> --sort-by=.lastTimestamp | tail -20  # 事件按时间排序
+kubectl get endpoints <svc> -n <ns>                 # 服务后端端点是否就绪
+kubectl top pod -A --sort-by=memory | head -20      # 内存占用排行（需 metrics-server）
 ```
 
-按状态对症：
+排障固定顺序：先 `get` 看状态，再 `describe` 读 Events，然后 `logs`（含 `--previous`）看应用说了什么，最后才进网络、节点、存储分层核查。不要一上来删 Pod，删除会带走退出码与事件。
 
-| 状态 | 首查 |
-| --- | --- |
-| `ImagePullBackOff` | 镜像名/tag 是否存在；`imagePullSecrets` 是否正确；节点能否拉取 |
-| `CrashLoopBackOff` | `--previous` 日志；启动命令；配置/密钥挂载 |
-| `Pending` | `describe` 看"0/N nodes available"：资源不足 / 污点 / 亲和性 / PVC 未绑定 |
-| `CreateContainerConfigError` | ConfigMap/Secret 缺失或 key 名错 |
-| `OOMKilled` | `limits.memory` 太小；容器内真实内存用量 |
-| `Terminating` 卡住 | finalizer；`kubectl patch pod <pod> -p '{"metadata":{"finalizers":null}}'` |
-
-资源是否够：
+### 常用组合
 
 ```bash
+# ① Pod 起不来：状态 → 事件 → 上次日志 → 资源
+kubectl get pod <pod> -n <ns>
+kubectl describe pod <pod> -n <ns>
+kubectl logs <pod> -n <ns> --previous
 kubectl describe node <node> | grep -A5 'Allocated resources'
-kubectl get pod <pod> -o jsonpath='{.spec.containers[0].resources}'
+
+# ② 网络不通：从 Pod 内解析与连通，再看 DNS 与端点
+kubectl exec -it <pod> -- sh -c 'getent hosts svc; nc -zv svc 80'
+kubectl run -it --rm dns-test --image=busybox --restart=Never -- nslookup kubernetes.default
+kubectl get endpoints <svc> -n <ns>
+
+# ③ 访问 502/503：Ingress → Service → 后端逐层看
+kubectl describe ingress <ing> -n <ns>
+kubectl get endpoints <svc> -n <ns>
+kubectl logs -n ingress-nginx deploy/ingress-nginx-controller | tail -30
+
+# ④ 节点异常：状态条件、资源、kubelet 与运行时
+kubectl describe node <node> | grep -A8 Conditions
+systemctl status kubelet containerd
+journalctl -u kubelet -n 100 --no-pager | grep -iE 'error|fail'
+
+# ⑤ 存储挂不上：PVC、PV、存储类逐条核对
+kubectl get pvc -A
+kubectl describe pvc <pvc> -n <ns>
+kubectl get pv; kubectl get sc
+
+# ⑥ 容器里没有 shell：用临时调试容器挂进目标容器
+kubectl debug -it <pod> --image=nicolaka/netshoot --target=<container>
 ```
 
-## 二、网络不通
+### 输出怎么读
+
+- `describe pod` 的 Events 从上到下按时间排列，最新事件在末尾；调度失败、拉镜像失败、探针失败、卷挂载失败都会写明原因与对象。
+- 端点列表为空：要么 selector 标签没匹配上，要么后端 Pod 没通过就绪探针，或 Pod 正处于 Terminating。
+- 容器状态里 `restartCount` 增长说明反复崩溃；`lastState` 给出上次退出码与原因，配合 `--previous` 日志定位。
+- 节点 Conditions 看 `Ready`、`DiskPressure`、`MemoryPressure`、`PIDPressure`、`NetworkUnavailable`，异常条件会标出触发阈值。
+- PVC 事件里 `Pending` 的原因通常直接写出：存储类不存在、无匹配 PV、供给器未运行或访问模式不匹配。
+
+### Pod 状态对症
+
+| 状态 | 首查方向 |
+| --- | --- |
+| `ImagePullBackOff` | 镜像名/tag 是否存在，imagePullSecret 是否正确，节点能否拉取 |
+| `CrashLoopBackOff` | `--previous` 日志、启动命令、配置与密钥挂载 |
+| `Pending` | describe 看资源不足、污点、亲和性、PVC 是否绑定 |
+| `CreateContainerConfigError` | ConfigMap/Secret 缺失或 key 名写错 |
+| `OOMKilled` | limits.memory 太小，对照容器真实内存用量 |
+| `Terminating` 卡住 | finalizer 未释放，必要时 patch 清空 finalizers |
+
+### 网络与入口排查
 
 ```bash
-# 1. 从 Pod 内测（用临时容器或 exec）
-kubectl exec -it <pod> -- sh -c 'getent hosts svc; nc -zv svc 80'
-
-# 2. DNS 是否正常
-kubectl run -it --rm dns-test --image=busybox --restart=Never -- nslookup kubernetes.default
-
-# 3. Service 有没有 Endpoints
-kubectl get endpoints <svc> -n <ns>
 kubectl get endpointslice -n <ns> -l kubernetes.io/service-name=<svc>
-
-# 4. Service 端口 vs 容器端口
 kubectl get svc <svc> -o yaml | grep -A5 ports
 kubectl get pod <pod> -o jsonpath='{.spec.containers[*].ports}'
 ```
 
-**Endpoints 为空**的四个原因：
+- 502：上游 Pod 拒绝连接，常见于端口错、进程未起、探针过松。
+- 503：没有可用 Endpoints。
+- 404：路径或 rewrite 配置错，或 host 不匹配。
+- 504：上游超时，查 `proxy-read-timeout` 与后端处理速度。
 
-```
-① selector 标签不匹配（最常见）
-② Pod 未 Ready（探针失败）
-③ 命名空间不对
-④ Pod 在 Terminating
-```
+Service 的 `port`、`targetPort` 与容器 `containerPort` 要逐一对齐；targetPort 指错端口时端点可能存在但转发连不上。
 
-## 三、访问返回 502 / 503
+临时容器调试时注意：`--target` 挂进目标容器的命名空间，只读文件系统与进程视图跟随目标；用完即删，不要把调试镜像长期留在业务命名空间。事件跨命名空间排查用 `kubectl get events -A --sort-by=.lastTimestamp | tail -30`，避免只盯着单个 ns 漏掉根因事件。
 
-```bash
-# Ingress → Service → Pod 逐层看
-kubectl describe ingress <ing> -n <ns>       # 看 Backends 与 Events
-kubectl get endpoints <svc> -n <ns>
-kubectl logs -n ingress-nginx deploy/ingress-nginx-controller | tail -30
-```
-
-| 现象 | 原因 |
-| --- | --- |
-| 502 | 上游 Pod 拒绝连接（端口错、进程未起、探针过松） |
-| 503 | 无可用 Endpoints |
-| 404 | 路径/rewrite 配置错，或 host 不匹配 |
-| 504 | 上游超时（`proxy-read-timeout` 或后端慢） |
-
-## 四、节点异常
+### 节点与存储
 
 ```bash
-kubectl get nodes
-kubectl describe node <node> | grep -A8 Conditions
-kubectl top node                              # 需要 metrics-server
-# 节点上
-systemctl status kubelet containerd
-journalctl -u kubelet -n 100 --no-pager | grep -iE 'error|fail'
-df -h; df -i; free -m
+kubectl top node                      # 节点资源占用
+df -h; df -i; free -m                 # 磁盘、inode、内存
+kubectl get pvc -A; kubectl describe pvc <pvc> -n <ns>
 ```
 
 | 现象 | 首查 |
 | --- | --- |
-| `NotReady` | 磁盘/inode 满、内存耗尽、containerd 挂、时钟漂移 |
-| `DiskPressure` | `df -h` 根分区；kubelet 驱逐阈值（默认 10%） |
-| Pod 被驱逐 | `kubectl describe pod` 看 `Reason: Evicted` |
-| 调度不上 | 污点 `kubectl describe node | grep Taints` |
+| 节点 `NotReady` | 磁盘/inode 满、内存耗尽、containerd 挂、时钟漂移 |
+| `DiskPressure` | 根分区占用，kubelet 驱逐阈值默认约 10% |
+| Pod 被驱逐 | describe 看 `Reason: Evicted` |
+| 调度不上 | 污点与容忍，`describe node | grep Taints` |
+| PVC `Lost` | 底层存储被删，需重新核对卷与备份 |
 
-## 五、存储挂不上
+### 五个坑
 
-```bash
-kubectl get pvc -A
-kubectl describe pvc <pvc> -n <ns>            # Events 里通常直接说明原因
-kubectl get pv
-kubectl get sc
-```
-
-| 状态 | 原因 |
-| --- | --- |
-| `Pending`（PVC） | StorageClass 不存在 / 无匹配 PV / provisioner 未运行 |
-| `Pending`（Pod） | PVC 未 Bound，或多节点挂载冲突（RWO） |
-| `Lost` | 底层存储被删 |
-| 挂载超时 | NFS/Ceph 服务端不可达；`mountOptions` 错 |
-
-## 六、常用"一把梭"
-
-```bash
-# Pod 里没有 shell 时用临时容器
-kubectl debug -it <pod> --image=nicolaka/netshoot --target=<container>
-
-# 看 Pod 重启历史与上次退出码
-kubectl get pod <pod> -o jsonpath='{.status.containerStatuses[*].restartCount}'
-kubectl get pod <pod> -o jsonpath='{.status.containerStatuses[*].lastState}'
-
-# 强制删除卡住的 Pod
-kubectl delete pod <pod> --grace-period=0 --force
-
-# 事件全量按时间排序（跨命名空间）
-kubectl get events -A --sort-by=.lastTimestamp | tail -30
-
-# 资源用量排行
-kubectl top pod -A --sort-by=memory | head -20
-```
-
-## 七、判断顺序（背下来）
-
-```
-① kubectl get pods → 状态是什么
-② kubectl describe → Events 说了什么
-③ kubectl logs（含 --previous）→ 应用说了什么
-④ 网络：Endpoints 在不在
-⑤ 节点：资源、污点、kubelet
-⑥ 存储：PVC 绑定状态
-```
+1. **不读事件直接删 Pod**：退出码、崩溃日志与调度原因随旧容器消失；先 describe 读 Events、logs --previous 取证，确认根因再处置。
+2. **只看 Service 有 IP 不看端点**：ClusterIP 存在但后端无端点时请求照样打不通；排网络先查 endpoints 与 readiness。
+3. **把 137 一律当应用崩溃**：OOM 回收与普通异常退出要区分，先核对 limits 与内存峰值，再回应用查泄漏。
+4. **坏节点不隔离继续落新 Pod**：NotReady 节点应先 cordon 并排空，再登主机查运行时、网络与磁盘，修好后恢复接纳。
+5. **存储挂不上只看 PVC**：Pending 要顺着存储类、供给器、PV 与后端存储逐层查；RWO 卷多节点挂载冲突也会让 Pod 卡 Pending。

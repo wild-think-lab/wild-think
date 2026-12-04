@@ -68,4 +68,4 @@ const interview = defineCollection({
   }),
 });
 
-const collections = { posts, learn, sheets, interview };
+export const collections = { posts, learn, sheets, interview };
