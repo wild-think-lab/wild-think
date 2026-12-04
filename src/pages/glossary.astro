@@ -2,10 +2,11 @@
 import BaseLayout from '../layouts/BaseLayout.astro';
 import Icon from '../components/Icon.astro';
 import { GLOSSARY, TERM_TOTAL } from '../data/glossary';
+import { u } from '../lib/url';
 ---
 <BaseLayout
   title="技术术语表"
-  description="运维、网络、云原生、数据、安全、监控、AI 基础设施的高频术语，一句话讲清它到底解决什么问题，可搜索。"
+  description="运维、网络、云原生、数据、安全、监控、AI 基础设施的 221 条高频术语，每条写三层：是什么、什么时候该想到它、最容易踩的坑。可搜索。"
   active="glossary"
 >
   <section class="section">
@@ -14,13 +15,14 @@ import { GLOSSARY, TERM_TOTAL } from '../data/glossary';
         <div class="kicker">GLOSSARY · 术语表</div>
         <h1>先对齐词，<br />再谈技术</h1>
         <p>
-          面试、评审、看文档时最常见的卡点不是不会，而是"同一个词各自理解不同"。这里每条只写一句：它到底解决什么问题、什么时候该想到它。
+          面试、评审、看文档时最常见的卡点不是不会，而是"同一个词各自理解不同"。每条都写三层：它是什么、什么时候该想到它、最容易踩哪个坑——第三层才是真正区分"背过"和"用过"的地方。
         </p>
       </div>
 
       <div class="sheet-stats">
         <div><b>{TERM_TOTAL}</b><span>条术语</span></div>
         <div><b>{GLOSSARY.length}</b><span>个领域</span></div>
+        <div><b>{TERM_TOTAL * 2}</b><span>条判据与坑</span></div>
       </div>
 
       <div class="gl-bar">
@@ -42,16 +44,38 @@ import { GLOSSARY, TERM_TOTAL } from '../data/glossary';
           <section class="gl-group" data-group={g.id}>
             <div class="gl-group-head">
               <h2>{g.name}<em>{g.en}</em></h2>
-              <span class="gl-num">{g.terms.length}</span>
+              <div class="gl-group-side">
+                {g.topic && (
+                  <a class="gl-topic" href={u(`/topics/${g.topic}`)}>
+                    相关专题
+                    <Icon name="arrowRight" size={12} />
+                  </a>
+                )}
+                <span class="gl-num">{g.terms.length}</span>
+              </div>
             </div>
             <dl class="gl-list">
               {g.terms.map((t) => (
-                <div class="gl-item" data-k={`${t.term} ${t.en ?? ''} ${t.def}`.toLowerCase()}>
+                <div class="gl-item" data-k={`${t.term} ${t.en ?? ''} ${t.def} ${t.use ?? ''} ${t.trap ?? ''}`.toLowerCase()}>
                   <dt>
                     <span class="gl-term">{t.term}</span>
                     {t.en && <span class="gl-en">{t.en}</span>}
                   </dt>
-                  <dd>{t.def}</dd>
+                  <dd>
+                    <p class="gl-def">{t.def}</p>
+                    {t.use && (
+                      <p class="gl-use">
+                        <b>何时用</b>
+                        {t.use}
+                      </p>
+                    )}
+                    {t.trap && (
+                      <p class="gl-trap">
+                        <b>坑</b>
+                        {t.trap}
+                      </p>
+                    )}
+                  </dd>
                 </div>
               ))}
             </dl>
