@@ -2,6 +2,7 @@
 import BaseLayout from '../layouts/BaseLayout.astro';
 import Icon from '../components/Icon.astro';
 import toolbox from '../data/toolbox.json';
+import { GROUP_NOTES } from '../data/toolbox-notes';
 
 type Item = { name: string; url: string; desc: string };
 type Group = { group: string; items: Item[] };
@@ -66,11 +67,25 @@ const hosts = new Set(
       .filter(Boolean)
   )
 );
+
+// 「先试这三个」：按名字在组内找回真实链接，找不到就跳过
+const picksFor = (g: Group) => {
+  const note = GROUP_NOTES[plain(g.group)];
+  if (!note) return [];
+  return note.try
+    .map((n) => {
+      const hit = g.items.find((i) => i.name === n);
+      return hit ? { name: hit.name, url: hit.url } : null;
+    })
+    .filter((x): x is { name: string; url: string } => Boolean(x));
+};
+
+const notedCount = groups.filter((g) => GROUP_NOTES[plain(g.group)]).length;
 ---
 
 <BaseLayout
   title="工具箱"
-  description="野生思考工具箱：26 个分类、789 个技术站点与在线工具，覆盖效率、Linux、网络调试、云原生、安全、AI、开发与生活场景，全部可跳转。"
+  description="野生思考工具箱：26 个分类、789 个技术站点与在线工具，每一组都写明解决什么问题、什么场景会打开、先试哪三个。"
   active="toolbox"
 >
   <section class="section tool-page">
@@ -80,7 +95,7 @@ const hosts = new Set(
         <h1>把好用的工具，<br />收进一座随身的小仓库</h1>
         <p>
           日常排障、写代码、查资料、做图会反复打开的那些站点，按场景收在这里。
-          每条都能直接跳转，带一句话说明它到底解决什么问题——不用再靠记忆去翻收藏夹。
+          每组开头写清三件事：这组解决什么问题、什么场景会用到、先试哪三个。
         </p>
       </div>
 
@@ -89,6 +104,27 @@ const hosts = new Set(
         <div class="stat"><b>{totalItems}</b><span>个工具 / 站点</span></div>
         <div class="stat"><b>{hosts.size}</b><span>个独立域名</span></div>
         <div class="stat"><b>{withDesc}</b><span>条带用途说明</span></div>
+      </div>
+
+      <div class="tb-how">
+        <div class="tb-how-head">
+          <h3>怎么用这一页</h3>
+          <span class="mono">HOW TO USE</span>
+        </div>
+        <div class="tb-how-grid">
+          <div class="tb-how-col">
+            <h4>有明确目标：直接搜</h4>
+            <p>知道工具名就按 <kbd>/</kbd> 聚焦搜索框打名字；只记得用途就打用途，比如「端口」「截图」「镜像」。</p>
+          </div>
+          <div class="tb-how-col">
+            <h4>没目标：按场景找组</h4>
+            <p>左边目录按使用场景排，不按公司品牌。先从「你现在要解决的事」找到组，再看组头的「先试这三个」。</p>
+          </div>
+          <div class="tb-how-col">
+            <h4>找不到：说明该自己写了</h4>
+            <p>如果翻遍全站都没有顺手的工具，通常意味着需求太贴近你的内网环境——这类事写个十行脚本比找网站靠谱。</p>
+          </div>
+        </div>
       </div>
 
       <div class="tool-search">
@@ -124,15 +160,33 @@ const hosts = new Set(
 
         <div class="tool-body" id="tool-body" data-src={dataUrl}>
           {
-            groups.map((g, i) => (
-              <section class="tool-group" id={gid(i)} data-group={plain(g.group)} data-gi={i}>
-                <h2 class="tool-group-title">
-                  {g.group}
-                  <em data-n={g.items.length}>{g.items.length}</em>
-                </h2>
-                <div class="tool-grid" />
-              </section>
-            ))
+            groups.map((g, i) => {
+              const note = GROUP_NOTES[plain(g.group)];
+              const picks = picksFor(g);
+              return (
+                <section class="tool-group" id={gid(i)} data-group={plain(g.group)} data-gi={i}>
+                  <h2 class="tool-group-title">
+                    {g.group}
+                    <em data-n={g.items.length}>{g.items.length}</em>
+                  </h2>
+                  {note && (
+                    <div class="tnote">
+                      <p class="tnote-use">{note.use}</p>
+                      <p class="tnote-when"><b>什么时候会打开</b>{note.when}</p>
+                      {picks.length > 0 && (
+                        <p class="tnote-try">
+                          <b>先试这三个</b>
+                          {picks.map((p) => (
+                            <a href={p.url} target="_blank" rel="noopener noreferrer">{p.name}</a>
+                          ))}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  <div class="tool-grid" />
+                </section>
+              );
+            })
           }
           <div class="tool-empty" id="tool-empty" hidden>
             没有匹配的工具，换个关键词试试。
@@ -140,9 +194,35 @@ const hosts = new Set(
         </div>
       </div>
 
+      <div class="tb-rules">
+        <h3>收录与排除</h3>
+        <div class="tb-rules-grid">
+          <div class="tb-rules-col">
+            <h4>会收进来的</h4>
+            <ul>
+              <li>打开就能用、不需要先注册一长串信息的</li>
+              <li>还在维护，最近一年内有更新的</li>
+              <li>免费额度够用来判断好坏，值不值得付费自己决定</li>
+              <li>同类里能说清差异的，只留一两个代表</li>
+            </ul>
+          </div>
+          <div class="tb-rules-col">
+            <h4>不收的</h4>
+            <ul>
+              <li>要装客户端才能用、或者强推全家桶的</li>
+              <li>域名过期、常年 502、跳转到赌博广告的</li>
+              <li>「在线破解」「免费会员」这一类来路不明的站</li>
+              <li>需要上传密钥、生产日志才能用的在线工具（风险不对等）</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
       <p class="tool-note">
         收录原则：只留还在维护、打开就能用的站点；分类按使用场景而非公司品牌划分。
-        敏感数据不要往第三方在线工具里贴——尤其是内网地址、密钥、生产日志。
+        {notedCount} 个分类写了用途说明与推荐起点，其余分组只列链接。
+        <br />
+        敏感数据不要往第三方在线工具里贴——尤其是内网地址、密钥、生产日志：这些内容一旦上传，你无法确认它被存了多久、给谁看过。
         <br />
         初始清单参考了公开的技术导航站点（Zinx 工具箱，xiaopangq.github.io），本站重新分类、去重并逐条核对可用性，文字说明为本站重写。
       </p>
@@ -293,4 +373,172 @@ const hosts = new Set(
     );
     for (const s of shells) ioSide.observe(s);
   </script>
+
+  <style>
+    .tb-how {
+      margin: 0 0 22px;
+      padding: 18px 20px 16px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--bg-soft);
+    }
+
+    .tb-how-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 14px;
+      margin-bottom: 12px;
+    }
+
+    .tb-how-head h3 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 650;
+      color: var(--text);
+    }
+
+    .tb-how-head .mono {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.12em;
+      color: var(--dim);
+    }
+
+    .tb-how-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .tb-how-col h4 {
+      margin: 0 0 6px;
+      font-size: 12.6px;
+      font-weight: 620;
+      color: var(--text);
+    }
+
+    .tb-how-col p {
+      margin: 0;
+      font-size: 12.2px;
+      line-height: 1.75;
+      color: var(--muted);
+    }
+
+    .tb-how-col kbd {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 1px 5px;
+      border: 1px solid var(--line);
+      border-radius: 3px;
+      background: var(--panel);
+      color: var(--text);
+    }
+
+    .tnote {
+      margin: -4px 0 14px;
+      padding: 12px 14px;
+      border-left: 2px solid var(--accent);
+      background: color-mix(in srgb, var(--accent) 6%, transparent);
+      border-radius: 0 6px 6px 0;
+    }
+
+    .tnote-use {
+      margin: 0 0 6px;
+      font-size: 12.8px;
+      line-height: 1.8;
+      color: var(--text);
+    }
+
+    .tnote-when {
+      margin: 0 0 6px;
+      font-size: 12.2px;
+      line-height: 1.78;
+      color: var(--muted);
+    }
+
+    .tnote b {
+      margin-right: 8px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.08em;
+      color: var(--dim);
+    }
+
+    .tnote-try {
+      margin: 0;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.2px;
+    }
+
+    .tnote-try a {
+      font-size: 11.4px;
+      padding: 2px 8px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      color: var(--muted);
+      text-decoration: none;
+      transition: color 0.15s, border-color 0.15s;
+    }
+
+    .tnote-try a:hover {
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    .tb-rules {
+      margin: 34px 0 0;
+      padding: 20px 22px 16px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--panel);
+    }
+
+    .tb-rules h3 {
+      margin: 0 0 14px;
+      font-size: 14px;
+      font-weight: 650;
+      color: var(--text);
+    }
+
+    .tb-rules-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 24px;
+    }
+
+    .tb-rules-col h4 {
+      margin: 0 0 8px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.1em;
+      font-weight: 600;
+      color: var(--dim);
+    }
+
+    .tb-rules-col ul {
+      margin: 0;
+      padding-left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .tb-rules-col li {
+      font-size: 12.2px;
+      line-height: 1.72;
+      color: var(--muted);
+    }
+
+    @media (max-width: 860px) {
+      .tb-how-grid,
+      .tb-rules-grid {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 12px;
+      }
+    }
+  </style>
 </BaseLayout>
