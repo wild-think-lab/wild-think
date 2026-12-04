@@ -276,9 +276,11 @@ import { TRACKS, PLAN, CHECKS } from '../data/roadmap';
     }
 
     .rm-order ol li::before {
-      content: counter(rm-o) '. ';
+      content: counter(rm-o) '.';
+      margin-right: 5px;
       font-family: var(--font-mono);
-      font-size: 10px;
+      font-size: 10.5px;
+      font-weight: 600;
       color: var(--t-accent);
     }
 

@@ -6,6 +6,7 @@ import { TOPICS, CATEGORIES, topicById } from '../../lib/site';
 import { postsByTopic, postHref, fmtDate } from '../../lib/posts';
 import { COURSES } from '../../data/courses';
 import { RELATED } from '../../lib/related';
+import { TOPIC_GUIDES } from '../../data/topic-guides';
 
 export async function getStaticPaths() {
   return TOPICS.map((t) => ({ params: { id: t.id }, props: { topic: t } }));
@@ -22,6 +23,7 @@ const relCourses = (rel?.courses ?? [])
   .map((id) => COURSES.find((c) => c.id === id))
   .filter((c): c is (typeof COURSES)[number] => Boolean(c));
 const relSheets = rel?.sheets ?? [];
+const guide = TOPIC_GUIDES[topic.id];
 ---
 
 <BaseLayout
@@ -56,7 +58,7 @@ const relSheets = rel?.sheets ?? [];
     </div>
   </section>
 
-  <div class="container topic-wrap">
+  <div class="container topic-wrap" style={`--acc:${topic.accent}`}>
     <main>
       {
         topic.id === 'starter' && (
@@ -82,6 +84,34 @@ const relSheets = rel?.sheets ?? [];
           </a>
         )
       }
+
+      {guide && (
+        <div class="tg-box">
+          <div class="tg-head">
+            <h3>这一块怎么读</h3>
+            <span class="mono">HOW TO READ THIS</span>
+          </div>
+          <p class="tg-lesson">{guide.lesson}</p>
+          <div class="tg-cols">
+            <div class="tg-col">
+              <h4>建议顺序</h4>
+              <ol>
+                {guide.path.map((s) => <li>{s}</li>)}
+              </ol>
+            </div>
+            <div class="tg-col tg-traps">
+              <h4>三个常见误区</h4>
+              <ul>
+                {guide.traps.map((s) => <li>{s}</li>)}
+              </ul>
+            </div>
+          </div>
+          <p class="tg-judge">
+            <b>自测</b>
+            {guide.judge}
+          </p>
+        </div>
+      )}
 
       {(relCourses.length > 0 || relSheets.length > 0) && (
         <div class="rel-box">
@@ -185,6 +215,107 @@ const relSheets = rel?.sheets ?? [];
 </BaseLayout>
 
 <style>
+  .tg-box {
+    margin: 0 0 26px;
+    padding: 20px 22px 18px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--bg-soft);
+  }
+
+  .tg-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 14px;
+    margin-bottom: 10px;
+  }
+
+  .tg-head h3 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 650;
+    color: var(--text);
+  }
+
+  .tg-head .mono {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    color: var(--dim);
+  }
+
+  .tg-lesson {
+    margin: 0 0 16px;
+    font-size: 13px;
+    line-height: 1.85;
+    color: var(--muted);
+  }
+
+  .tg-cols {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 18px;
+  }
+
+  .tg-col h4 {
+    margin: 0 0 6px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    font-weight: 600;
+    color: var(--dim);
+  }
+
+  .tg-col ol,
+  .tg-col ul {
+    margin: 0;
+    padding-left: 17px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .tg-col li {
+    font-size: 12.3px;
+    line-height: 1.7;
+    color: var(--muted);
+  }
+
+  .tg-col li::marker {
+    color: var(--line-strong);
+    font-size: 10px;
+  }
+
+  .tg-traps h4 {
+    color: #f08a8a;
+  }
+
+  .tg-judge {
+    margin: 16px 0 0;
+    padding: 10px 12px;
+    border-left: 2px solid var(--acc, var(--accent));
+    background: color-mix(in srgb, var(--acc, var(--accent)) 7%, transparent);
+    border-radius: 0 6px 6px 0;
+    font-size: 12.5px;
+    line-height: 1.75;
+    color: var(--text);
+  }
+
+  .tg-judge b {
+    margin-right: 8px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    color: var(--acc, var(--accent));
+  }
+
+  @media (max-width: 860px) {
+    .tg-cols {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
   .rel-box {
     margin: 0 0 34px;
     padding: 18px 20px 16px;
