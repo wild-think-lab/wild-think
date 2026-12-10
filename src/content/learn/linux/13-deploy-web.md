@@ -1,181 +1,300 @@
 ---
-title: 第 13 章 · 部署 Web 服务：Nginx 从装到能对外
+title: 第 13 章 · 部署 Web 服务：Nginx 从装到能对外（手把手）
 module: 熟练篇
-summary: 装好 Nginx，跑通静态站点与反向代理，讲清配置包含、校验重载与 502/403 排查。
-minutes: 50
+summary: 从零装 Nginx：先讲清它是什么，再一步一步装、建站点、配反代、放行防火墙，每步都给预期输出与出错处理。
+minutes: 70
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：Nginx 到底是什么
 
-把 Nginx 想成门店前台：静态资料直接从货架取给客人，动态请求转交给后厨（后端服务），前台按地址与路径决定交给谁。配置按"全局 worker 设定 → 站点 server 块 → 路径 location"三层组织，改完先校验再重载，避免把语法错误带进线上。
+**一句话**：Nginx 是一个"接电话的前台"。外面的人打电话进来（浏览器发请求），它先接起来，看对方要找谁——要静态文件就自己从硬盘拿给对方，要动态数据就转给后面的应用（后厨），拿到结果再回给客人。
 
-一句话定义：本章讲官方源与编译两条安装路径、`nginx.conf` 的 `user`/`worker`/`include` 结构、`server` 与 `location` 匹配顺序、静态站点与 `try_files`、`systemctl` 托管与 `nginx -t` 热加载，以及对外可达的五层检查。边界：不讲 Lua 扩展、性能压测调参与多站点证书自动化。
+所以它最常见的两种用法：
 
-### 两条安装路径取舍
+1. **静态站点**：HTML、CSS、图片放在硬盘上，Nginx 直接读文件返回。速度快、几乎不吃 CPU。
+2. **反向代理**：真正的业务跑在 8080、3000 这些端口上，Nginx 对外只开 80/443，把请求转进去。外面的人看不到内网端口，这也是最基本的安全边界。
 
-官方源安装走包管理器，版本受仓库约束，依赖与服务托管由包管理处理，升级卸载干净，适合大多数业务。编译安装从源码加模块与编译参数，版本与功能可控，但要自己维护升级、依赖与 systemd 单元。取舍看需求：只是反代与静态站点，官方源足够；需要第三方模块、特定版本或裁剪编译选项才上编译。编译路径把二进制、配置与日志路径规划清楚，避免和包管理器安装的实例混在一台机器上。
+**它的进程结构**（理解这一点，后面看日志和改配置才不迷糊）：
 
-### nginx.conf 的三层结构
+- 一个 `master` 进程：读配置、管端口、管工人，不直接处理请求。
+- 若干 `worker` 进程：真正干活，数量通常等于 CPU 核数。
+- 你执行 `systemctl reload nginx` 时，master 会先让新 worker 按新配置起来，再让老 worker 把手上的连接处理完后退出——所以重载不断连接。这是它比"重启"更常用的原因。
 
-主配置顶层是全局设定：`user` 指定 worker 运行用户，`worker_processes` 设工作进程数，`include` 把站点配置目录引入主文件。`events` 块管连接模型，`http` 块放 MIME、日志、gzip 与各 `server` 站点。站点独立写在 conf.d 目录，主文件用 include 收拢，避免把所有站点堆在一个长配置里。worker 数量一般按 CPU 核数设定；运行用户权限要能读到站点文件、能绑监听端口。
+**三个必须记住的位置**：
 
-### server 与 location 匹配顺序
+| 位置 | 作用 | 你要改的通常是 |
+| --- | --- | --- |
+| `/etc/nginx/nginx.conf` | 主配置：进程数、日志、include | 基本不动，只确认 include 了 conf.d |
+| `/etc/nginx/conf.d/*.conf` | 站点配置：一个域名一个文件 | 绝大部分改动在这里 |
+| `/var/log/nginx/` | `access.log` 与 `error.log` | 排错第一现场 |
 
-一个 `server` 块对应一个域名与端口组合，按 `listen` 与 `server_name` 匹配请求。`location` 匹配分前缀、精确匹配与正则：精确 `=` 优先，其次最长前缀，最后按顺序匹配正则。同名路径下静态文件优先于反代规则。匹配顺序记错会导致请求落到错误的 location，调试时用默认站点日志看实际命中的规则，不要凭配置位置猜。
+**本章边界**：只讲"装好、能对外、能反代、能排错"。HTTPS 证书自动续期、Lua 扩展、性能压测调参不在本章。
 
-### 静态站点与 try_files
+## 二、动手：一步一步装（每步都有预期结果）
 
-静态站点把 root 指向文件目录，浏览器路径拼到 root 下找文件。`try_files` 按顺序找文件，找不到再落到指定 location 或回退页；单页应用常用 `try_files $uri $uri/ /index.html` 把前端路由交回入口文件。文件权限、目录遍历权限与 root 路径是 403 的常见来源；后端接口路径与静态路径在 location 上分开，避免静态规则吞掉动态请求。
+> 环境约定：CentOS Stream 9 / Rocky Linux 9 / AlmaLinux 9（用 `dnf`）。Ubuntu 22.04 的差异我会在括号里写 `apt` 版本。全程用 root 或 `sudo`，普通用户请每个命令前加 `sudo`。
 
-### 服务托管与热加载
+### 第 0 步：确认你在什么系统上
 
-Nginx 由 systemd 托管，`nginx -t` 只校验配置语法与文件存在性，通过后 `systemctl reload` 热加载，不断开已有连接；修改进程数、监听端口这类需要重建 worker 的变更，reload 才生效。配置校验失败不要 reload，先修语法。改配置后在服务端本机 `curl` 验证站点，再从外部访问；日志级别与错误路径先确认，方便排 502、403。
+目的：后面的包管理命令不能猜，先看发行版和版本。
 
-### 对外可达的五层检查
+```bash
+cat /etc/os-release
+# 预期：看到 NAME="Rocky Linux" 或 NAME="CentOS Stream"、VERSION_ID="9.x"
+# 出错怎么办：命令不存在说明不是主流 Linux，先回到第 2 章把实验机装好再回来
+uname -r
+# 预期：类似 5.14.0-xxx.el9.x86_64
+```
 
-请求从外部到后端要穿过五层：监听端口是否在听、防火墙是否放行、SELinux/权限是否允许读文件与连后端、反代 upstream 是否可达、DNS 是否把域名解析到本机。任一层断掉，外部表现都是打不开或 502。排查从本机监听开始，逐层向外：先 `ss` 看端口，再防火墙与权限，再 upstream 连通性，最后 DNS 解析与域名指向，不要跳过中间层直接怀疑后端。
+### 第 1 步：确认网络与软件源可用
 
-## 二、动手：把 Nginx 从装到能对外跑通
+目的：装不上包，90% 是源不通，不是命令错。
 
-1. 安装并确认版本：
+```bash
+ping -c 2 223.5.5.5
+# 预期：2 packets transmitted, 2 received
+dnf repolist
+# 预期：列出 baseos / appstream / extras 等仓库，且没有报 "Cannot download"
+# 出错怎么办：ping 通但 repolist 报错，说明 DNS 或镜像源有问题，先按第 10 章修源
+```
 
-官方源安装后核对版本与编译模块，编译路径则确认二进制路径与服务单元。
+### 第 2 步：安装 Nginx
+
+目的：把程序装上。包管理器会顺手建好用户 `nginx`、配置目录和 systemd 单元。
+
+```bash
+dnf install -y nginx
+# Ubuntu：apt update && apt install -y nginx
+# 预期：最后一行出现 Complete!（apt 是 "Setting up nginx ..."）
+```
+
+装完先别启动，确认三件事：
 
 ```bash
 nginx -v
-# 预期：打印版本号；命令找不到先确认安装路径或 PATH
-systemctl status nginx
-# 预期：服务处于 enabled/running，单元文件由包管理或自建提供
+# 预期：nginx version: nginx/1.20.x 或 1.22.x
+rpm -ql nginx | head -20
+# 预期：能看到 /etc/nginx/nginx.conf、/usr/sbin/nginx、/usr/lib/systemd/system/nginx.service
+# 出错怎么办：nginx: command not found → 说明包没装上，回看上一步的报错
 ```
 
-编译安装要把 `/usr/local/nginx/sbin/nginx` 写入 PATH 或建软链，并提供对应 systemd 单元。
+### 第 3 步：放行防火墙（很多人卡在这里）
 
-2. 写静态站点 server 块与 try_files：
-
-站点配置放 conf.d，root 指向站点目录，前端路由用 try_files 回退入口。
-
-```nginx
-# /etc/nginx/conf.d/site.conf
-server {
-  listen 80;
-  server_name site.example.com;
-  root /var/www/site;
-  index index.html;
-
-  location / {
-    try_files $uri $uri/ /index.html;
-  }
-}
-```
+目的：本机能访问 ≠ 外面能访问。Linux 本机防火墙默认只放行 ssh。
 
 ```bash
-nginx -t
-# 预期：syntax ok；报错按行号修 root 与路径
-systemctl reload nginx
-curl -H "Host: site.example.com" http://127.0.0.1/
-# 预期：返回入口页面；403 先查目录权限与 root 路径
+firewall-cmd --state
+# 预期：running（若为 not running，说明防火墙没启用，可跳过本步但要知道现状）
+firewall-cmd --permanent --add-service=http
+firewall-cmd --permanent --add-service=https
+firewall-cmd --reload
+# 预期：三次都 success
+firewall-cmd --list-services
+# 预期：... http https ssh
 ```
 
-3. 配反向代理 location：
-
-动态路径转交后端，带上原始 Host 与客户端信息，upstream 写后端地址。
-
-```nginx
-location /api/ {
-  proxy_pass http://127.0.0.1:8080/;
-  proxy_set_header Host $host;
-  proxy_set_header X-Real-IP $remote_addr;
-  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-  proxy_set_header X-Forwarded-Proto $scheme;
-}
-```
+如果你在云主机上，**还要去云控制台的安全组放行 80/443**。这一步不在机器里，`firewall-cmd` 看不到，但它是"外面打不开"的头号原因。
 
 ```bash
-nginx -t && systemctl reload nginx
-curl -H "Host: site.example.com" http://127.0.0.1/api/health
-# 预期：回后端健康检查结果；502 先看后端是否在 8080 监听
+# Ubuntu 用 ufw：
+ufw allow 80/tcp && ufw allow 443/tcp && ufw status
 ```
 
-`proxy_pass` 末尾带不带斜杠会改变路径拼接；反代前确认后端端口、协议与允许的来源地址。
-
-4. 校验重载与服务托管：
-
-改配置先走 `nginx -t`，通过再 reload；服务开机自启由 systemd 管理。
+### 第 4 步：启动并设置开机自启
 
 ```bash
-nginx -t
-systemctl reload nginx
-systemctl enable nginx
-# 预期：重载不中断现有连接；enable 保证开机拉起
+systemctl enable --now nginx
+# 预期：Created symlink ... 且没有报错
+systemctl status nginx --no-pager
+# 预期：Active: active (running)，下面有 master 与 worker 进程
+# 出错怎么办：Job for nginx.service failed → 立刻执行 journalctl -xeu nginx -n 30 看原因，
+#              最常见是 80 端口被占（ss -ltnp | grep :80）或配置语法错（nginx -t）
 ```
 
-进程数或监听端口变更后 reload 重建 worker；配置里的注释与 include 目录也要纳入校验。
+### 第 5 步：验证"本机能访问"
 
-5. 五层对外可达排查：
-
-从监听、防火墙、SELinux、反代、DNS 逐层核对外部链路。
+目的：先排除 Nginx 自身问题，再去查网络。
 
 ```bash
+curl -I http://127.0.0.1/
+# 预期：HTTP/1.1 200 OK，Server: nginx/...
 ss -ltnp | grep ':80'
-# 预期：80 端口在听，进程为 nginx
-firewall-cmd --list-ports
-# 预期：80/443 已放行；SELinux 状态用 getenforce 核对
-curl -I http://site.example.com
-# 预期：外部域名访问；解析不到先查 DNS A 记录指向
+# 预期：LISTEN 0 511 0.0.0.0:80 ... users:(("nginx",pid=...,fd=6))
 ```
 
-502 多在反代层：后端没起、端口错或被 SELinux 拦；403 多在静态层：目录权限或 root 路径不对。
+然后用浏览器访问 `http://服务器IP/`，应看到 "Welcome to nginx!" 页面。
 
-## 三、判据表
+**打不开的三种情况，按这个顺序查**：
+
+1. 本机 `curl 127.0.0.1` 就不通 → Nginx 本身没起，回第 4 步。
+2. 本机通、外部不通 → 防火墙或安全组，回第 3 步。
+3. 外部能打开但很慢/超时 → 云厂商网络或 IP 填错，先 `ping` 服务器公网 IP。
+
+### 第 6 步：建一个自己的站点目录
+
+目的：默认页面只是证明"装好了"，真正要放的是你的文件。
+
+```bash
+mkdir -p /var/www/site
+cat > /var/www/site/index.html <<'EOF'
+<h1>hello wild-think</h1>
+<p>这是我的第一个 Nginx 站点</p>
+EOF
+chown -R nginx:nginx /var/www/site
+chmod -R 755 /var/www/site
+# 预期：无输出即成功；chown 报 "invalid user" 说明系统里没有 nginx 用户，用 nginx -T | grep '^user' 看实际运行用户
+```
+
+### 第 7 步：写站点配置并让它生效
+
+目的：告诉 Nginx "访问这个域名/这个 IP 时，去哪个目录找文件"。
+
+```bash
+cat > /etc/nginx/conf.d/site.conf <<'EOF'
+server {
+    listen 80;
+    server_name _;                 # _ 表示匹配所有域名，先用 IP 访问就用这个
+    root /var/www/site;
+    index index.html;
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
+EOF
+```
+
+改完**必须**先校验，再重载——这是 Nginx 最重要的一条纪律：
+
+```bash
+nginx -t
+# 预期：nginx: configuration file /etc/nginx/nginx.conf test is successful
+# 出错怎么办：会直接告诉你哪个文件第几行、什么错误，按行号改，不要带着错误 reload
+systemctl reload nginx
+# 预期：无输出即成功（reload 不会断开已有连接）
+curl -s http://127.0.0.1/ | head -3
+# 预期：<h1>hello wild-think</h1>
+```
+
+### 第 8 步：配反向代理（本章的核心）
+
+目的：把 `/api/` 开头的请求转给真正跑在 8080 的应用。这里先用 Python 自带的 http.server 假装一个后端，方便你验证链路：
+
+```bash
+# 开一个终端（或加 & 丢后台）跑假后端
+mkdir -p /tmp/backend && cd /tmp/backend && echo '{"ok":true}' > health
+python3 -m http.server 8080
+# 预期：Serving HTTP on 0.0.0.0 port 8080 ...
+```
+
+另开一个终端验证后端本身通不通：
+
+```bash
+curl -s http://127.0.0.1:8080/health
+# 预期：{"ok":true}
+```
+
+然后加反代配置：
+
+```bash
+cat >> /etc/nginx/conf.d/site.conf <<'EOF'
+
+server {
+    listen 80;
+    server_name api.local;
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8080/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+EOF
+nginx -t && systemctl reload nginx
+curl -s -H "Host: api.local" http://127.0.0.1/api/health
+# 预期：{"ok":true}
+# 出错怎么办：502 说明 Nginx 连不到 8080（后端没起 / 端口错 / SELinux 拦），见下方报错表
+```
+
+**关于 `proxy_pass` 末尾那个斜杠**，必须弄明白，否则路径会莫名多一截：
+
+- `proxy_pass http://127.0.0.1:8080/;`（带斜杠）：`/api/health` → 后端收到 `/health`
+- `proxy_pass http://127.0.0.1:8080;`（不带斜杠）：`/api/health` → 后端收到 `/api/health`
+
+### 第 9 步：看日志，学会自己定位
+
+```bash
+tail -f /var/log/nginx/access.log
+# 预期：每访问一次多一行，含来源 IP、请求路径、状态码
+tail -f /var/log/nginx/error.log
+# 预期：正常访问时基本不写；有错误才出现，且会写清"连不上谁""权限被拒"
+```
+
+排错顺序建议固定下来：**先看 error.log 最后 20 行 → 再看 access.log 里那条请求的状态码 → 最后才去猜配置**。
+
+### 第 10 步：确认开机自启真的生效
+
+```bash
+systemctl is-enabled nginx
+# 预期：enabled
+```
+
+重启一次机器再访问，是最踏实的验证（实验机可以这么做，生产机别随便重启）。
+
+## 三、判据表：现象 → 最可能原因 → 先看什么
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 重载后配置不生效 | 改的文件未被 include，或校验失败未重载 | 主配置 include 目录，`nginx -t` 输出与实际命中站点 |
-| 静态页面 403 | root 路径错或目录/文件权限不足 | 核对 root 拼接路径，检查目录读与遍历权限 |
-| 前端路由刷新 404 | 缺 try_files 回退，子路径找不到文件 | location 加 `try_files $uri $uri/ /index.html` |
-| 反代 502 | 后端未监听、端口错或被策略拦截 | 本机连后端端口，核对 upstream 地址与 SELinux |
-| 路径被静态规则吞掉 | location 匹配顺序先命中静态前缀 | 按 =、最长前缀、正则顺序核对 location 写法 |
-| 外部域名打不开 | DNS 未指向或防火墙未放行 | 查 A 记录、80/443 放行与监听地址 |
-| 编译与包管理实例冲突 | 两套安装混在同一台机器 | 区分二进制、配置与日志路径，避免端口与进程混淆 |
+| 浏览器打不开，本机 `curl` 也不通 | Nginx 没启动或 80 没监听 | `systemctl status nginx`、`ss -ltnp \| grep :80` |
+| 本机能开、外面打不开 | 防火墙没放行 / 云安全组没开 | `firewall-cmd --list-services`、控制台安全组 |
+| 403 Forbidden | 目录权限不足、root 路径写错、SELinux 拦读 | `namei -l /var/www/site/index.html`、`ls -ld`、`getenforce` |
+| 404 Not Found | 文件不在 root 下、location 匹配错、路径多了斜杠 | `ls /var/www/site`、access.log 里的实际请求路径 |
+| 502 Bad Gateway | 后端没起、端口错、SELinux 禁止 Nginx 连网络 | `curl 127.0.0.1:8080`、`setsebool -P httpd_can_network_connect 1` |
+| 504 Gateway Timeout | 后端太慢或卡死 | 后端日志、`ss -tnp` 看连接状态 |
+| `nginx -t` 报 unknown directive | 配置写错位置（把 server 块写在 http 外面）或拼写错 | 报错行号上下文 |
+| 改了配置没生效 | 文件没被 include、改的是别的 conf、reload 失败 | `nginx -T \| grep -n "server_name"` 看合并后的真实配置 |
 
-## 四、五个坑
+## 四、五个坑（小白最常踩）
 
-1. **不校验就 reload 带语法错误**
-   现象：配置写错后重载失败，站点按旧配置或直接不可用。
-   原因：跳过 `nginx -t`，把未经验证的配置推上线。
-   怎么避免：每次改配置先 `nginx -t`，通过后再 `systemctl reload`。
+1. **不 `nginx -t` 就 reload**
+   现象：reload 失败，站点还跑旧配置，你以为改生效了。
+   原因：语法错误让新配置根本没加载。
+   怎么避免：把 `nginx -t && systemctl reload nginx` 当成一个不可拆的动作。
 
-2. **把所有站点堆在主配置里**
-   现象：配置文件过长，改一个站点牵一发动全身。
-   原因：没用 conf.d 分站点与 include 收拢。
-   怎么避免：站点独立写文件，主文件只留全局设定与 include。
+2. **以为 `firewall-cmd` 放行就够了**
+   现象：本机通、外面死活打不开。
+   原因：云主机的安全组是独立一层，机器里看不到。
+   怎么避免：云主机排"外部打不开"时，第一件事去控制台看安全组。
 
-3. **proxy_pass 斜杠写法随意**
-   现象：转发后路径多一截或少一截，后端 404。
-   原因：`proxy_pass` 末尾斜杠改变了 location 路径替换规则。
-   怎么避免：按需要的拼接方式写斜杠，改完用本机 curl 核对实际路径。
+3. **把站点配置堆进 `nginx.conf`**
+   现象：文件越改越乱，改 A 站点弄坏 B 站点。
+   原因：没用 `conf.d` 分文件。
+   怎么避免：一个站点一个 `.conf`，主配置只保留 include。
 
-4. **静态目录权限过严导致 403**
-   现象：文件存在但浏览器无权限访问。
-   原因：worker 用户读不到文件或目录无遍历权限。
-   怎么避免：按运行用户核对目录与文件权限，必要时调整属主属组。
+4. **`proxy_pass` 斜杠随手写**
+   现象：后端收到 `/api/health` 却只认 `/health`，全 404。
+   原因：末尾斜杠决定了路径是否被替换。
+   怎么避免：写完用 `curl -v` 看实际请求路径，别凭感觉。
 
-5. **排障跳过中间层直接怀疑后端**
-   现象：监听、防火墙或 DNS 问题被当成后端故障反复重启。
-   原因：没有按五层顺序逐层排除。
-   怎么避免：从端口监听、防火墙、权限、反代到 DNS 逐层验证。
+5. **SELinux 拦了却怪 Nginx**
+   现象：权限看着都对，就是 403 / 502。
+   原因：SELinux 默认不允许 Web 进程读任意目录、不允许主动外连。
+   怎么避免：先 `getenforce`；临时验证可 `setenforce 0`，长期方案是 `semanage fcontext` 与 `setsebool -P httpd_can_network_connect 1`，别一关了之。
 
-## 五、检查清单
+## 五、本章要点与练习
 
-```text
-[ ] 安装路径明确，版本与编译模块核对过，包管理与编译实例不混装
-[ ] nginx.conf 顶层 user、worker_processes 与 include 配置目录正确
-[ ] 站点独立写在 conf.d，server_name 与 listen 匹配请求
-[ ] location 匹配顺序清楚，静态与动态路径规则分开
-[ ] 静态站点 root 与权限正确，前端路由配了 try_files 回退
-[ ] 反代带齐 Host、X-Real-IP、X-Forwarded-For 与 Proto 头
-[ ] 每次改配置先 nginx -t，通过后 reload，服务由 systemd 托管
-[ ] 80/443 监听、防火墙放行与 SELinux 状态核对过
-[ ] 外部域名 DNS 指向正确，本机 curl 与外部访问都验证过
-[ ] 502 先查后端连通性，403 先查目录权限与 root 路径
-```
+**要点**
+
+- Nginx = 静态文件服务器 + 反向代理，master 管配置、worker 干活。
+- 装：`dnf install nginx` → 放行防火墙 → `systemctl enable --now`，三步都要做，缺一步就是"外面打不开"。
+- 站点配置写在 `conf.d/*.conf`，改完 `nginx -t` 再 `reload`。
+- 反代四件套请求头（Host、X-Real-IP、X-Forwarded-For、X-Forwarded-Proto）要带齐，否则后端拿到的都是 127.0.0.1。
+- 排错顺序：本机 curl → 监听 → 防火墙 → 权限/SELinux → 后端。
+
+**练习（做完再进下一章）**
+
+1. 用 IP 访问，把 `index.html` 换成你自己的内容，确认浏览器能看到。
+2. 起一个 8080 的假后端，配 `/api/` 反代，用 `curl -H "Host: ..."` 验证返回。
+3. 故意把 `root` 写成一个不存在的目录，观察 403/404，再从 `error.log` 里找出原因说明。

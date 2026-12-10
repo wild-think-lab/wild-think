@@ -1,179 +1,246 @@
 ---
-title: 第 14 章 · 部署数据库服务：装、初始化与加固
+title: 第 14 章 · 部署数据库：MySQL 8 装、初始化、建库授权与备份（手把手）
 module: 熟练篇
-summary: 装好并初始化数据库，建库授权、定字符集、走通备份恢复，完成加固并分清两类连接报错。
-minutes: 50
+summary: 一步一步装 MySQL 8 并初始化、建库建账号、定字符集、放行端口，最后完整走一遍备份与恢复；附 PostgreSQL 对照。
+minutes: 80
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：数据库装完不等于能用
 
-部署数据库不是装上包就结束：要选安装路径、完成初始化、放开或收紧监听、定好字符集、按最小原则建账号，再把六项加固做到位。MySQL 与 PostgreSQL 在初始化命令、配置键名和目录布局上不同，但"装—初始化—建库授权—加固—备份"的主线一致。本章以 MySQL 与 PG 对照讲安装与加固；备份恢复的完整流程在备份专题展开。
+**一句话**：装数据库 = 装一个"记账的仓库"，然后你要做四件事——把门锁好（改密码、删匿名账号）、划出你的货架（建库）、给指定的人钥匙（建账号授权）、定期抄一份账本（备份）。
 
-### 两条安装路径：官方源与二进制包
+小白最容易漏的是后两件：装完能用 root 连上就以为结束了，结果应用连不上（没建账号）、中文变问号（字符集不对）、误删数据没备份（没做过恢复演练）。
 
-官方源路径用发行版仓库或厂商 APT/YUM 源装服务端与客户端，systemd 托管，升级随包管理；二进制包路径解压缩官方 tar 包，手工准备数据目录、初始化并注册服务，适合离线或对版本有强控制的环境。源路径省事但受仓库版本限制，二进制路径可控性高但初始化、目录、服务都要自己配。
+**几个必须先分清的概念**：
 
-### 初始化：--initialize 与 initdb 的差异
+| 概念 | 说明 | 小白常见误解 |
+| --- | --- | --- |
+| 实例（instance） | 一个 mysqld 进程 + 一份数据目录 | 以为"一个库一个服务"，其实一个实例里可以有很多库 |
+| 库（database） | 表的集合，权限按库授予 | 以为库=实例 |
+| 账号（user） | `用户名@来源主机`，两者一起才唯一 | 只写用户名，忘了 `@localhost` 和 `@127.0.0.1` 是两个不同账号 |
+| 字符集 | 决定中文能不能正确存 | 只在建库时设，忘了表与连接层 |
+| 端口 | MySQL 默认 3306 | 以为服务起了就对外开放了，其实还受 `bind-address` 与防火墙两层限制 |
 
-MySQL 用 `mysqld --initialize`（或 `--initialize-insecure`）生成数据目录、临时 root 密码与系统库；PG 用 `initdb -D 数据目录` 完成簇初始化，生成超级用户与默认库。初始化必须在数据目录为空时执行，重复初始化要先清空目录；MySQL 临时密码只在错误日志里出现一次，PG 初始化后本地先按 peer/trust 认证生效。
+**默认的目录与文件**（Rocky/CentOS 系）：
 
-### 监听地址与远程访问
+- 配置文件：`/etc/my.cnf`，以及 `/etc/my.cnf.d/*.cnf`
+- 数据目录：`/var/lib/mysql`
+- 日志：`/var/log/mysql/mysqld.log`（部分版本是 `/var/log/mysqld.log`）
+- 服务名：`mysqld`（Ubuntu 是 `mysql`）
 
-MySQL 配置 `bind-address`，PG 配置 `listen_addresses`，决定服务监听哪些网卡。默认常只绑本地回环，远程访问要显式监听内网网卡，再在账号层面授权来源网段。只改监听不授权，连接仍被拒；防火墙与安全组要和监听地址一并核对。
+## 二、动手：从装到能备份恢复
 
-### 字符集与 utf8mb4 的初始化位置
+> 环境：Rocky Linux 9 / CentOS Stream 9，root 或 sudo。Ubuntu 22.04 用 `apt`，差异单独标注。
 
-字符集要在建库与初始化阶段定好：MySQL 在配置里设 `character-set-server=utf8mb4`，建库时指定 `CHARACTER SET utf8mb4`；PG 数据库编码在 initdb 时确定，建库用 `ENCODING 'UTF8'`。库建成后改字符集代价高，已有表与列要逐列转换；emoji 与生僻字必须走 utf8mb4/UTF8。连接串与客户端字符集也要和库一致，否则中文入库后出现乱码；排序规则（collation）随字符集一并选定，避免后续改库表时重排规则冲突。
-
-### 账号权限最小化
-
-账号按业务拆开：应用账号只对业务库有 SELECT/INSERT/UPDATE/DELETE，不给 SUPER、DROP、GRANT；只读报表账号单独授权。禁止共用一个高权限账号跑所有服务，来源网段在授权时限定。建账号先定主机段再定权限，轮换时按账号回收。密码满足长度与复杂度要求，定期轮换；管理账号只从运维堡垒机或内网管理段登录，业务账号不授予跨库与管理类权限。
-
-### 六项加固清单
-
-装完必做：禁匿名账号；禁 root/超级用户远程登录；改默认端口；开启 `require_secure_transport` 类强制加密连接；开启慢查询与访问日志并落到日志目录；把备份作为第一步先跑通。加固逐条对应配置项，改完用非管理账号验证业务连通。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| bind-address / listen_addresses | MySQL/PG 决定监听哪些网卡的配置键 |
-| --initialize | MySQL 初始化数据目录并生成临时 root 密码 |
-| initdb | PG 初始化数据库簇，生成超级用户与默认库 |
-| utf8mb4 / UTF8 | 支持 emoji 与生僻字的字符集，建库与初始化阶段确定 |
-| 最小授权 | 业务账号只拿必要库的必要权限，不给超级权限 |
-| require_secure_transport | 强制 TLS 加密连接的服务端开关 |
-| 初始化目录 | 数据目录必须为空才能执行初始化 |
-
-合格部署与随手起库的差别在初始化规范、监听收紧、字符集前置、授权最小与加固留痕：
-
-- 合格：按路径装好并初始化，字符集与监听前置定好，业务账号最小授权，六项加固逐项落地。
-- 不合格：root 远程可登，账号一股脑给全权限，字符集事后改，备份没跑过，匿名账号还在。
-
-**底线：初始化在空目录执行；监听先收紧、按需放开；字符集在建库阶段定；业务账号最小授权；六项加固逐条核对，备份先跑通。**
-
-## 二、动手：把数据库从装到能连、能备份
-
-1. 选择安装路径并装好服务端：
-
-源路径走仓库安装，二进制路径解压 tar 包并准备空数据目录。
+### 第 1 步：确认系统与源
 
 ```bash
-# MySQL 源路径示例（Debian 系）
-apt-get install -y mysql-server
-# 预期：服务端装完并由 systemd 拉起；二进制路径则解压后手工初始化
+cat /etc/os-release | head -3
+# 预期：Rocky Linux 9.x
+dnf repolist | head
+# 预期：appstream 仓库存在（MySQL 8 从 appstream 装）
 ```
 
-包管理器提示服务未启动时，先查安装日志与端口占用，再决定初始化还是启动。
-
-2. 完成初始化并记录临时凭据：
-
-初始化必须在空数据目录执行，MySQL 临时密码在错误日志里取一次。
+### 第 2 步：安装 MySQL 8
 
 ```bash
-# MySQL
-mysqld --initialize --datadir=/var/lib/mysql
-grep 'temporary password' /var/log/mysql/error.log
-# 预期：打印一条临时 root 密码；首次登录后必须改密
+dnf install -y mysql-server
+# Ubuntu：apt update && apt install -y mysql-server
+# 预期：Complete!
+mysqld --version
+# 预期：/usr/sbin/mysqld  Ver 8.0.x for Linux on x86_64
 ```
 
-PG 用 `initdb -D /var/lib/postgresql/data` 完成初始化，先在本地用超级用户登录再建业务库。
+### 第 3 步：启动服务并设置开机自启
 
-3. 配置监听与字符集，建库授权：
+```bash
+systemctl enable --now mysqld
+# Ubuntu：systemctl enable --now mysql
+systemctl status mysqld --no-pager
+# 预期：Active: active (running)
+# 出错怎么办：Job for mysqld.service failed → journalctl -xeu mysqld -n 50，
+#              常见原因是数据目录权限不对（chown -R mysql:mysql /var/lib/mysql）或磁盘满
+```
 
-监听地址、字符集在建库前定好，业务账号只授必要权限。
+### 第 4 步：初始化安全项（改密码、删匿名账号）
 
-```sql
--- MySQL 示例：建库用 utf8mb4，应用账号限定内网网段
-CREATE DATABASE order_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER 'order_app'@'10.0.%' IDENTIFIED BY '强密码';
-GRANT SELECT,INSERT,UPDATE,DELETE ON order_db.* TO 'order_app'@'10.0.%';
+```bash
+mysql_secure_installation
+# 会依次问你：
+#   Enter password for user root:      → 新装通常直接回车
+#   Change the root password? [Y/n]    → Y，设一个强密码并记下来
+#   Remove anonymous users? [Y/n]      → Y（匿名账号是历史遗留风险）
+#   Disallow root login remotely? [Y/n]→ Y（root 只允许本机）
+#   Remove test database? [Y/n]        → Y
+#   Reload privilege tables now? [Y/n] → Y
+```
+
+验证能登进去：
+
+```bash
+mysql -u root -p -e "SELECT VERSION(), @@port;"
+# 预期：8.0.x 和 3306
+```
+
+### 第 5 步：确认字符集（中文乱码的根源）
+
+```bash
+mysql -u root -p -e "SHOW VARIABLES LIKE 'character_set_%'; SHOW VARIABLES LIKE 'collation_%';"
+# 预期：character_set_server = utf8mb4，collation_server = utf8mb4_0900_ai_ci
+```
+
+如果不是 utf8mb4（老镜像可能还是 latin1），改配置再重启：
+
+```bash
+cat > /etc/my.cnf.d/charset.cnf <<'EOF'
+[mysqld]
+character-set-server = utf8mb4
+collation-server     = utf8mb4_0900_ai_ci
+[client]
+default-character-set = utf8mb4
+EOF
+systemctl restart mysqld
+mysql -u root -p -e "SHOW VARIABLES LIKE 'character_set_server';"
+# 预期：utf8mb4
+```
+
+### 第 6 步：建库、建账号、授权（应用连不上的第一原因）
+
+**关键认知**：MySQL 的账号是 `用户名@来源地址`。应用从本机连用 `@127.0.0.1`，从另一台机器连就得建 `@'10.0.0.%'` 这类。写错来源，密码再对也是 1045。
+
+```bash
+mysql -u root -p <<'SQL'
+CREATE DATABASE app DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+CREATE USER 'app'@'127.0.0.1' IDENTIFIED BY 'ChangeMe_2026';
+GRANT ALL PRIVILEGES ON app.* TO 'app'@'127.0.0.1';
 FLUSH PRIVILEGES;
+SHOW GRANTS FOR 'app'@'127.0.0.1';
+SQL
+# 预期：最后一条输出 GRANT ALL PRIVILEGES ON `app`.* TO `app`@`127.0.0.1`
 ```
 
-PG 建库用 `ENCODING 'UTF8'`，授权对应 `GRANT ... ON DATABASE` 与模式权限；账号来源网段在创建时限定。
-
-4. 落地六项加固：
-
-禁匿名、禁超级用户远程、改端口、强制加密、开日志、跑通备份。
-
-```sql
--- MySQL 加固核对：删除匿名账号，限制 root 远程
-DELETE FROM mysql.user WHERE User='';
-DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost','127.0.0.1');
--- 预期：匿名与远程 root 条目清除；require_secure_transport 与端口在配置文件中开启
-```
-
-日志建议记录慢查询与连接来源；备份先在练习环境跑一次完整恢复，确认数据能回到库中。
-
-5. 按库授权最小账号并做连通自测：
-
-应用账号只授所属库的 DML 权限，不给 CREATE/DROP 与跨库权限；先本机连，再从应用机连。
-
-```sql
-CREATE USER 'app'@'10.0.0.%' IDENTIFIED BY '强密码';
-GRANT SELECT, INSERT, UPDATE, DELETE ON appdb.* TO 'app'@'10.0.0.%';
-FLUSH PRIVILEGES;
--- 预期：app 只能操作 appdb，无权建库删表
-```
+如果应用在**另一台机器**上，要额外建远程账号并限制网段：
 
 ```bash
-mysql -u app -p -h 10.0.0.5 appdb -e "SELECT 1"
-# 预期：返回 1；连不上先查 bind-address、防火墙与账号 Host 匹配
+mysql -u root -p -e "CREATE USER 'app'@'10.0.0.%' IDENTIFIED BY 'ChangeMe_2026'; GRANT ALL PRIVILEGES ON app.* TO 'app'@'10.0.0.%';"
 ```
 
-PostgreSQL 对应 `initdb` 初始化、`listen_addresses` 放开监听，用 `CREATE ROLE` 与 `GRANT` 按库授权；远程访问同样要先确认账号允许的来源地址。
+用新账号自测（这一步能提前发现 90% 的连接问题）：
+
+```bash
+mysql -h 127.0.0.1 -P 3306 -u app -p -e "SHOW TABLES FROM app;"
+# 预期：空表列表（Empty set），说明账号与库都对
+# 报 1045 → 密码或来源主机不对；报 1044 → 没授权到这个库
+```
+
+### 第 7 步：决定要不要对外开放 3306
+
+默认 `bind-address` 决定监听地址，防火墙决定能不能进来——**两层都要看**。
+
+```bash
+ss -ltnp | grep 3306
+# 预期：127.0.0.1:3306（只监听本机，最安全）或 *:3306（对所有网卡开放）
+mysql -u root -p -e "SHOW VARIABLES LIKE 'bind_address';"
+```
+
+建议：应用和数据库同机 → 保持 `127.0.0.1`，防火墙不用动。必须远程 → 只放行应用服务器 IP：
+
+```bash
+firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.11/32" port port="3306" protocol="tcp" accept'
+firewall-cmd --reload
+firewall-cmd --list-rich-rules
+```
+
+**不要**图省事 `--add-port=3306/tcp` 对全网开放——这是被扫描撞库的头号入口。
+
+### 第 8 步：备份（没做过恢复的备份等于没有备份）
+
+```bash
+mkdir -p /backup
+mysqldump -u root -p --single-transaction --routines --triggers --events app > /backup/app-$(date +%F).sql
+# 预期：文件有内容；ls -lh /backup 能看到几 KB 以上的 .sql
+# --single-transaction：InnoDB 不锁表导出；--routines/--triggers/--events：把存储过程、触发器、事件一起带走
+```
+
+### 第 9 步：真的恢复一遍（这步不能跳）
+
+```bash
+mysql -u root -p -e "CREATE DATABASE app_restore DEFAULT CHARACTER SET utf8mb4;"
+mysql -u root -p app_restore < /backup/app-$(date +%F).sql
+mysql -u root -p -e "SHOW TABLES FROM app_restore;"
+# 预期：和 app 库一致的表清单
+```
+
+只有亲手恢复成功过一次，你才知道备份里到底有没有数据、字符集会不会坏、恢复要多久。
+
+### 第 10 步（对照）：PostgreSQL 的差异
+
+```bash
+dnf install -y postgresql-server
+postgresql-setup --initdb
+systemctl enable --now postgresql
+sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'ChangeMe_2026';"
+sudo -u postgres psql -c "CREATE DATABASE app ENCODING 'UTF8';"
+sudo -u postgres psql -c "CREATE USER app WITH PASSWORD 'ChangeMe_2026';"
+sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE app TO app;"
+# 远程访问要改 /var/lib/pgsql/data/postgresql.conf 的 listen_addresses
+# 以及 pg_hba.conf 增加一行：host all all 10.0.0.0/24 scram-sha-256
+```
+
+PG 与 MySQL 的差别：初始化要单独跑 `postgresql-setup`、认证靠 `pg_hba.conf`（不在 SQL 里）、默认只监听 localhost。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 远程连接被拒 | 监听只绑本地，或账号未授权该来源 | 查 bind-address/listen_addresses，再核对账号授权主机段 |
-| 初始化报数据目录非空 | 目录已有残留数据 | 确认数据目录为空后再初始化，不覆盖已有数据 |
-| 建表后 emoji 存不下 | 字符集非 utf8mb4/UTF8 | 核对库与表字符集；已有表需逐列转换 |
-| 应用账号能删库改权限 | 授权时给了超级或宽权限 | 查账号权限列表，回收 SUPER/DROP/GRANT 等多余权限 |
-| 非加密连接能登 | 未强制 TLS | 开启 require_secure_transport 类开关，核对客户端证书配置 |
-| 能连上但业务库不可见 | 账号未授权该库或库名写错 | 核对 GRANT 覆盖的库与表，以及连接的默认库 |
-| 备份从没恢复过 | 只留快照没走过 restore | 在练习环境完整恢复一次，核对表与数据回到时点 |
+| `ERROR 1045 Access denied` | 密码错，或账号的 `@来源` 不匹配 | `SELECT user,host FROM mysql.user;` 对照报错里的 `'app'@'x.x.x.x'` |
+| `ERROR 2003 Can't connect` | 服务没起、端口没监听、防火墙拦 | `systemctl status mysqld`、`ss -ltnp \| grep 3306`、`firewall-cmd --list-all` |
+| `ERROR 1130 Host not allowed` | 建了账号但没授权该来源网段 | 补 `'app'@'10.0.0.%'` 并授权 |
+| 能连但 `1044 Access denied for database` | 账号存在但没授权到这个库 | `SHOW GRANTS FOR ...`，补 `GRANT ... ON app.*` |
+| 中文变 `???` 或乱码 | 库/表/连接任一层不是 utf8mb4 | `SHOW CREATE TABLE`、`SHOW VARIABLES LIKE 'character_set%'` |
+| 启动失败，日志提 `Permission denied` | 数据目录属主不对（被 root 动过） | `ls -ld /var/lib/mysql`，`chown -R mysql:mysql` |
+| 备份文件只有几 KB | 导出时没选库、或库其实是空的 | `mysqldump ... app \| head` 看是否有 CREATE TABLE |
+| 磁盘写满导致写不进去 | binlog 或数据增长过快 | `df -h`、`du -sh /var/lib/mysql` |
 
 ## 四、五个坑
 
-1. **在非空目录执行初始化**
-   现象：初始化报错或旧数据残留，库结构错乱。
-   原因：数据目录已有文件，initdb/--initialize 不覆盖既有数据。
-   怎么避免：初始化前确认目录为空，需要重建时先备份再清空。
+1. **只建了 `app@localhost`，应用却连 `127.0.0.1`**
+   现象：命令行能进，应用 1045。
+   原因：`localhost` 走 socket，`127.0.0.1` 走 TCP，是两个账号。
+   怎么避免：按应用实际连接方式建账号，建完用 `-h 127.0.0.1` 自测。
 
-2. **字符集等到建表后才改**
-   现象：emoji 丢字，已有表转换代价大。
-   原因：字符集在建库与初始化阶段没定，事后改要逐列转换。
-   怎么避免：建库即指定 utf8mb4/UTF8，PG 初始化定好数据库编码。
+2. **给业务账号 `GRANT ALL ON *.*`**
+   现象：一个应用被攻破，全实例遭殃。
+   原因：图省事给了全局权限。
+   怎么避免：只授到具体库，读写与 DDL 按需拆开。
 
-3. **应用账号一股脑给全权限**
-   现象：账号被攻破或配置出错时能删库、改权限。
-   原因：授权时图省事给了 SUPER 或全库读写。
-   怎么避免：按业务库授必要 DML，只读账号单独建，定期回收多余权限。
+3. **字符集只在建库时设**
+   现象：库是 utf8mb4，某张表还是 latin1，字段存中文报错。
+   原因：建表时显式指定了别的字符集，或从旧库导入。
+   怎么避免：建库时定默认，建表不写字符集；迁移后 `SHOW CREATE TABLE` 抽查。
 
-4. **监听放开了却没做账号授权**
-   现象：远程连接仍被拒绝，反复改监听。
-   原因：监听只决定网卡，访问还要账号按主机段授权。
-   怎么避免：监听与授权一并核对，来源网段在 GRANT 时限定。
+4. **备份了但从没恢复过**
+   现象：真出事发现备份是空的、或恢复后字符集全乱。
+   原因：只验证"文件存在"，没验证"能恢复"。
+   怎么避免：每月做一次恢复到临时库并抽查行数。
 
-5. **备份只生成没恢复过**
-   现象：真出事时恢复步骤不熟，数据回不去。
-   原因：快照存在但没走过 restore。
-   怎么避免：备份流程在练习环境完整跑一次，核对表与数据回到快照时点。
+5. **为图方便把 3306 对 0.0.0.0 全网开放**
+   现象：日志里大量陌生 IP 撞库，CPU 被拖高。
+   原因：安全组/防火墙直接放行端口。
+   怎么避免：同机走 127.0.0.1；跨机只放行应用 IP，并上 fail2ban 之类封禁。
 
-## 五、检查清单
+## 五、本章要点与练习
 
-```text
-[ ] 说得出源路径与二进制路径各自的适用场景和初始化要点
-[ ] 会用 --initialize 或 initdb 完成空目录初始化，并记下临时凭据
-[ ] 理解 bind-address 与 listen_addresses 对远程访问的决定作用
-[ ] 建库即指定 utf8mb4/UTF8，避免事后逐列转换
-[ ] 业务账号只授必要库的必要 DML，不给超级权限
-[ ] 会按主机段授权，禁止共用高权限账号
-[ ] 完成禁匿名、禁超级用户远程、改端口、强制加密、开日志五项加固
-[ ] 把备份作为第一步，在练习环境跑通过一次恢复
-[ ] 能区分监听拒绝与授权拒绝两类连接报错的排查位置
-[ ] 在练习目录保留配置与授权语句副本
-```
+**要点**
+
+- 装完要做四件事：改密码删匿名、定字符集、建库建账号、做一次真实恢复。
+- 账号是 `用户名@来源`，`localhost` 与 `127.0.0.1` 是两个账号。
+- 对外访问受 `bind-address` 与防火墙两层控制，能不开就不开。
+- `mysqldump --single-transaction` 是 InnoDB 在线备份的基本盘。
+- 报错先看错误码：1045 认证、1044 授权、2003 连不上、1130 来源不允许。
+
+**练习**
+
+1. 建一个 `demo` 库和 `demo@127.0.0.1` 账号，用 `-h 127.0.0.1` 登录并建一张带中文的表，插入中文验证不乱码。
+2. 用 `mysqldump` 备份 `demo`，恢复到 `demo_restore`，对比两边 `SELECT COUNT(*)`。
+3. 故意把账号写成 `demo@localhost`，用 `-h 127.0.0.1` 登录，观察 1045 报错并把原因写下来。
