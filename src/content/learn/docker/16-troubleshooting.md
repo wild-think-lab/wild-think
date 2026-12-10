@@ -1,200 +1,180 @@
 ---
-title: 第 16 章 · 容器排障实战：进程、网络与文件系统
+title: 第 16 章 · 容器排障实战：进程、网络、文件系统三条线（手把手）
 module: 进阶篇
-summary: 按进程信号、网络连通、文件系统三条线排障，覆盖端口、解析、DNS、MTU 与卷权限。
-minutes: 45
+summary: 按"进程 → 网络 → 文件"固定顺序排障，用 8 个可复现的故障场景练手，每个都给现象、命令、预期输出和修法。
+minutes: 80
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：排障要按顺序，不要乱试
 
-把容器故障想成一间上了锁的房间：先从门外看灯亮不亮、水管通不通（宿主视角），再想办法借工具进去看内部（容器内视角），工具不够就从门外通过管道伸进去查（命名空间视角）。排障最忌讳只站在一个角度下结论；进程、网络、文件系统三条线分开查。本章按进程与信号、网络连通、文件系统三条线讲定位路径；退出码 137/143 的资源成因见限额章节。
+容器故障九成落在三个层面，**从上往下查，不要跳**：
 
-### 三个排查视角
+1. **进程层**：进程在不在、退出码是多少、是不是被 OOM 杀了；
+2. **网络层**：端口有没有听、能不能连通、DNS 解不解析、MTU 合不合适；
+3. **文件层**：挂载有没有生效、权限对不对、磁盘满没满。
 
-宿主视角看得到所有容器与资源压力，容器内视角看到应用内部，命名空间视角借用宿主工具看容器网络。视角选错，会在缺工具的精简镜像里反复试命令。宿主视角先读状态、退出码与资源占用；容器内视角能进得去再用；命名空间视角用 nsenter 借宿主工具查。cgroup 限额、节点内存压力、宿主磁盘满都在宿主侧。
+乱试的代价是：明明进程根本没起来，却去改 nginx 配置，浪费一小时。
 
-### 容器起不来的三条线索
+## 二、动手 A：进程层
 
-容器起不来先抓三条线索。docker logs 看容器输出，应用报错与启动失败信息留在日志里。docker inspect 读 State.ExitCode、State.Status、State.Pid，退出码直接对应大类。--entrypoint sh 试探：入口命令可疑时，覆盖入口为 shell 起临时实例，手动跑原启动命令看卡在哪一步。同名容器重建后状态、日志都属于新实例，先核对容器 ID 与创建时间。
-
-### 进程 1 与信号
-
-pid 1 是容器内第一个进程，负责转发信号与回收子进程，配置不当会留僵尸进程。信号转发指主进程把终止信号传给子进程，保证优雅退出。退出码 1 多为应用自身报错，137 为被强制杀死，143 为收到终止信号。pid 1 若不是信号转发器，子进程收不到终止信号变成僵尸进程，docker stop 只能等超时强杀；入口用 exec 形式，或引入 tini 类转发器。
-
-### 网络不通的四层排查
-
-外部访问不到按顺序查：第一层端口映射，EXPOSE 只是镜像内声明文档，外部访问必须有 -p 或 ports 发布。第二层容器内监听，服务只监听 127.0.0.1 时外部与其他容器都访问不到，要监听 0.0.0.0。第三层网桥与网络归属，容器名解析依赖同一自定义网络，默认 bridge 只能用 IP。第四层 DNS 与 MTU，读 resolv.conf 查 nameserver，必要时 --dns 指定；小包通大包卡住怀疑两端 MTU 不一致。
-
-### 磁盘写满与 overlay2 占用
-
-镜像层只读，容器运行时写入落在可写层；持久数据应放卷。宿主磁盘满时容器写入报设备空间不足，先在宿主侧 df -h 核对。overlay2 占用随可写层、镜像层与卷增长，数据写可写层重建后丢失；持久目录必须挂卷，卷内属主按容器内用户设置。
-
-### docker diff 与 cp 取证
-
-docker diff 列出可写层相对镜像改动的文件，确认写入落在可写层还是卷；docker cp 把容器内文件拷到宿主查看，不改动运行中的容器。卷权限用 nsenter -m id 读容器内 uid/gid，对照卷内属主。精简镜像缺 ps、ss、curl 时，两条替代路径：宿主用 nsenter 进入命名空间借宿主工具；或起带工具的临时调试容器共享目标网络与进程命名空间，用完即删。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| pid 1 | 容器内第一个进程，负责转发信号与回收子进程 |
-| 信号转发 | 主进程把终止信号传给子进程，保证优雅退出 |
-| 退出码 | 进程结束状态码，1 应用错误，137 强杀，143 收到终止信号 |
-| 命名空间 | 隔离进程、网络、挂载等视野的内核机制，nsenter 可进入 |
-| EXPOSE | 镜像内声明监听端口，仅文档说明，不等于对外发布 |
-| 自定义网络 | 用户 bridge 网络，内容器可用容器名互相解析 |
-| 可写层 | 叠加在只读镜像层之上的一层，容器删除后数据丢失 |
-
-合格排障与单视角瞎试的差别在视角顺序、进程信号、网络分层、取证路径：
-
-- 合格：先宿主视角读状态退出码，再进容器或命名空间，网络按映射、监听、网桥、DNS/MTU 分层查，diff 与 cp 取证，精简镜像走 nsenter 或临时容器。
-- 不合格：只看容器不看宿主，日志写进容器内文件，查重建后的新容器，把 EXPOSE 当端口发布，忽略时区时间错位。
-
-**底线：三视角先宿主后内部；起不来抓 logs、inspect 退出码、entrypoint 试探；pid 1 转发信号；网络四层从映射到 MTU；分清可写层与卷；diff/cp 取证，工具不固化进最终镜像。**
-
-## 二、动手：分三条线定位故障
-
-1. 先分清三个排查视角：
-
-宿主视角看资源压力，容器内看应用，命名空间借宿主工具；视角选错会在精简镜像里反复试命令。
+### 场景 1：容器起来就退出
 
 ```bash
-docker ps -a
-# 预期：看到目标容器是 Up、Exited 还是 Restarting
-docker inspect app --format '{{.State.Status}} {{.State.ExitCode}} {{.State.Pid}}'
-# 预期：状态、退出码与宿主侧进程号；Pid 用于后续 nsenter 进入
-docker exec -it app sh
-# 预期：进入容器终端；镜像无 sh 时转宿主侧或临时调试镜像
+docker run -d --name t1 alpine sh -c 'echo boom; exit 3'
+sleep 2
+docker ps -a --filter name=t1 --format '{{.Status}}'
+# 预期：Exited (3)
+docker logs t1
+# 预期：boom
+docker inspect t1 --format '{{.State.ExitCode}} {{.State.OOMKilled}}'
+# 预期：3 false
 ```
 
-cgroup 限额、节点内存压力、宿主磁盘满都在宿主侧，先在宿主视角确认。
+判据：**退出码 3 = 应用自己退出**；**137 + OOMKilled=true = 被内存杀**；**126/127 = 命令不可执行/找不到**。
 
-2. 进程与信号：看懂 pid 1 与退出码：
-
-容器异常退出先读退出码；pid 1 不是信号转发器时，子进程收不到终止信号变成僵尸进程。
+### 场景 2：看不到日志
 
 ```bash
-docker inspect app --format '{{.State.ExitCode}} {{.State.OOMKilled}}'
-# 预期：退出码配合 OOMKilled 判断是否内存超限；137 且 OOMKilled 为 true 指向回收
+docker run -d --name t2 nginx:alpine
+docker logs t2 | head -3
+# 预期：有 nginx 启动日志
+# 若应用写文件不写 stdout：
+docker exec t2 sh -c 'ls -l /var/log/nginx/'
 ```
 
-```dockerfile
-# 入口用 exec 形式，或引入 tini 类转发器，保证信号传到子进程
-ENTRYPOINT ["/app/app"]
-```
+应用把日志写文件时 `docker logs` 是空的，要 `exec tail` 或改配置输出到 stdout。
 
-docker stop 长时间等待后才强杀，多为 pid 1 未转发信号。
-
-3. 网络排障：端口映射、监听、网桥、DNS 与 MTU：
-
-外部访问不到先看端口发布；容器间连不上看网络归属；解析失败查 DNS；小包通大包卡住怀疑 MTU。
+### 场景 3：进程在但服务不通
 
 ```bash
-# 一、端口映射：EXPOSE 只是声明，外部访问必须有 -p 或 ports
-docker inspect app --format '{{json .NetworkSettings.Ports}}'
-# 预期：看宿主端口与容器端口映射；为空说明端口未对外发布
-# 二、网络归属：自定义网络内可用容器名，默认 bridge 只能用 IP
-docker network inspect app-net --format '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{"\n"}}{{end}}'
-# 预期：核对两容器是否在同一自定义网络；不在同一网络名称解析不通
+docker exec t2 sh -c 'ss -ltnp 2>/dev/null || netstat -ltnp'
+# 预期：0.0.0.0:80 LISTEN
 ```
+
+如果显示 `127.0.0.1:80`，说明只监听本地，容器外访问不到 —— 改监听地址。
+
+## 三、动手 B：网络层
+
+### 场景 4：端口映射成功但访问被拒
 
 ```bash
-# 三、DNS 与 MTU：读解析配置，对比两端 MTU
-PID=$(docker inspect app --format '{{.State.Pid}}')
-nsenter -t "$PID" -n cat /etc/resolv.conf
-# 预期：读到 nameserver；解析失败核对宿主 DNS 或 --dns 192.0.2.10
-nsenter -t "$PID" -n getent hosts db
-# 预期：解析出 db 地址；解析不到先查网络与 DNS
-nsenter -t "$PID" -n ip link
-# 预期：对比容器与宿主网卡 MTU；大包卡住先核对这里
+docker run -d --name t3 -p 8099:80 nginx:alpine
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8099/
+# 预期：200
+docker port t3
+# 预期：80/tcp -> 0.0.0.0:8099
+ss -ltnp | grep 8099
+# 预期：docker-proxy 监听 8099
 ```
 
-服务只监听 127.0.0.1 时外部访问不到，要监听 0.0.0.0；MTU 不一致按宿主侧调整容器网络。
+若 200 但外部访问不通，查宿主防火墙（见 Linux 第 12 章）。
 
-4. 文件系统排障：可写层、卷权限与磁盘满：
-
-写文件失败，可能是只读层与可写层混淆、卷内 uid/gid 不匹配，或宿主磁盘已满。
+### 场景 5：容器间用名字访问失败
 
 ```bash
-docker diff app
-# 预期：列出可写层相对镜像改动的文件，确认写入落在可写层还是卷
-docker cp app:/app/data ./data-out
-# 预期：把容器内文件拷到宿主查看，不改动运行中的容器
-nsenter -t "$PID" -m id
-# 预期：读到容器内 uid/gid；写卷报权限拒绝时对照卷内属主
+docker network create labnet
+docker run -d --name app1 --network labnet nginx:alpine
+docker run --rm --network labnet alpine sh -c 'nslookup app1'
+# 预期：解析到 app1 的容器 IP
+docker run --rm alpine sh -c 'nslookup app1'
+# 预期：解析失败 —— 不在同一网络
 ```
 
-宿主磁盘满先 df -h 核对；数据写可写层重建后丢失，持久目录必须挂卷。
+**容器名解析只在同一自定义网络内有效**，默认 bridge 网络没有内建 DNS。
 
-5. 精简镜像缺工具时的宿主侧与临时调试镜像：
-
-distroless、alpine 类镜像默认没有 ps、ss、curl，反复 exec 试命令没有意义。
+### 场景 6：能 ping 通 IP，但域名不通
 
 ```bash
-# 路径一：宿主侧进入命名空间
-PID=$(docker inspect app --format '{{.State.Pid}}')
-nsenter -t "$PID" -n ss -lntp
-# 预期：在容器网络命名空间内查看监听端口；宿主需有 ss 与 root 权限
-nsenter -t "$PID" -p ps aux
-# 预期：在容器进程命名空间内查看进程列表
-# 路径二：临时调试容器共享目标网络与进程命名空间，用完自动删除
-docker run -it --rm --network container:app --pid container:app \
-  registry.example.com/debug:1.0
-# 预期：调试容器内看到目标容器端口、连接与进程；不改动目标镜像
+docker run --rm alpine sh -c 'cat /etc/resolv.conf'
+# 预期：nameserver 指向 127.0.0.11（Docker 内建 DNS）
+docker run --rm --dns 223.5.5.5 alpine sh -c 'nslookup www.baidu.com'
+# 预期：解析成功
 ```
 
-侧查看到的进程与网络属于容器视角；临时工具用完即删，不固化进最终 Dockerfile。
+解析失败常见于：宿主 `/etc/resolv.conf` 被改成不可用的 DNS，或容器用了 `--network host` 但宿主 DNS 有问题。
 
-## 三、判据表
+### 场景 7：大包不通（MTU 问题）
 
-| 现象 | 最可能原因 | 先看什么 |
+```bash
+docker run --rm alpine sh -c 'ping -c2 -s 1400 8.8.8.8'
+# 若小包通、大包不通，多为 MTU 不匹配（VPN/overlay 常见）
+docker network create --opt com.docker.network.driver.mtu=1400 mtu-net
+```
+
+现象特征：**小请求正常、上传大文件卡死或 TLS 握手失败**，这条经验很值钱。
+
+## 四、动手 C：文件层
+
+### 场景 8：挂载目录为空 / 权限拒绝
+
+```bash
+mkdir -p ~/mnt-test && echo hello > ~/mnt-test/a.txt
+docker run --rm -v ~/mnt-test:/data alpine ls -l /data
+# 预期：看到 a.txt
+
+# 权限问题
+docker run --rm -v ~/mnt-test:/data --user 1000:1000 alpine \
+  sh -c 'echo x > /data/b.txt'
+# 预期：Permission denied（宿主目录属主是 root）
+```
+
+修法：`chown` 宿主目录给对应用户，或用命名卷由 Docker 管理属主。
+
+```bash
+# 磁盘满
+df -h /var/lib/docker
+docker system df
+# 预期：能看到 Images / Volumes / Build Cache 各自占用
+```
+
+**红线**：容器里 `rm -rf` 挂载的宿主目录，删的是宿主机真实文件，没有回收站。
+
+## 五、判据表
+
+| 现象 | 最可能原因 | 一条命令定位 |
 | --- | --- | --- |
-| 外部访问不到服务 | 端口未映射，EXPOSE 不对外发布 | inspect 查 NetworkSettings.Ports，补 -p 或 ports 配置 |
-| 容器间用名字连不上 | 不在同一自定义网络，默认 bridge 只能用 IP | network inspect 核对网络归属，再试容器名解析 |
-| 域名解析失败 | 容器 DNS 配置异常或宿主 DNS 不可用 | 读 resolv.conf，必要时 --dns 192.0.2.10 指定 |
-| 小包通、大包卡住 | 宿主与容器 MTU 不一致，大包被丢 | ip link 对比两端 MTU，按宿主侧调整容器网络 |
-| 写卷报权限拒绝 | 容器内 uid/gid 与卷内文件属主不匹配 | nsenter -m id 核对用户，对齐卷内属主或改挂载属主 |
-| 容器内 ps、ss、curl 都不存在 | 基础镜像精简，未带排障工具 | 走 nsenter 或临时调试镜像，不把工具固化进最终镜像 |
-| 应用写文件失败 | 可写层混淆、卷权限不符或宿主磁盘满 | df -h 核对磁盘，diff 看写入位置，id 核对属主 |
+| `Exited (0)` 立刻退出 | 主进程跑完就结束（如 `sh -c echo`） | `docker logs` |
+| `Exited (137)` | OOM 或 kill | `inspect .State.OOMKilled` |
+| `Exited (127)` | 命令不存在 | 检查 ENTRYPOINT/CMD |
+| 容器内 `Connection refused` | 目标没监听该端口 | `ss -ltnp` |
+| 容器名解析失败 | 不在同一网络 | `docker network inspect` |
+| 小包通大包不通 | MTU | 调 `com.docker.network.driver.mtu` |
+| 写入 Permission denied | 宿主目录属主不匹配 | `ls -ln` 对比 uid |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **只看容器不看宿主**
-   现象：在容器里反复找原因，看不到全貌。
-   原因：cgroup 限额、节点内存压力、宿主磁盘满都发生在宿主侧。
-   怎么避免：先在宿主视角读状态、退出码与资源占用，再进内部。
+1. **一上来就 `--privileged` 或 `--network host` 试探**
+   现象：问题被掩盖，安全隐患留下。
+   怎么避免：先按三层顺序定位，再决定是否放宽。
 
-2. **日志写进容器内文件**
-   现象：stdout 没有输出，docker logs 为空，故障时查不到历史。
-   原因：应用只往容器文件写日志。
-   怎么避免：应用日志输出到 stdout，文件路径只用于临时调试。
+2. **只看 `docker ps` 不看 `-a`**
+   现象：找不到退出的容器。
+   怎么避免：`ps -a` + `inspect ExitCode`。
 
-3. **查的是重建后的新容器**
-   现象：拿旧现象对新容器，排查方向跑偏。
-   原因：同名容器重建后状态、日志都属于新实例。
-   怎么避免：先核对容器 ID 与创建时间，必要时看上一个实例日志。
+3. **把 `docker logs` 当唯一日志源**
+   现象：应用写文件时什么都看不到。
+   怎么避免：确认日志去向，必要时 `exec tail`。
 
-4. **把 EXPOSE 当成端口发布**
-   现象：以为服务已对外，实际外部连不上。
-   原因：EXPOSE 只是镜像内声明文档，不会把端口发到宿主。
-   怎么避免：对外访问必须配置端口映射。
+4. **改完配置不重建容器**
+   现象：`restart` 之后改动仍不生效。
+   怎么避免：`compose up -d --force-recreate`。
 
-5. **忽略时区与时间错位**
-   现象：日志时间与真实时间对不上，按时间线排查找错段落。
-   原因：容器时区未设置。
-   怎么避免：核对容器时区设置，日志时间戳与宿主对照。
+5. **在挂载的宿主目录里做删除实验**
+   现象：误删真实数据。
+   怎么避免：实验一律用命名卷或 `/tmp` 下的目录。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 能区分宿主、容器内、命名空间三个视角，先在宿主视角确认状态再深入
-[ ] 读懂退出码 1、137、143，会配合 OOMKilled 判断是否内存超限
-[ ] 理解 pid 1 信号转发作用，知道入口用 exec 形式或引入轻量 init
-[ ] 会按端口映射、容器内监听、网桥归属、DNS 与 MTU 顺序排查网络不通
-[ ] 知道 EXPOSE 不等于发布端口，容器名解析依赖同一自定义网络
-[ ] 能分清可写层与卷，会核对容器内 uid/gid 与卷内文件属主
-[ ] 镜像缺工具时会用 nsenter 或共享命名空间的临时调试镜像侧查
-[ ] 会用 docker diff 看可写层改动，docker cp 取证不改运行容器
-[ ] 宿主磁盘满先 df -h 核对，区分镜像层、可写层与卷占用
-[ ] 临时工具排查完即删，不把工具依赖固化进最终 Dockerfile
-```
+**要点**
+
+- 排障顺序：进程 → 网络 → 文件。
+- 退出码要背：0 正常结束、3 应用退出、126/127 命令问题、137 被杀。
+- 容器名解析只在自定义网络内有效。
+- 小包通大包不通先想 MTU。
+- 挂载目录里的删除是真实的，没有回收站。
+
+**练习**
+
+1. 复现本章八个场景，每个写出"现象 → 命令 → 结论"三行。
+2. 造一个 MTU 不匹配的环境，用 `ping -s` 证明并修复。
+3. 写一份自己的排障清单（不超过 10 条命令），贴在工位上用。

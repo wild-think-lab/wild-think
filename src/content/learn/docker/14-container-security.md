@@ -1,196 +1,155 @@
 ---
-title: 第 14 章 · 容器安全：权限收缩与运行时加固
+title: 第 14 章 · 容器安全加固：从 root 到最小权限（手把手）
 module: 进阶篇
-summary: 在安全基线上加固：收敛能力、只读根、系统调用过滤、非 root 运行与镜像扫描。
-minutes: 45
+summary: 先理解 root 与 Capability 的风险，再按非 root 运行、收敛能力、只读根、no-new-privileges、扫描镜像五步逐项加固，每步验证。
+minutes: 70
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：容器里的 root 有多危险
 
-把容器想成租给外人的临时铺面：默认铺面钥匙和房东家钥匙是同一把，还能随便砸墙、挖暗道。加固就是换独立门锁、封死通往后院的暗道、只留必要的几扇门，并定期检查铺面里有没有藏违禁品。容器共享宿主内核，隔离不等于安全；容器里的 root 与宿主 root 只是被命名空间隔开，一旦命中逃逸或挂载漏洞，容器内 root 就等于拿到宿主一把钥匙。本章在安全基线之上讲运行时加固细节：非 root 运行、收敛系统能力、只读根文件系统、系统调用与访问控制过滤、禁止提权，以及镜像漏洞扫描与供应链约定。
+容器不是虚拟机，**共享宿主机内核**。所以容器里的 root 一旦逃逸或挂载了宿主目录，后果就是宿主机 root。
 
-### 为什么容器内 root 仍是高风险
+三个必须理解的概念：
 
-命名空间隔不开内核。容器内 UID 0 在宿主视角仍是真实 UID 0，只是映射到受限命名空间；命中内核漏洞、挂载漏洞或被挂进危险套接字，隔离层一旦被打穿，容器内 root 直接对应宿主 root。第一道加固就是不让业务进程以 root 跑。
+| 概念 | 白话解释 | 风险 |
+| --- | --- | --- |
+| Capability | 把 root 的超级权限切成几十份 | 默认给 14 项，含 `CAP_NET_RAW`、`CAP_CHOWN` 等 |
+| `--privileged` | 几乎给全部能力 + 访问所有设备 | 等同宿主机 root，**生产禁用** |
+| user namespace | 容器内 root 映射到宿主普通用户 | 默认未启用，需 dockerd 配置 |
 
-### capabilities：拆碎的 root 权限
+**先看自己现在的容器有多松：**
 
-传统 Unix 的 root 是一整把全能钥匙，Linux 把它拆成一批细粒度能力：绑定低端口、改网络配置、修改时间、装载模块等各对应一项。容器默认带一批常用能力，业务用不到的留着就是多余入口。加固思路是先全丢，再把确实需要的逐项加回，加回前先确认用途，不为图省事整组放开。
+```bash
+docker run --rm alpine sh -c 'id'
+# 预期：uid=0(root) —— 默认就是 root
+docker run --rm alpine sh -c 'cat /proc/1/status | grep CapEff'
+# 预期：CapEff 一大串十六进制，说明能力没收敛
+```
 
-### 文件系统可写面与提权路径
+## 二、动手 A：非 root 运行
 
-根文件系统只读后，被攻破的容器无法在系统目录落地后门工具；临时需要写的地方挂 tmpfs，持久写入走挂载卷。只读根配合 no-new-privileges，堵住容器内通过 setuid 二进制提权的路径。可写目录同样要纳入检查，入侵者会借挂载卷或临时目录写入工具。
-
-### 系统调用与访问控制过滤
-
-seccomp 在内核调用层拦截危险操作；AppArmor 或 SELinux 在进程访问路径与能力层面约束行为。默认 seccomp 策略覆盖常见风险调用，自定义策略前先确认应用用到的系统调用不在被拦之列。
-
-### rootless 与特权边界
-
-rootless 模式让容器进程在宿主上就以普通用户身份运行，容器内即便有 root，映射到宿主也是普通 UID，逃逸后危害更小。特权模式 privileged 放开隔离与绝大部分能力，只能用于临时调试；除明确的 Docker 管理类工具外，禁止挂进宿主 docker.sock。
-
-### 镜像扫描与供应链约定
-
-基础镜像过期会带入已知漏洞，构建参数也可能把密钥留在镜像历史里。上线前按 CVE 分级扫描，严重与高危原则上阻断；镜像固定 digest 部署，密钥走运行时注入，不通过 build-arg 传敏感值。扫描只覆盖镜像内软件包漏洞，运行时的能力、特权、挂载配置才是更大的风险面，两层要一起做。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| capabilities | 拆分后的细粒度 root 权限，可逐项增减 |
-| cap-drop | 运行时丢弃指定能力，ALL 表示先丢掉全部 |
-| 只读根文件系统 | 容器根目录只读，应用只能写挂载卷或临时目录 |
-| tmpfs | 内存中的临时文件系统，容器停止后内容清空 |
-| seccomp | 系统调用过滤策略，限制容器能发起的内核调用 |
-| AppArmor | 基于路径与能力的访问控制模块，按策略约束进程 |
-| no-new-privileges | 禁止进程通过 setuid 等方式提权的安全选项 |
-| rootless | 容器进程在宿主上以普通用户身份运行的模式 |
-| CVE | 公开披露的漏洞编号，分严重、高危、中危、低危级别 |
-
-合格加固与表面加固的差别在运行用户、能力收敛、可写面、过滤策略与扫描复核：
-
-- 合格：普通用户运行，全丢能力后按需加回，只读根加 tmpfs，开 no-new-privileges，seccomp 策略生效，上线前扫 CVE 并固定 digest。
-- 不合格：默认 root 跑业务，挂 docker.sock，privileged 当常态，以为只读根就万无一失，扫过镜像就认定运行时安全。
-
-**底线：业务容器以非 root 运行；能力先全丢再按需加回；只读根加明确可写目录；禁止提权；seccomp 与访问控制策略按实际调用核对；镜像扫漏洞、固定 digest、密钥运行时注入；特权与危险挂载只用于临时调试。**
-
-## 二、动手：逐层收缩权限并扫描镜像
-
-1. 以非 root 用户运行：
-
-容器内 root 虽被命名空间限制，但逃逸漏洞、挂载漏洞一旦命中就直通宿主 root。在镜像里建普通用户并在 USER 指令切换；运行后核对实际用户，确认没有退回 root。
+### 第 1 步：Dockerfile 里建用户
 
 ```dockerfile
-FROM alpine:3.20
-RUN adduser -D -u 10001 app
-COPY --chown=app:app /app /app
-USER 10001
-ENTRYPOINT ["/app/app"]
+FROM nginx:1.27-alpine
+RUN addgroup -S app && adduser -S -G app app \
+ && chown -R app:app /var/cache/nginx /var/run /usr/share/nginx/html
+USER app
 ```
 
 ```bash
-docker inspect app --format '{{.Config.User}}'
-# 预期：输出 10001 或 app；为空或 root 说明未切换成功
+docker build -t web:nonroot .
+docker run -d --name nonroot -p 8095:8080 web:nonroot
+docker exec nonroot id
+# 预期：uid=100(app) gid=101(app)
 ```
 
-USER 写在 COPY 之前会影响后续文件属主，注意顺序；应用要写文件时目录属主要一并交给普通用户。非 root 无权绑定 1024 以下端口，要么加回对应能力，要么让应用监听高位端口。
+**坑**：nginx 默认监听 80，非 root 不能绑 <1024 端口。要么改监听 8080，要么给 `CAP_NET_BIND_SERVICE`。推荐改端口。
 
-2. 丢掉全部能力再按需加回：
-
-默认带一批系统能力，业务用不到的能力留着就是多余入口。先 cap-drop ALL 丢掉全部，只把确实需要的能力逐项加回；加回前先确认用途，不为图省事整组放开。
+### 第 2 步：运行时再兜一层
 
 ```bash
-docker run -d --name app \
-  --cap-drop=ALL \
-  --cap-add=NET_BIND_SERVICE \
-  registry.example.com/app:1.4.2
-# 预期：容器不带其他能力，仅保留绑定低端口所需的 NET_BIND_SERVICE
+docker run --rm --user 1000:1000 alpine id
+# 预期：uid=1000 gid=1000
 ```
 
-```yaml
-services:
-  app:
-    cap_drop:
-      - ALL
-    cap_add:
-      - NET_BIND_SERVICE
-```
+镜像里没声明 USER 时，运行时用 `--user` 强制，是最后一道保险。
 
-业务不需要绑定低端口时 cap_add 留空即可。排查时若应用因缺某能力报错，先核对报错对应的能力名，再单独加回；不要用 privileged 绕过能力限制。
-
-3. 只读根加临时目录并禁提权：
-
-根目录只读后，被攻破的容器无法在系统目录落地后门工具；临时写的地方挂 tmpfs，持久写入走挂载卷。只读根配合 no-new-privileges，堵住容器内提权路径。
+## 三、动手 B：收敛能力
 
 ```bash
-docker run -d --name app \
+docker run -d --name capdrop \
+  --cap-drop=ALL --cap-add=NET_BIND_SERVICE \
+  -p 8096:80 nginx:alpine
+docker exec capdrop sh -c 'grep CapEff /proc/1/status'
+# 预期：CapEff 变成很小的值（只剩 NET_BIND_SERVICE 对应位）
+```
+
+原则：**先 `--cap-drop=ALL`，按需 `--cap-add` 一项一项加**。ping 需要 `NET_RAW`，改文件属主需要 `CHOWN` —— 用到才加。
+
+验证某项能力是否真的没了：
+
+```bash
+docker run --rm --cap-drop=ALL alpine sh -c 'ping -c1 127.0.0.1' 
+# 预期：Operation not permitted（缺少 NET_RAW）
+```
+
+## 四、动手 C：只读根 + 禁止提权
+
+```bash
+docker run -d --name ro \
   --read-only \
-  --tmpfs /tmp \
+  --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  --tmpfs /var/cache/nginx:rw,size=32m \
+  --tmpfs /var/run:rw,size=8m \
   --security-opt no-new-privileges:true \
-  registry.example.com/app:1.4.2
+  -p 8097:80 nginx:alpine
+docker exec ro sh -c 'touch /test 2>&1'
+# 预期：Read-only file system
+docker exec ro sh -c 'touch /tmp/ok && echo ok'
+# 预期：ok
 ```
+
+**关键**：只读根必须给需要写的路径挂 tmpfs，否则应用起不来。这就是为什么先看日志报什么"无法写入"。
+
+`no-new-privileges` 阻止 setuid 程序提权，成本为零，建议全量开启。
+
+## 五、动手 D：扫描镜像
 
 ```bash
-docker inspect app --format '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.SecurityOpt}}'
-# 预期：核对只读根与 no-new-privileges 是否生效
+# 用 trivy（一次性容器跑，不污染本机）
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+  aquasec/trivy:latest image --severity HIGH,CRITICAL web:nonroot
+# 预期：列出漏洞清单；无高危则显示 0
 ```
 
-应用必须写日志或缓存时，把对应目录挂卷或 tmpfs，不要为了方便把根目录重新放开。no-new-privileges 阻止 setuid 提权，对依赖提权的老程序要先验证兼容性。
+判据：**HIGH/CRITICAL 必须清零再上线**；MEDIUM 可排期；扫描结果要跟镜像 digest 绑定存档。
 
-4. 配置 seccomp 与访问控制过滤：
+## 六、判据表
 
-seccomp 在内核调用层拦截危险操作，AppArmor 在进程访问路径与能力层面约束行为。默认 seccomp 策略覆盖常见风险调用；自定义策略前先确认应用用到的系统调用不在被拦之列。
-
-```bash
-docker run -d --name app --security-opt seccomp=default.json \
-  registry.example.com/app:1.4.2
-# 预期：容器以默认 seccomp 策略启动，危险系统调用被拦截
-```
-
-应用启动后报系统调用被拒绝，先从日志确认被拦的调用名，再判断是放开该调用还是调整应用实现。AppArmor 策略按宿主发行版配置；不了解策略内容时不要随意加载自定义 profile。
-
-5. 镜像扫描与供应链约定：
-
-基础镜像过期会带入已知漏洞，构建参数也可能把密钥留在镜像历史里。上线前扫描检查 CVE 分级，严重与高危原则上阻断；密钥走运行时注入，不通过 build-arg 传敏感值。
-
-```bash
-trivy image --severity HIGH,CRITICAL registry.example.com/app:1.4.2
-# 预期：列出高危与严重漏洞及所在软件包；无输出表示该级别未发现问题
-```
-
-部署清单记录镜像 digest，回滚时按 digest 核对版本；只用可信来源的基础镜像，必要时做镜像签名与拉取校验。扫描通过不代表运行时安全，能力、特权、挂载这些运行时配置才是更大的风险面。
-
-## 三、判据表
-
-| 现象 | 最可能原因 | 先看什么 |
+| 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| 容器内写文件报只读文件系统 | 根文件系统设为只读 | 把需要写的目录挂卷或 tmpfs，不要整体放开根目录 |
-| 绑定 80 端口失败 | 丢掉 NET_BIND_SERVICE 后无权绑低端口 | 按需加回该能力，或让应用监听高位端口 |
-| 启动报系统调用被拒绝 | seccomp 策略拦了应用所需调用 | 从日志取被拦调用名，核对策略或调整应用实现 |
-| 扫描出高危或严重 CVE | 基础镜像或依赖包过期 | 升级基础镜像与依赖，重新构建后再扫描确认 |
-| 密钥出现在镜像构建历史 | 敏感值经 build-arg 传入并留在层里 | 改运行时注入，重建镜像并检查历史层 |
-| 容器内进程可 setuid 提权 | 未开 no-new-privileges | 加该安全选项并核对老程序兼容性 |
-| inspect 显示运行用户为 root | USER 未切换或被启动命令覆盖 | 核对 Dockerfile USER 与容器启动命令的用户字段 |
-| 容器能操作宿主 Docker | 挂进了宿主 docker.sock | 移除该套接字挂载，改用受控的管理工具 |
+| 非 root 后 nginx 起不来 | 监听 80 端口无权限 | 改 8080 或加 `NET_BIND_SERVICE` |
+| 只读根后应用崩溃 | 需要写日志/缓存目录 | 对应路径挂 tmpfs |
+| `--privileged` "为了省事" | 惯性问题 | 一律改成 cap-add 精确授权 |
+| 扫描全绿但仍有风险 | 只看 CVE，不看配置 | 同时做 cap/root/只读检查 |
+| 容器内能 ping 外网 | 默认有 `NET_RAW` | `--cap-drop=ALL` 后按需加 |
 
-## 四、五个坑
+## 七、五个坑
 
-1. **容器内默认跑 root 还不换用户**
-   现象：inspect 查到运行用户为空或 root，业务进程以特权身份在容器内活动。
-   原因：容器内 root 被命名空间限制，但逃逸或挂载漏洞一旦命中就直通宿主 root。
-   怎么避免：镜像内建普通用户并用 USER 切换，运行后核对用户字段。
+1. **只改 Dockerfile 的 USER，运行时不校验**
+   现象：以为非 root，实际以 root 跑。
+   怎么避免：`docker exec <c> id` 作为验收项。
 
-2. **挂进宿主 docker.sock 图方便**
-   现象：容器内可以起特权容器、挂载宿主根目录，宿主 Docker 控制权外泄。
-   原因：挂载宿主 Docker 套接字等于把宿主 Docker 管理权交给容器。
-   怎么避免：除明确的 Docker 管理类工具外，禁止挂这个套接字，敏感操作在受控环境执行。
+2. **为了挂载设备用 `--privileged`**
+   现象：容器可读写宿主磁盘。
+   怎么避免：只加 `--device`，不要全开。
 
-3. **把 privileged 模式当调试常态**
-   现象：业务容器隔离层形同虚设，进程几乎等同于宿主进程。
-   原因：特权模式放开隔离与绝大部分能力，为省事长期保留。
-   怎么避免：只有临时调试才用特权模式，生产业务容器一律去掉。
+3. **只读根不给 tmpfs**
+   现象：反复重启，日志报 permission denied。
+   怎么避免：先跑一遍看报错路径，再逐一挂载。
 
-4. **以为只读根就万事大吉**
-   现象：入侵者通过挂载卷或 tmpfs 写入工具，绕过根目录只读限制。
-   原因：根目录只读，但应用仍可通过挂载卷、临时目录写入。
-   怎么避免：明确可写范围，卷与临时目录同样纳入权限与内容检查。
+4. **secret 用环境变量传**
+   现象：`docker inspect` 直接能看到。
+   怎么避免：secrets 文件挂载（见第 13 章）。
 
-5. **镜像扫过就认为没问题**
-   现象：镜像内软件包干净，却被运行时能力、特权或挂载配置攻破。
-   原因：扫描只覆盖镜像内已知漏洞，不评估运行时加固配置。
-   怎么避免：加固镜像层与运行时层一起做，定期复核能力、特权、挂载与扫描报告。
+5. **扫描只在 CI 跑，不看结果**
+   现象：高危漏洞带病上线。
+   怎么避免：HIGH/CRITICAL 设为流水线门禁。
 
-## 五、检查清单
+## 八、本章要点与练习
 
-```text
-[ ] 镜像内建普通用户并用 USER 切换，inspect 核对运行用户不是 root
-[ ] 会 cap_drop ALL 后按需 cap_add，能说出加回的每个能力用途
-[ ] 配置只读根文件系统，临时写入走 tmpfs，持久写入走挂载卷
-[ ] 开启 no-new-privileges，理解 seccomp 默认策略与访问控制模块的约束位置
-[ ] 评估 rootless 模式适用性，业务容器不使用 privileged
-[ ] 上线前做镜像扫描，严重与高危 CVE 先修复再部署
-[ ] 知道密钥不能经 build-arg 进镜像，改走运行时 secrets 或环境注入
-[ ] 部署固定不可变 tag 或 digest，回滚时按 digest 核对版本
-[ ] 核对没有挂进宿主 docker.sock 等危险套接字
-[ ] 加固选项在练习容器里重建验证过确实生效
-```
+**要点**
+
+- 容器共享宿主内核，容器 root 的风险接近宿主 root。
+- 加固五步：非 root、cap-drop ALL、只读根 + tmpfs、no-new-privileges、镜像扫描。
+- `--privileged` 生产禁用。
+- 非 root 监听 <1024 端口要改端口或精确加能力。
+- 扫描结果与 digest 一起存档。
+
+**练习**
+
+1. 把一个 root 运行的镜像改成非 root，记录需要改的目录权限。
+2. 用 `--cap-drop=ALL` 起一个服务，逐个加回能力直到能跑，列清单。
+3. 开启只读根，用日志找出所有需写路径并挂 tmpfs。
+4. 跑一次 trivy，把 HIGH 项列出并给出修复方案。
