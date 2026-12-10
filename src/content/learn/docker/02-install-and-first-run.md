@@ -1,195 +1,184 @@
 ---
-title: 第 2 章 · 装 Docker 与第一个自己的容器
+title: 第 2 章 · 装 Docker 与第一个自己的容器（手把手）
 module: 入门篇
-summary: 装好运行环境并理解免提权代价，跑起静态页面容器，按状态、映射、自测三步定位访问不通。
-minutes: 35
+summary: 从加官方源、装 docker-ce 开始，一步步起 nginx 容器、改页面、配镜像加速与免 sudo，最后排查"打不开"的三种原因。
+minutes: 60
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：装 Docker 到底装了哪些东西
 
-把装 Docker 想成给电脑装一个容器管家：管家自己住在宿主机上，负责收存图纸（镜像）、安排房间（容器）、登记出入；你敲的每条 docker 命令，都是先交给管家的守护进程执行，再把结果返回给你。Docker 由守护进程（后台服务）、命令行客户端和一套镜像、容器、卷、网络的管理机制组成，本章目标是把环境装好并跑通第一个自己的服务容器。镜像打包与多容器编排另有章节，本章不替代生产环境的安全加固。
+**一句话**：Docker 不是"一个软件"，而是一套：`dockerd`（后台守进程，干活）+ `docker`（命令行，你敲的）+ `containerd`（管容器生命周期）+ `runc`（真正创建容器）+ 网络与存储插件。
 
-### 守护进程与客户端分工
+**装之前必须知道的三件事**：
 
-守护进程是后台常驻的 Docker 服务，真正管理镜像和容器，客户端命令都发给它。docker version 同时打印 Client 与 Server 两段版本号；只有 Client 段说明客户端连上了守护进程之外的通道，先查服务是否起来。命令行本身不执行业务，所有操作都经守护进程落到宿主与镜像存储上。
+| 事项 | 说明 | 为什么重要 |
+| --- | --- | --- |
+| 官方源与系统自带 | Rocky/RHEL 自带 `podman-docker` 冒充 docker 命令；`docker` 真身要从 Docker 官方源装 | 装错包名，命令能跑但行为不同 |
+| 镜像加速 | 国内直连 Docker Hub 常超时 | 不配加速，`docker pull` 卡住或失败 |
+| docker 组 | 把用户加进 `docker` 组可免 sudo，但等价于 root 权限 | 生产上要清楚这个代价 |
 
-### 安装渠道：官方源与发行版自带包
+## 二、动手：一步一步装
 
-官方源是 Docker 维护的软件仓库，版本新、补丁及时，安装包为 docker-ce 系列；发行版自带包是操作系统源里打包的 Docker 相关包，装得快但版本通常偏旧。长期使用应走官方源；发行版旧包只适合临时试用。包名装错成旧包时，命令集和新版可能有差异，对照子命令帮助核对。
+> 以 Rocky Linux 9 / CentOS Stream 9 为例；Ubuntu 22.04 的差异单独标注。
 
-### docker 用户组与免提权代价
-
-默认只有 root 能访问 Docker 套接字；把自己加入 docker 组后可以免 sudo 敲命令。代价必须讲清：docker 组成员可以通过挂载宿主目录等方式拿到宿主 root 权限，所以这个组的成员名单要严格控制，不能随便加人。生产环境不要把普通开发账号长期留在 docker 组，需要时临时提权更稳妥。
-
-### 容器生命周期与端口映射
-
-容器生命周期指容器从创建 created、运行 Up 到退出 Exited 的状态流转。docker start 复用旧容器，docker rm 才真正删除；未挂卷的临时改动保留在旧可写层。端口映射把宿主机端口转发到容器端口，外部访问容器服务靠这一步；写法是 -p 宿主端口:容器端口，顺序写反容器内服务不受影响，宿主却映射到错误端口。
-
-### 挂载与只读边界
-
-只读挂载指挂载时加 :ro，容器只能读不能写宿主文件，防止写坏宿主数据。改完宿主文件后刷新立即生效；页面还是旧内容，先确认挂载目标路径和应用实际读取路径一致。应用只监听容器自己的 loopback，其他容器和宿主都连不到，需要让应用监听 0.0.0.0。
-
-### 访问不通的三步定位
-
-访问不通最常见的不是容器崩了，而是状态、映射、监听三者之一没对上。固定顺序：先确认容器活着（状态与退出日志），再看端口映射，最后进容器自测。容器内读得到文件但宿主仍不通，问题在端口映射或宿主防火墙；容器内文件都不对，先查挂载路径。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 守护进程 | 后台常驻 Docker 服务，真正管理镜像和容器 |
-| 官方源 | Docker 维护仓库，版本新更新及时，包名 docker-ce 系列 |
-| 发行版自带包 | 系统源打包的相关包，装得快但版本偏旧 |
-| docker 用户组 | 加入后免 sudo，成员等价于拥有宿主 root 权限 |
-| 容器生命周期 | created、Up、Exited 的状态流转 |
-| 端口映射 | 宿主端口转发到容器端口，外部访问靠这一步 |
-| 只读挂载 | 挂载加 :ro，容器只能读不能写宿主文件 |
-
-合格入门与凭感觉操作的差别在安装渠道、组权限认知、状态顺序排查：
-
-- 合格：官方源装 docker-ce，理解 docker 组权限代价，三步定位访问不通，临时试跑自动清理。
-- 不合格：用发行版旧包上生产，随手加人进 docker 组，端口顺序记反，以为 start 得到干净容器，日志不设上限写爆磁盘。
-
-**底线：长期使用走官方源；docker 组严格控制；-p 顺序是宿主:容器；start 复用旧层、rm 才删除；临时试跑用 --rm；日志限制大小与份数；按状态、映射、自测三步排查。**
-
-## 二、动手：装好环境并跑起第一个静态页面
-
-1. 选择安装渠道并启动服务：
-
-官方源版本新、补丁及时，适合长期使用；发行版自带包安装快但版本旧，只适合临时试用。按发行版选一条路径。
+### 第 1 步：先清掉系统自带的"假 docker"
 
 ```bash
-# Debian/Ubuntu 系
-sudo apt-get update
-sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
-
-# Rocky/RHEL 系
-sudo dnf install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+rpm -qa | grep -Ei 'docker|podman'
+# 预期：可能看到 podman、podman-docker、buildah 等
+dnf remove -y podman podman-docker buildah 2>/dev/null || true
+docker version 2>&1 | head -3
+# 预期：command not found（或提示需要先装），确认没残留在 PATH 里
 ```
 
+`podman-docker` 会提供 `/usr/bin/docker` 软链，不卸载就分不清你敲的是哪个。
+
+### 第 2 步：加官方源并安装
+
 ```bash
-sudo systemctl enable --now docker
-# 预期：守护进程开机自启并立即启动；无报错输出
+dnf install -y dnf-plugins-core
+dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
+# Ubuntu：apt update && apt install -y ca-certificates curl gnupg
+#        install -m 0755 -d /etc/apt/keyrings
+#        curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+#        echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" > /etc/apt/sources.list.d/docker.list
+#        apt update
+dnf install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+# 预期：Complete!
+```
+
+### 第 3 步：启动服务并验证
+
+```bash
+systemctl enable --now docker
+systemctl status docker --no-pager | head -6
+# 预期：active (running)
 docker version
-# 预期：Client 与 Server 两段版本号都能打印出来
+# 预期：Client 与 Server 两段都打印版本；只有 Client 说明 dockerd 没起
+docker info | head -15
+# 预期：能看到 Server Version、Storage Driver（overlay2）、Cgroup Driver（systemd）
 ```
 
-装完只有 Client 段，先 systemctl status docker 看服务是否起来；包名装错成旧包时，对照 docker --help 核对子命令。
+`Cgroup Driver` 要是 `systemd`，与 kubelet 对接时这是硬要求。
 
-2. 加入 docker 组并理解代价：
-
-默认只有 root 能访问 Docker 套接字；加入 docker 组后可免 sudo，但成员能通过挂载宿主目录拿到宿主 root，名单要严格控制。
+### 第 4 步：配镜像加速（国内必做）
 
 ```bash
-sudo usermod -aG docker "$USER"
-# 预期：当前用户被追加到 docker 组；组变更不立即作用于已登录会话
-newgrp docker
-# 预期：当前会话重新加载组身份；不生效就退出重新登录一次
-docker ps
-# 预期：不再要求 sudo，能正常打印容器列表（空列表也算成功）
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json <<'EOF'
+{
+  "registry-mirrors": ["https://docker.m.daocloud.io"],
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "50m", "max-file": "3" }
+}
+EOF
+systemctl daemon-reload && systemctl restart docker
+docker info | grep -A2 'Registry Mirrors'
+# 预期：列出刚配的镜像地址
 ```
 
-仍报 permission denied，先 id 确认组里有没有自己；组没生效就重新登录。生产环境不要把普通开发账号长期留在 docker 组。
+日志那两个参数是防"日志把磁盘写满"的最低成本保险：单文件 50M、最多 3 个。
 
-3. 准备静态页面并启动第一个容器：
+**注意**：加速地址会失效，失效时换一个可用地址即可；`daemon.json` 写错会导致 docker 起不来，改完先 `dockerd --validate --config-file=/etc/docker/daemon.json` 或直接看 `journalctl -u docker`。
 
-先用官方 nginx 镜像加挂载方式跑静态页面，不写 Dockerfile，把镜像、挂载、端口映射三件事跑通。
-
-```bash
-mkdir -p ~/lab/web && cd ~/lab/web
-printf 'hello from container\n' > index.html
-docker run -d --name hello -p 127.0.0.1:8080:80 \
-  -v "$PWD/index.html:/usr/share/nginx/html/index.html:ro" \
-  nginx:1.27
-# 预期：打印容器 ID，容器后台运行
-curl -s http://127.0.0.1:8080
-# 预期：返回 index.html 里的 hello from container
-```
-
-:ro 是只读挂载，容器改不了宿主文件；改完宿主文件刷新立即生效，页面还是旧内容先确认挂载目标路径与 nginx 读取路径一致。
-
-4. 按三步定位访问不通：
-
-访问不通最常见的不是容器崩了，而是状态、映射、监听三者之一没对上。按固定顺序查。
+### 第 5 步：跑第一个容器，确认真的能用
 
 ```bash
-docker ps -a | grep hello
-# 预期：状态为 Up；若是 Exited，先 docker logs hello --tail 30 看退出原因
-docker port hello
-# 预期：打印 80/tcp -> 127.0.0.1:8080；没有映射说明 -p 没写对
-docker exec hello sh -c 'cat /usr/share/nginx/html/index.html'
-# 预期：容器内能读到挂载进去的页面内容
-```
-
-容器内读得到文件但宿主仍不通，问题在端口映射或宿主防火墙；容器内文件都不对，先查挂载路径。应用只监听 127.0.0.1 时其他容器和宿主连不到，需监听 0.0.0.0；宿主防火墙挡 8080 时，同机 curl 通常仍通，跨机访问才暴露。
-
-5. 观察生命周期与复用：
-
-容器不是起一次就消失，created、Up、Exited 之间可以流转；start 复用旧容器，rm 才真正删除。
-
-```bash
-docker stop hello
-# 预期：容器进入 Exited；退出码通常为 143
-docker start hello
-# 预期：旧容器重新进入 Up，未挂卷临时改动保留在旧可写层
-docker rm -f hello
-# 预期：强制删除容器，可写层随之清除
+docker run --rm hello-world
+# 预期：打印 Hello from Docker! 说明拉镜像、起容器、运行、退出全链路正常
 docker images
-# 预期：本地镜像列表仍保留 nginx:1.27，删容器不会删镜像
+# 预期：看到 hello-world 一条
 ```
 
-临时试跑一律用 docker run --rm -it，容器一退出自动删除；--rm 与 -d 不要混用，后台容器退出即删会失去排查入口。
+### 第 6 步：起一个自己的 Web 容器
+
+```bash
+mkdir -p /srv/mysite && cd /srv/mysite
+cat > index.html <<'EOF'
+<h1>我的第一个容器站点</h1>
+<p>由 Docker + Nginx 提供</p>
+EOF
+docker run -d --name mysite -p 8080:80 \
+  -v /srv/mysite:/usr/share/nginx/html:ro \
+  nginx:alpine
+# 预期：打印容器 ID
+docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+# 预期：mysite  Up  0.0.0.0:8080->80/tcp
+curl -s http://127.0.0.1:8080
+# 预期：<h1>我的第一个容器站点</h1>
+```
+
+`-v 宿主:容器:ro` 把宿主目录只读挂进去：改宿主文件、刷新浏览器就生效，不用重建容器。
+
+### 第 7 步：免 sudo（可选，务必知道代价）
+
+```bash
+usermod -aG docker <你的用户名>
+newgrp docker
+docker ps
+# 预期：不加 sudo 也能执行
+```
+
+`docker` 组成员可以直接挂宿主根目录、起特权容器，**等价于 root**。多人共用的机器上，宁可每次都 sudo。
+
+### 第 8 步：确认开机自启与防火墙
+
+```bash
+systemctl is-enabled docker
+# 预期：enabled
+firewall-cmd --permanent --add-port=8080/tcp 2>/dev/null
+firewall-cmd --reload 2>/dev/null
+# 预期：success；云主机还要在安全组放行 8080
+```
+
+**Docker 会自己写 iptables 规则**，`-p` 映射的端口往往绕过 firewalld，所以"防火墙没开也能访问"是常见现象；安全边界要靠 `-p 127.0.0.1:8080:80` 只绑本机，或云安全组。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| docker ps 报 permission denied | 当前用户不在 docker 组，或组身份未刷新 | id 核对组；newgrp docker 或重新登录 |
-| Cannot connect to the Docker daemon | 守护进程未启动或套接字路径不对 | systemctl status docker，必要时 start docker |
-| 容器 Exited 页面打不开 | 主进程启动失败或退出 | docker logs 容器名 --tail 30 看最后报错 |
-| 容器 Up 但 docker port 无输出 | 启动时没写 -p 端口映射 | 重新 run 并补 -p 宿主端口:容器端口 |
-| 容器内能访问宿主访问不到 | 服务只监听 127.0.0.1，或宿主防火墙拦截 | 先看映射，再在带工具镜像里 ss 核对监听地址 |
-| 改了宿主文件页面没变 | 挂载路径与应用读取路径不一致 | inspect 核对 Mounts 挂载目标 |
-| 同机 curl 通跨机不通 | 宿主防火墙或安全组拦截外部端口 | 核对宿主防火墙与云安全组放行规则 |
+| `Cannot connect to the Docker daemon` | 服务没起 / 用户不在 docker 组 | `systemctl status docker`、`groups` |
+| `docker pull` 卡住或 timeout | 没配镜像加速 / 网络受限 | `docker info \| grep -A2 Mirrors`、换加速地址 |
+| 容器 Up 但浏览器打不开 | 端口没映射、绑了 127.0.0.1、云安全组没开 | `docker ps` 的 PORTS、`ss -ltnp`、安全组 |
+| 改 docker 配置后服务起不来 | `daemon.json` JSON 语法错 | `journalctl -u docker -n 30` |
+| `permission denied /var/run/docker.sock` | 未加 docker 组或未重新登录 | `usermod -aG docker`、重新登录 |
+| 拉起容器报 `no space left on device` | `/var/lib/docker` 所在分区满 | `df -h`、`docker system df` |
+| 容器日志暴涨 | 默认 json-file 无上限 | 配 `max-size`/`max-file` |
 
 ## 四、五个坑
 
-1. **随手把人加进 docker 组**
-   现象：普通账号被攻破后直接控制整机。
-   原因：docker 组成员可挂载宿主根目录、通过容器拿到宿主 root，免 sudo 等于交出钥匙。
-   怎么避免：生产环境严格控制组员，尽量用临时提权代替常驻组身份。
+1. **装了 podman-docker 以为装好了 docker**
+   现象：命令能跑但 `docker info` 显示 podman，部分参数不认。
+   怎么避免：卸掉再装 docker-ce。
 
-2. **用发行版旧包当生产环境**
-   现象：跑起来能验证，上线后遇到问题才发现版本差一大截。
-   原因：发行版源里的包更新滞后，安全补丁和新特性拿不到。
-   怎么避免：长期使用走官方源安装 docker-ce 系列。
+2. **配了加速但没 restart**
+   现象：`docker info` 里没有 Mirrors，pull 照样超时。
+   怎么避免：改完 `daemon.json` 必须 `systemctl restart docker`。
 
-3. **把端口映射顺序记反**
-   现象：容器内服务没受影响，宿主却映射到错误端口，反复排查应用代码都不通。
-   原因：-p 写法是宿主端口:容器端口，写反后两端错位。
-   怎么避免：先 docker port 容器名看清两端口，再判断应用问题。
+3. **把 `-p 8080:80` 当成"只开内网"**
+   现象：默认绑 0.0.0.0，公网直接能访问。
+   怎么避免：只给本机就写 `-p 127.0.0.1:8080:80`。
 
-4. **以为 docker start 会得到干净容器**
-   现象：重启后还是坏的，上次留下的临时文件和改动都还在。
-   原因：start 复用旧容器的可写层，历史改动未清除。
-   怎么避免：需要干净环境删旧容器重新 run，有状态数据放卷。
+4. **以为 firewalld 关了端口就安全**
+   现象：Docker 直接改 iptables，端口仍然对外。
+   怎么避免：用 `127.0.0.1` 绑定或 `iptables` 的 DOCKER-USER 链，别只依赖 firewalld。
 
-5. **日志不设上限写爆磁盘**
-   现象：写日志频繁的服务写满整块磁盘，整机服务连环报错。
-   原因：容器日志默认无大小限制，堆积不可控。
-   怎么避免：在守护进程配置里限制日志大小与份数，磁盘告警时最先查这项。
+5. **日志不设上限**
+   现象：跑几周后磁盘被容器日志吃满，服务全挂。
+   怎么避免：`daemon.json` 里配 `max-size`/`max-file`，或按容器 `--log-opt`。
 
-## 五、检查清单
+## 五、本章要点与练习
 
-```text
-[ ] 能说出官方源包与发行版自带包在版本和维护上的差别，并选对安装路径
-[ ] docker version 能同时看到 Client 与 Server 两段版本号
-[ ] 理解加入 docker 组等于获得宿主 root 权限，知道该严格控制组员
-[ ] 会用 docker run -d 起后台容器，会用 -p 做端口映射、:ro 做只读挂载
-[ ] 会用 docker ps -a、docker images、docker logs、docker port 查看状态
-[ ] 能按容器状态、端口映射、容器内自测三步定位访问不通
-[ ] 知道 created、Up、Exited 流转，会用 start 复用、rm 删除
-[ ] 临时试跑用 docker run --rm -it，知道它和 -d 不能混用的原因
-[ ] 容器日志配置了大小与份数上限，不会写爆磁盘
-[ ] 有自己的练习目录，敢停、敢删、敢重建容器
-```
+**要点**
+
+- Docker = dockerd + CLI + containerd + runc，装的是整套。
+- 先卸 podman-docker，再装 docker-ce。
+- 国内必配镜像加速，改完必须 restart。
+- `-p 宿主:容器`，只想内网访问就绑 `127.0.0.1`。
+- 日志上限是最便宜的运维保险。
+
+**练习**
+
+1. 用 `-v` 挂载一个宿主目录到 nginx，改 `index.html` 后刷新页面，确认立即生效。
+2. 把 `-p 8080:80` 改成 `-p 127.0.0.1:8080:80`，从另一台机器访问，记录结果并解释。
+3. 查看 `/var/lib/docker` 占用，用 `docker system df` 对照，列出占用最大的三类。

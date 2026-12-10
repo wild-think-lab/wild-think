@@ -1,205 +1,226 @@
 ---
-title: 第 3 章 · Dockerfile：把应用打成镜像
+title: 第 3 章 · Dockerfile：把自己的页面打成镜像（手把手）
 module: 入门篇
-summary: 理解构建指令分工、镜像分层与缓存顺序，会写忽略清单文件并查看分层历史，看懂镜像构成。
-minutes: 40
+summary: 从写一个最小 Dockerfile 开始，逐步加 COPY、EXPOSE、CMD，跑通 build/run；再讲分层缓存怎么排顺序、.dockerignore 为什么必须有。
+minutes: 60
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：Dockerfile 是一份"构建配方"
 
-把 Dockerfile 想成一份给打包师傅的操作单：单子从上往下写，第一步拿什么底座、第二步拷什么文件、第三步装什么依赖、最后启动什么命令，师傅严格按单子执行一遍，就得到一张可以到处复制的光盘（镜像）。换台机器只要有这张光盘，跑出来的环境和你这里一致。Dockerfile 是一份按行描述镜像构建步骤的文本文件，每条指令生成一层；docker build 照着它把应用和依赖打包成可分发的镜像。Dockerfile 只负责打成什么镜像，容器怎么起、数据放哪、服务怎么编排另有章节。本章讲指令分工、镜像分层与缓存顺序、忽略清单与分层历史查看。
+**一句话**：Dockerfile 逐行告诉 Docker"从哪个基础镜像开始、放什么文件、暴露哪个端口、启动时跑什么"，`docker build` 照着做完就得到一个镜像。
 
-### 基础镜像与镜像层
+**镜像是由"层"叠出来的**：每条指令产生一层，层只读、可复用。所以你改一行，只有它之后的层需要重建——这就是"缓存"的来源。
 
-基础镜像由第一条 FROM 指定，自带运行所需的库与系统文件。镜像层是每条指令对应的一层，层只读，多层叠起来构成镜像；容器启动时在最上面加一层可写层。选基础镜像要匹配运行时与架构，slim 或 alpine 类轻量镜像体积更小，但缺的工具与库要按需补。
+**六个指令先认脸**（够写 90% 的镜像）：
 
-### 常用指令分工
+| 指令 | 作用 | 常见误解 |
+| --- | --- | --- |
+| `FROM` | 基础镜像 | 以为可以随便换，其实 `alpine` 与 `debian` 的命令、库完全不同 |
+| `WORKDIR` | 之后命令的工作目录（目录不存在会创建） | 用 `RUN cd` 代替，结果下一条命令又回到根目录 |
+| `COPY` | 把构建上下文里的文件拷进镜像 | 以为能拷宿主任意路径（不能，只能拷上下文内） |
+| `RUN` | 构建时执行命令（装依赖） | 以为容器启动时也会跑（启动只跑 CMD/ENTRYPOINT） |
+| `EXPOSE` | 声明端口（文档作用） | 以为它等于 `-p` 映射（不映射照样访问不到） |
+| `CMD` | 容器启动时的默认命令 | 与 `ENTRYPOINT` 混用，参数被覆盖 |
 
-FROM 选基础镜像，WORKDIR 设置后续指令的工作目录，COPY 把宿主文件拷进镜像，RUN 构建时执行命令装依赖，EXPOSE 声明监听端口，CMD 给默认启动命令，ENTRYPOINT 固定入口程序。指令顺序就是构建执行顺序，先拷什么、后拷什么直接决定缓存命中与最终分层。
+**一个必须先懂的概念**：`docker build` 的最后一个参数（常写的 `.`）是**构建上下文**：Docker 会把这个目录打包发给 daemon。所以上下文里放大文件（`node_modules`、`.git`）会让构建极慢，需要 `.dockerignore` 排除。
 
-### 层缓存与失效顺序
+## 二、动手：从零构建一个静态站点镜像
 
-层缓存指构建时某层及其上层未变化就直接复用旧层，避免重复执行。缓存按指令顺序失效：前面的层没变就复用，某一层变了，它之后的层全部重建。所以变化少的指令放前面，变化频繁的源码放后面；先拷依赖清单、装依赖，再拷源码，改代码不会触发依赖重装。
-
-### CMD 与 ENTRYPOINT 组合语义
-
-CMD 给默认命令，可被 docker run 镜像 命令整条覆盖；ENTRYPOINT 固定入口程序，docker run 后面跟的参数会追加为它的参数。常见组合是 ENTRYPOINT 写可执行文件，CMD 写默认参数，需要临时改参数时用运行参数覆盖 CMD 部分。分不清时先 inspect 看两者各是什么。
-
-### 构建上下文与 .dockerignore
-
-构建上下文是 docker build 命令最后那个路径，会被打包发给守护进程。COPY . . 会把上下文里所有文件带进镜像；.dockerignore 是排除文件的清单，类似 .gitignore。不加清单，.git、依赖目录、日志、本地环境文件都会被塞进层里，既增大体积又可能带入敏感内容。
-
-### 分层历史与瘦身入口
-
-docker history 按层列出每条指令和体积，最大那层通常就是瘦身要处理的地方。某层体积异常大，回到 Dockerfile 找对应指令：往往是 RUN 装了没清理的缓存，或 COPY 把不该进镜像的文件带了进去。多条 RUN 各成一层，下一层删掉文件后文件仍留在上一层占体积。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 基础镜像 | FROM 指定的底座，自带运行所需库与系统文件 |
-| 镜像层 | 每条指令对应一层，层只读，多层叠起构成镜像 |
-| 层缓存 | 某层及上层未变化就复用旧层，避免重复执行 |
-| CMD | 容器启动默认命令，可被运行命令覆盖 |
-| ENTRYPOINT | 容器固定入口程序，运行参数追加为它的参数 |
-| .dockerignore | 构建上下文里排除文件的清单 |
-| 构建上下文 | build 命令末尾路径，会被打包发给守护进程 |
-
-合格 Dockerfile 与随手写的差别在指令顺序、缓存命中、可写层边界与忽略清单：
-
-- 合格：依赖清单先拷先装再拷源码，RUN 内清缓存，忽略清单排除无关文件，history 能指出最大层来源。
-- 不合格：源码 COPY 在依赖安装前，多条 RUN 不清缓存，密钥进镜像，CMD 与 ENTRYPOINT 覆盖范围混淆。
-
-**底线：先依赖后源码的顺序；装包与清理写在同一条 RUN；密钥走运行时不进镜像；ENTRYPOINT 固定程序 CMD 给默认参数；构建上下文用 .dockerignore 收敛；改坏能删镜像重建。**
-
-## 二、动手：写一个能构建的 Python 应用镜像
-
-1. 准备练习目录与依赖清单：
-
-先把依赖清单单独放前面；先拷清单、再装依赖，改代码不会触发依赖重装。
+### 第 1 步：准备目录与文件
 
 ```bash
-mkdir -p ~/lab/app && cd ~/lab/app
-printf 'fastapi==0.115.0\nuvicorn==0.30.6\n' > requirements.txt
-cat > main.py <<'EOF'
-from fastapi import FastAPI
-app = FastAPI()
-
-@app.get("/")
-def hello():
-    return {"msg": "hello from image"}
+mkdir -p ~/df-lab/site && cd ~/df-lab
+cat > site/index.html <<'EOF'
+<h1>我自己构建的镜像</h1>
+<p>这一页来自 Dockerfile</p>
 EOF
-ls -1
-# 预期：目录里有 requirements.txt 与 main.py 两个文件
+ls -R .
+# 预期：site/index.html
 ```
 
-文件不在当前目录先 pwd 核对路径；requirements 拼写或换行有误，后面 pip install 会先报错。
+### 第 2 步：写第一版 Dockerfile
 
-2. 写第一版 Dockerfile：
+```bash
+cat > Dockerfile <<'EOF'
+FROM nginx:alpine
+COPY site/ /usr/share/nginx/html/
+EXPOSE 80
+EOF
+cat Dockerfile
+# 预期：三行，指令大写
+```
 
-按顺序排：FROM 定底座，WORKDIR 定工作目录，先拷依赖清单并安装，再拷源码，最后给启动命令。
+`COPY site/ /usr/share/nginx/html/` 末尾的斜杠表示"拷目录里的内容"。写成 `COPY site /usr/share/nginx/html/` 会变成 `html/site/index.html`，页面就 404 了。
 
-```dockerfile
-# ~/lab/app/Dockerfile
-FROM python:3.12-slim
+### 第 3 步：构建
+
+```bash
+docker build -t mysite:v1 .
+# 预期：逐层执行，最后 Successfully tagged mysite:v1
+docker images | grep mysite
+# 预期：mysite  v1  ...  约 50MB 左右（基于 nginx:alpine）
+```
+
+`.` 就是上下文；`-t 名字:标签` 不打标签会得到 `<none>`，后面很难管理。
+
+### 第 4 步：运行并验证
+
+```bash
+docker run -d --name mysite-v1 -p 8081:80 mysite:v1
+curl -s http://127.0.0.1:8081
+# 预期：<h1>我自己构建的镜像</h1>
+docker rm -f mysite-v1
+```
+
+**注意**：这里没有 `-v`，页面来自镜像内部，所以换台机器 `docker run` 也一样——这才是"可交付"。
+
+### 第 5 步：看分层，理解缓存
+
+```bash
+docker history mysite:v1
+# 预期：逐层列出，能看清 COPY 那层很小、FROM 那层很大
+```
+
+改一下页面再 build，观察速度：
+
+```bash
+echo "<h1>v2</h1>" > site/index.html
+docker build -t mysite:v2 .
+# 预期：FROM 层显示 CACHED，只有 COPY 之后的层重建，几秒完成
+```
+
+这就是为什么**装依赖要放在 COPY 源码之前**：依赖不变，缓存就能命中。
+
+### 第 6 步：写一个带依赖的镜像（体会顺序重要性）
+
+```bash
+mkdir -p ~/df-lab/py && cd ~/df-lab/py
+cat > requirements.txt <<'EOF'
+flask==3.0.3
+EOF
+cat > app.py <<'EOF'
+from flask import Flask
+app = Flask(__name__)
+
+@app.route("/")
+def index():
+    return "hello from flask in docker"
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8000)
+EOF
+cat > Dockerfile <<'EOF'
+FROM python:3.11-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY . .
+COPY app.py .
 EXPOSE 8000
-CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python", "app.py"]
+EOF
+docker build -t pyapp:v1 .
+# 预期：pip 安装过程打印在 RUN 那层，最后 Successfully tagged
+docker run -d --name pyapp -p 8001:8000 pyapp:v1
+curl -s http://127.0.0.1:8001
+# 预期：hello from flask in docker
+docker logs pyapp | tail -3
+# 预期：Flask 启动日志，Running on http://0.0.0.0:8000
 ```
+
+**顺序的讲究**：先 `COPY requirements.txt` 再 `RUN pip install`，最后才 `COPY app.py`。这样只改代码时，pip 那层直接命中缓存，构建从几分钟变几秒。反过来写（先 COPY 全部）每次改代码都要重装依赖。
+
+### 第 7 步：加 .dockerignore
 
 ```bash
-docker build -t app:v1 .
-# 预期：逐行打印每条指令执行过程，最后 Successfully tagged app:v1
-```
-
-构建报 COPY requirements.txt not found，多半是构建上下文路径写错；pip install 失败先看清单包名版本，再确认基础镜像能访问包源。
-
-3. 用 history 看清分层：
-
-镜像不是一整块，每条指令一层、层只读；容器启动时在最上面加一层可写层。history 按层列指令和体积，最大那层通常就是瘦身要处理的地方。
-
-```bash
-docker history app:v1
-# 预期：从上到下列出各层对应指令、体积与创建信息
-docker history --no-trunc app:v1
-# 预期：不截断指令全文，看清每层到底执行了什么
-```
-
-某层体积异常大，回 Dockerfile 找对应指令：往往是 RUN 装了没清理的缓存，或 COPY 把不该进镜像的文件带了进去。
-
-4. 理解 CMD 与 ENTRYPOINT 组合：
-
-CMD 给默认命令可被覆盖；ENTRYPOINT 固定入口程序，运行参数追加在后面。常见组合是 ENTRYPOINT 写可执行文件，CMD 写默认参数。
-
-```dockerfile
-# ENTRYPOINT 固定程序，CMD 给默认参数
-ENTRYPOINT ["python", "-m", "uvicorn"]
-CMD ["main:app", "--host", "0.0.0.0", "--port", "8000"]
-```
-
-```bash
-docker run --rm --entrypoint python app:v1 --version
-# 预期：打印 Python 版本号；--entrypoint 临时覆盖固定入口用于排查
-```
-
-只用 CMD 时，docker run 镜像 sh 会整条替换默认命令；用了 ENTRYPOINT，同样写 sh 只会变成传给程序的参数。
-
-5. 加忽略清单并观察缓存：
-
-COPY . . 会把构建上下文里所有文件带进镜像；不加清单，.git、依赖目录、日志都会被塞进层里。层缓存按指令顺序失效。
-
-```text
-# ~/lab/app/.dockerignore
+cat > .dockerignore <<'EOF'
 .git
 __pycache__
+*.pyc
+.venv
+node_modules
 *.log
-.env
-tests
+EOF
+docker build -t pyapp:v2 .
+# 预期：构建上下文明显变小（输出里的 "Sending build context" 或 BuildKit 的 transferring context 变小）
+```
+
+没有它，`.git` 和 `node_modules` 会被打进上下文，构建慢、镜像大、还可能把密钥带进去。
+
+### 第 8 步：CMD 与 ENTRYPOINT 的区别，动手验证
+
+```bash
+cat > Dockerfile.cmd <<'EOF'
+FROM alpine
+CMD ["echo", "default-cmd"]
+EOF
+docker build -f Dockerfile.cmd -t cmdt:v1 .
+docker run --rm cmdt:v1
+# 预期：default-cmd
+docker run --rm cmdt:v1 echo "被覆盖了"
+# 预期：被覆盖了 —— CMD 会被 docker run 后面的命令整体替换
 ```
 
 ```bash
-docker build -t app:v2 .
-# 预期：依赖层命中缓存，只重建 COPY 源码与之后的层
-# 改一行 main.py 后再次构建
-docker build -t app:v3 .
-# 预期：pip install 层直接复用缓存，只重新拷贝源码，构建明显变快
+cat > Dockerfile.entry <<'EOF'
+FROM alpine
+ENTRYPOINT ["echo"]
+CMD ["default-arg"]
+EOF
+docker build -f Dockerfile.entry -t entryt:v1 .
+docker run --rm entryt:v1
+# 预期：default-arg
+docker run --rm entryt:v1 "参数追加"
+# 预期：参数追加 —— ENTRYPOINT 保留，CMD 变成默认参数
 ```
 
-把 COPY . . 放到 RUN pip install 之前，改一行代码就会让依赖层失效重装；第二次构建仍全量重装，先检查两条 COPY 的先后顺序。
+结论：**做"工具类"镜像用 ENTRYPOINT，做"应用类"镜像用 CMD 更灵活**；两者一起用时，CMD 是 ENTRYPOINT 的默认参数。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| COPY requirements.txt not found | 构建上下文或文件名写错 | pwd 与 ls 核对文件位置，build 命令末尾上下文路径 |
-| 每次构建都重装依赖 | 源码 COPY 在依赖安装之前，源码改动打穿依赖层 | 把依赖清单 COPY 与安装放在源码 COPY 之前 |
-| 镜像里多出 .git、日志等无关文件 | 缺少 .dockerignore | 在上下文根目录补忽略清单，排除无关文件 |
-| history 某层体积异常大 | 该指令装了未清理缓存或拷入大文件 | 对照 history 指令行，检查 RUN 清理与 COPY 来源 |
-| docker run 镜像 sh 没进 shell | ENTRYPOINT 固定了程序，sh 被当成参数追加 | inspect 看 Entrypoint，临时用 --entrypoint sh 覆盖 |
-| 容器启动立刻退出 | CMD/ENTRYPOINT 程序路径或参数写错 | docker logs 看报错，核对可执行文件路径与参数 |
-| 依赖层缓存总不命中 | 清单文件每次被重写或带本地路径 | 看 history 哪层开始重建，往上找第一个变化指令 |
+| 构建报 `COPY failed: no source files` | 路径不在上下文内 / 被 `.dockerignore` 排除 | 上下文目录、`.dockerignore` |
+| 页面 404 | COPY 目标路径不对（多了一层目录） | `docker run --rm 镜像 ls /usr/share/nginx/html` |
+| 每次构建都很慢 | COPY 在 RUN 安装之前，缓存全失效 | `docker history` 看哪层没命中 |
+| 镜像特别大 | 基础镜像太大 / 上下文带了无关文件 | `docker images`、`docker history`、`.dockerignore` |
+| 容器起来就退出 | CMD 是一次性命令，或应用前台进程退出 | `docker logs 容器` |
+| 端口访问不到 | 只写了 EXPOSE，没 `-p` | `docker ps` 的 PORTS |
+| 改了代码镜像没变 | 用了旧 tag，或 build 上下文路径错 | `docker build` 的输出、`docker images` 时间 |
 
 ## 四、五个坑
 
-1. **把变化频繁的源码放在依赖安装前面**
-   现象：改一行代码依赖层就失效重装，构建时间长、缓存形同虚设。
-   原因：层缓存按顺序失效，COPY . . 一旦包含源码，后面装依赖层每次重建。
-   怎么避免：固定顺序为先拷依赖清单、装依赖，再拷源码。
+1. **`COPY . .` 放在装依赖之前**
+   现象：改一行代码，依赖全重装。
+   怎么避免：先拷锁文件装依赖，再拷源码。
 
-2. **一个 RUN 拆成多行却不清理缓存**
-   现象：镜像越滚越大，history 里多条 RUN 各占体积。
-   原因：分开写的多条 RUN 各成一层，下一层删文件后文件仍留在上一层。
-   怎么避免：装包和清理缓存写在同一条 RUN 里，最后清掉包列表与临时文件。
+2. **忘记 `.dockerignore`**
+   现象：镜像里带 `.git`、密钥、日志。
+   怎么避免：项目根目录必备，至少排除 `.git`、`node_modules`、`*.log`。
 
-3. **把密钥写进镜像**
-   现象：密钥留在历史层，别人拉到镜像就能翻出来，难以彻底清除。
-   原因：ENV 放密码、COPY .env 进镜像，内容进入构建历史层。
-   怎么避免：密钥走运行时环境变量或密钥管理，不参与镜像构建。
+3. **用 `latest` 当唯一标签**
+   现象：同一台机器上"昨天能跑今天不能跑"。
+   怎么避免：语义化 tag（`v1.2.3` 或 git sha），`latest` 只做别名。
 
-4. **混淆 CMD 与 ENTRYPOINT 的覆盖范围**
-   现象：临时调试命令不生效，运行参数被当成程序参数追加。
-   原因：ENTRYPOINT 固定入口，参数只追加给它，不能换掉程序本身。
-   怎么避免：需要换程序时用 --entrypoint 覆盖，日常默认参数交给 CMD。
+4. **在 RUN 里 `apt install` 不清理缓存**
+   现象：镜像多出几百 MB。
+   怎么避免：`&& rm -rf /var/lib/apt/lists/*` 或 `--no-cache-dir`。
 
-5. **依赖清单与代码一起拷缓存永远命中不了**
-   现象：改代码时清单没变，依赖层却仍每次重建，排查方向全错。
-   原因：清单文件本身每次被重写或带本地路径，导致缓存判定失效。
-   怎么避免：先看 history 哪一层开始重建，再往上找第一个变化的指令。
+5. **用 root 跑应用**
+   现象：容器被攻破即宿主高危。
+   怎么避免：`USER` 切到非 root（第 8 章细讲）。
 
-## 五、检查清单
+## 五、本章要点与练习
 
-```text
-[ ] 能说清 FROM、WORKDIR、COPY、RUN、CMD、ENTRYPOINT 各自分工
-[ ] 理解 CMD 可被覆盖、ENTRYPOINT 为固定入口，以及组合时参数怎么追加
-[ ] 会用 docker history 逐层查看指令与体积，指出最大层来自哪条指令
-[ ] 知道层只读、容器层可写，理解层缓存按指令顺序失效的规则
-[ ] 能把依赖清单 COPY 与安装放在源码 COPY 之前，改代码只重建最后几层
-[ ] 会写 .dockerignore 排除 .git、依赖目录、日志与密钥文件
-[ ] 装包与清理缓存写在同一条 RUN，不在多条 RUN 间留残留文件
-[ ] 密钥不进镜像，走运行时环境变量或密钥管理注入
-[ ] 构建前能用 build 打出带明确 tag 的镜像，并跑起来自测
-[ ] 练习目录独立，改坏 Dockerfile 后能删镜像重新构建
-```
+**要点**
+
+- Dockerfile 是配方，镜像是分层叠出来的，层可缓存。
+- 顺序原则：变化少的在前，变化多的在后。
+- `.dockerignore` 是必需品，不是可选项。
+- `CMD` 会被 run 参数整体替换，`ENTRYPOINT` 不会。
+- `EXPOSE` 只是声明，真正对外要靠 `-p`。
+
+**练习**
+
+1. 把静态站点镜像改成 `FROM alpine` + `RUN apk add nginx`，对比两者体积并说明差异原因。
+2. 故意把 `COPY site/` 改成 `COPY site`，运行后看 404，再 `docker run --rm 镜像 ls` 找出实际路径。
+3. 给 pyapp 加一个 `USER` 非 root 用户，验证应用仍能启动，用 `docker exec 容器 id` 确认身份。
