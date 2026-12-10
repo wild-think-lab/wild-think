@@ -1,180 +1,197 @@
 ---
-title: 第 9 章 · 日志、健康检查与容器排障
+title: 第 9 章 · 日志与健康检查：让"挂了"能自动被发现（手把手）
 module: 熟练篇
-summary: 掌握日志驱动轮转、健康检查与事件流，按状态、日志、健康、进容器的顺序定位故障。
-minutes: 40
+summary: 先配日志轮转防止写满磁盘，再写 healthcheck 让容器自己报健康状况，最后用 events 与 inspect 走一遍定位流程。
+minutes: 60
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：日志和健康检查解决两件事
 
-容器排障先看日志与健康状态：日志说明应用在说什么，健康检查说明守护进程认为它活没活，事件流记录容器重启与状态迁移。本章聚焦日志驱动与轮转、`docker logs` 取片段、`HEALTHCHECK` 与 compose 健康检查、`events`/`inspect` 取字段，以及 `docker top`/`nsenter` 从宿主视角看进程。进程退出码、网络四层与 overlay2 磁盘定位见容器排障专章。
+**日志解决"事后查"**：容器里的应用把输出打到 stdout/stderr，Docker 用日志驱动接住，你在宿主机 `docker logs` 就能看到。默认 `json-file` 无上限，**跑几周能把磁盘写满**。
 
-### 日志驱动与轮转配置
+**健康检查解决"事前发现"**：容器 `Up` 只代表进程在，不代表服务能用。healthcheck 让 Docker 定期探一次，状态从 `starting` 变 `healthy` 或 `unhealthy`。
 
-默认 `json-file` 驱动把日志写成宿主文件，不轮转会写满磁盘。配 `max-size` 单文件上限、`max-file` 保留份数；也可用 `journald` 交给系统日志。驱动与轮转在 daemon 全局默认或容器/compose 级别指定，部署时就要带上，不能等写满再补。json-file 每条日志带容器名与流类型字段，排查时按容器名过滤；journald 便于多机日志统一检索，但要确认 journald 自身也有磁盘限额。
+**三个必须分清的状态**：
 
-### 取日志：--since 与 --tail
+| 状态 | 含义 | 常见误解 |
+| --- | --- | --- |
+| `Up` | 主进程活着 | 以为等于服务可用 |
+| `healthy` | 探针连续成功 | 以为会自动重启（默认不会） |
+| `unhealthy` | 探针连续失败 | 以为容器会退出（默认不会，要配 `--health-*` 或编排层处理） |
 
-`docker logs` 看全量会淹没重点：`--tail N` 取末尾 N 行，`--since` 按时间起点截取，`-f` 跟随，`--timestamps` 带时间戳。排障先看末尾与最近时段，再按需翻历史；多容器用 `--follow` 跟踪，结合容器名过滤。
+## 二、动手 A：日志不写满磁盘
 
-### HEALTHCHECK 指令
-
-镜像里 `HEALTHCHECK` 定义探测命令，守护进程定期执行，退出码 0 为健康、非 0 不健康。`--interval` 间隔、`--timeout` 超时、`--retries` 连续失败次数、`--start-period` 启动宽限。容器状态会出现 `starting`/`healthy`/`unhealthy`；探针命令要轻量，在容器内可执行。
-
-### compose healthcheck 与指令差异
-
-compose 服务的 `healthcheck` 段覆盖镜像内置指令，可 `disable: true` 关掉。两者字段对应：`test`、`interval`、`timeout`、`retries`、`start_period`。compose 里同一服务可按环境改探针；依赖它的服务用 `depends_on: condition: service_healthy` 等健康而非只等启动。
-
-### events 与 inspect 取字段
-
-`docker events` 实时看容器 create/start/die/health_status 事件流；`docker inspect` 看完整状态，`-f` 用模板取单字段，如退出码、日志路径、健康状态、重启次数。排查重启循环先看事件流与 inspect 的 `State`，再定位日志路径翻记录。
-
-### docker top 与 nsenter 宿主视角
-
-`docker top <容器>` 从宿主视角列容器内进程；`nsenter` 进入容器命名空间看宿主侧挂载、进程与网络。当容器内工具不全时，用宿主视角核对进程是否在跑、监听在哪个命名空间。这一层只看进程与命名空间，不展开网络四层排查。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| json-file | 默认日志驱动，日志落宿主 json 文件 |
-| max-size/max-file | 单个日志文件上限与保留份数的轮转配置 |
-| HEALTHCHECK | 镜像内定义的定期健康探测命令与参数 |
-| unhealthy | 探针连续失败后守护进程标记的不健康状态 |
-| docker events | 实时输出容器生命周期与健康状态事件流 |
-| inspect -f | 用模板从 inspect 结果取单个字段 |
-| docker top | 从宿主视角查看容器内进程列表 |
-
-合格日志与健康配置和裸跑容器的差别在日志有轮转、探针有宽限、状态可取、进程有宿主视角：
-
-- 合格：配 max-size/max-file，探针带 interval/timeout/retries/start-period，会用 events 与 inspect 定位，top/nsenter 核对进程。
-- 不合格：日志无限增长，探针无启动宽限频繁判死，只看全量日志，状态字段不会取。
-
-**底线：部署即配日志轮转；logs 用 --tail/--since 截片段；HEALTHCHECK 配全参数与启动宽限；compose 可覆盖探针；events/inspect 取状态；top/nsenter 从宿主看进程。**
-
-## 二、动手：配日志轮转，写探针，按顺序排障
-
-1. 启动容器时配日志轮转：
+### 第 1 步：先看默认行为
 
 ```bash
-docker run -d --name web \
+docker run -d --name logdemo alpine sh -c 'while true; do echo "tick $(date +%T)"; sleep 1; done'
+sleep 5
+docker logs --tail 3 logdemo
+# 预期：三行 tick
+docker inspect logdemo --format '{{.HostConfig.LogConfig.Type}}'
+# 预期：json-file，且没有 Size 限制
+```
+
+### 第 2 步：给单个容器加限制
+
+```bash
+docker rm -f logdemo
+docker run -d --name logdemo \
   --log-opt max-size=10m --log-opt max-file=3 \
-  nginx
-# 预期：日志按 10m 轮转，保留 3 份，不无限增长
+  alpine sh -c 'while true; do echo "tick $(date +%T)"; sleep 1; done'
+docker inspect logdemo --format '{{json .HostConfig.LogConfig.Config}}'
+# 预期：{"max-file":"3","max-size":"10m"}
 ```
 
-compose 里在服务下加 `logging` 段，字段一致。
-
-2. 取最近日志片段：
+### 第 3 步：给全局加默认（推荐）
 
 ```bash
-docker logs --tail 50 --since 30m web
-# 预期：只看近 30 分钟末尾 50 行，带 --timestamps 可核对时间
+cat > /etc/docker/daemon.json <<'EOF'
+{
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "50m", "max-file": "3" }
+}
+EOF
+systemctl restart docker
+docker info | grep -A2 'Logging Driver'
+# 预期：Logging Driver: json-file，并显示默认 opts
 ```
 
-3. 在镜像或 compose 写健康探针：
+**注意**：全局配置只对**新建**容器生效，老容器要重建。
 
-```dockerfile
-HEALTHCHECK --interval=10s --timeout=3s --retries=3 --start-period=20s \
-  CMD curl -fs http://localhost/health || exit 1
+### 第 4 步：看清哪些日志在吃磁盘
+
+```bash
+du -sh /var/lib/docker/containers/*/*-json.log 2>/dev/null | sort -h | tail -5
+# 预期：列出最大的几个容器日志
 ```
+
+## 三、动手 B：给容器加健康检查
+
+### 第 1 步：写一个带 healthcheck 的 compose
+
+```bash
+mkdir -p ~/health-lab && cd ~/health-lab
+cat > compose.yaml <<'EOF'
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "8090:80"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+EOF
+docker compose up -d
+sleep 20
+docker compose ps
+# 预期：STATUS 显示 Up (healthy)
+docker inspect $(docker compose ps -q web) --format '{{json .State.Health}}'
+# 预期：Status healthy，FailingStreak 0，Log 里有每次探测结果
+```
+
+### 第 2 步：故意让它不健康
+
+```bash
+docker compose exec web sh -c 'rm -f /usr/share/nginx/html/index.html'
+sleep 35
+docker compose ps
+# 预期：Up (unhealthy)；三次连续失败后状态翻转
+docker inspect $(docker compose ps -q web) --format '{{.State.Health.FailingStreak}}'
+# 预期：3 或更大
+```
+
+### 第 3 步：让不健康自动重启（Compose 层）
 
 ```yaml
-healthcheck:
-  test: ["CMD", "curl", "-fs", "http://localhost/health"]
-  interval: 10s
-  timeout: 3s
-  retries: 3
-  start_period: 20s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 10s
+      retries: 3
 ```
 
-`start_period` 给慢启动应用宽限，避免启动期被判不健康。
+Compose 本身不会因 unhealthy 重启容器；要靠外部监控（如 autoheal）或编排层（K8s 的 livenessProbe）。**这点必须知道，别以为加了 healthcheck 就会自愈**。
 
-4. 看事件流并取状态字段：
+### 第 4 步：在裸 docker run 上加
 
 ```bash
-docker events --filter container=web
-docker inspect -f '{{.State.Health.Status}}/{{.State.ExitCode}}' web
-# 预期：事件流显示 start/health_status；inspect 输出健康状态与退出码
+docker run -d --name hc \
+  --health-cmd 'wget -qO- http://127.0.0.1/ || exit 1' \
+  --health-interval 10s --health-retries 3 --health-timeout 3s \
+  -p 8091:80 nginx:alpine
+sleep 15
+docker ps --filter name=hc --format '{{.Names}} {{.Status}}'
+# 预期：hc Up 15 seconds (healthy)
 ```
 
-5. 从宿主视角看进程：
+## 四、动手 C：故障定位的固定顺序
 
 ```bash
-docker top web
-# 预期：列出容器内 PID 与命令；工具不全时用 nsenter 进入命名空间核对
+# 1 状态
+docker ps -a --filter name=web
+# 2 日志
+docker logs --tail 50 web
+# 3 健康
+docker inspect web --format '{{json .State.Health.Status}}'
+# 4 事件（谁重启了它、什么时候）
+docker events --filter container=web --since 30m
+# 5 资源
+docker stats --no-stream web
+# 6 进容器
+docker exec -it web sh -c 'ps aux; ss -ltnp'
 ```
 
-6. 用 inspect 模板取关键字段：
+`docker events` 经常被忽略，但它能直接告诉你"容器在 03:12 被 OOM 杀掉又重启"这类事实。
 
-```bash
-docker inspect -f '日志路径={{.LogPath}} 重启={{.RestartCount}} 退出码={{.State.ExitCode}}' web
-# 预期：输出宿主日志文件路径、重启次数与上次退出码
-```
-
-`docker events` 看状态迁移时间线，inspect 取静态快照；两者配合判断是启动即崩、健康检查失败还是运行中被重启。
-
-7. 查看健康检查结果与日志驱动：
-
-```bash
-docker inspect -f '{{json .State.Health}}' web
-# 预期：输出日志含探针退出码、输出与连续失败次数；Status 为 healthy 或 unhealthy
-docker info --format '{{.LoggingDriver}}'
-# 预期：显示当前守护进程默认日志驱动，多为 json-file
-```
-
-`json-file` 适合单机留档，`journald` 交给系统日志统一采集；驱动选择影响日志轮转位置与查询方式。探针失败时先看 Health 里最后一次探针输出，再判断是应用没起来还是探针命令本身跑不通。
-
-## 三、判据表
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 宿主磁盘被容器日志写满 | 未配 max-size/max-file | inspect 查日志路径与驱动，补轮转后重启容器 |
-| 日志太多翻不到重点 | 直接看全量 logs | 用 --tail/--since 先取末尾与最近时段 |
-| 容器频繁 unhealthy | 探针无启动宽限或命令过重 | 查 start_period、interval、timeout 与探针可执行性 |
-| 探针在容器内跑不起来 | 镜像缺 curl/wget 等探测工具 | 换镜像内已有的命令，或在镜像补轻量工具 |
-| 服务一直等不到就绪 | depends_on 只等启动未等健康 | 用 condition: service_healthy 依赖探针结果 |
-| 重启循环看不出原因 | 没看事件流与 State | docker events 配合 inspect 看 die 事件与退出码 |
-| 容器内查不到进程信息 | 镜像缺 ps 等工具 | docker top 或 nsenter 从宿主视角核对进程 |
+| 磁盘突然满 | 日志无上限 | `du -sh /var/lib/docker/containers/*/*-json.log` |
+| 状态一直 `starting` | `start_period` 太短或探针命令本身失败 | `inspect .State.Health.Log` |
+| 一直 `unhealthy` | 探针命令错（镜像里没 wget/curl） | 换 `CMD-SHELL` 或装工具，先在容器里手跑 |
+| `Up` 但访问 502 | 应用没监听 / 只监听 127.0.0.1 | `exec ss -ltnp` |
+| 容器反复重启 | 崩溃循环 / OOM | `docker events`、`inspect OOMKilled` |
+| 日志里没有应用输出 | 应用写文件不写 stdout | 改配置输出到 stdout，或挂卷读文件 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **日志不配轮转直接上线**
-   现象：json 文件无限增大写满宿主磁盘。
-   原因：部署时没带 max-size/max-file。
-   怎么避免：容器或 compose 级别配轮转，必要时切 journald。
+1. **以为 `Up` 就是健康**
+   现象：容器全绿，用户打不开。
+   怎么避免：加 healthcheck，并把探针指向真实业务路径（如 `/healthz`）。
 
-2. **健康探针没给启动宽限**
-   现象：慢启动应用还在初始化就被判 unhealthy 反复重启。
-   原因：缺 start_period，探针在启动期就计失败。
-   怎么避免：按应用启动时长配 start_period 与 retries。
+2. **探针用镜像里没有的命令**
+   现象：永远 unhealthy，其实是 `wget: not found`。
+   怎么避免：先 `docker exec` 手跑探针命令。
 
-3. **探针命令依赖镜像里没有的工具**
-   现象：探针一直失败，应用本身正常。
-   原因：镜像精简，缺 curl/wget/sh 探测命令。
-   怎么避免：用镜像自带命令做探测，或在基础镜像补轻量工具。
+3. **healthcheck 以为会自动重启**
+   现象：不健康挂了几小时没人管。
+   怎么避免：接监控告警或编排层 liveness。
 
-4. **取状态不会用模板字段**
-   现象：翻整段 inspect 找不到健康状态与退出码。
-   原因：不熟 inspect -f 模板路径。
-   怎么避免：记牢 State.ExitCode、State.Health.Status、RestartCount 路径。
+4. **全局日志配置后不重建容器**
+   现象：老容器日志照涨。
+   怎么避免：`docker compose up -d --force-recreate`。
 
-5. **compose 依赖只等容器启动**
-   现象：被依赖服务还没就绪，上游已开始请求报错。
-   原因：depends_on 默认只等 started，不等健康。
-   怎么避免：用 condition: service_healthy，配合探针判定就绪。
+5. **只 `docker logs` 不看 events**
+   现象：查不出"谁把它重启了"。
+   怎么避免：events + inspect 一起看。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 知道 json-file 与 journald 日志驱动，会配 max-size/max-file
-[ ] 会用 docker logs --tail/--since/--follow/--timestamps 截取片段
-[ ] 理解 HEALTHCHECK 的 interval/timeout/retries/start-period 含义
-[ ] 会在 compose 写 healthcheck 段，能覆盖或关闭镜像内置探针
-[ ] 会用 docker events 看生命周期与健康状态事件
-[ ] 会用 inspect -f 取退出码、健康状态、重启次数与日志路径
-[ ] 会用 docker top 从宿主视角看容器内进程
-[ ] 理解 nsenter 进入命名空间核对进程与挂载的适用场景
-[ ] 能区分日志/健康/事件信息各自回答的问题
-[ ] 在练习目录保留轮转配置、探针与 inspect 取字段示例
-```
+**要点**
+
+- 日志必须设上限，单容器或全局二选一，全局只对新容器生效。
+- healthcheck 判断"能不能用"，`Up` 只判断"进程在"。
+- 探针命令必须存在于镜像内，先在容器里手跑验证。
+- Compose 不会因 unhealthy 自动重启，需要外部机制。
+- 定位顺序：状态 → 日志 → 健康 → 事件 → 资源 → 进容器。
+
+**练习**
+
+1. 给一个容器配 10m×3 的日志上限，用循环打印把日志写满，确认自动轮转。
+2. 给 nginx 写一个访问 `/healthz` 的 healthcheck，故意删掉该路径，观察状态翻转与 FailingStreak。
+3. 用 `docker events` 抓一次 `kill` 与 `restart`，把时间线写下来。
