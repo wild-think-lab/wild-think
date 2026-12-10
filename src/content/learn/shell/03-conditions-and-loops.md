@@ -1,178 +1,219 @@
 ---
-title: 第 3 章 · 条件与循环：让脚本自己判断
+title: 第 3 章 · 条件与循环：让脚本自己判断（手把手）
 module: 入门篇
-summary: 掌握条件判断与循环写法，分清两类测试括号，学会按行读文件与通配符。
-minutes: 35
+summary: 从"脚本只会顺序跑"开始，一步一步加 if 判断、加 for/while 循环、按行读文件、用 case 分派；每步都能当场验证。
+minutes: 50
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：脚本要会"看情况办事"
 
-前面脚本是从上到下顺序执行；真实流程要让脚本自己判断"文件在不在、参数够不够"，并对一批对象重复同一动作。这一章讲条件判断与三种循环的固定写法；变量展开在变量那一章，函数与日志在函数那一章，重定向管道在重定向那一章，这里不重复。
+**一句话**：条件是"如果……就……"，循环是"对每一个……都做一遍"。没有它们，脚本只能从头跑到尾，一遇到"文件不存在""参数没给"就直接崩。
 
-### `[ ]` 与 `[[ ]]` 的差别
-
-`[ ]` 是传统测试命令，参数要正确加引号，字符串比较用普通运算符；`[[ ]]` 是 Shell 内建增强结构，支持模式匹配与 `&&`、`||` 组合，词法处理更宽松，不容易因空格出错。可移植脚本用 `[ ]`，现代 Bash 脚本优先 `[[ ]]`。两者都是判断真假，退出码 0 为真、非 0 为假。
-
-### 常用测试运算符
-
-```
--z str：字符串为空
--n str：字符串非空
--f path：存在且是普通文件
--d path：存在且是目录
--e path：路径存在
--eq：整数相等；-ne 不等；-lt -gt 小于大于
-```
-
-字符串比较用 `=` 与 `!=`，整数比较用 `-eq` 这类；拿 `-eq` 比字符串会报错。变量进判断要加引号，避免空值导致括号内只剩残缺参数。
-
-### for、while、until 的选择
-
-`for` 遍历一组已知元素（列表、通配符展开、命令结果）；`while` 条件为真就重复，常用于按行读文件；`until` 条件为真才停止，与 while 相反，适合等到某个状态出现。次数明确用 for，条件驱动用 while，等待条件达成用 until。
-
-### 循环里读文件与 `read -r`
-
-按行读文件用 `while IFS= read -r line; do ... done < file`。`-r` 禁止反斜杠转义，保留行内原始内容；`IFS=` 保留行首尾空格。用管道把文件喂给 while 会进入子 shell，循环里改的变量出不来；重定向输入给 while 才在当前 shell。
-
-### break 与 continue 在嵌套中的行为
-
-`break` 跳出当前所在那一层循环；`continue` 跳过本次进入下一轮。嵌套循环里默认只作用于最内层；要跳外层需配合标签。不要在嵌套里假设 break 一次跳出全部。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 测试命令 | 判断条件真假，退出码 0 为真 |
-| 双括号 | 内建增强判断，支持组合与模式匹配 |
-| 整数比较 | -eq -ne -lt -gt 等数值运算符 |
-| for | 遍历已知元素集合 |
-| while | 条件为真重复执行 |
-| until | 条件为真停止，与 while 相反 |
-| read -r | 按行读取，保留反斜杠与原始内容 |
-| 子 shell | 管道另一侧独立进程，变量修改带不出来 |
-
-合格判断循环与凑出来的，差别在括号选对、运算符类型分清、读文件用 read -r、嵌套跳转作用域清楚：
-
-- 合格：现代脚本用 `[[ ]]`，整数用 `-eq`，读文件 `read -r` 重定向输入，break 只跳内层。
-- 不合格：字符串用 `-eq`，变量不加引号，管道喂 while 丢变量，以为 break 跳全部。
-
-**底线：现代判断用 `[[ ]]`；字符串比 `=`、整数比 `-eq`；已知集合 for、条件驱动 while、等条件 until；读文件 `read -r` 加重定向；break 只跳当前层。**
-
-## 二、动手：写判断和批量处理的固定写法
-
-1. 判断文件与字符串：
+**四种结构，先认脸**：
 
 ```bash
-file="/var/log/app.log"
-if [[ -f "$file" ]]; then
-    echo "文件存在"
-else
-    echo "文件不存在"
+if [ 条件 ]; then 命令; fi          # 条件为真才执行
+for x in 列表; do 命令; done        # 对列表每项跑一遍
+while [ 条件 ]; do 命令; done       # 条件为真就一直跑
+case "$1" in a) ... ;; esac         # 按值分派，比多层 if 清爽
+```
+
+**必须分清的两类括号**：
+
+| 写法 | 说明 | 建议 |
+| --- | --- | --- |
+| `[ ... ]` | POSIX test，任何 sh 都有 | 要求可移植时用；注意 `<` `>` 要写成 `-lt` `-gt` |
+| `[[ ... ]]` | bash 扩展，支持 `&&`、`\|\|`、`=~` 正则 | bash 脚本优先用它，更安全（不会意外分词） |
+
+## 二、动手：一步一步把判断与循环加进去
+
+### 第 1 步：先看没有判断会怎样
+
+```bash
+cat > bad.sh <<'EOF'
+#!/usr/bin/env bash
+ls "$1"
+echo "处理完成"
+EOF
+chmod +x bad.sh
+./bad.sh
+# 预期：ls: cannot access '': No such file or directory，但"处理完成"照样打印
+```
+
+参数都没给还说"处理完成"——这就是"没有判断"的代价。
+
+### 第 2 步：加参数判断
+
+```bash
+cat > check-arg.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ $# -eq 0 ]; then
+  echo "用法: $0 <目录>" >&2
+  exit 1
 fi
-# 预期：-f 判断普通文件；变量加引号，空值也不会拆坏判断
+if [[ ! -d "$1" ]]; then
+  echo "不是目录: $1" >&2
+  exit 2
+fi
+echo "目录存在: $1"
+EOF
+chmod +x check-arg.sh
+./check-arg.sh
+# 预期：用法提示，退出码 1
+./check-arg.sh /etc
+# 预期：目录存在: /etc
+./check-arg.sh /no/such
+# 预期：不是目录: /no/such，退出码 2
 ```
 
-路径不存在先看是文件还是目录；`-d` 判目录，`-e` 只判存在。
+三个要点：`>&2` 把错误送 stderr；退出码区分"用法错"和"路径错"；`[[ ! -d ]]` 里 `!` 取反。
 
-2. 整数与字符串比较分清：
+常用判断一次记全：
 
 ```bash
-count=3
-if [[ "$count" -eq 3 ]]; then echo "数量等于 3"; fi
-name="ops"
-if [[ "$name" = "ops" ]]; then echo "名字匹配"; fi
-# 预期：整数用 -eq，字符串用 =，混用会报错
+[[ -f f ]]   # 是普通文件
+[[ -d d ]]   # 是目录
+[[ -e p ]]   # 存在（不管类型）
+[[ -s f ]]   # 存在且非空
+[[ -r f ]]   # 可读        [[ -w f ]] 可写
+[[ "$a" == "$b" ]]    # 字符串相等
+[[ "$n" =~ ^[0-9]+$ ]] # 正则匹配（仅 [[ ]]）
+[ "$n" -gt 10 ]       # 数字比较：-eq -ne -gt -ge -lt -le
 ```
 
-把字符串塞进 `-eq` 会报整数表达式错误；先确认比较对象类型。
-
-3. 用 for 遍历列表与通配符：
+### 第 3 步：加 for 循环，批量处理
 
 ```bash
-for f in *.log; do
-    echo "处理 $f"
+cat > batch.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+for d in /etc/nginx /etc/ssh /etc/systemd; do
+  if [[ -d "$d" ]]; then
+    echo "OK   $d ($(find "$d" -maxdepth 1 -type f | wc -l) 个文件)"
+  else
+    echo "MISS $d"
+  fi
 done
-# 预期：通配符展开成文件列表逐个处理，无匹配时按 Shell 设置行为处理
+EOF
+chmod +x batch.sh && ./batch.sh
+# 预期：三行 OK/MISS 结果
 ```
 
-遍历已知元素用 for；元素带空格时列表要正确引用。
-
-4. 按行读文件：
+for 的列表可以是字面值、通配符、命令输出，`for f in *.log` 这种写法遇到文件名带空格会出问题，稳妥写法是：
 
 ```bash
+while IFS= read -r f; do echo "处理: $f"; done < <(find /var/log -maxdepth 1 -name '*.log')
+```
+
+### 第 4 步：按行读文件（最容易被写错的一段）
+
+```bash
+printf 'a b\nc d\n' > /tmp/lines.txt
+cat > readfile.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
 while IFS= read -r line; do
-    echo "行: $line"
-done < hosts.txt
-# 预期：逐行读取，反斜杠与首尾空格保留；循环内变量在当前 shell 生效
+  echo "行内容: [$line]"
+done < /tmp/lines.txt
+EOF
+chmod +x readfile.sh && ./readfile.sh
+# 预期：两行分别完整输出，空格保留
 ```
 
-不要 `cat hosts.txt | while read`；管道另一侧是子 shell，循环里改的变量带不出来。
+对比错误写法 `for line in $(cat file)`：它按空格切分，`a b` 会变成两行。**读文件只用 `while read`**。
 
-5. 嵌套循环里的 break 与 continue：
+### 第 5 步：while 做"重试直到成功"
 
 ```bash
-for i in 1 2 3; do
-    for j in a b c; do
-        [[ "$j" = "b" ]] && continue
-        echo "$i $j"
-    done
+cat > retry.sh <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+n=0
+until curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/ | grep -q '^200$'; do
+  n=$((n+1))
+  if (( n >= 5 )); then echo "5 次都失败，放弃" >&2; exit 1; fi
+  echo "第 $n 次未就绪，等 2 秒"
+  sleep 2
 done
-# 预期：continue 只跳过内层 j=b，外层继续；break 同理只跳内层
+echo "服务就绪"
+EOF
+chmod +x retry.sh
+./retry.sh
+# 预期：服务没起时重试 5 次后退出 1；起了则打印"服务就绪"
 ```
 
-需要跳出外层要显式标注；默认 break 与 continue 都作用于最内层循环。
+这段注意 `set -uo pipefail` 没加 `-e`：`-e` 会让 `until` 里的失败命令直接终止脚本，反而没法重试。
+
+### 第 6 步：用 case 做分派（替代长串 if）
+
+```bash
+cat > ctl.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  start)   echo "启动服务" ;;
+  stop)    echo "停止服务" ;;
+  status)  echo "查看状态" ;;
+  *)       echo "用法: $0 {start|stop|status}" >&2; exit 1 ;;
+esac
+EOF
+chmod +x ctl.sh
+./ctl.sh start
+# 预期：启动服务
+./ctl.sh foo
+# 预期：用法提示，退出码 1
+```
+
+`case` 的 `;;` 不能省，`*)` 分支必须兜底，否则用户输入错值脚本会静默什么都不做。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 空变量导致判断报错 | 变量没加引号，空值拆成残缺参数 | 判断里变量用双引号包住 |
-| 字符串比较报整数错误 | 对字符串用了 -eq 等数值运算符 | 字符串改用 = 或 != |
-| 循环里改的变量出不来 | while 走管道进入子 shell | 改成重定向输入给 while |
-| 读文件反斜杠被转义 | read 漏写 -r | 用 `read -r` 保留原始行内容 |
-| 行首尾空格被吃掉 | 没设 IFS 保留 | 用 `IFS= read -r` 保留首尾空白 |
-| 嵌套里 break 没跳出外层 | break 只作用最内层 | 需要跳外层配合标签，确认跳转层级 |
-| 通配符无匹配时留下字面星号 | 未开启空匹配处理 | 按需要设置 nullglob 或先判断文件存在 |
-| until 逻辑写反 | 把停止条件当成继续条件 | until 条件为真即停，对照 while 理解 |
+| `[: too many arguments` | 变量没加引号或为空 | 改成 `[ "$x" = "y" ]`，或换 `[[ ]]` |
+| `unary operator expected` | 变量为空导致条件不完整 | 用 `[[ ]]` + 引号 |
+| 循环只跑了一次 | `read` 在管道/子 shell 里，计数丢失 | 用 `< <(...)` 或改成 `for` |
+| 文件名带空格被拆开 | 用 `for f in $(ls)` | 改 `while read` + `find -print0` |
+| 数字比较结果不对 | 用了 `>` 而不是 `-gt`，被当重定向 | `[ "$a" -gt "$b" ]` |
+| `set -e` 下重试循环直接退出 | 循环条件里的失败命令触发 `-e` | 临时 `set +e` 或用 `if ! cmd` |
+| case 分支不生效 | 少了 `;;` 或模式写错 | `bash -x` 看实际匹配值 |
 
 ## 四、五个坑
 
-1. **判断变量不加引号**
-   现象：变量为空时 `[ -f $path ]` 报参数过少。
-   原因：空值展开后括号内参数残缺。
-   怎么避免：判断里变量一律双引号包住。
+1. **`[ $var = x ]` 不加引号**
+   现象：变量为空时报 `unary operator expected`。
+   怎么避免：`[[ "$var" == x ]]`。
 
-2. **字符串与整数运算符混用**
-   现象：对名字用 `-eq` 报整数表达式期望错误。
-   原因：比较运算符与类型不匹配。
-   怎么避免：整数用 `-eq -lt -gt`，字符串用 `=` 与 `!=`。
+2. **用 `for f in $(ls)` 遍历文件**
+   现象：文件名带空格就被拆碎。
+   怎么避免：`find ... -print0 | while IFS= read -r -d '' f`。
 
-3. **管道喂 while 丢变量**
-   现象：循环里累加的计数结束后变回零。
-   原因：管道另一侧是子 shell，修改带不回父进程。
-   怎么避免：用 `done < file` 重定向输入，让 while 在当前 shell 跑。
+3. **在管道里给变量赋值**
+   现象：循环里 `count=$((count+1))` 出了循环还是 0。
+   原因：管道每一段在子 shell 里。
+   怎么避免：用 `< <(...)` 进程替换。
 
-4. **read 漏写 -r 破坏内容**
-   现象：行内反斜杠被转义，路径内容改变。
-   原因：默认 read 解释反斜杠。
-   怎么避免：按行读取固定写 `IFS= read -r line`。
+4. **`while read` 不加 `-r`**
+   现象：内容里的反斜杠被吞。
+   怎么避免：固定写 `while IFS= read -r line`。
 
-5. **以为 break 跳出全部嵌套**
-   现象：内层 break 后外层仍在跑，不符合预期。
-   原因：break 默认只退出当前最内层循环。
-   怎么避免：嵌套跳转先确认层级，跳外层用标签标注。
+5. **case 忘了兜底 `*)`**
+   现象：输错参数脚本静默成功，自动化里查不出来。
+   怎么避免：`*)` 打印用法并 `exit 1`。
 
-## 五、检查清单
+## 五、本章要点与练习
 
-```
-[ ] 分得清单括号测试与双括号判断的差别，现代脚本优先双括号
-[ ] 会用 -z -n -f -d -e 判断空值、文件与目录
-[ ] 知道整数用 -eq -ne -lt -gt，字符串用 = 与 !=
-[ ] 会按已知集合、条件驱动、等待条件选 for while until
-[ ] 会用 while IFS= read -r 逐行读文件
-[ ] 知道管道喂 while 进子 shell，变量修改带不出来
-[ ] 理解 break 与 continue 只作用最内层循环
-[ ] 判断条件里的变量都加了引号
-[ ] 能解释 until 与 while 的条件方向相反
-[ ] 有练习目录，敢写一个带判断与循环的小脚本反复改条件观察分支
-```
+**要点**
+
+- `[[ ]]` 优先，`[ ]` 用于可移植；字符串必加引号。
+- 数字比较用 `-eq/-gt/-lt`，不要用 `>`。
+- 读文件固定 `while IFS= read -r`。
+- 重试循环别让 `set -e` 掐死。
+- `case` 必须有兜底分支并返回非 0。
+
+**练习**
+
+1. 写一个脚本，接收多个目录，逐个统计文件数，不存在的目录打印警告但继续处理其余目录。
+2. 用 `while read` 读一个含空格路径的清单文件，逐个 `test -d` 并输出结果。
+3. 把 `ctl.sh` 扩展成支持 `restart`，并用 `[[ "$1" =~ ^(start|stop|restart|status)$ ]]` 先做一次整体校验。

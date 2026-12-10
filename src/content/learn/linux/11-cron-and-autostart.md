@@ -1,187 +1,237 @@
 ---
-title: 第 11 章 · 定时任务与开机自启：让事情自己发生
+title: 第 11 章 · 定时任务与开机自启：cron 与 systemd timer（手把手）
 module: 熟练篇
-summary: 写稳 cron 条目，避开环境、目录、转义、重叠坑，掌握 timer 与开机自启。
-minutes: 40
+summary: 从写第一条 crontab 开始，一步一步验证它真的跑了；再改成 systemd timer，最后把服务设成开机自启。
+minutes: 65
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：定时任务到底靠什么在跑
 
-把定时任务想成办公室里的闹钟：到点闹钟响，值班人员按流程把该做的事做掉。cron 就是系统里这个闹钟，到点拉起你指定的命令或脚本；开机自启则是机器一启动，事先约定好的服务自己站起来，不用人登录去敲启动命令。cron 按固定时间表周期性执行命令，systemd timer 是 systemd 提供的、带日志和结果状态的同类机制。cron 本身不保证任务跑完，也不会补跑关机期间错过的任务；依赖别的服务先就绪时，要靠 unit 的顺序声明，而不是 sleep 凑时间。
+**一句话**：cron 是系统里的一台闹钟，到点就替你敲一条命令。它不关心你上不上班，也不补跑关机期间错过的任务。
 
-### cron 条目与时间字段
+**五个字段，记住顺序**（分 时 日 月 周）：
 
-cron 是系统自带的定时任务守护进程，按时间表执行条目。crontab 是某个用户名下的任务清单，用 crontab -e 编辑、crontab -l 查看。时间字段是一条 cron 条目前五列：分、时、日、月、周。*/5 在分位表示每 5 分钟一轮。先用最简单的条目验证 cron 服务本身正常，再往上叠可靠性要素。
-
-### cron 的精简环境
-
-cron 的环境比登录 Shell 干净得多，命令找不到、目录不对、输出丢失、任务重叠，都会以悄悄失败的形式出现。登录 Shell 里有的 PATH、别名、变量，cron 里大多不存在。脚本里直接敲命令名就可能 command not found。头部写死 PATH，命令尽量用绝对路径。
-
-### 工作目录与重定向
-
-cron 默认从当前用户的家目录开始，脚本里用相对路径读配置、写文件，会读写到错误位置。条目开头显式 cd 目录，脚本内部也用绝对路径。标准输出和错误不重定向时，cron 会尝试发邮件，邮件服务没配就直接丢弃；条目必须带日志重定向，关键任务再接监控或告警。
-
-### 防重叠与转义
-
-锁 flock 用一个锁文件防止上一轮没跑完、下一轮又启动。flock -n 拿不到锁就跳过这一轮，防止任务堆积。crontab 里 % 是特殊字符，会被解析成换行，日期格式串因此被截断；格式串里的 % 一律写成 \%。
-
-### systemd timer 与补跑
-
-systemd timer 是 systemd 管理的定时器，配套一个 oneshot 服务执行真正的任务。OnCalendar 是 timer 的触发时间表写法，如 *:0/5 表示每 5 分钟。Persistent 是关机错过的触发，开机后补跑一次的开关。关键任务用 timer 更稳：执行在标准服务里，结果写进 journal，能查 Result=success，关机错过还能补跑。
-
-### 开机自启与依赖顺序
-
-常见三种自启方式：一是 systemd service 的 enable，首选可查可管；二是 cron 的 @reboot 条目；三是 rc.local 或云平台 user-data。服务之间有依赖时，在 unit 的 [Unit] 段写 After= 与 Wants=，不要用 sleep 等数据库。以为配了和重启后真的起来了之间，差一次重启验证。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| cron | 系统定时任务守护进程，按时间表执行条目 |
-| crontab | 用户名下任务清单，-e 编辑 -l 查看 |
-| 时间字段 | 分、时、日、月、前五列 |
-| 锁 flock | 锁文件防止上轮未完下轮又启动 |
-| systemd timer | systemd 定时器，配 oneshot 服务执行任务 |
-| OnCalendar | timer 触发时间表写法 |
-| Persistent | 关机错过触发开机后补跑的开关 |
-| @reboot | cron 开机执行一次的特殊条目 |
-
-合格定时任务与静默失败的差别在环境固定、目录明确、重定向留痕、防重叠、timer 可观测：
-
-- 合格：头部固定 SHELL 与 PATH，命令绝对路径，显式 cd，输出错误进日志，flock 防重叠，关键任务用 timer 查 journal，自启靠 enable 加 After 声明并重启验证。
-- 不合格：忽略精简环境 command not found，假设工作目录在脚本旁，忘转义 %，输出不留去处放任失败，任务重叠抢同一数据，用 sleep 等外部服务。
-
-**底线：cron 环境精简，头部写死 PATH 与绝对路径；条目显式 cd 并把输出错误重定向到日志；% 在格式串里转义；长耗时任务 flock -n 防重叠；关键任务用 systemd timer 看 journal 结果；自启用 enable 加 After/Wants 声明，不靠 sleep 凑顺序；重启验证服务真正 active。**
-
-## 二、动手：从第一条 cron 写到 timer 与自启
-
-1. 确认脚本在手动环境能跑：
-
-```bash
-mkdir -p /opt/app && cd /opt/app
-printf '#!/bin/bash\ndate >> /var/log/app-job.log\n' > job.sh
-chmod +x job.sh && ./job.sh
-# 预期：日志出现一行日期；手跑不通先修脚本，别急着配 cron
+```text
+* * * * * 命令
+│ │ │ │ │
+│ │ │ │ └─ 星期 0-7（0 和 7 都是周日）
+│ │ │ └─── 月 1-12
+│ │ └───── 日 1-31
+│ └─────── 时 0-23
+└───────── 分 0-59
 ```
 
-2. 写第一条 cron 条目跑通一次：
+**四个必须先分清的概念**：
+
+| 概念 | 说明 | 常见误解 |
+| --- | --- | --- |
+| cron 与 crontab | cron 是守护进程，crontab 是你的任务表 | 以为 `crontab -e` 编辑的是系统文件（其实在 `/var/spool/cron/`） |
+| 用户 crontab 与 `/etc/cron.d` | 前者属于某用户，后者可指定用户且格式多一列 | 两处都写同一条，任务跑两遍 |
+| cron 与 timer | timer 由 systemd 管，有日志、能补跑 | 以为 timer 更"高级"但难用，其实排查更容易 |
+| 开机自启 | `systemctl enable` 建符号链接，不等于现在启动 | 以为 enable 就等于 start |
+
+**最容易踩的一条**：cron 执行时的环境极简——没有你 `.bashrc` 里的 PATH、没有代理、工作目录是家目录。所以脚本里**一律写绝对路径**。
+
+## 二、动手 A：写第一条 crontab 并验证它真的跑
+
+### 第 1 步：先手动跑通要定时的命令
+
+```bash
+echo "test $(date)" >> /tmp/cron-demo.log
+cat /tmp/cron-demo.log
+# 预期：能看到一行带时间的内容
+```
+
+手动都跑不通的命令，放进 cron 只会静默失败。**先手动，再定时**。
+
+### 第 2 步：写 crontab
 
 ```bash
 crontab -e
-*/5 * * * * cd /opt/app && ./job.sh >> /var/log/app-job.log 2>&1
-# 预期：每 5 分钟执行一次；crontab -l 能列出这条
+# 加入一行（每分钟执行，方便验证）：
+* * * * * /usr/bin/echo "run $(date)" >> /tmp/cron-demo.log 2>&1
 ```
 
-3. 补齐环境、目录、重定向、防重叠：
+保存退出后确认：
+
+```bash
+crontab -l
+# 预期：打印出刚才那行
+```
+
+### 第 3 步：等两分钟，看结果与日志
+
+```bash
+sleep 70; tail -3 /tmp/cron-demo.log
+# 预期：出现两行 "run ..."
+journalctl -u crond -n 20 --no-pager | tail -5
+# 预期：能看到会话打开/关闭记录（CentOS 服务名是 crond，Ubuntu 是 cron）
+```
+
+**只看文件有没有新行，不看日志**，是新手排查失败的原因：日志会告诉你"命令没找到"还是"权限被拒"。
+
+### 第 4 步：把命令写进脚本（更可控）
+
+```bash
+mkdir -p /opt/scripts
+cat > /opt/scripts/clean-tmp.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+LOG=/var/log/clean-tmp.log
+echo "$(date '+%F %T') start" >> "$LOG"
+find /tmp -maxdepth 1 -name 'demo-*' -mtime +1 -delete
+echo "$(date '+%F %T') done" >> "$LOG"
+EOF
+chmod 755 /opt/scripts/clean-tmp.sh
+/opt/scripts/clean-tmp.sh && tail -2 /var/log/clean-tmp.log
+# 预期：start / done 两行
+```
+
+crontab 里只留一行调用脚本，逻辑全在脚本里：好读、好测、好改。
+
+### 第 5 步：换成正式时间并加防重叠
 
 ```bash
 crontab -e
-SHELL=/bin/bash
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-MAILTO=""
-*/5 * * * * cd /opt/app && flock -n /var/lock/app.lock ./job.sh >> /var/log/app-job.log 2>&1
+# 改成每天 02:30，并用 flock 防止上一次没跑完又起一次
+30 2 * * * /usr/bin/flock -n /var/lock/clean-tmp.lock /opt/scripts/clean-tmp.sh
 ```
 
-4. 改用 systemd timer：
+`flock -n`：拿不到锁就立刻退出。备份、同步这类任务跑超过预期时，没有它就会层层堆叠，最后把机器压死。
 
-```ini
-# /etc/systemd/system/app-job.service
+### 第 6 步：验证"环境差异"这个坑
+
+```bash
+crontab -e
+# 临时加一条，记录 cron 看到的环境
+* * * * * /usr/bin/env > /tmp/cron-env.txt 2>&1
+# 等一分钟后
+grep -E '^(PATH|HOME|SHELL)=' /tmp/cron-env.txt
+# 预期：PATH 很短（通常只有 /usr/bin:/bin），HOME 是你的家目录
+```
+
+看到这个短 PATH，就明白为什么脚本里 `docker`、`kubectl`、`node` 常常"命令找不到"——它们装在 `/usr/local/bin` 或 `/opt` 下。
+
+## 三、动手 B：改用 systemd timer（推荐给重要任务）
+
+### 第 1 步：写 service（只定义"做什么"）
+
+```bash
+cat > /etc/systemd/system/clean-tmp.service <<'EOF'
 [Unit]
-Description=App job
+Description=clean /tmp demo files
+
 [Service]
 Type=oneshot
-User=app
-WorkingDirectory=/opt/app
-ExecStart=/opt/app/job.sh
-TimeoutStartSec=30min
-
-# /etc/systemd/system/app-job.timer
-[Unit]
-Description=Run app job every 5 min
-[Timer]
-OnCalendar=*:0/5
-Persistent=true
-RandomizedDelaySec=30
-[Install]
-WantedBy=timers.target
+ExecStart=/opt/scripts/clean-tmp.sh
+EOF
 ```
+
+### 第 2 步：写 timer（只定义"什么时候做"）
 
 ```bash
+cat > /etc/systemd/system/clean-tmp.timer <<'EOF'
+[Unit]
+Description=run clean-tmp daily 02:30
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
+EOF
 systemctl daemon-reload
-systemctl enable --now app-job.timer
-systemctl list-timers --all
-systemd-analyze calendar "*:0/5"
-journalctl -u app-job.service -n 50
-# 预期：timer active 并显示下次触发；calendar 打印最近时刻；journal 看到执行记录与结果
+systemctl enable --now clean-tmp.timer
+systemctl list-timers clean-tmp.timer --no-pager
+# 预期：NEXT 显示下一次触发时间
 ```
 
-5. 配置并验证开机自启：
+三个参数为什么重要：`Persistent=true` 关机错过会补跑；`RandomizedDelaySec=300` 把 300 秒内的抖动打散，避免几十台机器同一秒打爆后端；`OnCalendar` 写错时 `systemd-analyze calendar` 能验证：
+
+```bash
+systemd-analyze calendar '*-*-* 02:30:00'
+# 预期：Normalized form: *-*-* 02:30:00
+```
+
+### 第 3 步：立刻手动触发一次验证
+
+```bash
+systemctl start clean-tmp.service
+journalctl -u clean-tmp -n 10 --no-pager
+# 预期：能看到脚本输出；失败时这里直接给退出码与 stderr
+```
+
+这就是 timer 比 cron 省事的地方：**每次执行都有日志和状态**，`systemctl status clean-tmp.service` 能看到上次结果。
+
+## 四、动手 C：开机自启
 
 ```bash
 systemctl enable nginx
 systemctl is-enabled nginx
-# 预期：创建自启符号链接；is-enabled 返回 enabled
+# 预期：enabled
+systemctl list-unit-files --state=enabled | head
+# 预期：列出所有开机会自动拉起的单元
 ```
 
-6. 复现一次 cron 环境差异：
+三条命令的关系要分清：
 
-```bash
-# 临时加一条不加 PATH、用登录环境才有的命令
-* * * * * mycmd >> /var/log/app-job.log 2>&1
-# 预期：日志出现 command not found；补上 PATH 后恢复
-```
+- `enable`：只建符号链接，开机会起，**现在不起**。
+- `start`：只现在起，重启后不一定起。
+- `enable --now`：两件事一起做，日常最常用。
 
-## 三、判据表
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 脚本手动能跑，cron 里失败 | cron PATH 精简找不到命令，工作目录也不对 | 条目头部补 PATH，命令用绝对路径，条目里先 cd |
-| 任务跑过但没有任何记录 | 输出与错误没重定向，结果发邮件后被丢弃 | 条目末尾加重定向，再 crontab -l 核对 |
-| 日期格式化结果异常 | cron 中 % 被当作换行未转义 | 格式串里的 % 写成 \% |
-| 同一时刻出现多轮记录 | 上一轮没跑完下一轮又启动，任务重叠 | 条目加 flock -n 锁文件，必要时拉长间隔 |
-| timer 没按预期时间触发 | OnCalendar 写法写错 | systemd-analyze calendar 打印下次触发时刻核对 |
-| 重启后服务没自动起来 | 没 enable，或 service 缺 Install 段 | is-enabled 服务名，检查 unit 的 WantedBy |
-| 服务启动时依赖还没就绪 | 用 sleep 等外部服务，机器慢一点就崩 | unit 写 After/Wants，去掉脚本里的 sleep |
-| timer 任务状态查不到结果 | 服务名与 timer 名混淆看错 unit | journalctl 看服务名，list-timers 对照 |
+| cron 到点没跑 | 服务没起 / 时间字段写错 / 用户无权限 | `systemctl status crond`、`crontab -l`、`journalctl -u crond` |
+| 手动能跑，cron 报 command not found | PATH 太短 | 脚本里写绝对路径，或在 crontab 顶部 `PATH=/usr/local/bin:/usr/bin:/bin` |
+| 输出丢失 | 没重定向，cron 把输出发邮件而邮件没配 | 命令末尾加 `>> 日志 2>&1` |
+| 任务重复执行两遍 | 同时写在用户 crontab 与 `/etc/cron.d` | 两处都 `grep` 一遍 |
+| 时间字段里 `%` 无效 | cron 里 `%` 是换行符，必须转义 | 写成 `\%`，或把 date 格式化放进脚本 |
+| timer 不触发 | timer 没 enable / OnCalendar 写错 | `systemctl list-timers`、`systemd-analyze calendar` |
+| 关机期间任务丢失 | 用 cron，没有补跑机制 | 改用 timer + `Persistent=true` |
+| 服务重启后没起 | 只 `start` 没 `enable` | `systemctl is-enabled` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **忽略 cron 的精简环境**
-   现象：手动环境正常，进 cron 就 command not found 静默失败。
-   原因：登录 Shell 的 PATH、别名、变量 cron 里大多不存在。
-   怎么避免：头部写死 PATH，命令尽量用绝对路径。
+1. **在 crontab 里写相对路径**
+   现象：手动跑好好的，定时就失败。
+   原因：cron 的 PATH 与工作目录都和你终端不同。
+   怎么避免：命令、脚本、日志一律绝对路径。
 
-2. **假设工作目录就是脚本所在目录**
-   现象：日志文件散落到家目录，排查时找不到。
-   原因：cron 默认从家目录开始，相对路径读写到错误位置。
-   怎么避免：条目开头显式 cd 目录，脚本内部也用绝对路径。
+2. **不重定向输出**
+   现象：任务失败但完全没有痕迹。
+   原因：输出被 cron 当邮件处理，没配 MTA 就丢掉。
+   怎么避免：`>> /var/log/xxx.log 2>&1`。
 
-3. **忘了转义 %**
-   现象：命令报语法错或生成畸形文件名。
-   原因：crontab 里 % 被解析成换行，日期格式串被截断。
-   怎么避免：格式串里的 % 一律写成 \%。
+3. **长任务不加锁**
+   现象：备份越跑越多，磁盘与 IO 被打满。
+   原因：上一轮没结束下一轮又开始。
+   怎么避免：`flock -n` 或 timer 的 `Type=oneshot` + 状态判断。
 
-4. **不给输出留去处**
-   现象：任务失败后无日志无告警，只能靠业务现象倒推。
-   原因：输出错误未重定向，邮件服务没配就丢弃。
-   怎么避免：条目带日志重定向，关键任务再接监控或告警。
+4. **以为 `enable` 就是启动**
+   现象：配好了服务，当前仍然访问不了。
+   怎么避免：`enable --now` 一起用，或 `start` 后再 `enable`。
 
-5. **放任任务重叠执行**
-   现象：两个进程抢同一份数据同一个文件，文件写坏锁冲突。
-   原因：上一轮备份没结束，下一轮又被拉起。
-   怎么避免：flock -n 拿不到锁跳过本轮，按任务耗时设定合理间隔。
+5. **时间写成 `*/5` 却想表达"每小时第 5 分钟"**
+   现象：每 5 分钟跑一次，负载翻倍。
+   原因：`*/5` 是"每 5 个单位"，不是"第 5 个"。
+   怎么避免：需要"每小时 05 分"就写 `5 * * * *`。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 能读懂 cron 前五列分时分日月周，会写 */5 间隔写法
-[ ] 条目头部固定 SHELL 与 PATH，命令能用绝对路径跑起来
-[ ] 每条任务显式 cd 工作目录，输出与错误重定向到日志文件
-[ ] 长耗时任务用 flock -n 加锁，不会一轮叠一轮
-[ ] 关键任务改用 systemd timer，能用 list-timers 和 journalctl 查结果
-[ ] 开机自启用 systemctl enable 配置过，is-enabled 返回 enabled
-[ ] 服务依赖用 After/Wants 声明，脚本里没有用 sleep 等外部服务
-[ ] 重启机器验证过自启服务真正 active，不只是以为配好了
-[ ] 知道 cron 不补跑关机期间错过的任务，需补跑用 Persistent
-[ ] 日期格式串里的 % 已转义，不会被解析成换行
-```
+**要点**
+
+- 五个字段顺序：分 时 日 月 周；cron 不补跑、不保证完成。
+- 先手动跑通，再写进 crontab，再验证日志。
+- cron 环境极简，脚本里全用绝对路径并重定向输出。
+- 重要任务用 timer：有日志、可补跑、可打散。
+- `enable` 管开机，`start` 管现在，`enable --now` 一起做。
+
+**练习**
+
+1. 写一个每 2 分钟把 `date` 追加到 `/tmp/t.log` 的 crontab，跑 10 分钟后统计行数是否符合预期。
+2. 把同一条任务改成 timer，用 `systemctl list-timers` 与 `journalctl -u` 各取一条证据。
+3. 故意在 crontab 里写 `date +%F`，观察失败，再改成脚本内格式化，说明 `%` 为什么要转义。

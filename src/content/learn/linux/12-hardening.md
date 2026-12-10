@@ -1,183 +1,224 @@
 ---
-title: 第 12 章 · 主机安全加固：从能用到敢放公网
+title: 第 12 章 · 主机安全加固：从"能用"到"敢放公网"（手把手基线）
 module: 熟练篇
-summary: 加固 SSH、账号、防火墙与 SELinux，清点服务、补丁与审计，避开锁门外的坑。
-minutes: 50
+summary: 按盘点端口 → 补丁 → 关多余服务 → 账号与 sudo → 防火墙默认拒绝 → SELinux → 审计 的顺序，一步步把一台新机器收紧。
+minutes: 75
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：加固是"减少入口"，不是"把门焊死"
 
-把主机想成一间房子：加固就是换牢门锁、给门卫定规矩、清点每扇没关好的窗户、定期翻看出入登记。它不是把所有门都焊死，而是在业务还能正常进出的前提下，把无关入口封掉、把闯入的成本抬高。主机加固是按基线收紧账号、SSH、防火墙、访问控制与补丁状态，缩小攻击面。本章只做单机基线配置，不替代漏洞扫描和入侵检测体系；加固也不是一次性动作，需要定期复核。
+**一句话**：加固就是让机器上"能被人碰的东西"越少越好，同时留下完整的记录，出事能查。
 
-### 攻击面与加固顺序
+**顺序很重要**，错顺序会把自己锁在门外：
 
-攻击面是一台机器上所有能被外部摸到的入口：端口、账号、服务、可登录途径。加固顺序先保命再收紧：备份配置并保留可用会话，再清点账号与提权，然后收 SSH、防火墙、SELinux，最后清点服务补丁与审计。先把自己锁在门外的风险排在所有配置改动之前。
+```text
+1 盘点现状 → 2 补丁 → 3 关多余服务 → 4 账号与 sudo → 5 SSH → 6 防火墙 → 7 SELinux → 8 审计
+```
 
-### 账号与 sudo 收紧
+**先梳理四个概念**：
 
-空密码账号和人人都是 root 都会让审计失去意义；先把能登录、能提权的人查清楚。sudo 是普通用户临时以管理员身份执行命令的机制，规则写在 sudoers 里。wheel 组是约定俗成的管理员用户组，加入该组才允许使用 sudo。改动一律走 visudo，保存时做语法检查；用普通编辑器改坏后所有 sudo 命令立刻失败。
+| 概念 | 说明 | 常见误解 |
+| --- | --- | --- |
+| 攻击面 | 一切对外可访问的端口、账号、服务 | 以为只有 Web 端口算 |
+| 最小权限 | 只给完成工作必需的权限 | 图省事全给 root |
+| 默认拒绝 | 防火墙先全拒，再逐条放行 | 先全开再"记得关"，最后总忘 |
+| 基线 | 一份可复核的检查清单 | 加固一次就完事，没人复查 |
 
-### SSH 加固要点
+**一条铁律**：任何改动前，先确保还有一个**已登录的会话**或**控制台 VNC** 可用。
 
-密钥登录是用密钥对即私钥公钥代替密码登录 SSH，私钥留在本机，公钥放服务器。SSH 是公网最常被扫到的入口：禁 root、密钥优先、限尝试次数、限用户与端口。验证顺序固定：先在新会话确认密钥能进，再关密码登录；换了端口，防火墙也要同步放行新端口。改完配置先 sshd -t 校验，通过后才 reload，另开新会话验证登录。
+## 二、动手：一步一步收紧
 
-### 防火墙默认拒绝
-
-默认拒绝 drop 是防火墙策略先丢掉所有未明确放行的流量，再逐条开放必要服务。先收紧默认策略再逐条开口子，比默认全开再关端口安全得多；管理端口必须最先放行。顺序不能反：先 drop 再加规则会立刻断掉当前 SSH。
-
-### SELinux 三态与精确放行
-
-SELinux 三态：Enforcing 强制拦截、Permissive 只记录不拦截、Disabled 完全关闭。AVC 拒绝是 SELinux 拦截动作在审计日志里留下的记录，形如 avc denied。服务被 SELinux 拦住时，图省事 setenforce 0 等于把这层防护拆掉；先看三态和审计记录，再用 semanage 或 setsebool 精确放行。排障阶段可临时切 Permissive 观察，确认服务行为后再回到 Enforcing，不要长期停在关闭状态。
-
-### 服务清点、补丁与审计
-
-装完系统默认开着的每个服务都是潜在入口；补丁和登录记录是事后发现问题的依据。审计 auditd 记录登录、权限变更等关键事件，规则用 auditctl 查看。补丁是修复已知漏洞的软件更新，内核补丁通常需要重启才能生效。安全更新优先装，内核更新安排窗口并保留旧内核以便回滚；先评估影响再批量上，不无脑全量升级。
-
-### 加固的复核与边界
-
-加固不是一次性动作，需要定期复核：账号是否新增、监听端口是否变化、补丁是否积累、审计规则是否覆盖关键路径。本章是单机实操清单，漏洞扫描、入侵检测、集中日志另有体系；基线框架在安全基线章节展开，这里落到具体命令与顺序。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 攻击面 | 外部能摸到的端口、账号、服务、登录途径 |
-| 密钥登录 | 密钥对代替密码，私钥本机公钥放服务器 |
-| sudo | 普通用户临时提权，规则写 sudoers |
-| wheel 组 | 约定管理员组，加入才允许 sudo |
-| 默认拒绝 drop | 先丢所有未放行流量，再逐条开放 |
-| SELinux 三态 | Enforcing、Permissive、Disabled |
-| AVC 拒绝 | SELinux 拦截在审计日志的记录 |
-| auditd | 记录登录、权限变更关键事件的守护进程 |
-| 补丁 | 修复已知漏洞的软件更新，内核补丁需重启 |
-
-合格加固与把自己锁门外的差别在备份退路、账号收紧、SSH 验证顺序、防火墙先后、SELinux 精确放行：
-
-- 合格：备份配置保留会话，空密码账号清零，sudo 走 visudo 限 wheel，密钥验证后再关密码，防火墙先放行管理端口再 drop，SELinux 按 avc 精确放行，清点服务补丁审计。
-- 不合格：改 SSH 前没测密钥，防火墙先 drop 没放行端口，手改 sudoers 不校验，setenforce 0 代替排障，禁 root 却只有 root 有密钥。
-
-**底线：加固前备份并保留可用会话；账号空密码清零、sudo 走 visudo 限组；SSH 先验证密钥再关密码禁 root；防火墙先放行管理端口再默认拒绝；SELinux 查 avc 精确放行不整体关闭；清点监听服务与自启项，补丁留回滚窗口；审计覆盖登录与提权关键动作，定期复核。**
-
-## 二、动手：按先保命再收紧的顺序加固
-
-1. 加固前备份并保留可用会话：
+### 第 1 步：盘点"谁在听、谁在跑"
 
 ```bash
-sudo cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak
-sudo cp -a /etc/sudoers.d /etc/sudoers.d.bak 2>/dev/null || true
-# 预期：配置多一份备份；当前已登录会话先不要关闭
+ss -ltnp
+# 预期：列出所有监听端口与进程；把不认识的记下来
+systemctl list-units --type=service --state=running --no-pager
+# 预期：正在运行的服务清单
+ps aux --sort=-%cpu | head -8
+# 预期：看有没有陌生高占用进程（挖矿的第一特征）
+crontab -l; ls -l /etc/cron.d/
+# 预期：确认没有陌生定时任务（挖矿持久化的常用位置）
 ```
 
-2. 清点账号，收紧 sudo 范围：
+**盘点比改配置更重要**：不知道开了什么，就不知道关什么。
+
+### 第 2 步：补丁先打，别急着调参数
 
 ```bash
-sudo awk -F: '($2==""){print $1}' /etc/shadow
-sudo visudo
-# 预期：空密码账号立即设密码或禁用；sudo 只保留受限制提权规则
+dnf check-update || true
+dnf -y update
+# 预期：列出并安装可用更新；内核更新后需重启才生效
+needs-restarting -r || echo "需要重启"
 ```
 
-3. 加固 SSH：
+漏洞利用大多打的是"几个月没打补丁"的服务，不是配置细节。
 
-```conf
-# /etc/ssh/sshd_config
-PermitRootLogin no
-PasswordAuthentication no
-PubkeyAuthentication yes
-MaxAuthTries 3
-ClientAliveInterval 300
-Port 2222
-AllowUsers deploy
-```
+### 第 3 步：关掉不需要的服务
 
 ```bash
-sudo sshd -t
-sudo systemctl reload sshd
-# 预期：sshd -t 无输出语法通过；另开新会话用密钥验证登录，不退出当前会话
+systemctl list-unit-files --state=enabled --no-pager | head -30
+# 常见可关：bluetooth、cups、avahi-daemon、rpcbind（不用 NFS 时）
+systemctl disable --now avahi-daemon cups 2>/dev/null || true
+systemctl mask avahi-daemon.socket 2>/dev/null || true
 ```
 
-4. 防火墙默认拒绝，只放行必要服务：
+`disable` 只是取消开机自启，`mask` 才是"谁都别想启动它"。关之前确认业务没依赖，`systemctl status` 与 `ss` 各看一遍。
+
+### 第 4 步：账号与 sudo
 
 ```bash
-sudo firewall-cmd --permanent --add-service=ssh
-sudo firewall-cmd --permanent --add-service=http
-sudo firewall-cmd --permanent --add-service=https
-sudo firewall-cmd --set-default-zone=drop
-sudo firewall-cmd --reload
-sudo firewall-cmd --list-all
-# 预期：list-all 只列出 ssh、http、https，默认区域为 drop
+awk -F: '($3==0){print $1}' /etc/passwd
+# 预期：只有 root（出现别的 UID 为 0 的账号要立刻查清）
+awk -F: '($2==""){print $1}' /etc/shadow
+# 预期：无输出（空密码账号必须处理）
+passwd -l <可疑账号>          # 锁定
+usermod -s /sbin/nologin <账号>  # 禁登录但保留服务运行
+chage -l root
+# 预期：看到密码策略；建议 chage -M 90 root 设最长使用期
 ```
 
-5. 查看 SELinux 状态并精确放行：
+sudo 只给需要的人，且要留痕：
+
+```bash
+cat >> /etc/sudoers.d/ops <<'EOF'
+%wheel ALL=(ALL) ALL
+Defaults logfile=/var/log/sudo.log
+EOF
+chmod 440 /etc/sudoers.d/ops
+visudo -c
+# 预期：/etc/sudoers: parsed OK
+```
+
+`visudo -c` 是 sudoers 的语法校验，写错会导致所有人无法 sudo，必须先校验。
+
+### 第 5 步：SSH 收紧（细节见第 29 章）
+
+```bash
+grep -E '^(PermitRootLogin|PasswordAuthentication|MaxAuthTries)' /etc/ssh/sshd_config
+```
+
+目标状态：`PermitRootLogin prohibit-password`、`PasswordAuthentication no`、`MaxAuthTries 3`。**先确保密钥能登录，再关密码**，改完 `sshd -t && systemctl reload sshd`。
+
+### 第 6 步：防火墙改成默认拒绝
+
+```bash
+firewall-cmd --state
+firewall-cmd --get-default-zone
+firewall-cmd --list-all
+# 预期：看到当前放行的服务与端口
+firewall-cmd --permanent --add-service=ssh
+firewall-cmd --permanent --remove-service=cockpit 2>/dev/null || true
+firewall-cmd --reload
+firewall-cmd --list-all
+# 预期：services 里只剩你真正需要的
+```
+
+**别用 `--panic-on` 测试**（那会切断所有连接）。想验证"默认拒绝"是否生效，从另一台机器扫一个没放行的端口：
+
+```bash
+# 从另一台机器
+nc -zv 10.0.0.10 8080
+# 预期：Connection refused 或 timeout（说明被拦）
+```
+
+### 第 7 步：SELinux 保持 Enforcing
 
 ```bash
 getenforce
-sestatus
-sudo ausearch -m avc -ts recent
-# 预期：读出三态与策略；按 avc 记录用 semanage 或 setsebool 精确放行
+# 预期：Enforcing（Disabled 说明装系统时关了，需要改内核参数并重启）
+sestatus | head -6
+# 预期：Current mode: enforcing，Loaded policy: targeted
+ausearch -m avc -ts recent 2>/dev/null | tail -5
+# 预期：最近的拒绝记录；有记录说明有程序被拦，按记录补标签或布尔值
 ```
 
-6. 清点服务、打补丁、查审计：
+**不要用 `setenforce 0` 当解决方案**。它只是把报警器关掉，问题还在；正确做法是 `semanage fcontext` 打标签或 `setsebool -P` 开布尔。
+
+### 第 8 步：开审计，留下证据
 
 ```bash
-ss -lntp
-systemctl list-unit-files --state=enabled
-last -n 20
-lastb -n 20
-sudo auditctl -l
-# 预期：监听端口与进程、自启清单、成功失败登录、审计规则逐项可见
+dnf install -y audit
+systemctl enable --now auditd
+auditctl -l
+# 预期：列出当前规则（可能为空）
+cat > /etc/audit/rules.d/basic.rules <<'EOF'
+-w /etc/passwd -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/sudoers -p wa -k privilege
+-w /etc/ssh/sshd_config -p wa -k sshd
+-a always,exit -F arch=b64 -S execve -C uid!=euid -F euid=0 -k setuid_exec
+EOF
+augenrules --load
+auditctl -l | head
+# 预期：能看到刚加载的规则
 ```
+
+`-p wa` 表示监控写与属性变更；`-k` 是标签，方便日后 `ausearch -k identity` 直接筛。四条规则覆盖"谁能登录、谁能提权、SSH 配置有没有被改"。
+
+### 第 9 步：写一份自己的复核清单
+
+```bash
+cat > /root/hardening-check.sh <<'EOF'
+#!/usr/bin/env bash
+echo "== 监听端口 =="; ss -ltn | tail -n +2
+echo "== 防火墙 =="; firewall-cmd --list-all 2>/dev/null | head -6
+echo "== SELinux =="; getenforce
+echo "== UID 0 账号 =="; awk -F: '($3==0){print $1}' /etc/passwd
+echo "== 空密码 =="; awk -F: '($2==""){print $1}' /etc/shadow
+echo "== SSH =="; grep -E '^(PermitRootLogin|PasswordAuthentication)' /etc/ssh/sshd_config
+EOF
+chmod 700 /root/hardening-check.sh && /root/hardening-check.sh
+```
+
+每月跑一次，比"加固过一次"更接近真实的安全。
 
 ## 三、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| sshd -t 报配置行号错误 | sshd_config 语法或选项写错 | 按报错行号改，改完再跑 sshd -t，通过后才 reload |
-| 改完 SSH 新会话登录不进来 | 密钥没装好，或新端口没在防火墙放行 | 保留旧会话，核对 authorized_keys 与防火墙端口规则 |
-| sudo 突然全部不可用 | sudoers 被手改且语法错误 | 必须用 visudo 编辑，控制台或单用户模式恢复备份 |
-| 服务访问被拒审计有 avc denied | SELinux 拦截了服务访问 | ausearch 看 avc 记录，做上下文或布尔值精确放行 |
-| 防火墙一改当前 SSH 就断开 | 先设 drop 却没先放行管理端口 | 控制台或本地登录回退，先放行端口再收紧 |
-| shadow 里查到空密码账号 | 账号未设密码可被直接登录 | 立即 passwd 设密码，或 usermod -L 锁定 |
-| 端口清单出现不认识的监听服务 | 服务最小化没做，默认服务残留 | ss -lntp 对照 enabled 清单，停用禁用多余服务 |
-| 登录记录有大量失败尝试 | 正在被暴力扫描 | 核对 MaxAuthTries 与 fail2ban 规则，确认来源网段 |
+| 改完连不上 | SSH/防火墙改错，把管理入口关了 | 控制台 VNC、`sshd -t`、`firewall-cmd --list-all` |
+| 服务突然访问不了 | 加固时关了依赖服务或端口 | `ss -ltnp`、`journalctl -u 服务名` |
+| 应用报 Permission denied | SELinux 拦了 | `ausearch -m avc -ts recent`、`ls -Z` |
+| sudo 全员失效 | sudoers 语法错 | `visudo -c`，用 root 从控制台修 |
+| 有陌生高 CPU 进程 | 被入侵/挖矿 | `ps aux`、`ls -l /etc/cron.d`、`systemctl list-units` |
+| 补丁打了没生效 | 内核更新未重启 | `needs-restarting -r` |
+| 端口扫得到但业务不通 | 只放了端口，服务没监听该地址 | `ss -ltnp` 看 bind 地址 |
 
 ## 四、五个坑
 
-1. **改 SSH 之前没先测密钥**
-   现象：新会话直接进不来，只能靠控制台救回。
-   原因：先关密码登录再去配密钥，唯一进门方式被拆掉。
-   怎么避免：密钥登录成功验证过，再设 PasswordAuthentication no。
+1. **先关 SSH 密码再配密钥**
+   现象：改完立刻失联。
+   怎么避免：先验证密钥登录，再关密码，全程保留旧会话。
 
-2. **防火墙先切 drop、没先放行管理端口**
-   现象：默认拒绝生效瞬间 SSH 被丢掉，当前会话断开，远程无法操作。
-   原因：默认拒绝先于放行规则生效。
-   怎么避免：永远先 add-service ssh 或自定义端口，再设默认拒绝。
+2. **用 `setenforce 0` 解决一切**
+   现象：安全策略形同虚设，被入侵也没记录。
+   怎么避免：按 AVC 记录补标签/布尔，保持 Enforcing。
 
-3. **直接手改 sudoers，语法错了没人校验**
-   现象：所有 sudo 命令立刻失败，普通账号无法提权。
-   原因：用普通编辑器改坏，未走 visudo 语法检查。
-   怎么避免：改动一律走 visudo，并先备份原文件。
+3. **防火墙先全开再"回头收紧"**
+   现象：永远想不起来收，机器裸奔。
+   怎么避免：默认拒绝 + 逐条放行，一开始就这么配。
 
-4. **用 setenforce 0 代替排障**
-   现象：防护层同时消失，后续越权访问也没有拦截记录。
-   原因：服务被拦就整体切 Permissive 或关闭。
-   怎么避免：先按 avc 记录定位拦截点，semanage 或 setsebool 精确放行，再回到 Enforcing。
+4. **给业务账号 NOPASSWD 全权限**
+   现象：一个弱口令等于 root。
+   怎么避免：只授具体命令，日志必留。
 
-5. **禁了 root 登录，却只有 root 手里有密钥**
-   现象：被锁在门外，没有任何能进系统的身份。
-   原因：PermitRootLogin no 后 root 不能登录，普通账号密钥未配好。
-   怎么避免：先建非 root 账号加入 wheel 组并验证密钥登录，最后再关 root。
+5. **加固完不复核**
+   现象：半年后新装的服务又把端口开出去了，没人知道。
+   怎么避免：把第 9 步的脚本挂进月度检查。
 
-## 五、检查清单
+## 五、本章要点与练习
 
-```
-[ ] 加固前备份 sshd_config 与 sudoers 文件，并保留一个未退出会话
-[ ] 能列出空密码账号并处理掉，sudo 规则只授权 wheel 组，改动走 visudo
-[ ] SSH 已禁 root、关密码登录、启用密钥登录，MaxAuthTries 已收紧
-[ ] 改完配置先用 sshd -t 校验，通过后才 reload，新会话验证登录
-[ ] 防火墙默认拒绝，只放行 ssh、http、https 等必要服务，管理端口最先放行
-[ ] 知道 SELinux 三态含义，getenforce 与 sestatus 能读出当前模式
-[ ] 遇到 avc 拒绝先查审计记录，精确放行而不是整体 setenforce 0
-[ ] 用 ss -lntp 和 enabled 清单清点服务，多余监听已停用禁用
-[ ] 安全更新有计划安装，内核更新预留重启窗口并保留旧内核回滚
-[ ] 会查 last、lastb 与 auditctl -l，关键登录提权动作在审计范围内
-```
+**要点**
+
+- 顺序：盘点 → 补丁 → 关服务 → 账号 → SSH → 防火墙 → SELinux → 审计。
+- 盘点优先：不知道开了什么就没法收紧。
+- 防火墙默认拒绝、逐条放行；SELinux 保持 Enforcing。
+- 空密码账号、UID 0 账号必须清零。
+- 加固是月度动作，不是一次性工程。
+
+**练习**
+
+1. 对一台实验机跑完本章 1–9 步，保存 `hardening-check.sh` 的输出作为基线。
+2. 故意装一个 `httpd` 并放行 80，再从外部扫描，记录"哪些端口开着、哪些被拦"。
+3. 用 `auditctl` 监控 `/etc/passwd`，新建一个用户，从 `ausearch -k identity` 里找出这条记录。
