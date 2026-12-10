@@ -1,0 +1,359 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { u } from '../lib/url';
+
+type Item = { t: string; d: string };
+type Scene = { id: string; name: string; en: string; when: string; items: Item[]; after: string };
+
+const scenes: Scene[] = [
+  {
+    id: 'new-host',
+    name: '新机器上线前',
+    en: 'BEFORE GO LIVE',
+    when: '刚拿到一台机器或一台云主机，准备把服务放上去之前，按这张单子走一遍。跳过任何一条，后面都会以故障的形式回来找你。',
+    items: [
+      { t: '时间和时区', d: '`timedatectl` 看时区是否 CST、NTP 是否 active。时间不对会让日志顺序错乱、证书校验失败、定时任务错点执行。' },
+      { t: '主机名与 hosts', d: '主机名可读且唯一；`/etc/hosts` 里本机名对应内网地址。很多「连不上自己」的问题出在这里。' },
+      { t: '磁盘分区与 inode', d: '`df -h` 与 `df -i` 都看一遍。根分区留够 20% 余量，日志单独挂载，否则一次日志暴涨就拖垮整机。' },
+      { t: '内存与 swap', d: '`free -h` 确认可用内存；小内存机器考虑留 1–2G swap 兜底，但要清楚 swap 会让延迟抖动。' },
+      { t: '防火墙与安全组', d: '本机 `firewall-cmd --list-all` 或 `ufw status`，云上再看安全组。两层都要放行，只放业务端口与运维端口。' },
+      { t: 'SELinux / AppArmor 状态', d: '`getenforce`。要关就明确关并记录原因；要留就要知道 80 端口绑定、目录读写会被它拦。' },
+      { t: '账号与登录方式', d: '禁用 root 直接登录、只留密钥、`sshd -T` 复核生效配置。改完先另开一个会话验证，别把自己锁在外面。' },
+      { t: '包源可用性', d: '`yum repolist` 或 `apt update` 能正常拉取。镜像源失效是「装不上软件」最常见的原因。' },
+      { t: '日志与轮转', d: 'journald 或 rsyslog 有上限配置，应用日志配 logrotate。没有轮转的日志就是一颗定时炸弹。' },
+      { t: '备份与回滚点', d: '上线前打一个快照；配置文件改动前 `cp x.conf x.conf.bak.$(date +%F)`。出事时这几秒能省几小时。' },
+    ],
+    after: '十条全部打勾之后再做部署，顺序不要颠倒——先修基础，再装业务，否则排障时分不清是新问题还是旧问题。',
+  },
+  {
+    id: 'release',
+    name: '发布前十分钟',
+    en: 'BEFORE RELEASE',
+    when: '配置改完、镜像构建好，准备动线上。这一段只做确认，不改东西；任何一项不确定就先停。',
+    items: [
+      { t: '改动清单', d: '这次到底改了什么文件、哪个镜像 tag、哪条配置。写不出来说明改动不可控，先别看下一项。' },
+      { t: '配置语法预检', d: 'Nginx `nginx -t`、Prometheus `promtool check config`、K8s `kubectl apply --dry-run=server`。语法错在发布时暴露最贵。' },
+      { t: '依赖是否已就位', d: '新版本依赖的环境变量、密钥、数据库字段、下游接口是否已经上线。顺序错会导致「代码没问题但就是起不来」。' },
+      { t: '资源余量', d: '新版本内存与连接数会不会翻倍？`kubectl top` 或 `free`、`ss -s` 看一眼当前水位。' },
+      { t: '健康检查是否真的有效', d: '探针打的是业务真实依赖还是只返回 200？只返回 200 的探针等于没有。' },
+      { t: '回滚路径', d: '上一版镜像 tag 记下来，配置备份路径写下来，回滚命令提前敲一遍（不执行）。' },
+      { t: '发布窗口与影响面', d: '谁会受影响、有没有正在跑的任务、要不要提前通知。半夜发布不等于风险低，只等于发现得晚。' },
+      { t: '观测是否就绪', d: '关键指标的看板打开、告警规则覆盖新接口、日志能查到新版本的字段。发布时才发现没埋点就晚了。' },
+      { t: '灰度比例', d: '能灰度就别全量。先 1 台或 5% 流量，观察错误率与延迟两个指标再放大。' },
+      { t: '一个人盯全程', d: '发布期间指定一个人只看指标，不参与操作。操作的人容易只盯着自己那一步。' },
+    ],
+    after: '发布不是「推上去就完了」，而是「推上去后十分钟内能判断好坏」。判断不了，就等于没发布，只是在赌。',
+  },
+  {
+    id: 'incident',
+    name: '故障正在发生',
+    en: 'DURING INCIDENT',
+    when: '告警响了、用户反馈了，服务确实不对。这一段的核心不是马上修好，而是先缩小范围、留住证据、别扩大影响。',
+    items: [
+      { t: '先确认影响面', d: '只有一个人这样还是所有人？只有一个功能还是全部？一条命令能回答的问题，别靠猜。' },
+      { t: '定时间点', d: '最后一次正常是什么时候？中间发生了什么变更（发布、扩容、证书、上游）？80% 的故障能在这里定位。' },
+      { t: '分层缩小', d: '按「客户端 → 网络 → 入口 → 应用 → 依赖 → 存储」逐层验证。每层只回答一个问题：这一层通不通。' },
+      { t: '看资源再看日志', d: '先 `top`、`iostat`、`ss -s` 排除资源耗尽，再读日志。资源打满时日志里全是次生错误，会带偏方向。' },
+      { t: '读第一条 error', d: '日志从最后一行往上找第一条 error，不要从第一行读。第一条通常才是根因，后面都是连锁反应。' },
+      { t: '别急着重启', d: '重启会清掉现场。除非确认是无状态服务且影响在扩大，否则先留一份进程状态、连接、内存快照再动手。' },
+      { t: '止血优先于根治', d: '先降级、限流、回滚、切流量，把影响面压住；根因分析放到恢复之后。' },
+      { t: '一次只改一个变量', d: '同时改三处，恢复了也不知道是哪一处起作用，下次还会复发。' },
+      { t: '同步信息', d: '每 15 分钟对外说一次「现在什么状态、下一步做什么」。沉默会被理解为失控。' },
+      { t: '记录时间线', d: '边处理边记：几点发现、几点做了什么、几点恢复。事后复盘全靠这份记录，记忆不可靠。' },
+    ],
+    after: '故障中允许不完美，但不允许两件事：毁掉证据、扩大影响。其他都能事后补。',
+  },
+  {
+    id: 'postmortem',
+    name: '事故之后',
+    en: 'AFTER INCIDENT',
+    when: '服务恢复了，人也散了。这一段决定这次故障是白疼一场，还是变成团队的能力。',
+    items: [
+      { t: '24 小时内写完', d: '趁记忆还在。拖到下周，细节全变成「大概是因为……」。' },
+      { t: '五段式结构', d: '发现、影响范围、处置过程、根因、改进项。缺任何一段，报告都不可用。' },
+      { t: '根因要问到机制', d: '「配置写错了」不是根因，「为什么写错没有被拦住」才是。前者是人，后者是流程。' },
+      { t: '区分触发与根因', d: '触发是一次发布，根因可能是缺少预检。只处理触发，同类事故会换个方式再来。' },
+      { t: '改进项要可验收', d: '「加强监控」不可验收；「新增接口错误率 > 1% 持续 5 分钟告警，本周五前上线」可以。' },
+      { t: '每条改进有主责与时间', d: '没有责任人和日期的改进项等于没有。' },
+      { t: '回看旧账', d: '翻上一次同类故障的改进项，做到没有？没做到的，这次为什么还排不上？' },
+      { t: '更新检查清单', d: '把这次漏掉的检查项补进「发布前十分钟」那张单子，让下一次不用靠记性。' },
+      { t: '不追责，但要追机制', d: '追责会让下一次没人敢说真话；不追机制会让下一次照旧发生。' },
+      { t: '留一份可检索的记录', d: '标题写清现象与影响，别写「XX 故障处理」。半年后搜索的是「502」而不是日期。' },
+    ],
+    after: '一份好的复盘，半年后新人读了能自己避开同一个坑；做不到这一点的报告，只是流程留痕。',
+  },
+];
+
+const total = scenes.reduce((n, s) => n + s.items.length, 0);
+---
+
+<BaseLayout
+  title="检查清单"
+  description={`四个场景、${total} 条检查项：新机器上线前、发布前十分钟、故障正在发生、事故之后。每条都写清看什么、为什么。`}
+  active="checklist"
+>
+  <section class="section">
+    <div class="container">
+      <div class="page-head">
+        <div class="kicker">CHECKLIST · 检查清单</div>
+        <h1>出事前看一眼，<br />比出事后想一夜强</h1>
+        <p>
+          四个最常出事的时刻，每个时刻一张单子。不是让你每次全做完，而是让你知道「哪一步被跳过了」——故障几乎都从被跳过的那一步开始。
+        </p>
+      </div>
+
+      <div class="ck-stats">
+        <div><b>{scenes.length}</b><span>个场景</span></div>
+        <div><b>{total}</b><span>条检查项</span></div>
+        <div><b>4</b><span>张单子可单独用</span></div>
+      </div>
+
+      <nav class="ck-nav">
+        {scenes.map((s, i) => (
+          <a href={`#${s.id}`}>
+            <span class="ck-nav-no">{String(i + 1).padStart(2, '0')}</span>
+            {s.name}
+          </a>
+        ))}
+      </nav>
+
+      {scenes.map((s, si) => (
+        <section class="ck-scene" id={s.id}>
+          <div class="ck-head">
+            <span class="ck-no">{String(si + 1).padStart(2, '0')}</span>
+            <div class="ck-head-main">
+              <span class="ck-en">{s.en}</span>
+              <h2>{s.name}</h2>
+            </div>
+            <span class="ck-count">{s.items.length} 条</span>
+          </div>
+
+          <p class="ck-when">{s.when}</p>
+
+          <ol class="ck-list">
+            {s.items.map((it, i) => (
+              <li>
+                <span class="ck-i">{String(i + 1).padStart(2, '0')}</span>
+                <div class="ck-body">
+                  <b>{it.t}</b>
+                  <p>{it.d}</p>
+                </div>
+              </li>
+            ))}
+          </ol>
+
+          <p class="ck-after">{s.after}</p>
+        </section>
+      ))}
+
+      <p class="ck-note">
+        用法建议：把「发布前十分钟」和「故障正在发生」两张单独存下来，贴在值班文档里；另外两张在对应时刻打开即可。
+        清单的价值不在条数，而在每次事故后都能往里补一条——补不进去，说明复盘没做到位。
+      </p>
+    </div>
+  </section>
+
+  <style>
+    .ck-stats {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin: 26px 0 22px;
+      padding: 16px 0;
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .ck-stats b {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 24px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .ck-stats span {
+      font-size: 11.5px;
+      color: var(--dim);
+    }
+
+    .ck-nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 34px;
+    }
+
+    .ck-nav a {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 12px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      font-size: 12.2px;
+      color: var(--muted);
+      text-decoration: none;
+      transition: border-color 0.15s, color 0.15s;
+    }
+
+    .ck-nav a:hover {
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    .ck-nav-no {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: var(--dim);
+    }
+
+    .ck-scene {
+      margin-bottom: 44px;
+      scroll-margin-top: 90px;
+    }
+
+    .ck-head {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--line);
+      margin-bottom: 12px;
+    }
+
+    .ck-no {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--accent);
+      padding: 3px 7px;
+      border: 1px solid color-mix(in srgb, var(--accent) 38%, transparent);
+      border-radius: 4px;
+    }
+
+    .ck-head-main {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .ck-en {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      letter-spacing: 0.14em;
+      color: var(--dim);
+    }
+
+    .ck-head h2 {
+      margin: 2px 0 0;
+      font-size: 19px;
+      font-weight: 650;
+      color: var(--text);
+    }
+
+    .ck-count {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--dim);
+    }
+
+    .ck-when {
+      margin: 0 0 16px;
+      font-size: 12.8px;
+      line-height: 1.85;
+      color: var(--muted);
+    }
+
+    .ck-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .ck-list li {
+      display: flex;
+      gap: 12px;
+      padding: 11px 14px;
+      border: 1px solid transparent;
+      border-bottom-color: var(--line);
+      transition: background 0.15s, border-color 0.15s;
+    }
+
+    .ck-list li:hover {
+      background: var(--panel);
+      border-color: var(--line);
+      border-radius: 7px;
+    }
+
+    .ck-i {
+      flex: 0 0 auto;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--dim);
+      padding-top: 3px;
+    }
+
+    .ck-body b {
+      display: block;
+      font-size: 13px;
+      font-weight: 620;
+      color: var(--text);
+      margin-bottom: 4px;
+    }
+
+    .ck-body p {
+      margin: 0;
+      font-size: 12.4px;
+      line-height: 1.78;
+      color: var(--muted);
+    }
+
+    .ck-body code {
+      font-family: var(--font-mono);
+      font-size: 11.2px;
+      padding: 1px 4px;
+      border-radius: 3px;
+      background: var(--panel);
+      color: var(--accent);
+    }
+
+    .ck-after {
+      margin: 14px 0 0;
+      padding: 11px 14px;
+      border-left: 2px solid var(--accent);
+      background: color-mix(in srgb, var(--accent) 7%, transparent);
+      border-radius: 0 6px 6px 0;
+      font-size: 12.4px;
+      line-height: 1.8;
+      color: var(--text);
+    }
+
+    .ck-note {
+      margin: 10px 0 0;
+      padding-top: 16px;
+      border-top: 1px solid var(--line);
+      font-size: 12.3px;
+      line-height: 1.85;
+      color: var(--dim);
+    }
+
+    @media (max-width: 720px) {
+      .ck-stats {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+      }
+
+      .ck-head h2 {
+        font-size: 17px;
+      }
+
+      .ck-list li {
+        padding: 10px 0;
+      }
+    }
+  </style>
+</BaseLayout>

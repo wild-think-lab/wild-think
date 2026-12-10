@@ -34,6 +34,7 @@ const nav = [
   { key: 'toolbox', label: '工具箱', href: u('/toolbox') },
   { key: 'interview', label: '面试', href: u('/interview') },
   { key: 'roadmap', label: '路线', href: u('/roadmap') },
+  { key: 'checklist', label: '清单', href: u('/checklist') },
   { key: 'writing', label: '文章', href: u('/writing') },
   { key: 'about', label: '关于', href: u('/about') },
 ];
@@ -146,6 +147,7 @@ const isActive = (href: string) => {
             <h4>站点</h4>
             <a href={u('/paths')}>阅读路径</a>
             <a href={u('/cheatsheets')}>速查表</a>
+          <a href={u('/checklist')}>检查清单</a>
             <a href={u('/glossary')}>术语表</a>
             <a href={u('/learn')}>学习中心</a>
             <a href={u('/writing')}>全部文章</a>

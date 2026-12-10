@@ -21,11 +21,14 @@ const groups = CATEGORIES.map((c) => ({
 }));
 
 const quick = [
+  { href: '/learn', kicker: 'LEARN', name: '学习中心', note: `${COURSES.length} 门课 · ${totalChapters} 章，按模块推进`, accent: '#4dd0e1' },
+  { href: '/paths', kicker: 'PATHS', name: '阅读路径', note: '四条线，每条分四段，有过关标准', accent: '#c0a3ff' },
+  { href: '/cheatsheets', kicker: 'CHEATSHEETS', name: '速查表', note: '一页一主题，排查随手翻', accent: '#7aa2f7' },
   { href: '/interview', kicker: 'INTERVIEW', name: '面试题库', note: '技术题 + 人力题，按模块分组', accent: '#ff9db1' },
   { href: '/toolbox', kicker: 'TOOLBOX', name: '工具箱', note: '26 个分类的工具站点', accent: '#ff8a3d' },
-  { href: '/cheatsheets', kicker: 'CHEATSHEETS', name: '速查表', note: '一页一主题，排查随手翻', accent: '#7aa2f7' },
   { href: '/roadmap', kicker: 'ROADMAP', name: '能力路线', note: '四条主线，L1 → L4', accent: '#9ece6a' },
-  { href: '/glossary', kicker: 'GLOSSARY', name: '术语表', note: `${TERM_TOTAL} 条高频术语`, accent: '#c0a3ff' },
+  { href: '/glossary', kicker: 'GLOSSARY', name: '术语表', note: `${TERM_TOTAL} 条高频术语`, accent: '#e0af68' },
+  { href: '/checklist', kicker: 'CHECKLIST', name: '检查清单', note: '上线前 / 发布时 / 故障中 / 复盘', accent: '#7dcfff' },
 ];
 ---
 
