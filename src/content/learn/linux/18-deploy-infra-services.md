@@ -1,191 +1,237 @@
 ---
-title: 第 18 章 · 内网基础服务：DNS / DHCP / NTP
+title: 第 18 章 · 内网基础服务：BIND 做 DNS、dnsmasq 发地址（手把手）
 module: 熟练篇
-summary: 自建内网 DNS 与 DHCP，用 chrony 统一时钟，理解时间不同步引发的连锁故障。
-minutes: 45
+summary: 一步一步用 BIND 搭内网域名解析、用 dnsmasq 发 DHCP，客户端改 DNS 后逐项验证；附 SERVFAIL/NXDOMAIN/超时的判断顺序。
+minutes: 75
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：内网为什么需要自己的 DNS 和 DHCP
 
-把内网基础服务想成办公楼的门牌、前台与对表：DNS 负责把主机名翻译成地址，DHCP 负责给新到的设备分配地址与参数，NTP 负责让所有机器时钟一致。三件事各自独立运行，又通过 DHCP 下发的 DNS 与 NTP 地址串成一条链，任一环节失效都会沿这条链放大。
+**DNS 是电话簿**：把 `gitlab.lab.local` 翻成 `10.0.0.20`。没有它，你就得让每个人记住 IP；IP 一变，所有配置全崩。
 
-一句话定义：本章自建内网 BIND 提供域名解析，DHCP 服务管理地址池与固定租约，chrony 统一内网时钟；理解时间不同步、解析错误、地址冲突引发的连锁故障。边界：只讲单机部署与联调，不讲主从 DNS 同步、DHCP 中继跨网段与大规模时钟层级。
+**DHCP 是前台发房卡**：新机器插上网线，自动拿到 IP、网关、DNS。手工配 50 台机器，早晚会撞 IP。
 
-### 三者分工与相互依赖
+**NTP 是对表**：所有机器时间一致，日志才能对齐、证书才不会"尚未生效"。对时细节在第 30 章，本章只讲它和 DNS/DHCP 怎么串起来。
 
-DNS 回答"名字对应哪个地址"，DHCP 回答"这台机器拿哪个地址、网关与 DNS 填什么"，NTP 回答"大家的钟对到一起没有"。依赖链是：新设备先经 DHCP 拿到地址、DNS 服务器地址与 NTP 服务器地址，再用 DNS 解析其他机器，再向 NTP 对时。DHCP 配错 DNS，下游就解析不到内网域名；DNS 不可用，靠名字互访的服务全部报错；时钟不一致，Kerberos、证书校验、日志排障都会出问题，即使地址链路本身正常。
+**一条链路要记住**：
 
-### BIND 主配置与 zone 文件
+```text
+新机器插网线 → DHCP 发 IP + 网关 + DNS 地址 → 机器用这个 DNS 解析内网域名 → 各服务用 NTP 对齐时间
+```
 
-BIND 的主配置 `named.conf` 声明监听网段、允许递归的客户端与各 zone 文件位置；zone 文件写本域内主机名与记录类型（A、AAAA、CNAME、PTR）。`$TTL` 决定记录缓存时长，NS 记录指向本域权威服务器。改配置后先做静态校验再重载，不要直接重启服务带着语法错误上线。zone 文件里每条记录结尾的点不能漏，相对名会按本域自动补全，绝对名必须以点结束。
+任何一环错，表现都像"网络坏了"，所以排障要按链路顺序查，不能一上来就怀疑网线。
 
-### DHCP 作用域与固定租约
+**BIND 的三个文件**（记住这三个就够用）：
 
-作用域是一段可分配的地址范围，配网关、子网掩码、租约时长，以及要下发的 DNS、NTP、搜索域等选项。动态租约按地址池顺序分发，到期续约；固定租约按 MAC 地址绑定指定 IP，用于服务器、打印机这类地址需要稳定的设备。地址池要预留出静态配置与固定绑定的部分，避免 DHCP 把已被占用的地址分出去造成冲突。租约冲突在客户端表现为时通时断、ARP 表闪烁。
+| 文件 | 作用 |
+| --- | --- |
+| `/etc/named.conf` | 总配置：监听、允许查询的网段、转发器、zone 声明 |
+| `/var/named/lab.local.zone` | 正向区文件：域名 → IP |
+| `/var/named/10.0.0.zone` | 反向区文件：IP → 域名（可选但建议） |
 
-### chrony 时钟同步判读
+## 二、动手 A：BIND 搭内网 DNS
 
-chrony 由 `chronyd` 常驻进程与 `chronyc` 客户端组成。配置里 `server` 指向上游时间源，`allow` 决定哪些网段可以把本机作为下游时间源。`chronyc sources -v` 列出每个源的可达性、偏移量与步进状态；^* 表示当前选中的同步源，^? 表示不可达或未选中。刚启动时机器先按本地时钟运行，逐步对齐到源；偏移过大时chrony 会先测量再步进，不是立刻把时钟拨到目标值。
-
-### 服务不可用时的连锁影响
-
-DNS 挂了，用户与服务只能靠 IP 互访，配置里写域名的连接全部失败；DHCP 挂了，新设备拿不到地址，已有租约到期后无法续约；NTP 挂了，短期看不出症状，累积偏差会让证书有效期判断、票据认证与日志时间线先后错乱。排障要顺着依赖链定位：先看地址是否拿到，再看 DNS 选项是否下发，最后核对时钟偏移，不要一上来就重启所有服务。
-
-### 校验工具与排错顺序
-
-`named-checkconf` 校验主配置语法，`named-checkzone` 校验 zone 文件记录；客户端用 `dig`、`nslookup` 验证解析，`dhclient` 或租约文件看拿到的地址与选项；`chronyc tracking` 看当前同步状态与偏移。排错顺序：端口是否监听 → 配置是否通过校验 → 服务状态 → 客户端实际收到的参数 → 上游时间源与解析结果，逐层排除而不是凭印象重启。
-
-## 二、动手：从端口排查到三个服务跑通
-
-1. 装 BIND，写主配置与 zone 文件并校验：
-
-先确认 `named` 监听内网网段，递归只对内网开放；zone 文件写本域主机记录。改完先用工具校验，再重载服务。
+### 第 1 步：装包并确认服务名
 
 ```bash
-named-checkconf /etc/named.conf
-# 预期：无输出即主配置语法通过；报错按行号修
+dnf install -y bind bind-utils
+rpm -q bind
+# 预期：bind-9.x.x
+systemctl enable --now named
+systemctl status named --no-pager | head -5
+# 预期：active (running)
+```
+
+服务名是 `named` 不是 `bind`，这是新手第一个卡点。
+
+### 第 2 步：先备份再改主配置
+
+```bash
+cp /etc/named.conf /etc/named.conf.bak.$(date +%F)
+```
+
+把 `options` 段改成（`/etc/named.conf`）：
+
+```text
+options {
+    listen-on port 53 { 127.0.0.1; 10.0.0.10; };
+    listen-on-v6 { none; };
+    directory       "/var/named";
+    allow-query     { localhost; 10.0.0.0/24; };
+    recursion yes;
+    forwarders { 223.5.5.5; 119.29.29.29; };
+    dnssec-validation no;
+};
+```
+
+逐项说明：`listen-on` 只监听内网网卡，别对公网开 53；`allow-query` 限制谁能查，避免被当开放解析器（会被拿去做 DNS 放大攻击）；`forwarders` 让外网域名转给上游；实验环境关 DNSSEC 校验，减少"查不到"的干扰。
+
+### 第 3 步：写正向区文件
+
+```bash
+cat > /var/named/lab.local.zone <<'EOF'
+$TTL 600
+@   IN  SOA ns.lab.local. admin.lab.local. (
+        2026121001 ; serial，每次改都必须加一
+        3600       ; refresh
+        600        ; retry
+        86400      ; expire
+        600 )      ; minimum
+    IN  NS  ns.lab.local.
+ns      IN  A   10.0.0.10
+gitlab  IN  A   10.0.0.20
+wiki    IN  A   10.0.0.21
+EOF
+chown root:named /var/named/lab.local.zone
+chmod 640 /var/named/lab.local.zone
+```
+
+**serial 必须递增**，否则从库（或缓存）不会更新；末尾那个点 `ns.lab.local.` 不能省，省了会被拼成 `ns.lab.local.lab.local`。
+
+### 第 4 步：在 named.conf 里声明这个区
+
+```bash
+cat >> /etc/named.conf <<'EOF'
+
+zone "lab.local" IN {
+    type master;
+    file "lab.local.zone";
+    allow-update { none; };
+};
+EOF
+```
+
+### 第 5 步：校验语法（这一步必须做）
+
+```bash
+named-checkconf
+# 预期：无输出
 named-checkzone lab.local /var/named/lab.local.zone
-# 预期：zone 文件记录合法，打印加载条目数
+# 预期：zone lab.local/IN: loaded serial 2026121001
+# 报错怎么办：会指出行号与具体记录，按提示改；最常见是少了末尾的点或 SOA 括号不配对
+systemctl restart named
 ```
 
-```text
-# /var/named/lab.local.zone 片段
-$TTL 3600
-@   IN  NS  ns.lab.local.
-ns  IN  A   10.0.0.10
-app IN  A   10.0.0.21
-```
+### 第 6 步：放行防火墙并本机验证
 
 ```bash
-systemctl reload named
-dig @127.0.0.1 app.lab.local
-# 预期：解析出 10.0.0.21；查不到先看 zone 文件记录与缓存
+firewall-cmd --permanent --add-service=dns && firewall-cmd --reload
+dig @127.0.0.1 gitlab.lab.local +short
+# 预期：10.0.0.20
+dig @127.0.0.1 www.aliyun.com +short
+# 预期：返回公网 IP，说明转发器工作正常
+ss -lunp | grep ':53'
+# 预期：10.0.0.10:53 与 127.0.0.1:53
 ```
 
-解析不到先核对记录结尾的点、zone 是否在 `named.conf` 登记，以及防火墙放行 53 端口。
-
-2. 配 DHCP 作用域与固定租约：
-
-作用域划出可分配地址，配网关与下发的 DNS、NTP；服务器类设备用 MAC 绑定固定地址。
-
-```text
-# /etc/dhcp/dhcpd.conf 片段
-subnet 10.0.0.0 netmask 255.255.255.0 {
-  range 10.0.0.100 10.0.0.199;
-  option routers 10.0.0.1;
-  option domain-name-servers 10.0.0.10;
-  option ntp-servers 10.0.0.10;
-}
-host printer01 {
-  hardware ethernet 00:1a:2b:3c:4d:5e;
-  fixed-address 10.0.0.51;
-}
-```
+### 第 7 步：客户端改用这台 DNS
 
 ```bash
-dhcpd -t -cf /etc/dhcp/dhcpd.conf
-# 预期：配置测试通过；语法错误会指出行号
-systemctl restart dhcpd
+# 客户端 10.0.0.11
+nmcli con mod "ens160" ipv4.dns "10.0.0.10" ipv4.ignore-auto-dns yes
+nmcli con up "ens160"
+cat /etc/resolv.conf
+# 预期：nameserver 10.0.0.10
+getent hosts gitlab.lab.local
+# 预期：10.0.0.20  gitlab.lab.local
 ```
 
-客户端拿不到地址，看 67/68 端口与网段是否一致；地址冲突先核对固定绑定与静态占用是否落在地址池内。
+`getent hosts` 比 `ping` 更能说明"解析是否真的生效"，因为它走的就是系统解析链路。
 
-3. 配 chrony 上游与下游网段，判读 sources：
+## 三、动手 B：dnsmasq 发 DHCP（比 BIND 轻，够用）
 
-`server` 指向上游时间源，`allow` 放行下游；配置生效后用客户端命令看同步状态。
+> RHEL 9 已移除老的 `dhcp` 包，实验环境用 `dnsmasq` 最省事；它同时能做 DNS 转发与 DHCP。
 
-```text
-# /etc/chrony.conf 片段
-server 10.0.0.10 iburst
-allow 10.0.0.0/24
-```
+### 第 1 步：装包并只开 DHCP 部分
 
 ```bash
-systemctl restart chronyd
-chronyc sources -v
-# 预期：选中源前标 ^*；^? 为不可达，核对上游地址与 UDP 123
-chronyc tracking
-# 预期：参考源、偏移量与步进状态可见，偏移逐步收敛
+dnf install -y dnsmasq
+cat > /etc/dnsmasq.d/lan.conf <<'EOF'
+interface=ens160
+bind-interfaces
+dhcp-range=10.0.0.100,10.0.0.200,12h
+dhcp-option=option:router,10.0.0.1
+dhcp-option=option:dns-server,10.0.0.10
+dhcp-option=option:ntp-server,10.0.0.10
+dhcp-authoritative
+EOF
+dnsmasq --test
+# 预期：dnsmasq: syntax check OK.
+systemctl enable --now dnsmasq
 ```
 
-sources 全 ^? 先查上游地址、UDP 123 出站；偏移长期不收敛，核对机器硬件时钟与是否被虚拟化时间驱动覆盖。
+三个 `dhcp-option` 就是把"网关、DNS、NTP"随地址一起发给客户端，这就是本章开头那条链路的接线处。
 
-4. 联调：验证 DHCP 下发的 DNS 与 NTP：
-
-让一台新客户端走 DHCP，核对拿到的 DNS、NTP 地址是否与配置一致，再分别做解析与对时验证。
+### 第 2 步：放行 DHCP 并看租约
 
 ```bash
-# 客户端查看租约与下发选项
-cat /var/lib/dhcp/dhclient.leases | grep -E 'domain-name-servers|ntp-servers'
-# 预期：DNS 与 NTP 地址与 DHCP 配置一致
-dig @10.0.0.10 app.lab.local
-chronyc tracking
+firewall-cmd --permanent --add-service=dhcp && firewall-cmd --reload
+cat /var/lib/dnsmasq/dnsmasq.leases
+# 预期：每行一台已租出的机器，含 MAC、IP、主机名、到期时间
+journalctl -u dnsmasq -n 30 --no-pager | grep -i dhcp
+# 预期：能看到 DHCPDISCOVER / DHCPOFFER / DHCPREQUEST / DHCPACK 四步握手
 ```
 
-DNS 选项没下发，回 DHCP 配置核对 `option` 拼写；客户端仍用旧地址，先释放租约重新获取。
+看到 `DHCPACK` 才叫"发成功"。只有 DISCOVER 没有 OFFER，通常是网段配错或接口名写错。
 
-5. 故障注入与回归检查：
-
-分别停掉单个服务观察客户端表现，确认依赖链上的症状符合预期，恢复后再做一轮解析、租约与对时回归。
+### 第 3 步：给打印机之类设备固定 IP
 
 ```bash
-systemctl stop named     # 观察靠名字互访是否报错
-systemctl stop dhcpd     # 观察新设备拿地址、旧设备续约
-systemctl stop chronyd   # 观察时钟偏差随时间累积
+cat >> /etc/dnsmasq.d/lan.conf <<'EOF'
+dhcp-host=aa:bb:cc:dd:ee:ff,10.0.0.50,printer,12h
+EOF
+systemctl restart dnsmasq
 ```
 
-回归：三服务恢复后，客户端能解析内网域名、续约拿到正确选项、chronyc tracking 偏移回到秒级以内。
-
-## 三、判据表
+## 四、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| dig 查内网域名无答案 | zone 记录缺失，或记录末尾点写错 | `named-checkzone` 结果，核对 A/CNAME 记录与域名后缀 |
-| 主配置重载失败 | `named.conf` 语法或网段写法有误 | `named-checkconf` 行号，核对括号与 allow 网段 |
-| 新设备拿不到 IP | 67/68 端口不通，或网段与作用域不符 | 防火墙与监听网段，核对客户端所在子网 |
-| 设备地址时通时断 | DHCP 地址池与静态配置冲突 | 地址池范围、固定绑定与已占用地址清单 |
-| DHCP 没下发 DNS | `option domain-name-servers` 漏配或拼错 | dhcpd.conf 选项段，客户端租约文件核对 |
-| chronyc sources 全 ^? | 上游不可达或 UDP 123 被拦 | 上游地址、123 端口出站与 allow 网段 |
-| 服务在线但票据/证书校验失败 | 时钟偏差累积超过允许窗口 | `chronyc tracking` 偏移量，核对时间源与硬件时钟 |
+| `dig` 超时 | 53 未放行 / named 未监听该网卡 | `ss -lunp \| grep :53`、`firewall-cmd --list-services` |
+| `SERVFAIL` | 区文件语法错、serial 没变、转发器不可达 | `named-checkzone`、`/var/log/messages` 里 named 报错 |
+| `NXDOMAIN` | 域名拼错、区里没有这条记录、缺末尾的点 | `dig @127.0.0.1 名字` 直接问权威 |
+| 内网域名能查、公网查不到 | `forwarders` 错或 `recursion no` | `named.conf` 的 forwarders、`dig @127.0.0.1 www.qq.com` |
+| 客户端改了 DNS 不生效 | 连接配置里 `ignore-auto-dns` 没开或没重连 | `nmcli con show`、`resolvectl status` |
+| DHCP 只发 DISCOVER 不 ACK | 接口名错、地址池与网段不匹配 | `ip a`、`/etc/dnsmasq.d/lan.conf` |
+| 出现 IP 冲突 | 池里混进了手工配的静态 IP | 把静态 IP 排除出池，或用 `dhcp-host` 绑定 |
+| 时间差导致认证失败 | NTP 未随 DHCP 下发或 chrony 未对时 | 本章第 3 步的 ntp-server 选项、第 30 章 |
 
-## 四、五个坑
+## 五、五个坑
 
-1. **zone 记录末尾漏点导致域名拼接错误**
-   现象：解析出的域名多出本域后缀，指向不存在的主机。
-   原因：把绝对域名写成相对名，BIND 自动补全了本域后缀。
-   怎么避免：绝对记录以点结束，相对名按规则书写，改完 `named-checkzone` 复核。
+1. **把 53 端口对公网开放**
+   现象：机器变成开放解析器，被利用做放大攻击，流量异常。
+   原因：`allow-query { any; }` + 防火墙放行所有人。
+   怎么避免：只监听内网网卡，`allow-query` 限定网段。
 
-2. **地址池包含已静态占用的服务器**
-   现象：两台设备争用同一 IP，ARP 表闪烁、连接时断时续。
-   原因：划分作用域时没有把静态配置与固定绑定从池中扣除。
-   怎么避免：先盘点已占用地址，地址池只留动态段，服务器走固定绑定。
+2. **改完区文件不改 serial**
+   现象：本机查得到，别的机器一直拿旧记录。
+   原因：缓存按 serial 判断是否更新。
+   怎么避免：每次改 zone 必加一（建议用日期+序号）。
 
-3. **只装 DHCP 不下发 DNS 与 NTP 选项**
-   现象：客户端拿到地址，却解析不到内网名字、时钟各自漂移。
-   原因：作用域只配了 range，漏配 `domain-name-servers` 与 `ntp-servers`。
-   怎么避免：联调时读客户端租约文件，核对下发选项齐全再交付。
+3. **域名记录末尾漏点**
+   现象：`ns.lab.local` 变成 `ns.lab.local.lab.local`，解析全错。
+   怎么避免：FQDN 一律写完整并带结尾点，改完 `named-checkzone`。
 
-4. **chrony 配置了上游却没放行下游网段**
-   现象：本机能对时，内网其他机器无法把它当时间源。
-   原因：`allow` 网段缺失或写错，下游请求被拒。
-   怎么避免：在配置里显式 `allow` 内网网段，用下游机器 `chronyc sources` 验证。
+4. **DHCP 地址池和静态 IP 重叠**
+   现象：两台机器抢同一 IP，时通时断。
+   怎么避免：静态段（.2–.99）与池（.100–.200）分开。
 
-5. **服务挂了按习惯逐个重启而不查依赖链**
-   现象：重启一轮后症状依旧，问题出在跨服务配置上。
-   原因：没顺着地址、解析、时钟的依赖顺序定位，凭印象动手。
-   怎么避免：先端口与配置校验，再看客户端实际收到的参数，逐层排除。
+5. **只改 `/etc/resolv.conf`**
+   现象：重启或重连网络后又变回旧 DNS。
+   原因：NetworkManager 会覆盖它。
+   怎么避免：用 `nmcli` 改连接配置，`resolv.conf` 只当结果看。
 
-## 五、检查清单
+## 六、本章要点与练习
 
-```text
-[ ] named 只对内网开放递归，主配置与 zone 文件都通过 check 工具校验
-[ ] zone 记录末尾点正确，A/CNAME/PTR 记录与主机清单一致
-[ ] DHCP 地址池已扣除静态占用与固定绑定，网关、掩码选项齐全
-[ ] 作用域下发了 DNS、NTP 与搜索域，客户端租约文件核对无误
-[ ] 服务器、打印机类设备按 MAC 绑定固定地址，不随动态池漂移
-[ ] chrony 配好上游 server 与 allow 网段，sources 选中源标 ^*
-[ ] chronyc tracking 偏移收敛到秒级以内，时钟偏差不影响证书与票据
-[ ] 完成过故障注入：停 DNS、DHCP、NTP 分别观察客户端连锁症状
-[ ] 服务恢复后回归：解析、续约、对时三项都回到正常状态
-[ ] 排障有固定顺序：端口监听、配置校验、服务状态、客户端参数、上游结果
-```
+**要点**
+
+- BIND 三件套：`named.conf` + 正向区文件 + 反向区（可选），改完必 `named-checkconf` / `named-checkzone`。
+- 53 只对内网开放，`allow-query` 是防止被当开放解析器的关键。
+- DHCP 的价值是把网关、DNS、NTP 一起下发，形成完整链路。
+- 排障按"监听 → 防火墙 → 区文件 → 客户端配置"顺序查。
+
+**练习**
+
+1. 给 `lab.local` 加一条 `nas IN A 10.0.0.30`，改 serial 后验证能解析。
+2. 故意把 `allow-query` 改成只允许 `127.0.0.1`，从客户端查询，记录超时表现并解释。
+3. 用 `dhcp-host` 给一台测试机绑定固定 IP，重启它的网卡，从租约文件确认拿到的是绑定的地址。
