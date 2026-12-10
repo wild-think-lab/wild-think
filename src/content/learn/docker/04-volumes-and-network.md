@@ -1,189 +1,184 @@
 ---
-title: 第 4 章 · 卷与网络：容器之间怎么互相找到
+title: 第 4 章 · 卷与网络：数据怎么留住、容器怎么互相找到（手把手）
 module: 入门篇
-summary: 分清短语法与长语法挂载差别和卷选型，弄懂端口声明不等于映射，掌握自定义网络按容器名互访。
-minutes: 35
+summary: 从"删容器数据就丢"开始，一步一步用 bind mount 与命名卷解决持久化，再用自定义网络让两个容器按名字互访。
+minutes: 65
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：两个问题，两套机制
 
-把容器想成一个个临时工位：工位上的白板擦了就没（可写层），要留底的资料得放进统一档案柜（卷）；工位之间传话，要么走开放大厅（默认网络），要么走单独隔出的小会议室（自定义网络），在小会议室里报工位编号就能找到人。本章解决两件事：数据存哪、容器之间怎么互相访问。卷是脱离容器生命周期存在的存储目录，网络是容器之间通信的通道；Docker 提供命名卷、绑定挂载、tmpfs 三种存储方式，以及默认桥接、自定义桥接等网络。本章只讲单机内的卷与网络，跨主机存储和集群网络属于后续编排章节。
+**问题一：数据留不住。** 容器删了，写在可写层里的东西全没。解决办法是**挂载**：把宿主的目录（bind mount）或 Docker 管的卷（volume）挂进容器，数据落在容器外面。
 
-### 三种存储方式选型
+**问题二：容器互相找不到。** 每个容器有独立网络命名空间，`localhost` 指的是它自己。要让 A 访问 B，得把它们放进同一个**自定义网络**，然后按**容器名**访问。
 
-命名卷由 Docker 管理目录，删容器不删卷，适合数据库等有状态数据。绑定挂载把宿主机指定目录直接映射进容器，路径由自己控制，适合配置文件、需要直接编辑的文件。tmpfs 挂在内存里，容器重启即失，速度快但不持久，只放纯临时缓存。选型先问数据要不要留、要不要在宿主上直接看改：要留且交给 Docker 管用命名卷，要直接编辑用绑定挂载，临时用 tmpfs。
+**两套挂载方式对比**：
 
-### 短语法与长语法挂载
+| 类型 | 写法 | 数据在哪 | 适合 |
+| --- | --- | --- | --- |
+| bind mount | `-v /data/html:/usr/share/nginx/html` | 你指定的宿主路径 | 配置文件、代码、需要自己备份的目录 |
+| 命名卷 | `-v mydata:/var/lib/mysql` | `/var/lib/docker/volumes/mydata/_data` | 数据库数据，交给 Docker 管，跨平台一致 |
+| tmpfs | `--tmpfs /tmp` | 内存 | 临时文件、敏感数据不落盘 |
 
--v 即 --volume 是短写法，源:目标:选项，写法紧凑，路径不做严格校验，源路径不存在时会静默创建目录。--mount 是长写法，显式写类型与源、目标，报错更清楚，生产推荐。长语法把源路径拼错会直接报路径不存在；短语法写错则可能在宿主上新建一个空目录，导致容器里文件凭空消失。挂载后对不上，先 inspect 看实际绑定的源路径。
+**关键认知**：bind mount 的宿主路径**必须写绝对路径**；写成 `-v data:/x` 而 `data` 不是已存在的卷名，Docker 会自动建一个命名卷——你以为在挂本地目录，其实挂了个卷，这是新手最常见的"文件改了没生效"。
 
-### 卷的迁移与权限
+## 二、动手 A：把数据留住
 
-命名卷由 Docker 管理，迁移和备份更省心；绑定挂载需核对宿主与容器内 UID 对应，权限不对会出现读写拒绝。数据库文件由 Docker 统一管理备份方便，用命名卷；配置文件要在宿主上直接查看修改，用绑定挂载。临时数据加 --tmpfs /tmp，重启后自动清空。有状态服务一律先规划命名卷，再启动容器，避免数据写进可写层。
-
-### 自定义网络与容器名 DNS
-
-用户自建桥接网络内置了按容器名解析的 DNS；默认 bridge 网络不支持按名字解析，这是新手最常踩的坑。两个容器接到同一个自定义网络后，可用容器名互相解析，再用容器端口通信。inspect 看容器接入了哪些网络；不在同一网络时，按容器名解析必然失败。
-
-### EXPOSE 与端口映射的区别
-
-EXPOSE 写在 Dockerfile 里只是声明这个镜像打算用哪个端口，文档作用而已，不会真正发布端口。真正把端口发到宿主上，靠的是 run 时的 -p。不写 EXPOSE 一样可以 -p 发布；写了 EXPOSE 不加 -p，外部依然访问不到。容器之间通信不需要端口映射，同网络内直接用容器名加容器端口即可。
-
-### 端口映射写法与监听配合
-
--p 8080:80 监听所有网卡，跨机可访问；-p 127.0.0.1:8080:80 只允许本机访问，作为更安全的默认。容器内服务若只监听 127.0.0.1，那只是容器自己的回环，其他容器和宿主都进不来，需要改成监听 0.0.0.0。应用配置里把数据库地址写成宿主内网地址是常见错误，同网络内应直接用容器名。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 命名卷 | Docker 管理目录的卷，删容器不删卷，适合有状态数据 |
-| 绑定挂载 | 宿主指定目录直接映射进容器，路径自己控制 |
-| tmpfs | 内存临时存储，容器重启即失，速度快不持久 |
-| -v 短语法 | 紧凑写法，路径不做严格校验，源不存在静默创建 |
-| --mount 长语法 | 显式写类型源目标，报错清楚，生产推荐 |
-| EXPOSE | Dockerfile 端口声明，只做文档说明，不发布端口 |
-| 端口映射 | -p 把宿主端口转发到容器端口，外部访问才需要 |
-| 自定义桥接网络 | 用户自建 bridge，同网内容器可按容器名互相解析 |
-
-合格卷网使用与凭感觉挂载的差别在选型、语法、网络隔离与监听核对：
-
-- 合格：有状态数据用命名卷，长语法挂载，自建网络按名互访，端口只绑需要地址，服务监听 0.0.0.0。
-- 不合格：数据库写可写层，短语法写错路径静默建空目录，默认 bridge 上指望按名访问，EXPOSE 当映射，服务只绑回环。
-
-**底线：先选存储方式再启动容器；生产挂载用 --mount；跨容器通信走自定义网络容器名；EXPOSE 不等于映射；对外端口显式绑定地址；对端监听 0.0.0.0 才能被访问。**
-
-## 二、动手：挂数据、建网络、跑通两个容器互访
-
-1. 两种语法各挂一个目录对比差别：
-
--v 是短写法，--mount 是长写法；短写法源路径不存在会静默创建目录，长写法直接报错，生产排障优先长写法。
+### 第 1 步：先复现"数据丢了"
 
 ```bash
-mkdir -p ~/lab/data && cd ~/lab
-docker run --rm -v "$PWD/data:/app/data" alpine:3.20 \
-  sh -c 'echo short > /app/data/a.txt && cat /app/data/a.txt'
-# 预期：宿主 ~/lab/data/a.txt 出现内容 short
-
-docker run --rm --mount type=bind,source="$PWD/data",target=/app/data,readonly alpine:3.20 \
-  sh -c 'cat /app/data/a.txt'
-# 预期：读出 a.txt 内容 short；readonly 下尝试写入会被拒绝
+docker run -d --name d1 nginx:alpine
+docker exec d1 sh -c 'echo hello > /usr/share/nginx/html/a.txt'
+docker rm -f d1
+docker run -d --name d2 nginx:alpine
+docker exec d2 ls /usr/share/nginx/html
+# 预期：只有 index.html 与 50x.html，a.txt 不见了
 ```
 
---mount 源路径拼错直接报路径不存在；-v 写错可能在宿主新建空目录。挂载后对不上，先 inspect 看实际绑定源路径。
-
-2. 区分命名卷与绑定挂载场景：
-
-数据库文件由 Docker 统一管理备份方便用命名卷；配置文件要在宿主直接查看修改用绑定挂载；纯临时缓存用 tmpfs。
+### 第 2 步：用 bind mount 挂宿主目录
 
 ```bash
-docker run -d --name db -v pgdata:/var/lib/postgresql/data postgres:16
-# 预期：命名卷 pgdata 不存在则自动创建，数据落在 Docker 管理目录
-docker volume ls
-# 预期：列表里出现 pgdata
-docker volume inspect pgdata
-# 预期：打印卷在宿主上的实际挂载路径与挂载点
+mkdir -p /srv/webroot
+docker run -d --name d3 -p 8082:80 -v /srv/webroot:/usr/share/nginx/html:ro nginx:alpine
+echo "bind mount ok" > /srv/webroot/index.html
+curl -s http://127.0.0.1:8082
+# 预期：bind mount ok，改宿主文件立即生效
 ```
 
-绑定挂载注意宿主与容器内 UID 对应，权限不对会读写拒绝；临时数据加 --tmpfs /tmp，重启自动清空。
+`ro` 只读：容器只能读不能改，减少误删风险；需要写就换成 `rw` 或不写（默认 rw）。
 
-3. 新建自定义网络用容器名互访：
+### 第 3 步：用命名卷存数据库数据
 
-自建桥接网络内置按容器名解析的 DNS；默认 bridge 不支持按名字解析。
+```bash
+docker volume create pgdata
+docker run -d --name pg -e POSTGRES_PASSWORD=ChangeMe_2026 -v pgdata:/var/lib/postgresql/data postgres:16-alpine
+docker volume ls | grep pgdata
+# 预期：local  pgdata
+docker volume inspect pgdata | grep Mountpoint
+# 预期：打印 /var/lib/docker/volumes/pgdata/_data
+```
+
+```bash
+docker exec -it pg psql -U postgres -c "CREATE TABLE t(id int); INSERT INTO t VALUES (1);"
+docker rm -f pg
+docker run -d --name pg2 -e POSTGRES_PASSWORD=ChangeMe_2026 -v pgdata:/var/lib/postgresql/data postgres:16-alpine
+sleep 5
+docker exec -it pg2 psql -U postgres -c "SELECT * FROM t;"
+# 预期：查得到 id=1 —— 数据随着卷活下来了
+```
+
+### 第 4 步：备份与恢复一个卷
+
+```bash
+docker run --rm -v pgdata:/data -v /backup:/backup alpine \
+  tar -czf /backup/pgdata-$(date +%F).tar.gz -C /data .
+# 预期：/backup 下出现压缩包
+ls -lh /backup
+# 恢复：先建新卷再解包
+docker volume create pgdata-restore
+docker run --rm -v pgdata-restore:/data -v /backup:/backup alpine \
+  tar -xzf /backup/pgdata-$(date +%F).tar.gz -C /data
+```
+
+**卷不会自动备份**，删卷等于删库。备份要么像上面这样打包，要么用数据库自己的 `pg_dump`。
+
+## 三、动手 B：让容器互相找到
+
+### 第 1 步：先看默认网络为什么不行
+
+```bash
+docker network ls
+# 预期：bridge / host / none 三个默认网络
+docker run -d --name api nginx:alpine
+docker run --rm alpine sh -c 'apk add --no-cache curl >/dev/null && curl -s -m 3 http://api/ || echo 解析失败'
+# 预期：解析失败 —— 默认 bridge 不提供按名字解析
+```
+
+### 第 2 步：建自定义网络，按名字互访
 
 ```bash
 docker network create appnet
-# 预期：打印一串网络 ID
-docker run -d --name db --network appnet -e POSTGRES_PASSWORD=Str0ngPass postgres:16
-# 预期：db 容器加入 appnet
-docker run --rm --network appnet alpine:3.20 \
-  sh -c 'getent hosts db'
-# 预期：解析出 db 对应内网地址；解析失败说明两者不在同一网络
+docker network inspect appnet | grep -E '"Name"|"Subnet"'
+# 预期：能看到网络名与子网，例如 172.18.0.0/16
+docker run -d --name api2 --network appnet nginx:alpine
+docker run --rm --network appnet alpine sh -c 'apk add --no-cache curl >/dev/null && curl -s -m 3 http://api2/ | head -2'
+# 预期：返回 nginx 欢迎页 —— 直接用容器名解析成功
 ```
 
-inspect 看容器接入了哪些网络；不在同一网络时按名解析必然失败，把两个容器接到同一自定义网络再测。
+原理：自定义网络自带内嵌 DNS（127.0.0.11），容器名就是主机名。这就是 Compose 里"服务名即域名"的底层机制。
 
-4. 分清 EXPOSE 与端口映射：
-
-EXPOSE 只是镜像里的文档声明，真正把端口发到宿主靠 run 时的 -p。
+### 第 3 步：端口映射与"容器间不需要映射"
 
 ```bash
-docker run -d --name web -p 127.0.0.1:8080:80 nginx:1.27
-# 预期：宿主 127.0.0.1 的 8080 转发到容器 80
-docker port web
-# 预期：打印 80/tcp -> 127.0.0.1:8080
-curl -I http://127.0.0.1:8080
-# 预期：收到 nginx 响应头
+docker run -d --name web3 --network appnet -p 8083:80 nginx:alpine
+docker run --rm --network appnet alpine sh -c 'wget -qO- http://web3:80 | head -2'
+# 预期：能拿到页面，即使没有 -p 也能被同网络容器访问
+curl -s http://127.0.0.1:8083 | head -2
+# 预期：宿主通过 -p 也能访问
 ```
 
-容器之间通信不需要端口映射，同网络内直接用容器名加容器端口；-p 8080:80 监听所有网卡，仅本机访问用 127.0.0.1 前缀。
+**结论**：`-p` 只影响"从宿主/外部进来"，同网络容器之间直接走容器端口，不需要映射。
 
-5. 按顺序排查容器连不上数据库：
-
-先确认网络是否相同，再确认名字能否解析，再测端口，最后看对端是否在监听。
+### 第 4 步：看容器实际拿到什么网络信息
 
 ```bash
-docker inspect db --format '{{json .NetworkSettings.Networks}}'
-# 预期：确认 api 与 db 接入同一个网络
-docker exec api getent hosts db
-# 预期：解析出 db 内网地址；解析不到先回上一步核对网络
-docker exec api sh -c 'nc -zv db 5432'
-# 预期：端口可达；镜像没有 nc 时用宿主侧方式测端口
-docker exec db ss -tlnp
-# 预期：看 5432 绑定在 0.0.0.0 还是 127.0.0.1
+docker run --rm --network appnet alpine sh -c 'ip addr show eth0 | grep inet; cat /etc/resolv.conf'
+# 预期：一个 172.18.x.x 地址；resolv.conf 里 nameserver 127.0.0.11
 ```
 
-对端只监听 127.0.0.1:5432 只是容器自己回环，其他容器连不进来，需改成监听 0.0.0.0。
+### 第 5 步：清理，避免网络越积越多
 
-## 三、判据表
+```bash
+docker rm -f api api2 web3 d2 d3 pg2 2>/dev/null || true
+docker network prune -f
+docker volume ls
+# 预期：pgdata 仍在（卷不会被 prune 删除，除非加 --volumes）
+```
+
+## 四、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| getent hosts db 解析不到 | 两个容器不在同一自定义网络 | inspect 核对各自接入网络，接到同一网络 |
-| 容器间按名访问，换到默认 bridge 就不通 | 默认 bridge 不支持按名 DNS 解析 | 自建自定义网络，或在默认网络用容器 IP 直连 |
-| 宿主访问不到容器内部却正常 | 服务只监听 127.0.0.1，或没写 -p | exec 内 ss 核对监听地址与 docker port 映射 |
-| 绑定挂载后容器里看不到宿主文件 | -v 源路径写错被静默建成空目录 | inspect 核对 Mounts 源路径 |
-| 挂载目录文件权限拒绝 | 宿主与容器内 UID/GID 对不上 | 对照目录属主 UID，调整运行用户或挂载选项 |
-| 配了 EXPOSE 仍访问不到 | EXPOSE 只是声明，未做端口发布 | 启动时补 -p 宿主端口:容器端口 |
+| 改宿主文件容器里没变 | 挂错路径 / 挂成了命名卷 / 容器内路径不对 | `docker inspect 容器 \| grep -A5 Mounts` |
+| 启动报 `permission denied` 写宿主目录 | 容器内用户 UID 与宿主目录属主不匹配 / SELinux | `ls -ld 目录`、`ls -Z`、加 `:z` 或调整属主 |
+| 数据库重启后数据没了 | 没挂卷，或挂到了错的 data 目录 | `docker inspect` 的 Mounts、官方镜像的 VOLUME 声明 |
+| 容器间 `ping 服务名` 失败 | 不在同一自定义网络 / 用了默认 bridge | `docker network inspect` 的 Containers 列表 |
+| 同名容器冲突 | 旧容器没删 | `docker ps -a`、`docker rm -f` |
+| 宿主端口访问不到但容器间正常 | 没 `-p` 或绑了 127.0.0.1 | `docker ps` 的 PORTS |
+| 磁盘持续增长 | 命名卷堆了旧数据 | `docker system df -v`、`docker volume ls` |
 
-## 四、五个坑
+## 五、五个坑
 
-1. **把 EXPOSE 当成端口映射**
-   现象：对着 Dockerfile 反复确认端口，外部访问还是不通。
-   原因：EXPOSE 只是镜像文档声明，不做任何网络发布。
-   怎么避免：真正发布靠 -p 或编排文件 ports，不加映射外部依旧连不上。
+1. **`-v data:/path` 以为挂的是本地目录**
+   现象：本地改了文件不生效，`docker inspect` 显示是卷。
+   怎么避免：宿主路径一律写绝对路径（`/srv/...`）。
 
-2. **用 -v 写错源路径却不自知**
-   现象：容器里找不到文件，产生数据突然没了的错觉。
-   原因：短语法不校验源目录，路径拼错时在宿主新建空目录挂进去。
-   怎么避免：重要目录挂载改用 --mount，路径写错立刻报错。
+2. **把数据库数据放在 bind mount 上又随意改权限**
+   现象：MySQL/PG 报权限错或初始化失败。
+   怎么避免：优先命名卷；必须 bind 时保证 UID 匹配（PG 镜像内是 999）。
 
-3. **数据库数据写进容器可写层**
-   现象：重建后表和记录都不见了。
-   原因：数据库文件不挂卷，容器一删数据全丢。
-   怎么避免：有状态服务先规划命名卷，再启动容器。
+3. **以为 `EXPOSE` 就能对外**
+   现象：容器间能访问，外面打不开。
+   怎么避免：对外必须 `-p`。
 
-4. **默认 bridge 上指望按容器名互访**
-   现象：服务间连接报名称解析失败。
-   原因：默认网络不提供按名解析，写 db 当主机名连不通。
-   怎么避免：需要按名访问就自建自定义桥接网络。
+4. **用默认 bridge 做服务互联**
+   现象：只能靠 IP，容器重建 IP 就变。
+   怎么避免：自建网络，按名字访问。
 
-5. **应用只监听容器内回环地址**
-   现象：容器内自测正常，对外全不通。
-   原因：程序默认绑 127.0.0.1，在容器里只代表容器自己。
-   怎么避免：让应用监听 0.0.0.0，再配合端口映射或同网络访问。
+5. **删卷当清理**
+   现象：`docker volume prune` 把数据库卷删了。
+   怎么避免：prune 前 `docker volume ls` 看清楚；生产卷打标签。
 
-## 五、检查清单
+## 六、本章要点与练习
 
-```text
-[ ] 能说出命名卷、绑定挂载、tmpfs 三种方式的适用场景
-[ ] 理解 -v 短语法与 --mount 长语法差别，长语法报错更清楚、生产推荐
-[ ] 会用 docker volume ls、docker volume inspect 查看卷与宿主路径
-[ ] 讲得清 EXPOSE 只是声明，真正发布端口靠 -p
-[ ] 会自建自定义网络，把多个容器接入后按容器名互相解析
-[ ] 能区分 -p 所有网卡、仅本机两种写法的可达范围
-[ ] 会按网络、解析、端口、监听地址四步排查容器间连接失败
-[ ] 有状态服务先规划命名卷，不把数据写进可写层
-[ ] 绑定挂载核对宿主与容器内 UID/GID 对应关系
-[ ] 练习用临时卷和练习目录，删容器前确认重要数据已落卷
-```
+**要点**
+
+- bind mount 靠自己备份，命名卷交给 Docker 管，数据库优先用卷。
+- 宿主路径必须绝对路径，否则会变成命名卷。
+- 自定义网络带 DNS，容器名即域名；`-p` 只管对外。
+- 卷不会自动备份，删卷等于删数据。
+
+**练习**
+
+1. 用 bind mount 起一个 nginx，把 `index.html` 放在宿主，改三次内容，每次 `curl` 验证。
+2. 用命名卷起 MySQL/PostgreSQL，写入数据、删容器、重建，确认数据仍在。
+3. 建两个自定义网络，把容器分别接入，验证"同网络能解析、跨网络不能"，并解释原因。

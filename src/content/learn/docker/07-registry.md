@@ -1,169 +1,207 @@
 ---
-title: 第 7 章 · 镜像仓库：从 push 到私有 Harbor
+title: 第 7 章 · 镜像仓库：从本地 push 到私有 Harbor（手把手）
 module: 熟练篇
-summary: 掌握镜像命名与推送拉取流程，完成私有仓库登录推送，理解未加密仓库边界与标签、保留策略治理。
-minutes: 45
+summary: 先讲清 registry/repository/tag 的关系，再一步一步搭本地 registry、推拉验证，最后装 Harbor 做项目权限与保留策略。
+minutes: 70
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：仓库的三个层级
 
-把镜像仓库想成公司内部的图纸档案室：本地打好的镜像要交给团队共用，就得登记归档到档案室；档案室分公共开架和内部专柜，内部专柜要刷卡进门即登录，还规定旧图纸定期清理、版本号不可覆盖。镜像仓库 registry 是集中存放和分发镜像的服务，私有仓库在团队内保存自有镜像并做权限、扫描与留存管理。本章讲镜像怎么命名、怎么推上去、怎么拉下来，以及私有仓库该怎么管；多节点调度时镜像如何分发到各节点，属于编排平台范畴。
-
-### 镜像名三段式与标签
-
-完整格式为仓库地址/命名空间/镜像名:标签。不写仓库地址段时，客户端按默认公共仓库处理；私有仓库必须写全地址，含端口。tag 是镜像版本标识，如 1.4.2、v1，同一镜像可打多个 tag。namespace 是仓库内的项目或用户分组，用于组织和隔离镜像。推送失败最常见的原因就是镜像名没写全仓库地址。
-
-### push、pull 与 login
-
-push 是推送镜像到仓库，pull 是从仓库拉取镜像到本地。login 是向私有仓库认证身份，凭据保存在本地客户端配置中。推送需要认证；docker tag 给本地镜像再起一个符合私有仓库命名的名字，原镜像不动。登录成功后仍 403，多为账号没有该项目的推送权限。
-
-### digest 与不可变版本
-
-digest 是镜像内容的哈希摘要，按 digest 部署可避免同名 tag 被覆盖。同名 tag 内容变化时 digest 会变。推送成功不等于对端可用，从另一路径拉取并核对 digest，才能确认镜像内容一致。生产部署优先按 digest 锁定镜像内容，避免被同名 tag 的新版本悄悄替换。
-
-### insecure registry 边界
-
-未走 TLS 的仓库属于 insecure registry，仅适合内网测试，生产必须启用 TLS。insecure 模式下凭据与镜像内容明文传输，只能用于隔离内网的临时验证；对外或跨网段使用必须上 TLS，否则推送内容可被窃听或篡改。地址未登记为 insecure 列表时，推送会报 TLS 相关错误。
-
-### Harbor 能力与镜像治理
-
-裸 Registry 只有存取能力；Harbor 提供项目成员权限 RBAC、镜像漏洞扫描、多机房复制、保留策略与审计日志。治理上要给 tag 定规则：用可追溯的版本号或提交摘要，避免只打 latest。每个仓库保留最近若干个 tag，生产在用版本按部署记录保留；定期清理旧 tag，否则存储持续增长。
-
-### 保留策略与存储回收
-
-保留策略是自动清理旧镜像 tag 的规则，按数量、时间或在用版本保留。只保留 latest 会导致出问题时无法回滚到上一个确定版本。定期清理未被任何 tag 引用的镜像层，否则存储持续增长直至写满。基础镜像也要定期重建，带上安全补丁后重新推送。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 镜像名三段式 | 仓库地址/命名空间/镜像名:标签，缺省段按规则推导 |
-| tag | 镜像版本标识，同一镜像可打多个 tag |
-| namespace | 仓库内项目或用户分组，组织隔离镜像 |
-| push / pull | 推送镜像到仓库 / 拉取镜像到本地 |
-| login | 向私有仓库认证身份，凭据存本地客户端配置 |
-| insecure registry | 未走 TLS 的仓库，仅内网测试 |
-| 保留策略 | 自动清理旧 tag，按数量时间或在用版本保留 |
-| digest | 镜像内容哈希摘要，按摘要部署避免覆盖 |
-
-合格仓库使用与推错地方的差别在命名完整、认证到位、版本可追溯、通道加密、留存可控：
-
-- 合格：镜像名写全私有仓库地址，先登录再 tag 推送，核对 digest，版本号或摘要发版，私有仓库 TLS 加 RBAC，配保留策略清理旧 tag。
-- 不合格：漏写仓库地址推到公共仓，只用 latest 发版，内网仓库不认证开放推送，insecure 用到生产，不设保留策略存储爆满。
-
-**底线：私有仓库镜像名第一段必须是仓库地址；先 login 认证再 tag 再 push；按 digest 或版本号部署，latest 只作临时别名；insecure 仅限内网测试，生产一律 TLS；Harbor 用 RBAC、扫描、复制、保留策略治理；旧 tag 与未引用镜像定期回收。**
-
-## 二、动手：命名、打标签、推送并拉回私有仓库
-
-1. 看懂镜像名三段式：
+**一句话**：registry 是"仓库服务器"，repository 是"某个镜像的仓库"，tag 是"仓库里的某个版本"。
 
 ```text
-registry.example.com/app/api:1.4.2
-└─ 仓库地址 ─┘ └命名空间┘ └镜像名┘ └标签┘
-
-harbor.example.com/team/order:v1
+registry 地址 / 命名空间 / 镜像名 : 标签
+docker.io/library/nginx:1.27
+10.0.0.10:5000/app/web:v1.2.3
 ```
+
+**三个必须分清的词**：
+
+| 词 | 说明 | 常见误解 |
+| --- | --- | --- |
+| registry | 存镜像的服务（Docker Hub、Harbor、registry:2） | 以为 Docker Hub 是唯一选择 |
+| repository | 一个镜像名下的所有版本 | 与 registry 混为一谈 |
+| tag | 版本号，默认 `latest` | 以为 `latest` 总是最新（它只是默认标签） |
+
+**推送前必须改名**：镜像名里必须带 registry 地址，否则会往 Docker Hub 推。`docker tag 本地镜像 10.0.0.10:5000/app/web:v1` 就是在改名。
+
+## 二、动手 A：先推 Docker Hub（验证流程）
 
 ```bash
-docker images
-# 预期：本地镜像列表里，未带仓库地址的镜像默认归属公共仓库命名空间
+docker login -u <你的用户名>
+# 预期：提示输入密码或 token，输出 Login Succeeded
+docker tag goslim:v1 <用户名>/goslim:v1
+docker push <用户名>/goslim:v1
+# 预期：逐层推送，最后显示 digest
+docker rmi <用户名>/goslim:v1 && docker pull <用户名>/goslim:v1
+# 预期：能重新拉回来
 ```
 
-2. 登录私有仓库并打标签：
+**密码用 access token，不要用账号密码**；token 泄露可以单独吊销。
+
+## 三、动手 B：搭一台私有 registry（10 分钟）
+
+### 第 1 步：起服务
 
 ```bash
-docker login harbor.example.com -u deploy -p "$TOKEN"
-docker tag app:1.4.2 harbor.example.com/team/order:1.4.2
-docker images harbor.example.com/team/order
-# 预期：Login Succeeded；本地多出同名 tag 指向同一镜像层
+docker run -d --name registry -p 5000:5000 \
+  -v /srv/registry:/var/lib/registry \
+  --restart=always registry:2
+docker ps | grep registry
+# 预期：registry Up 0.0.0.0:5000->5000/tcp
+curl -s http://127.0.0.1:5000/v2/_catalog
+# 预期：{"repositories":[]}
 ```
 
-3. 推送、拉取并验证 digest：
+### 第 2 步：配"非 HTTPS 仓库"白名单
+
+Docker 默认只信任 HTTPS 仓库，内网 IP:5000 是 HTTP，必须显式声明，否则 push 报 `http: server gave HTTP response to HTTPS client`。
 
 ```bash
-docker push harbor.example.com/team/order:1.4.2
-docker pull harbor.example.com/team/order:1.4.2
-docker inspect harbor.example.com/team/order:1.4.2 --format '{{index .RepoDigests 0}}'
-# 预期：逐层上传打印 digest；拉取核对 RepoDigests 摘要一致
-```
-
-4. 起最小 Registry 做内网测试：
-
-```bash
-docker run -d --name registry -p 5000:5000 -v /data/registry:/var/lib/registry registry:2
-docker tag app:v1 192.0.2.20:5000/app:v1
-docker push 192.0.2.20:5000/app:v1
-```
-
-```json
-// /etc/docker/daemon.json
+cat > /etc/docker/daemon.json <<'EOF'
 {
-  "insecure-registries": ["192.0.2.20:5000"]
+  "registry-mirrors": ["https://docker.m.daocloud.io"],
+  "insecure-registries": ["10.0.0.10:5000"],
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "50m", "max-file": "3" }
 }
+EOF
+systemctl daemon-reload && systemctl restart docker
+docker info | grep -A2 'Insecure Registries'
+# 预期：列出 10.0.0.10:5000
 ```
+
+**每台要 push/pull 的机器都要配**，不是只在仓库机上配。
+
+### 第 3 步：打标签、推送、验证
 
 ```bash
-sudo systemctl restart docker
-# 预期：配置生效后再推送；生产禁止 insecure，必须 TLS 证书
+docker tag goslim:v1 10.0.0.10:5000/app/goslim:v1
+docker push 10.0.0.10:5000/app/goslim:v1
+# 预期：Pushed，最后给出 digest
+curl -s http://10.0.0.10:5000/v2/_catalog
+# 预期：{"repositories":["app/goslim"]}
+curl -s http://10.0.0.10:5000/v2/app/goslim/tags/list
+# 预期：{"name":"app/goslim","tags":["v1"]}
 ```
 
-5. 扫描镜像漏洞：
+### 第 4 步：在另一台机器拉取
 
 ```bash
-trivy image --severity HIGH,CRITICAL harbor.example.com/team/order:1.4.2
-# 预期：列出高危与严重漏洞；严重项修复或记录豁免
+# 另一台机器，先配同样的 insecure-registries
+docker pull 10.0.0.10:5000/app/goslim:v1
+docker run -d -p 8086:8080 10.0.0.10:5000/app/goslim:v1
+curl -s http://127.0.0.1:8086
+# 预期：hello from go
 ```
 
-## 三、判据表
+### 第 5 步：清垃圾（registry:2 不会自动回收）
+
+```bash
+docker exec registry bin/registry garbage-collect /etc/docker/registry/config.yml --delete-untagged=true
+# 预期：打印扫描与删除统计
+```
+
+删标签只是删引用，磁盘不会立刻释放；要配合 GC 并重启 registry。
+
+## 四、动手 C：Harbor（要权限、要审计就用它）
+
+registry:2 没有用户、没有权限、没有界面。团队用 Harbor。
+
+### 第 1 步：准备
+
+```bash
+dnf install -y docker-compose-plugin
+mkdir -p /opt/harbor && cd /opt/harbor
+# 下载 harbor-offline-installer-v2.x.x.tgz（离线包，含所有镜像）
+tar -xzf harbor-offline-installer-*.tgz && cd harbor
+cp harbor.yml.tmpl harbor.yml
+```
+
+### 第 2 步：改三个关键项
+
+```yaml
+hostname: harbor.lab.local        # 必须与访问地址一致，别用 localhost
+http:
+  port: 80
+harbor_admin_password: ChangeMe_2026
+data_volume: /data/harbor
+# 生产必须配 https（certificate + private_key），本章先用 http 演示
+```
+
+### 第 3 步：安装并验证
+
+```bash
+./install.sh
+# 预期：最后打印 "Harbor has been installed and started successfully."
+docker compose ps
+# 预期：nginx、core、portal、registry、redis、postgresql 等容器 Up
+curl -I http://harbor.lab.local
+# 预期：HTTP/1.1 200 OK（或 301 跳转登录页）
+```
+
+### 第 4 步：建项目、建账号、推镜像
+
+浏览器登录 `admin / ChangeMe_2026` → 新建项目 `app`（公开或私有）→ 用户管理里建开发者账号并加入项目成员（角色：开发者）。
+
+```bash
+docker login harbor.lab.local -u admin
+docker tag goslim:v1 harbor.lab.local/app/goslim:v1
+docker push harbor.lab.local/app/goslim:v1
+docker pull harbor.lab.local/app/goslim:v1
+# 预期：全部成功；私有项目未登录时 pull 会 401
+```
+
+### 第 5 步：配保留策略与镜像扫描
+
+在项目 → 策略里配"保留最近 10 个 tag"，并开启漏洞扫描（Trivy）。**没有保留策略的私有仓库，半年就会把磁盘塞满**。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| push 报 401 Unauthorized | 未登录或凭据错误 | 重新 login 仓库地址，核对用户名与令牌 |
-| push 报 403 Forbidden | 账号无该项目推送权限 | 检查 Harbor 项目成员角色与命名空间 |
-| push 报 manifest unknown | 仓库或 tag 名不存在、拼写有误 | 核对三段式与 tag，确认项目已创建 |
-| 推送未 TLS 仓库报证书错误 | 地址未登记为 insecure registry | 内网测试时在 daemon.json 登记地址后重启 Docker |
-| pull 报 no such image | tag 不存在或已被保留策略清理 | images 核对本地，到仓库页面查可用 tag |
-| 镜像体积在仓库反复增长 | 无保留策略，旧 tag 无限堆积 | 配置按数量或时间保留策略，定期清理未引用镜像 |
-| 令牌特殊字符登录失败 | 命令行转义出错 | 用环境变量传入令牌，避免直接拼命令行 |
+| push 报 `server gave HTTP response to HTTPS` | 没配 insecure-registries | `docker info \| grep -A2 Insecure` |
+| push 报 `denied: requested access` | 没 login / 无该项目权限 | `docker login`、Harbor 成员角色 |
+| `manifest unknown` | tag 写错或没推成功 | `curl .../tags/list` |
+| 拉取 401 | 私有项目未登录 | `docker login` |
+| registry 磁盘暴涨 | 无 GC、无保留策略 | `du -sh /srv/registry`、Harbor 保留策略 |
+| Harbor 装完页面打不开 | hostname 与 DNS/hosts 不一致 | `/etc/hosts`、`harbor.yml` 的 hostname |
+| 换机器拉不到 | 那台机器没配 insecure-registries | `docker info` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **镜像名漏写仓库地址就推送**
-   现象：镜像推错地方或报找不到仓库。
-   原因：私有仓库地址段缺失，客户端按默认公共仓库处理。
-   怎么避免：推送前按三段式核对第一段是不是私有仓库地址。
+1. **忘记改镜像名里的 registry 地址**
+   现象：镜像被推到 Docker Hub 而不是私有仓库。
+   怎么避免：`docker tag` 时把地址写全，push 前 `docker images` 核对。
 
-2. **只用 latest 标签发版**
-   现象：部署记录无法追溯具体内容，出问题回滚不到上一版。
-   原因：latest 指向随新推送变化。
-   怎么避免：生产用版本号或提交摘要，latest 只作临时别名。
+2. **只在一台机器配 insecure-registries**
+   现象：本机能推，别的机器拉不到。
+   怎么避免：所有节点统一 `daemon.json`。
 
-3. **内网仓库不开认证就开放推送**
-   现象：恶意镜像进入部署链路，存在被投毒风险。
-   原因：无认证仓库任何人都能推镜像。
-   怎么避免：私有仓库必须登录认证，配合 RBAC 限制谁能推哪个项目。
+3. **用 `localhost` 当 Harbor hostname**
+   现象：别的机器访问不到，证书也不匹配。
+   怎么避免：用真实域名或固定 IP，并配好 DNS/hosts。
 
-4. **把 insecure registry 用到生产**
-   现象：凭据泄露、镜像被替换。
-   原因：未加密通道传输凭据与镜像内容，可被窃听篡改。
-   怎么避免：insecure 仅限隔离内网测试，生产一律配置 TLS 证书。
+4. **私有仓库不做保留策略**
+   现象：磁盘写满，registry 起不来。
+   怎么避免：保留最近 N 个 tag + 定期 GC。
 
-5. **不设保留策略导致存储爆满**
-   现象：仓库磁盘持续增长直至写满，推送拉取失败。
-   原因：每次发版留一个 tag，旧镜像无人清理。
-   怎么避免：按保留最近 N 个 tag 与在用版本定期清理，定期重建基础镜像。
+5. **把 `latest` 当生产版本**
+   现象：回滚时不知道回哪个。
+   怎么避免：语义化 tag + digest 固定，`latest` 只做别名。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 能写出镜像名三段式，说清缺省仓库地址段的推导规则
-[ ] 会用 docker tag 给本地镜像改打私有仓库标签，原镜像保持不变
-[ ] 会用 docker login 认证私有仓库，知道凭据文件要限制权限
-[ ] 会用 push、pull 推送拉取，并核对 RepoDigests 摘要
-[ ] 理解 insecure registry 仅用于内网测试，生产必须启用 TLS
-[ ] 知道 Harbor 在权限、扫描、复制、保留策略、审计上补充裸 Registry
-[ ] 会用扫描工具查看高危与严重漏洞，严重项修复或记录豁免
-[ ] 能说出保留策略与按 digest 部署的意义，不把 latest 当生产版本
-[ ] 知道推送报 401/403/manifest unknown 分别先查什么
-[ ] 有练习仓库，敢起最小 Registry 验证推送拉取链路
-```
+**要点**
+
+- registry / repository / tag 三层，push 前必须改名带地址。
+- HTTP 仓库要配 insecure-registries，且每台机器都配。
+- registry:2 轻量但无权限，Harbor 才有项目、用户、审计。
+- 删 tag ≠ 释放磁盘，要 GC。
+- 生产必须有保留策略与漏洞扫描。
+
+**练习**
+
+1. 在本机起 registry:2，推两个 tag，用 `_catalog` 与 `tags/list` 各验证一次。
+2. 故意不配 insecure-registries 推一次，记录报错原文，再配上重试。
+3. 在 Harbor 建一个私有项目，用一个非成员账号 pull，记录 401 并说明该给什么角色。

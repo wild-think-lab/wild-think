@@ -1,174 +1,208 @@
 ---
-title: 第 6 章 · 镜像瘦身与容器排障：把 Docker 真正用明白
+title: 第 6 章 · 镜像瘦身与容器排障：从 900MB 压到 20MB（手把手）
 module: 入门篇
-summary: 用多阶段构建与镜像选型压缩体积，掌握进容器、查状态、看资源的排障手段，会处理容器内缺工具。
-minutes: 40
+summary: 先看体积花在哪，再用多阶段构建与基础镜像选型把镜像压下来；排障部分给出 logs/inspect/stats/exec 的固定顺序。
+minutes: 65
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：镜像为什么这么大
 
-把镜像想成搬家打包的纸箱：装得越满，搬运越慢、越容易混进不该带的东西；瘦身就是只把必需品装箱，编译器、测试文件、缓存都留在打包现场。排障则像检修一间上锁的房间：先从外面看状态和日志，再想办法进去看内部，工具不够时从宿主侧或临时补工具入手。本章做两件事：用多阶段构建、基础镜像选型和清理缓存把镜像体积压下来；用 exec、inspect、stats 等命令定位容器起不来、访问不通、资源打满等问题。镜像安全基线与资源限额策略在容器安全章节，本章聚焦体积与排障动作。
+**一句话**：镜像大小 = 基础镜像 + 你装的东西 + 构建残留。瘦身只有三条路：**换更小的基础镜像、少装东西、把构建工具留在构建阶段**。
 
-### 多阶段构建
+**三种基础镜像怎么选**：
 
-多阶段构建是 Dockerfile 分多个阶段，编译产物拷进精简运行阶段，构建工具不进最终镜像。编译需要编译器、依赖源码和工具链，运行只需要产物二进制。把构建放在 builder 阶段，最终镜像只拷贝产物，编译器和包管理器都不进运行镜像。Node 项目在 builder 阶段 npm ci 并 build，只把 dist 拷进 nginx 镜像；Java 项目构建阶段打出 jar，运行镜像只放 JRE 与 jar。
-
-### 基础镜像选型
-
-基础镜像选型是在 alpine、slim、distroless、完整发行版之间按体积与排障工具取舍。体积和排障便利性是一对矛盾：alpine 最小但用 musl libc，个别二进制跑不起来；slim 保留 glibc 且体积适中；distroless 无 shell、攻击面小但难进容器；完整发行版工具全但体积最大。选 alpine 后程序报与 libc 相关错误，先怀疑 musl 兼容问题，换回 slim 或完整发行版验证。
-
-| 基础镜像 | 大致体积 | 适用场景 | 代价 |
+| 基础镜像 | 体积量级 | 特点 | 适合 |
 | --- | --- | --- | --- |
-| alpine:3.20 | 约 5MB 起 | 静态二进制、体积敏感服务 | musl libc，个别库不兼容，工具少 |
-| python slim 类 | 约百 MB 级 | Python、Node 等需 glibc 运行时 | 仍带部分发行版工具 |
-| distroless 类 | 数 MB 到二十 MB | 生产首选，只放运行所需文件 | 无 shell，不能直接进容器调试 |
-| ubuntu 类完整发行版 | 八十 MB 以上 | 需要完整工具链的调试镜像 | 体积大、攻击面大 |
+| `ubuntu:22.04` / `debian:12` | 70–120MB | 工具全，兼容好 | 需要 apt 装系统库 |
+| `python:3.11-slim` / `node:20-slim` | 120–200MB | 去掉编译工具链 | 大多数语言运行时 |
+| `alpine` | 5–8MB | musl libc，包是 apk | 静态编译程序、nginx |
+| `distroless` | 2–20MB | 没有 shell、没有包管理器 | 安全优先的生产镜像 |
 
-### 构建缓存与层顺序
+**多阶段构建的核心**：一个 Dockerfile 里写多个 `FROM`，前面的阶段只用来编译，最后一个阶段只拷产物。构建工具不进最终镜像。
 
-构建缓存是构建过程中可复用的层与中间产物，清掉后下次构建全量重来。改一行代码构建仍很慢，多为依赖层被源码改动打穿或缓存未命中；检查 COPY 顺序，先拷依赖清单再拷源码。装包与清理缓存必须合并在同一条 RUN 内完成，分多条 RUN 时删掉的文件仍留在上一层，体积不会下降。
+## 二、动手 A：把一个"胖"镜像压下来
 
-### inspect、stats 与 exec 排障
-
-exec 是在运行中的容器里执行命令，-it 分配交互终端进入容器。inspect 读取容器或镜像的完整配置与状态，以 JSON 或格式化字段输出。stats 实时查看各容器 CPU、内存、网络与磁盘 IO 占用。排障从外到内：先看状态字段和资源占用，再进容器内部验证；inspect 读配置与退出原因，stats 看实时资源，exec 进容器执行命令。
-
-### 容器内缺工具的两条路径
-
-精简镜像刻意不带排障命令，ps、netstat、nc 可能都不存在。两条替代路径：从宿主侧用 nsenter 进入容器命名空间；或临时在容器里装工具，用完删掉，不写进最终镜像。nsenter 需要宿主上有对应工具且有 root 权限，进入后看到的进程与网络属于容器视角。临时装工具只用于排查，最终镜像应保持精简，工具依赖固化进 Dockerfile 会把体积重新涨回去。
-
-### 退出码与资源症状
-
-退出码 137 且 OOMKilled 为 true，是内存超限被内核回收；143 是收到正常终止信号。stats 里内存逼近限额，先查内存泄漏或调大限额，不要盲目重启。容器 Up 只代表主进程在跑，不代表接口可用；要结合 healthcheck、日志和容器内自测判断就绪状态。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 多阶段构建 | 分阶段编译，产物拷进精简运行阶段 |
-| 基础镜像选型 | 体积与排障工具之间的取舍 |
-| 构建缓存 | 可复用层与中间产物，清后全量重来 |
-| exec | 运行容器内执行命令，-it 进终端 |
-| inspect | 读容器镜像完整配置与状态 |
-| stats | 实时查看 CPU 内存网络磁盘 IO 占用 |
-| nsenter | 宿主进入进程命名空间排查缺工具场景 |
-| RUN 合并 | 装包与清缓存在同一条 RUN 内完成 |
-
-合格镜像与臃肿难排障的差别在阶段分离、选型取舍、层顺序、排障路径、工具不固化：
-
-- 合格：builder 与运行阶段分离，按体积排障选基础镜像，依赖层先于源码拷贝，装包清缓存合并同条 RUN，缺工具走 nsenter 或临时装后重建。
-- 不合格：构建工具链留在运行镜像，清缓存写在另一条 RUN，只看 ps 判断正常，精简镜像里硬找排障命令，随手全清构建缓存。
-
-**底线：先 history 定位最大层再砍；多阶段构建只拷产物；基础镜像在体积与排障间取舍；COPY 先依赖后源码保缓存；装包清缓存合并同条 RUN；排障先 inspect 状态与 stats 资源再 exec 进容器；缺工具走宿主 nsenter 或临时装后重建，不固化进最终镜像。**
-
-## 二、动手：拆镜像找体积，再按症状排障
-
-1. 先看清每层装了什么：
+### 第 1 步：先做一个胖镜像，量出体积
 
 ```bash
-docker image ls
-docker history --no-trunc app:v1 | head -20
-docker run --rm -it --entrypoint sh app:v1
-# 预期：逐层显示指令与体积，最大行优先处理；进镜像手动查目录占用
+mkdir -p ~/slim-lab && cd ~/slim-lab
+cat > main.go <<'EOF'
+package main
+
+import (
+    "fmt"
+    "net/http"
+)
+
+func main() {
+    http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+        fmt.Fprintln(w, "hello from go")
+    })
+    http.ListenAndServe(":8080", nil)
+}
+EOF
+cat > Dockerfile.fat <<'EOF'
+FROM golang:1.22
+WORKDIR /app
+COPY . .
+RUN go build -o app main.go
+CMD ["./app"]
+EOF
+docker build -f Dockerfile.fat -t gofat:v1 .
+docker images | grep gofat
+# 预期：约 800MB–1GB
 ```
 
-2. 多阶段构建把编译环境留在构建阶段：
+### 第 2 步：看每一层占了多少
+
+```bash
+docker history gofat:v1 | head -8
+# 预期：FROM golang 那层最大，构建层其次
+```
+
+### 第 3 步：改成多阶段构建
+
+```bash
+cat > Dockerfile <<'EOF'
+FROM golang:1.22 AS builder
+WORKDIR /src
+COPY go.mod* ./
+COPY main.go .
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/app main.go
+
+FROM alpine:3.20
+RUN adduser -D -u 10001 appuser
+COPY --from=builder /out/app /usr/local/bin/app
+USER appuser
+EXPOSE 8080
+CMD ["app"]
+EOF
+docker build -t goslim:v1 .
+docker images | grep -E 'gofat|goslim'
+# 预期：goslim 约 10–20MB，gofat 近 1GB
+```
+
+三个关键点：`AS builder` 给阶段起名、`COPY --from=builder` 只拷产物、`CGO_ENABLED=0` 让二进制不依赖 glibc，才能跑在 alpine 上。
+
+### 第 4 步：验证瘦身版真的能跑
+
+```bash
+docker run -d --name goslim -p 8085:8080 goslim:v1
+curl -s http://127.0.0.1:8085
+# 预期：hello from go
+docker exec goslim id
+# 预期：uid=10001(appuser)，确认不是 root
+```
+
+### 第 5 步：把"清理"写进同一层
 
 ```dockerfile
-# 阶段一：构建
-FROM golang:1.22 AS build
-WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/app .
-
-# 阶段二：运行，只拷贝产物
-FROM alpine:3.20
-COPY --from=build /out/app /app/app
-ENTRYPOINT ["/app/app"]
+RUN apk add --no-cache curl && \
+    curl -fsSL https://example.com/tool -o /usr/local/bin/tool && \
+    chmod +x /usr/local/bin/tool
 ```
 
+`--no-cache` 或"装完删缓存"必须在**同一条 RUN 里**。分成两条 RUN，缓存已经写进上一层，删也删不掉体积。
+
+## 三、动手 B：容器出问题时的固定排障顺序
+
+**顺序记牢：先看状态 → 再看日志 → 再看配置 → 最后进容器。**
+
+### 第 1 步：看状态与退出码
+
 ```bash
-docker build -t app:slim .
-# 预期：最终镜像不含编译器，体积远小于把构建环境直接当运行镜像
+docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'
+# 预期：Exited (137) / Exited (1) / Restarting 等
 ```
 
-3. 对比不同基础镜像体积：
+退出码速查：`0` 正常结束、`1` 应用报错、`127` 命令不存在、`137` 被 SIGKILL（多是 OOM 或 `docker stop` 超时）、`143` 收到 SIGTERM。
+
+### 第 2 步：看日志（容器起不来时唯一线索）
 
 ```bash
-docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}'
-# 预期：对比不同基础镜像打出的体积差异
+docker logs --tail 50 容器名
+# 预期：应用自己的报错，如 "connection refused" "no such file"
+docker logs -f --since 10m 容器名
 ```
 
-4. 用 exec、inspect、stats 定位运行问题：
+如果日志是空的，说明进程还没输出就死了：多半是 `CMD` 路径错、shebang 错、`Exec format error`（镜像架构不匹配）。
+
+### 第 3 步：看配置与挂载
 
 ```bash
-docker inspect web --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}'
+docker inspect 容器名 --format '{{json .Config.Env}}' | head -c 300
+docker inspect 容器名 --format '{{json .Mounts}}'
+docker inspect 容器名 --format '{{.State.ExitCode}} {{.State.OOMKilled}}'
+# 预期：能看到环境变量、挂载、退出码、是否被 OOM 杀
+```
+
+`OOMKilled: true` 就直接查内存限制（第 8 章），别再翻应用日志。
+
+### 第 4 步：进容器看现场
+
+```bash
+docker exec -it 容器名 sh
+# 容器里没有 sh（distroless/alpine 精简）时，用"旁挂"方式：
+docker run --rm -it --pid=container:容器名 --net=container:容器名 --volumes-from 容器名 alpine sh
+```
+
+旁挂这个技巧很实用：容器里没工具，就用一个带工具的容器共享它的进程、网络和卷。
+
+### 第 5 步：看资源占用
+
+```bash
 docker stats --no-stream
-docker exec -it web sh
-# 预期：打印状态退出码 OOM 标记；一次性看 CPU 内存；进容器终端
+# 预期：每个容器的 CPU%、MEM USAGE/LIMIT、NET I/O、BLOCK I/O
 ```
 
-5. 容器缺工具时的两条路径：
+`MEM USAGE` 贴着 `LIMIT` 就是内存吃紧；`PIDS` 涨个不停通常是进程泄漏。
 
-```bash
-PID=$(docker inspect web --format '{{.State.Pid}}')
-sudo nsenter -t "$PID" -m -u -i -n -p
-
-docker exec -it web sh -c 'apt-get update && apt-get install -y iproute2 procps'
-# 预期：nsenter 进入容器命名空间；临时装上 ss、ps，排查完重建干净镜像
-```
-
-## 三、判据表
+## 四、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 镜像体积上 GB | 基础镜像过大，或构建工具缓存留在最终镜像 | history 找最大层，改多阶段构建 |
-| 改一行代码构建仍很慢 | 依赖层被源码改动打穿，或缓存未命中 | 检查 COPY 顺序，先拷依赖清单再拷源码 |
-| 容器 Exited 1 | 启动命令路径错、配置错或缺环境变量 | logs 看退出前报错 |
-| 退出码 137、OOMKilled 为 true | 内存超限被内核 OOM 回收 | stats 看内存占用，核对 memory 限额 |
-| 一直 restarting | 启动即失败被重启策略反复拉起 | events 看 die 与 start 循环 |
-| 容器内敲 ps、ss 报命令不存在 | 基础镜像精简，未带排障工具 | 宿主 nsenter 进入，或临时装工具后重建 |
-| 清理缓存后镜像没变小 | 清理写在另一条 RUN，文件留在上层 | 装包与清缓存合并到同一条 RUN |
+| 镜像 1GB 以上 | 用了完整基础镜像 + 构建工具留在里面 | `docker history`，改多阶段 |
+| 镜像随构建次数越来越大 | 每层都装东西不清理 | 合并 RUN、`--no-cache`、`rm -rf` 同层 |
+| `Exited (137)` | OOM 被杀或 stop 超时 | `docker inspect ... OOMKilled`、`docker stats` |
+| `Exited (127)` | 命令/解释器不存在 | `docker logs`、`CMD` 路径、`file 二进制` |
+| `exec format error` | 镜像架构与宿主不符（arm/amd64） | `docker image inspect` 的 Architecture |
+| 日志为空就退出 | 进程启动前就失败 | `docker run -it 镜像 sh` 手动执行 CMD |
+| 容器里没 `curl/vim` | 精简镜像 | 旁挂一个带工具的容器 |
 
-## 四、五个坑
+## 五、五个坑
 
-1. **把构建工具链留在运行镜像里**
-   现象：体积涨到几百 MB，攻击面变大，拉取慢仓库紧张。
-   原因：编译器、源码、包管理器都打进最终镜像。
-   怎么避免：走多阶段构建，运行阶段只拷贝产物。
+1. **构建工具留在运行镜像里**
+   现象：镜像巨大、攻击面也大。
+   怎么避免：多阶段构建，最终阶段只拷产物。
 
-2. **清理缓存写在另一条 RUN 里**
-   现象：做了清理镜像却没变小。
-   原因：分多条 RUN，删掉的文件仍留在上一层。
-   怎么避免：装包与清理缓存合并在同一条 RUN 内完成。
+2. **`apt install` 与 `rm -rf` 分成两条 RUN**
+   现象：清了缓存体积没变。
+   怎么避免：同一条 RUN 里装完即清。
 
-3. **只看 docker ps 就判断服务正常**
-   现象：对外不通还以为服务健康。
-   原因：Up 只代表主进程在跑，不代表接口可用。
-   怎么避免：结合 healthcheck、日志和容器内自测判断就绪状态。
+3. **用 alpine 跑 glibc 编译的二进制**
+   现象：`not found` 或 `libc.so.6 not found`。
+   怎么避免：`CGO_ENABLED=0` 静态编译，或换 debian-slim。
 
-4. **在精简镜像里硬找排障命令**
-   现象：反复 exec 试命令浪费时间，排障卡住。
-   原因：distroless、alpine 类默认没有 ps、netstat。
-   怎么避免：缺工具走宿主 nsenter，或临时装工具排查后重建干净镜像。
+4. **排障直接 `docker restart`**
+   现象：现场被清掉，问题复现不了。
+   怎么避免：先 `logs` + `inspect` 拿证据，再重启。
 
-5. **随手清构建缓存导致下次全量构建**
-   现象：每次发版重新拉依赖装依赖，流水线变慢。
-   原因：构建缓存占空间但能加速重复构建，盲目全清。
-   怎么避免：先 system df 看占用，优先清悬空镜像和已退出容器，再决定是否清缓存。
+5. **把 `docker stats` 当长期监控**
+   现象：它只是瞬时采样，没有历史。
+   怎么避免：接 cAdvisor/Prometheus，stats 只用来看当下。
 
-## 五、检查清单
+## 六、本章要点与练习
 
-```
-[ ] 会用 docker history 逐层查看体积，指出最大层来自哪条指令
-[ ] 理解多阶段构建：builder 编译，运行阶段只拷产物，工具链不进最终镜像
-[ ] 能按体积与排障需求在 alpine、slim、distroless、完整发行版间选型
-[ ] 会用 exec -it 进容器，inspect 读状态退出码，stats 看资源占用
-[ ] 知道 137 配合 OOMKilled 判断内存超限，143 为收到正常终止信号
-[ ] 容器内缺 ps、ss 时，用宿主 nsenter 或临时装工具排查，再重建干净镜像
-[ ] 会按 system df 区分镜像、容器、卷、构建缓存占用，按安全顺序清理
-[ ] 练习镜像可随意删除重建，排障不把临时工具固化进 Dockerfile
-[ ] 理解 COPY 先依赖清单后源码，保住构建缓存层级
-[ ] 知道 Up 不等于接口可用，就绪要结合健康检查与日志自测
-```
+**要点**
+
+- 瘦身三招：小基础镜像、少装、多阶段构建。
+- 清理必须与安装同层，否则无效。
+- 排障顺序：状态 → 日志 → 配置 → 进容器。
+- 退出码 137 先查 OOM，127 先查命令路径。
+- 容器没工具就旁挂一个带工具的容器。
+
+**练习**
+
+1. 把第 3 章的 Python 镜像改成多阶段（builder 装依赖，runtime 只拷 venv），对比体积。
+2. 故意把 `CMD` 写成一个不存在的命令，记录退出码与日志表现。
+3. 用 `--memory 64m` 起一个申请 200MB 的容器，从 `inspect` 里找出 `OOMKilled` 证据。
