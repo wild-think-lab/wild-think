@@ -1,8 +1,8 @@
 ---
-title: 第 11 章 · 用 Python 调接口：requests 的正确姿势
+title: 第 11 章 · 用 Python 调接口：requests 的正确姿势（手把手）
 module: 进阶篇
-summary: 用 requests 调接口：超时、重试、连接复用、分页与错误分类，避开脚本卡死。
-minutes: 35
+summary: 从"脚本卡住不回、报错看不出原因"讲起，装 requests、设超时与重试、复用 Session、分页拉全量、按状态码分类处理，最后写成能上生产的采集脚本。
+minutes: 95
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,202 +10,439 @@ minutes: 35
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
-- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
-- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
-
-**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
-
-> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
-
-## 一、先弄懂它是什么
-
-脚本调外部接口最常见的问题是卡住、报错不分类型、重复建连拖慢速度。这一章讲 `requests` 的超时设置、重试策略、连接复用、分页处理与错误分类，让脚本在接口异常时可控退出而不是挂死。HTTP 报文结构在 HTTP 章节，前端请求在 JavaScript 章节。
-
-### 请求基本姿势
-
-```
-requests.get/post：发 GET 或 POST 请求
-响应对象：状态码、头部、正文
-json()：把响应正文解析成字典
-```
-
-先拿到响应再判状态码；正文按接口约定解析为 JSON 或文本。请求参数与数据分别放在 params 与 data/json，不要混填。
-
-### 超时必须设置
-
-不设超时，连接或读响应可能一直挂住，脚本卡在等待。超时分连接超时与读取超时：连接阶段连不上、读阶段迟迟无数据。给每次请求传超时参数，避免无限等待。超时是最容易被省略、也最容易导致脚本卡死的一项。
-
-### 重试与幂等
-
-```
-重试：对短暂网络抖动或 5xx 重试，带次数上限与间隔
-幂等：重试只适合重复执行结果不变的请求
-```
-
-GET 查询天然可重试；POST 写接口重试前要确认幂等，避免重复创建。重试要有次数上限与退避间隔，不能无限重试。4xx 类请求错误通常不该重试，重试只会重复失败。
-
-### 连接复用
-
-多次请求同一主机时，用 `Session` 复用 TCP 连接与认证信息，避免每次重新握手。Session 内保持 cookie 与连接池；用完关闭或随上下文管理。零散一次性请求可用直接调用，批量同主机请求用 Session。
-
-### 分页处理
-
-列表接口常按页返回，要循环取完所有页：按页码偏移或按返回的下一页标记继续请求，直到没有更多数据。每页之间处理节奏受控，注意总条数与终止条件，避免死循环翻页。
-
-### 错误分类
-
-```
-网络异常：连接失败、超时、DNS 解析问题，请求未到达服务
-HTTP 错误：到达服务但状态码非成功，4xx 或 5xx
-业务错误：HTTP 200 但正文标识失败
-```
-
-三类分开处理：网络异常可重试，4xx 看请求参数与权限，业务错误按正文字段判断。不要只看有没有抛异常就当成功，要核对状态码与业务返回。
-
-### 响应判读顺序
-
-先确认请求是否发出（网络异常），再看状态码，最后解析正文业务字段。状态码成功不等于业务成功；解析 JSON 前判断响应类型。把失败原因归类记录，便于定位是自己请求、服务端还是网络问题。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| requests | Python 发 HTTP 请求的常用库 |
-| 超时 | 连接与读取等待的时限 |
-| 重试 | 失败后再次发起请求的策略 |
-| 幂等 | 重复执行结果不变的性质 |
-| Session | 复用连接与认证信息的会话 |
-| 分页 | 按页循环取完列表数据 |
-| 网络异常 | 请求未到达服务的连接类错误 |
-| HTTP 错误 | 服务端返回非成功状态码 |
-
-合格调接口与裸写请求的差别在超时必设、重试有边界、连接复用、分页有终止、错误分三类：
-
-- 合格：每次请求带超时，重试限次限间隔且只对幂等操作，Session 复用连接，分页按标记终止，网络/HTTP/业务错误分开处理。
-- 不合格：不设超时挂住，无脑重试非幂等写接口，每次重建连接，分页无终止条件，把 200 当成功不看业务字段。
-
-**底线：超时必设防卡死；重试限次退避且只用于幂等；同主机用 Session 复用；分页按标记终止；网络异常、HTTP 错误、业务错误分类处理。**
-
-## 二、动手：在隔离环境里发第一个带超时的请求
-
-1. 安装并发起带超时请求：
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| Python | 3.10+，venv 已激活 | 第 8 章成果 |
+| 库 | `requests`、`urllib3` | `pip install requests` |
+| 网络 | 能访问外网或用本地 mock | 无网可用本章自带的本地服务 |
+| 目录 | `mkdir -p ~/py-lab/http && cd ~/py-lab/http` | |
 
 ```bash
-python -m venv .venv
-. .venv/bin/activate
-python -m pip install requests
+cd ~/py-lab/http
+source ~/py-lab/.venv/bin/activate
+pip install requests
+python -c "import requests; print(requests.__version__)"
+# 预期：2.31.x 或更高
 ```
 
+**没有外网**：用 Python 自带的 `http.server` 起一个本地服务做实验（第 2 步给命令）。
+
+## 一、先弄懂：脚本卡死的三个根源
+
+| 根源 | 现象 | 对策 |
+| --- | --- | --- |
+| 没设超时 | 无限等，脚本永不返回 | `timeout=(connect, read)` |
+| 网络抖动无重试 | 偶发失败直接崩 | `HTTPAdapter` + `Retry` |
+| 每次都新建连接 | 慢，且易被限流 | `Session` 复用 |
+
+**`requests` 默认没有超时**，这是新手脚本最大的坑：对方不响应，你的脚本就永远挂着。
+
+### 分层理解 requests 的错误类型
+
+```
+requests.exceptions.RequestException
+├── Timeout（超时）
+│   ├── ConnectTimeout（连不上）
+│   └── ReadTimeout（连上了但不返回）
+├── ConnectionError（DNS/拒绝连接/网络不可达）
+├── HTTPError（raise_for_status 抛出，4xx/5xx）
+├── TooManyRedirects
+└── SSLError
+```
+
+**这四类要分开处理**：超时该重试，404 不该重试，500 可能该重试，认证失败要报错退出。
+
+## 二、动手 A：第一个请求 + 超时
+
+### 第 1 步：起一个本地测试服务（可选）
+
 ```python
+# mock_server.py
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json, time
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/slow"):
+            time.sleep(5)
+        if self.path.startswith("/500"):
+            self.send_response(500); self.end_headers(); self.wfile.write(b"boom"); return
+        if self.path.startswith("/404"):
+            self.send_response(404); self.end_headers(); self.wfile.write(b"nope"); return
+        body = json.dumps({"path": self.path, "ok": True}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+HTTPServer(("127.0.0.1", 8765), H).serve_forever()
+```
+
+```bash
+python mock_server.py &
+sleep 1
+curl -s http://127.0.0.1:8765/hello
+# 预期：{"path": "/hello", "ok": true}
+```
+
+### 第 2 步：带超时的请求
+
+```python
+# r1_basic.py
 import requests
 
-resp = requests.get("https://example.com/api", timeout=(3, 10))
-# 预期：连接超时 3 秒，读取超时 10 秒；超时抛超时异常
+r = requests.get("http://127.0.0.1:8765/hello", timeout=(3, 5))
+print(r.status_code, r.headers["Content-Type"])
+print(r.json())
 ```
 
-2. 判断状态码与正文：
-
-```python
-if resp.status_code == 200:
-    data = resp.json()
-else:
-    resp.raise_for_status()
-# 预期：先看状态码，成功再解析 JSON；非成功抛出 HTTP 错误
+```bash
+python r1_basic.py
+# 预期：200 application/json 与 {'path': '/hello', 'ok': True}
 ```
 
-3. 用 Session 复用连接：
+**`timeout=(3, 5)` 是（连接超时, 读取超时）**，两个都要设。只写 `timeout=5` 会同时作为两者的上限，也够用但不够精细。
+
+### 第 3 步：看到超时的样子
 
 ```python
-with requests.Session() as s:
-    s.headers.update({"Accept": "application/json"})
-    s.get("https://example.com/api/a", timeout=5)
-    s.get("https://example.com/api/b", timeout=5)
-# 预期：同主机复用连接，公共头部统一设置
-```
-
-4. 分类捕获异常：
-
-```python
+# r2_timeout.py
 import requests
+from requests.exceptions import ReadTimeout, ConnectTimeout
 
 try:
-    resp = requests.get("https://example.com/api", timeout=5)
-    resp.raise_for_status()
-except requests.Timeout:
-    print("读取或连接超时")
-except requests.ConnectionError:
-    print("网络连接失败")
-except requests.HTTPError:
-    print("HTTP 状态码错误")
+    requests.get("http://127.0.0.1:8765/slow", timeout=(2, 1))
+except ReadTimeout as e:
+    print("读取超时：", type(e).__name__)
+except ConnectTimeout as e:
+    print("连接超时：", type(e).__name__)
 ```
 
-5. 分页循环取完：
+```bash
+time python r2_timeout.py
+# 预期：读取超时： ReadTimeout，耗时约 1 秒（不是 5 秒）
+```
+
+**这里的关键认知**：`ReadTimeout` 让脚本在 1 秒就返回，而不是干等 5 秒——这才是能上生产的脚本。
+
+## 三、动手 B：重试、Session、错误分类
+
+### 第 1 步：索引退避重试
 
 ```python
-page = 1
-while True:
-    r = requests.get("https://example.com/items", params={"page": page}, timeout=5)
-    items = r.json()["items"]
-    if not items:
-        break
-    # 处理本页 items
-    page += 1
-# 预期：按页取到空页终止；注意终止条件避免死循环
+# r3_retry.py
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+def make_session() -> requests.Session:
+    s = requests.Session()
+    retry = Retry(
+        total=3,
+        connect=3,
+        read=2,
+        backoff_factor=0.5,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset(["GET", "HEAD", "OPTIONS"]),
+        raise_on_status=False,
+    )
+    s.mount("http://", HTTPAdapter(max_retries=retry))
+    s.mount("https://", HTTPAdapter(max_retries=retry))
+    return s
+
+s = make_session()
+r = s.get("http://127.0.0.1:8765/500", timeout=(2, 3))
+print("最终状态码:", r.status_code)
+print("尝试次数:", len(r.raw.retries.history) + 1 if hasattr(r.raw, "retries") else "n/a")
 ```
 
-## 三、判据表
+```bash
+python r3_retry.py
+# 预期：最终状态码: 500，且日志/耗时体现重试了 3 次（约 0.5+1+2 秒退避）
+```
+
+**`status_forcelist` 只放幂等方法**：POST 放进去会造成重复下单/重复创建，绝不能盲目重试。
+
+| 场景 | 能重试吗 |
+| --- | --- |
+| GET 查询 | 能 |
+| PUT（幂等） | 能 |
+| POST 创建 | **不能**（除非有幂等键） |
+| 429 限流 | 能，配合 `Retry-After` |
+
+### 第 2 步：Session 复用连接
+
+```python
+# r4_session.py
+import time
+import requests
+
+URL = "http://127.0.0.1:8765/hello"
+
+t0 = time.perf_counter()
+for _ in range(20):
+    requests.get(URL, timeout=2)
+t1 = time.perf_counter()
+
+s = requests.Session()
+t2 = time.perf_counter()
+for _ in range(20):
+    s.get(URL, timeout=2)
+t3 = time.perf_counter()
+
+print(f"无 Session: {(t1-t0)*1000:.0f} ms")
+print(f"有 Session: {(t3-t2)*1000:.0f} ms")
+```
+
+```bash
+python r4_session.py
+# 预期：有 Session 明显更快（本地差异小，真实 HTTPS 差距几倍）
+```
+
+**HTTPS 场景差距更大**：每次新建连接都要 TLS 握手，Session 复用省掉这一步。
+
+### 第 3 步：按状态码分类处理
+
+```python
+# r5_errors.py
+import requests
+from requests.exceptions import RequestException, Timeout
+
+def fetch(url: str) -> dict | None:
+    try:
+        r = requests.get(url, timeout=(2, 3))
+    except Timeout:
+        print(f"[超时] {url}")
+        return None
+    except RequestException as e:
+        print(f"[网络错误] {url}: {type(e).__name__}")
+        return None
+
+    if r.status_code == 200:
+        return r.json()
+    if r.status_code == 401:
+        print(f"[认证失败] {url} 检查 token")
+        return None
+    if r.status_code == 404:
+        print(f"[不存在] {url}")
+        return None
+    if 500 <= r.status_code < 600:
+        print(f"[服务端错误] {url} {r.status_code}")
+        return None
+    print(f"[其他] {url} {r.status_code}")
+    return None
+
+for path in ["/hello", "/404", "/500"]:
+    print(path, "->", fetch(f"http://127.0.0.1:8765{path}"))
+```
+
+```bash
+python r5_errors.py
+# 预期：/hello 返回 dict，/404 打印[不存在]，/500 打印[服务端错误]
+```
+
+**不要用 `try: r.json()` 猜测成功**，`status_code` 是第一判据，`raise_for_status()` 是给"失败就该抛"的场景用的。
+
+## 四、动手 C：写一个能上生产的采集脚本
+
+### 第 1 步：需求
+
+从分页接口拉全量数据，写入 JSONL 文件，支持断点续传、失败重试、限速。
+
+### 第 2 步：实现
+
+```python
+# collect.py
+import argparse
+import json
+import logging
+import sys
+import time
+from pathlib import Path
+
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+log = logging.getLogger("collect")
+
+
+def session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update({"User-Agent": "py-lab-collector/1.0", "Accept": "application/json"})
+    retry = Retry(total=3, backoff_factor=0.5, status_forcelist=(429, 500, 502, 503, 504),
+                  allowed_methods=frozenset(["GET"]), raise_on_status=False)
+    s.mount("http://", HTTPAdapter(max_retries=retry))
+    s.mount("https://", HTTPAdapter(max_retries=retry))
+    return s
+
+
+def fetch_page(s: requests.Session, base: str, page: int, size: int) -> dict:
+    r = s.get(f"{base}/items", params={"page": page, "size": size}, timeout=(3, 10))
+    r.raise_for_status()
+    return r.json()
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", default="http://127.0.0.1:8765")
+    ap.add_argument("--out", type=Path, default=Path("items.jsonl"))
+    ap.add_argument("--size", type=int, default=2)
+    ap.add_argument("--rate", type=float, default=0.2, help="每页之间等待秒数")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args(argv)
+
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+
+    done = 0
+    if args.out.exists():
+        with args.out.open(encoding="utf-8") as f:
+            done = sum(1 for _ in f)
+        log.info("断点续传：已有 %d 条", done)
+
+    s = session()
+    page, total = 1, None
+    with args.out.open("a", encoding="utf-8") as out:
+        while True:
+            try:
+                data = fetch_page(s, args.base, page, args.size)
+            except requests.RequestException as e:
+                log.error("第 %d 页失败：%s", page, e)
+                return 2
+
+            items = data.get("items") or []
+            total = data.get("total", total)
+            for it in items:
+                out.write(json.dumps(it, ensure_ascii=False) + "\n")
+            out.flush()
+            done += len(items)
+            log.info("page=%d 拿到 %d 条，累计 %d/%s", page, len(items), done, total)
+
+            if not items or (total is not None and done >= total):
+                break
+            page += 1
+            time.sleep(args.rate)
+
+    log.info("完成，输出 %s", args.out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+### 第 3 步：给 mock 服务加分页接口
+
+```python
+# mock_paged.py（替换 mock_server.py 的 do_GET）
+# 简化做法：直接返回固定页，验证脚本逻辑
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+from urllib.parse import urlparse, parse_qs
+
+TOTAL = 5
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        page = int(q.get("page", ["1"])[0])
+        size = int(q.get("size", ["2"])[0])
+        start = (page - 1) * size
+        items = [{"id": i} for i in range(start, min(start + size, TOTAL))]
+        body = json.dumps({"items": items, "total": TOTAL}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+HTTPServer(("127.0.0.1", 8766), H).serve_forever()
+```
+
+```bash
+python mock_paged.py &
+sleep 1
+python collect.py --base http://127.0.0.1:8766 --out items.jsonl
+# 预期：4 行 INFO 日志（page=1..3，累计到 5），最后"完成"
+cat items.jsonl
+# 预期：5 行，id 从 0 到 4
+```
+
+### 第 4 步：验证断点续传
+
+```bash
+python collect.py --base http://127.0.0.1:8766 --out items.jsonl
+# 预期：日志显示"断点续传：已有 5 条"，随后仍然翻页拉到重复数据 —— 说明要去重
+```
+
+**这就是真实场景的问题**：追加写 + 断点续传容易重复。处置：按唯一键去重，或记录已完成页码而不是行数。生产建议按 `id` 去重：
+
+```python
+seen: set[str] = set()
+if args.out.exists():
+    with args.out.open(encoding="utf-8") as f:
+        for line in f:
+            seen.add(json.loads(line)["id"])
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 脚本一直卡在请求 | 未设超时 | 检查 timeout 参数，区分连接与读取超时 |
-| 重试后重复创建数据 | 写接口非幂等却重试 | 确认接口幂等性，写操作谨慎重试 |
-| 4xx 反复重试仍失败 | 请求参数或权限错误 | 4xx 不重试，核对参数、认证与权限 |
-| 同主机多次请求偏慢 | 未复用连接 | 改用 Session 复用 TCP 连接 |
-| 列表只取到第一页 | 未处理分页 | 按页码或下一页标记循环取完 |
-| 分页死循环 | 终止条件缺失 | 核对空页或下一页标记作为退出条件 |
-| 200 但业务失败被当成功 | 未看业务返回字段 | 解析正文业务状态，不只看 HTTP 200 |
-| JSON 解析报错 | 响应不是 JSON | 先看响应类型与状态码，再解析正文 |
+| 脚本永远不返回 | 没设 timeout | 加 `timeout=(3, 10)` |
+| `SSLError` | 证书/时间不对 | 系统时间、`verify` 路径 |
+| `ConnectionError` | DNS 或端口不通 | `curl -v`、`ping` |
+| 偶发 429 | 请求过快 | 加 `sleep` 或读 `Retry-After` |
+| 重试后重复创建 | POST 也重试了 | `allowed_methods` 只留 GET |
+| 内存持续增长 | 全量 list 后处理 | 流式写文件 |
+| 中文乱码 | 没设 `ensure_ascii=False` 或编码 | `r.encoding`、`encoding="utf-8"` |
+| 数据重复 | 断点续传没去重 | 按唯一键 set 去重 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **不设超时导致脚本挂死**
-   现象：请求发出后一直等待，进程不退出。
-   原因：缺超时参数，网络异常时无限阻塞。
-   怎么避免：每次请求传连接与读取超时，捕获超时异常退出。
+1. **不设超时**
+   现象：脚本在 CI 里挂 6 小时被强杀。
+   怎么避免：所有请求都带 `timeout`。
 
-2. **对非幂等写接口无脑重试**
-   现象：失败重试后出现重复记录。
-   原因：未确认接口幂等性就重试写操作。
-   怎么避免：仅对幂等操作重试，写接口先确认可重复执行。
+2. **对 POST 做自动重试**
+   现象：一次下单变三单。
+   怎么避免：`allowed_methods` 只放幂等方法，或加幂等键。
 
-3. **重试无上限无退避**
-   现象：服务异常时反复打请求放大故障。
-   原因：重试次数与间隔未限制。
-   怎么避免：设最大重试次数与退避间隔，4xx 不重试。
+3. **不关 `verify` 就 `verify=False` 到处写**
+   现象：中间人可劫持，且报警告刷屏。
+   怎么避免：修好证书链，别图省事关校验。
 
-4. **把 HTTP 200 当业务成功**
-   现象：接口正文返回失败，脚本仍继续。
-   原因：只看状态码不看业务字段。
-   怎么避免：状态码成功后再核对正文业务状态与返回码。
+4. **循环里 `requests.get` 新建 Session**
+   现象：慢、连接数暴涨。
+   怎么避免：一个 Session 用到底。
 
-5. **分页缺终止条件**
-   现象：翻页一直请求不停。
-   原因：未按空页或下一页标记退出。
-   怎么避免：明确终止条件，记录总条数与当前页，防御死循环。
+5. **一把梭拉全量到内存**
+   现象：百万条数据 OOM。
+   怎么避免：分页 + 流式写文件 + 去重集合用 id。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 会用 requests 发 GET 与 POST 请求
-[ ] 知道响应状态码、头部与正文的读取顺序
-[ ] 会设置连接超时与读取超时避免挂死
-[ ] 理解重试要有次数上限、间隔与幂等前提
-[ ] 会用 Session 复用连接与公共头部
-[ ] 能按页码或标记处理列表分页
-[ ] 分得清网络异常、HTTP 错误与业务错误
-[ ] 知道 4xx 通常不应重试
-[ ] 会在解析 JSON 前判断响应类型与状态码
-[ ] 有练习目录，敢写一个带超时、异常分类与分页的请求脚本
-```
+**要点**
+
+- `requests` 默认无超时，必须显式设（连接, 读取）；
+- 重试只对幂等方法，退避用 `backoff_factor`；
+- `Session` 复用连接，HTTPS 收益最大；
+- 状态码是第一判据，`raise_for_status()` 用于"失败即抛"；
+- 采集脚本三件套：分页、断点续传（去重）、限速。
+
+**练习**
+
+1. 用 `mock_server.py` 复现读超时，把超时从 1 秒改到 6 秒观察行为变化。
+2. 配 `Retry` 访问 `/500`，记录总耗时并验证退避间隔。
+3. 对比 Session 与非 Session 访问 HTTPS 站点 20 次的耗时。
+4. 给 `collect.py` 加按 `id` 去重，验证第二次运行不产生重复行。
+5. 加 `--rate 1` 观察对 mock 服务的请求间隔，解释为什么生产需要限速。
