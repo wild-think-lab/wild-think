@@ -5,6 +5,17 @@ summary: 讲清默认路由与网关、SNAT/DNAT 差别，看懂 MASQUERADE 规�
 minutes: 40
 ---
 
+## 前置条件（先确认，再动手）
+
+- **主机**：一台 Linux（虚拟机即可），能 `sudo`
+- **网络**：至少一块网卡、一个网关；想练双机互通可再开一台虚拟机
+- **工具**：`iproute2`（`ip`/`ss` 自带）、`tcpdump`、`dig`（`bind-utils`/`dnsutils`）、`ipcalc`
+- **前置章节**：[第 1 章](/wild-think/learn/network/01-layers-and-encapsulation/) 已跑过 ping 与抓包
+
+**装工具**：`sudo dnf install -y tcpdump bind-utils ipcalc` 或 `sudo apt install -y tcpdump dnsutils ipcalc`。
+
+> 抓包需要 root；在容器里抓包要加 `--cap-add=NET_ADMIN --net=host`，否则看不到宿主流量。
+
 ## 一、先弄懂它是什么
 
 内网机器用私网地址，不能直接在公网路由；出口设备把私网地址换成公网地址再发出去，这就是 NAT。理解出口方向（SNAT）与入站方向（DNAT）的差别，才能判断"内网机器上不了网"卡在哪一段。这一章讲默认路由与网关、两类 NAT、转换表与端口耗尽、端口映射，以及 NAT 侧取证与 hairpin 坑。TCP 握手在端口与 TCP 那一章。

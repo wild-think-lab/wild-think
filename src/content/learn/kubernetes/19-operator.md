@@ -5,6 +5,19 @@ summary: 读懂 CRD、reconcile 循环与删除保护，判断何时才值得自
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
+- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
+- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+
+**还没有集群？** 两种方式：
+
+- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
+- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
+
+> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
+
 ## 一、先弄懂它是什么
 
 Operator 像把老师傅的运维经验写成一个一直值班的学徒：你只交代一句要三个数据库副本、每天备份，学徒就不断对照现状和要求，自动补齐副本、做备份、处理主从切换；下线时先把收尾做完再离场。Operator 是 CRD（声明一种自定义对象）加 Controller（监听这类对象，把实际状态持续收敛到期望状态）再加领域运维知识的组合。本章聚焦控制器模型、reconcile 原则、finalizer 与选型边界；普通无状态应用用 Deployment 就够，并不是什么服务都要套 Operator。

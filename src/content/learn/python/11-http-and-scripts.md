@@ -5,6 +5,16 @@ summary: 用 requests 调接口：超时、重试、连接复用、分页与错�
 minutes: 35
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
+- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
+- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
+
+**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
+
+> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
+
 ## 一、先弄懂它是什么
 
 脚本调外部接口最常见的问题是卡住、报错不分类型、重复建连拖慢速度。这一章讲 `requests` 的超时设置、重试策略、连接复用、分页处理与错误分类，让脚本在接口异常时可控退出而不是挂死。HTTP 报文结构在 HTTP 章节，前端请求在 JavaScript 章节。

@@ -5,6 +5,12 @@ summary: 讲清 database/sql 连接池参数、事务超时语义与 context 取
 minutes: 55
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「golang」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 `database/sql` 给你的从来不是一条连接，而是一个连接池。sql.Open 只是登记驱动与 DSN，并不立刻建连；真正的连接在第一次查询时按需建立，用完归还池里复用。理解这一点，后面所有参数、泄漏和超时问题才有着落。请求 goroutine 从池里借出一条连接执行查询，用完归还；池里同时有空闲连接队列和在用连接集合，服务端还有自己的 max_connections 约束。本章讲连接池三参数、context 超时贯穿查询、事务的回滚与提交顺序、QueryRow 与 ErrNoRows，以及 sqlx/GORM 的边界和什么时候不该用 ORM。

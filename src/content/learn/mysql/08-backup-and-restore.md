@@ -5,6 +5,19 @@ summary: 走通停写入、回全备、重放 binlog、对账切流全链路，�
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
+- **库表**：已建 `shop` 库（第 1、2 章）
+- **权限**：能建库建表（root 或有 DDL 权限的账号）
+
+**还没装？两条路**：
+
+- **路线 A（裸机）**：`sudo dnf install -y mysql-server` 或 `sudo apt install -y mysql-server`，然后 `systemctl enable --now mysqld`。
+- **路线 B（Docker）**：`docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD=*** -p 3306:3306 mysql:8.0`，再用 `docker exec -it mysql8 mysql -uroot -p` 进入。
+
+> 两种方式 SQL 完全一样，只是"怎么进到客户端"不同。
+
 ## 一、先弄懂它是什么
 
 给房子拍存档照，照片存了十年却从没真按照片把房子重建过一遍，真塌了才发现缺根梁。备份同理：文件躺在目录里不算数，只有在隔离实例上真恢复起来、数据对得上，这份备份才算可用。恢复演练就是反复把这套从备份到能跑的流程跑熟，让故障时有人敢按步骤执行。这一章讲恢复演练剧本、PITR 时间点恢复、恢复后核对与备份保留策略；逻辑与物理备份的选型对照不在本章展开。

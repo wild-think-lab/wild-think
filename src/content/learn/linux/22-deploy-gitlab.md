@@ -5,6 +5,19 @@ summary: GitLab CE 部署：配外部地址、注册 Runner 跑通流水线，�
 minutes: 60
 ---
 
+## 前置条件（先确认，再动手）
+
+- **系统**：Rocky Linux 9 / Ubuntu 22.04 及以上，能 `sudo`
+- **网络**：能访问软件源（内网源也行）
+- **前置章节**：第 2 章（弄一台能随便折腾的机器）、第 6 章（软件包管理）
+
+**两条路线，任选一条**：
+
+- **路线 A（推荐，本章按这条写）**：裸机或虚拟机，用 `dnf`/`apt` 直接装服务，`systemctl` 管理。
+- **路线 B（用容器练）**：先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker，用 `docker run` 起同样的服务。**注意：容器里没有 systemd**，凡是 `systemctl` 的步骤要改成 `docker run`/`docker restart`，本章会逐处标注。
+
+> 不会 Docker 不影响学习：路线 A 是主线，路线 B 只是给已有 Docker 的人省事。
+
 ## 一、先弄懂它是什么
 
 把 GitLab CE 想成代码仓库加 CI 机房：仓库存源码与版本历史，内置流水线 Runner 跑构建部署，旁边连着数据库、缓存与邮件服务。CE 以 omnibus 包把多组件打包安装，改配置后用 reconfigure 生效。本章讲安装到跑通第一条流水线、排障命令、备份恢复与内存紧张时的组件裁剪，流水线设计与权限模型另有章节。

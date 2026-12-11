@@ -5,6 +5,12 @@ summary: 先定前缀与网段，理清 SLAAC 与 DHCPv6 分工，避开 v6 上�
 minutes: 45
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「network-advanced」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 IPv6 地址像门牌号：运营商先给你一大段街区（前缀），你再把每条小巷切成规整的小段分给各栋楼；规划混乱就会出现门牌重复或送错地方。这一章讲**双栈与 IPv6 规划**：地址怎么分、SLAAC 与 DHCPv6 怎么分工、双栈环境下的典型故障怎么判断。

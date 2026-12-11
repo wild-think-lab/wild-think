@@ -5,6 +5,19 @@ summary: kubeadm 初始化、加节点、装 CNI，含升级、回滚与初始�
 minutes: 55
 ---
 
+## 前置条件（先确认，再动手）
+
+- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
+- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
+- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+
+**还没有集群？** 两种方式：
+
+- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
+- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
+
+> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
+
 ## 一、先弄懂它是什么
 
 把装集群想成搭一套共享工作台：控制平面是调度与台账中心，工作节点是干活的工位，网络插件负责工位之间互相喊话，kubeadm 是把这些部件按标准组装起来的工具。从零到可用，要先把每台机器的基础环境收拾干净，再初始化控制平面、装网络、加入工作节点，最后按五项验收确认真的能用。本章讲 kubeadm init 的前置条件、容器运行时配置、Pod 网段与 CNI 选择、join 令牌、kubeconfig 与权限，以及装完必验的节点、CoreDNS、CNI、DNS 解析、Pod 通信。生产高可用控制平面另有章节，这里聚焦单控制平面集群跑通。

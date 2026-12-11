@@ -5,6 +5,20 @@ summary: 先看懂缓存为何失效，再用顺序优化、缓存挂载、多�
 minutes: 60
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Docker**：已按 [第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好，`docker version` 能同时看到 Client 与 Server
+- **权限**：能执行 `docker`（在 `docker` 组，或用 `sudo`）
+- **磁盘**：至少 10G 可用（镜像与卷会占空间）
+- **网络**：能拉取镜像；若在内网，先按第 7 章配好私有仓库
+
+**还没装 Docker？** 两条路：
+
+- **Rocky/RHEL**：`sudo dnf install -y docker-ce` 前需先加 Docker 官方源；或直接用发行版自带 `podman-docker`。
+- **Ubuntu**：`sudo apt install -y docker.io`（版本略旧但够用）。
+
+装完执行 `sudo systemctl enable --now docker`，再用 `docker run --rm hello-world` 验证。
+
 ## 一、先弄懂：Docker 什么时候复用缓存
 
 构建时 Docker 逐条执行指令，**一旦某条指令的输入变了，它和它之后的所有层全部重建**。

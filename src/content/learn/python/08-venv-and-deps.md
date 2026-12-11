@@ -5,6 +5,16 @@ summary: 每个项目配一套独立环境，锁定依赖版本，让代码换�
 minutes: 30
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
+- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
+- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
+
+**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
+
+> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
+
 ## 一、先弄懂它是什么
 
 多个项目共用一套全局 Python 环境，会出现版本互相牵制：A 项目要旧版库，B 项目要新版，装到一起就冲突。虚拟环境给每个项目一套独立的解释器与包目录，互不干扰；依赖清单锁定版本，换机器能原样还原。这一章讲 venv 创建激活、导出与还原清单、版本约束写法、冲突排查，以及 `python -m` 与 PATH 的常见坑。Python 语法与类型在对应章节，测试在测试章节。

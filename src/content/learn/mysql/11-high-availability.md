@@ -5,6 +5,19 @@ summary: 掌握主从切换顺序与脑裂防护，理解半同步丢失窗口�
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
+- **库表**：已建 `shop` 库（第 1、2 章）
+- **权限**：能建库建表（root 或有 DDL 权限的账号）
+
+**还没装？两条路**：
+
+- **路线 A（裸机）**：`sudo dnf install -y mysql-server` 或 `sudo apt install -y mysql-server`，然后 `systemctl enable --now mysqld`。
+- **路线 B（Docker）**：`docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD=*** -p 3306:3306 mysql:8.0`，再用 `docker exec -it mysql8 mysql -uroot -p` 进入。
+
+> 两种方式 SQL 完全一样，只是"怎么进到客户端"不同。
+
 ## 一、先弄懂它是什么
 
 高可用解决单点故障：主库不可用时，备库能顶上，应用尽量少中断。这一章讲主从复制的两种模式、延迟怎么判读、主从切换顺序与脑裂防护、组复制的共识模型，以及切换时应用侧要怎么配合。基础连接与 SQL 在入门章节，这里聚焦架构与切换判断。

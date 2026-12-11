@@ -1,0 +1,124 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import { u } from '../../lib/url';
+---
+
+<BaseLayout
+  title="环境准备：先有一台能折腾的机器"
+  description="野生思考学习中心统一入口：三条路线（虚拟机、云主机、Windows+WSL）从空机器到能跑 Linux、Docker、Python 与 k8s，每一步都有验证命令。"
+  active="learn"
+>
+  <section class="section learn-page">
+    <div class="container">
+      <div class="page-head">
+        <div class="kicker">LEARN · 环境准备</div>
+        <h1>先有一台<br />能随便折腾的机器</h1>
+        <p>
+          所有课程都从这一页开始。选一条路线，把机器准备好；之后每章顶部的「前置条件」都指回这里。
+          没有这台机器，后面的命令抄下来也跑不起来。
+        </p>
+      </div>
+
+      <article class="prose" style="max-width:860px">
+        <h2>先选路线</h2>
+        <table>
+          <thead>
+            <tr><th>路线</th><th>适合谁</th><th>代价</th><th>能否快照回滚</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>A 本机虚拟机</td><td>有 8G 以上内存的电脑</td><td>占资源</td><td>能，最推荐</td></tr>
+            <tr><td>B 云主机</td><td>电脑配置低、想随时随地练</td><td>按量付费</td><td>能（镜像/快照）</td></tr>
+            <tr><td>C Windows + WSL2</td><td>只用 Windows、想立刻开始</td><td>无完整 systemd（新版可开）</td><td>能（导出/导入）</td></tr>
+          </tbody>
+        </table>
+        <p><strong>原则</strong>：能重来 &gt; 配置高。学习阶段一定会搞坏系统，回滚能力比性能重要。</p>
+
+        <h2>路线 A：本机虚拟机（主线）</h2>
+        <ol>
+          <li>装 VirtualBox / VMware / Hyper-V 任选一个；</li>
+          <li>新建虚拟机：2 核 CPU、2G 内存（4G 更舒服）、20G 磁盘、网络选 NAT；</li>
+          <li>挂载 Rocky Linux 9 或 Ubuntu 22.04 的 ISO，选最小化安装，不装图形界面；</li>
+          <li>安装时设 root 密码，另建一个普通用户并加入 <code>wheel</code>（Rocky）或 <code>sudo</code>（Ubuntu）组；</li>
+          <li>装完登录，执行 <code>ip -br a</code> 记下 IP，然后<strong>立刻拍快照</strong>，命名 <code>clean-install</code>。</li>
+        </ol>
+        <p>验证：</p>
+        <pre><code>cat /etc/os-release
+ip -br a
+sudo -v &amp;&amp; echo "sudo OK"</code></pre>
+
+        <h2>路线 B：云主机</h2>
+        <ol>
+          <li>买一台 2 核 2G 的按量实例，系统选 Rocky 9 或 Ubuntu 22.04；</li>
+          <li>安全组只放行 22，且来源填你自己的公网 IP，不要 <code>0.0.0.0/0</code>；</li>
+          <li>用密钥登录，禁用密码登录（步骤见 <a href={u('/learn/linux/29-ssh-service')}>Linux 第 29 章</a>）；</li>
+          <li>装完先 <code>dnf update -y</code> 或 <code>apt update &amp;&amp; apt upgrade -y</code>；</li>
+          <li>创建自定义镜像，作为"干净快照"。</li>
+        </ol>
+
+        <h2>路线 C：Windows + WSL2</h2>
+        <pre><code>wsl --install -d Ubuntu-22.04
+wsl -l -v
+# 预期：Ubuntu-22.04  Running  2</code></pre>
+        <p>
+          WSL2 里 <code>systemctl</code> 默认不可用。要练习 systemd 相关章节，请在
+          <code>/etc/wsl.conf</code> 加入 <code>[boot]</code> 与 <code>systemd=true</code>，然后 <code>wsl --shutdown</code> 重进。
+        </p>
+
+        <h2>机器就绪后，按需装三样东西</h2>
+        <p>不是每门课都需要全部，看章节的前置条件决定。</p>
+
+        <h3>1. 基础工具</h3>
+        <pre><code># Rocky / RHEL
+sudo dnf install -y vim curl wget git tar lsof bash-completion tcpdump bind-utils ipcalc
+
+# Ubuntu / Debian
+sudo apt update
+sudo apt install -y vim curl wget git tar lsof bash-completion tcpdump dnsutils ipcalc</code></pre>
+
+        <h3>2. Docker（容器类课程需要）</h3>
+        <pre><code># Ubuntu
+sudo apt install -y docker.io
+sudo systemctl enable --now docker
+sudo usermod -aG docker $USER   # 重新登录生效
+
+# Rocky / RHEL 9（加官方源）
+sudo dnf install -y dnf-plugins-core
+sudo dnf config-manager --add-repo https://download.docker.com/linux/rhel/docker-ce.repo
+sudo dnf install -y docker-ce docker-ce-cli containerd.io
+sudo systemctl enable --now docker
+
+# 验证
+docker run --rm hello-world</code></pre>
+        <p><strong>不想装 Docker 也可以</strong>：Linux 类课程全部提供裸机路线（dnf/apt + systemd），Docker 只是可选加速。</p>
+
+        <h3>3. kubectl 与本地集群（k8s 课程需要）</h3>
+        <pre><code># 本地 kind 集群（需先有 Docker）
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+chmod +x ./kind &amp;&amp; sudo mv ./kind /usr/local/bin/
+kind create cluster --name lab
+
+# kubectl
+curl -LO "https://dl.k8s.io/release/$(curl -Ls https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+chmod +x kubectl &amp;&amp; sudo mv kubectl /usr/local/bin/
+
+kubectl get nodes   # 预期：lab-control-plane  Ready</code></pre>
+
+        <h2>三条通用纪律</h2>
+        <ol>
+          <li><strong>先验证再继续</strong>：每步都有"预期输出"，对不上就别往下走。</li>
+          <li><strong>动手前先快照</strong>：改网络、改 SSH、动分区之前，一定留退路。</li>
+          <li><strong>不认识就先查</strong>：<code>--help</code>、<code>man</code>、<code>systemctl status</code>，比搜教程快。</li>
+        </ol>
+
+        <h2>卡住了去哪看</h2>
+        <ul>
+          <li>连不上机器：<a href={u('/learn/linux/02-install-a-lab')}>Linux 第 2 章</a> 的三步排查</li>
+          <li>命令找不到：<a href={u('/learn/linux/06-package-management')}>Linux 第 6 章</a> 装包与 PATH</li>
+          <li>权限拒绝：<a href={u('/learn/linux/05-users-and-permissions')}>Linux 第 5 章</a></li>
+          <li>Docker 起不来：<a href={u('/learn/docker/02-install-and-first-run')}>Docker 第 2 章</a></li>
+          <li>k8s 集群 NotReady：<a href={u('/learn/kubernetes/01-what-is-kubernetes')}>k8s 第 1 章</a></li>
+        </ul>
+      </article>
+    </div>
+  </section>
+</BaseLayout>

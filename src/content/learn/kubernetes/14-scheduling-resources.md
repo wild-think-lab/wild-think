@@ -5,6 +5,19 @@ summary: 分清 requests 与实际用量，掌握调度亲和、污点容忍、H
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
+- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
+- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+
+**还没有集群？** 两种方式：
+
+- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
+- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
+
+> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
+
 ## 一、先弄懂它是什么
 
 把调度想成仓库排工位：任务按资源需求、节点约束与分布规则落到合适机器，治理则限定每个团队最多占多少、默认留多少，防止单机被挤爆。本章从治理视角讲配额、QoS 驱逐、分布约束与扩展资源，调度器过滤打分的基础机制另有章节。

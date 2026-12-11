@@ -5,6 +5,16 @@ summary: 把一次性脚本整理成别人也能复跑的工具：日志分析�
 minutes: 35
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
+- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
+- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
+
+**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
+
+> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
+
 ## 一、先弄懂它是什么
 
 一次性脚本自己跑顺手，交付给别人时要能看懂参数、给出明确报错、装好就能用。把脚本变成工具，核心是参数规范、入口可装、日志与退出码有约定、说明可读。这一章讲 `argparse` 子命令、`pyproject.toml` 的入口点、`pipx`/`uv tool install` 分发、日志与退出码约定，以及 README 与 `--help` 的可读性。语言基础与模块拆分在对应章节。

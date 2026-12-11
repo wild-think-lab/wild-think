@@ -5,6 +5,19 @@ summary: 手写 Chart 模板、复用片段、子依赖与 hooks，会本地验�
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
+- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
+- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+
+**还没有集群？** 两种方式：
+
+- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
+- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
+
+> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
+
 ## 一、先弄懂它是什么
 
 把 Helm Chart 想成一份可参数化的部署图纸：values 填参数，templates 是渲染模板，helpers 放复用片段，Chart.yaml 记版本与依赖。同一份 Chart 传不同 values 产出开发、测试、生产三套清单，升级与回滚围绕 release 展开。本章讲手写 Chart 的模板技巧与本地验证，Chart/release/values 的基础分工与 upgrade/rollback 流程另有章节。

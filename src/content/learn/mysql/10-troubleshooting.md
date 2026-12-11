@@ -5,6 +5,19 @@ summary: 分清连不上与变慢两类故障的判断路径，按错误码、St
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
+- **库表**：已建 `shop` 库（第 1、2 章）
+- **权限**：能建库建表（root 或有 DDL 权限的账号）
+
+**还没装？两条路**：
+
+- **路线 A（裸机）**：`sudo dnf install -y mysql-server` 或 `sudo apt install -y mysql-server`，然后 `systemctl enable --now mysqld`。
+- **路线 B（Docker）**：`docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD=*** -p 3306:3306 mysql:8.0`，再用 `docker exec -it mysql8 mysql -uroot -p` 进入。
+
+> 两种方式 SQL 完全一样，只是"怎么进到客户端"不同。
+
 ## 一、先弄懂它是什么
 
 医生问诊，连不上是急症，先查门有没有开、人认不认得；越来越慢是慢病，先看是哪个器官在拖。数据库排障也是先分大类：连接层问题是服务没起、网络不通还是认证失败；性能层问题是锁等待、慢 SQL、磁盘满、连接耗尽还是临时表落盘。大类分清之后，每一层都有能直接敲的检查命令。故障排查是按错误现象分层定位，先用错误码和 State 判断卡在哪一层，再顺着那一层往下查。具体业务 SQL 优化与事务锁细节在对应章节，本章给每类现象一条可走的判断路径。

@@ -5,6 +5,19 @@ summary: 用转账讲清事务特性与行锁、间隙锁，会查锁等待、�
 minutes: 40
 ---
 
+## 前置条件（先确认，再动手）
+
+- **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
+- **库表**：已建 `shop` 库（第 1、2 章）
+- **权限**：能建库建表（root 或有 DDL 权限的账号）
+
+**还没装？两条路**：
+
+- **路线 A（裸机）**：`sudo dnf install -y mysql-server` 或 `sudo apt install -y mysql-server`，然后 `systemctl enable --now mysqld`。
+- **路线 B（Docker）**：`docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD=*** -p 3306:3306 mysql:8.0`，再用 `docker exec -it mysql8 mysql -uroot -p` 进入。
+
+> 两种方式 SQL 完全一样，只是"怎么进到客户端"不同。
+
 ## 一、先弄懂它是什么
 
 想象两个人同时在一张存折上改余额：你扣 100、他加 100，若各改各的，最后余额可能只记住其中一笔。事务就是给一组操作圈出一个边界：边界里的扣钱、加钱要么都生效，要么都撤销；锁则保证同一时刻改动同一行的人排队走，不互相踩。事务是一组不可分割的数据库操作，靠 redo/undo 日志和锁实现 ACID；InnoDB 在索引记录上加行锁，为防止间隙插入还会加间隙锁。它不替你保证业务规则正确，金额对不对一半还要靠代码里的校验。

@@ -5,6 +5,19 @@ summary: 用查字典的比喻讲 B+ 树索引，从一条慢查询出发开慢�
 minutes: 80
 ---
 
+## 前置条件（先确认，再动手）
+
+- **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
+- **库表**：已建 `shop` 库（第 1、2 章）
+- **权限**：能建库建表（root 或有 DDL 权限的账号）
+
+**还没装？两条路**：
+
+- **路线 A（裸机）**：`sudo dnf install -y mysql-server` 或 `sudo apt install -y mysql-server`，然后 `systemctl enable --now mysqld`。
+- **路线 B（Docker）**：`docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD=*** -p 3306:3306 mysql:8.0`，再用 `docker exec -it mysql8 mysql -uroot -p` 进入。
+
+> 两种方式 SQL 完全一样，只是"怎么进到客户端"不同。
+
 ## 一、先弄懂：索引为什么快
 
 没有索引 = **逐行翻书找关键词**（全表扫，`type=ALL`）；有索引 = **先查目录再翻到那一页**。

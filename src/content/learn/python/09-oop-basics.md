@@ -5,6 +5,16 @@ summary: 搞清类、实例、继承与组合的取舍，学会判断什么时�
 minutes: 40
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
+- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
+- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
+
+**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
+
+> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
+
 ## 一、先弄懂它是什么
 
 面向对象把相关的数据和操作这些数据的行为封装到一起，用类作为模板、实例作为具体对象。这一章讲类与实例、`self` 的含义、继承与组合的取舍，以及什么时候真该写类、什么时候是过度设计。函数与模块在对应章节，这里聚焦对象基础。

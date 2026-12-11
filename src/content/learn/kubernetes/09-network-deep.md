@@ -5,6 +5,19 @@ summary: 讲清 CNI 分配 Pod IP、网桥与隧道路线，Service 名为何不
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
+- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
+- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+
+**还没有集群？** 两种方式：
+
+- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
+- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
+
+> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
+
 ## 一、先弄懂它是什么
 
 园区里每个工位要先有门牌号（Pod IP），楼内各工位走走廊（同节点网桥），跨楼走专用专线（overlay 隧道）；前台目录牌（Service）记的是部门而不是工位号，工位换人目录牌不用改。Kubernetes 网络模型解决三件事：给每个 Pod 一个可路由的 IP、让同节点与跨节点 Pod 互通、让 Service 用虚拟名字稳定找到后端。本章讲集群内 Pod 与 Service 的网络链路；Ingress 七层入口、NetworkPolicy 流量隔离分别在后续章节展开，这里不写策略规则语法。

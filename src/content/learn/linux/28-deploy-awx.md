@@ -5,6 +5,19 @@ summary: Operator 部署 AWX，建好项目、清单、凭据与作业模板，�
 minutes: 45
 ---
 
+## 前置条件（先确认，再动手）
+
+- **系统**：Rocky Linux 9 / Ubuntu 22.04 及以上，能 `sudo`
+- **网络**：能访问软件源（内网源也行）
+- **前置章节**：第 2 章（弄一台能随便折腾的机器）、第 6 章（软件包管理）
+
+**两条路线，任选一条**：
+
+- **路线 A（推荐，本章按这条写）**：裸机或虚拟机，用 `dnf`/`apt` 直接装服务，`systemctl` 管理。
+- **路线 B（用容器练）**：先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker，用 `docker run` 起同样的服务。**注意：容器里没有 systemd**，凡是 `systemctl` 的步骤要改成 `docker run`/`docker restart`，本章会逐处标注。
+
+> 不会 Docker 不影响学习：路线 A 是主线，路线 B 只是给已有 Docker 的人省事。
+
 ## 一、先弄懂它是什么
 
 把 AWX 想成运维调度室：playbook 是作业指导书，存在 Git；Inventory 是当班机组名单；Credential 是加密保管的门禁钥匙；Job Template 是把指导书、名单、钥匙拼成的派工单。每次派工的过程与结果都留档，还能按钟点自动派工。

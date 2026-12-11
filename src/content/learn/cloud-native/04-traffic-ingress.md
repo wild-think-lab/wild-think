@@ -5,6 +5,12 @@ summary: 分清三种 Service 边界，看懂入口域名与路径匹配，沿�
 minutes: 40
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「cloud-native」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 把外部访问想成从大街走进一栋写字楼：先到大门（入口控制器或负载均衡），前台按门牌（域名、路径）引到对应部门（Service），部门再把人领到具体工位（Pod）。任何一段门牌对不上、大门没开、部门没工位，访客都会被挡在外面。本章沿这条链路讲 Service 四类类型的选择、端点与容器端口对齐、ClusterIP 不通与 CNI 的关系、Ingress 控制器就绪与 IngressClass 匹配、externalTrafficPolicy 对源 IP 的影响，以及逐段验证命令。为什么外部访问不到，多半是某一段断了；按链路从外到内逐段取证，比反复重启 Pod 有效。

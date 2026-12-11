@@ -5,6 +5,16 @@ summary: 以 pandas 报表为场景，踩稳编码、路径、时区、可变默
 minutes: 40
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
+- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
+- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
+
+**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
+
+> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
+
 ## 一、先弄懂它是什么
 
 报表类工作大半是读数据、按维度汇总、再导出成表。pandas 提供 DataFrame 处理表格数据，日常姿势集中在读入、分组聚合、合并连接与导出。这一章讲每个环节容易踩的类型、缺失值、连接语义与内存坑；Python 语言基础与标准库在前面章节。

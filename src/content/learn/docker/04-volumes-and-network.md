@@ -5,6 +5,20 @@ summary: 从"删容器数据就丢"开始，一步一步用 bind mount 与命名
 minutes: 65
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Docker**：已按 [第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好，`docker version` 能同时看到 Client 与 Server
+- **权限**：能执行 `docker`（在 `docker` 组，或用 `sudo`）
+- **磁盘**：至少 10G 可用（镜像与卷会占空间）
+- **网络**：能拉取镜像；若在内网，先按第 7 章配好私有仓库
+
+**还没装 Docker？** 两条路：
+
+- **Rocky/RHEL**：`sudo dnf install -y docker-ce` 前需先加 Docker 官方源；或直接用发行版自带 `podman-docker`。
+- **Ubuntu**：`sudo apt install -y docker.io`（版本略旧但够用）。
+
+装完执行 `sudo systemctl enable --now docker`，再用 `docker run --rm hello-world` 验证。
+
 ## 一、先弄懂：两个问题，两套机制
 
 **问题一：数据留不住。** 容器删了，写在可写层里的东西全没。解决办法是**挂载**：把宿主的目录（bind mount）或 Docker 管的卷（volume）挂进容器，数据落在容器外面。

@@ -5,6 +5,12 @@ summary: 讲清渲染三阶段与便宜属性边界、will-change 的层代价�
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「frontend」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 动画卡顿往往不是动画时长问题，而是触发布局重排或频繁合成。这一章讲渲染三阶段、为什么只动画 `transform`/`opacity`、合成层与 `will-change` 的代价、FLIP 手法四步，以及 `prefers-reduced-motion` 降级。布局基础在前端布局章节，这里聚焦动画性能与可访问性细节。

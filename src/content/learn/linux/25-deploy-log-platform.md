@@ -5,6 +5,19 @@ summary: 搭 OpenSearch 集群，配分片模板、Filebeat 采集与 ISM 保留
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- **系统**：Rocky Linux 9 / Ubuntu 22.04 及以上，能 `sudo`
+- **网络**：能访问软件源（内网源也行）
+- **前置章节**：第 2 章（弄一台能随便折腾的机器）、第 6 章（软件包管理）
+
+**两条路线，任选一条**：
+
+- **路线 A（推荐，本章按这条写）**：裸机或虚拟机，用 `dnf`/`apt` 直接装服务，`systemctl` 管理。
+- **路线 B（用容器练）**：先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker，用 `docker run` 起同样的服务。**注意：容器里没有 systemd**，凡是 `systemctl` 的步骤要改成 `docker run`/`docker restart`，本章会逐处标注。
+
+> 不会 Docker 不影响学习：路线 A 是主线，路线 B 只是给已有 Docker 的人省事。
+
 ## 一、先弄懂它是什么
 
 把日志平台想成一座档案室：采集器把各处送来的单据收齐整理，检索库存放卷宗，看板员按关键词翻查统计，档案室还要有门禁、存放期限和空间预算。OpenSearch 是 Elasticsearch 的开源分叉，承担日志的存储、索引与检索，Dashboards 是配套的可视化与查询界面，采集侧用 Filebeat 或 Data Prepper 把主机、容器的日志送进集群。本章讲 OpenSearch 与 Dashboards 的部署、初始管理员口令、集群发现配置、索引模板与生命周期、采集链路、鉴权证书，以及与 ELK 在许可上的差别。查询语法与面板搭建不是重点，重点是把集群跑稳、把日志按期限留存、把访问管住。

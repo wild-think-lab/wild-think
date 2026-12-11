@@ -5,6 +5,19 @@ summary: etcd 快照保存、校验与恢复流程，应用侧备份思路，备
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
+- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
+- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+
+**还没有集群？** 两种方式：
+
+- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
+- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
+
+> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
+
 ## 一、先弄懂它是什么
 
 集群备份像给账本留底：etcd 是总账本，所有对象定义、权限、CRD 都记在里面；YAML 是单据副本，PV 是仓库实物。只复印账本不拍仓库，恢复出来只是空架子。备份能不能用，要靠定期在另一处恢复出来跑通来证明，从没搬进过新仓库的单据不算备份。本章讲两类备份：etcd 快照保存集群整体状态，应用侧工具按命名空间导出工作负载清单并对接存储快照；多集群只讲隔离与容灾边界，PV 快照依赖 CSI 与存储后端能力。

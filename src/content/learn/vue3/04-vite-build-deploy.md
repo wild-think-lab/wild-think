@@ -5,6 +5,12 @@ summary: Vite 为什么冷启动快、环境变量为什么必须带前缀、产
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「vue3」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 **Vite 的思路是"开发时不打包，生产时用 Rollup 打包"。** 这一章讲构建产物结构、`base` 与 history 路由的 404 坑、环境变量注入与泄漏、静态主机回退配置、sourcemap 与包体积分析。组件写法、状态管理与路由基础在 Vue 基础章节，这里不展开。

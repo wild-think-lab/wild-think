@@ -5,6 +5,12 @@ summary: OpenTelemetry 的三层接入、traceparent 上下文透传、头部与
 minutes: 45
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「observability」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 链路追踪把一次请求跨多个服务的调用串成一条 trace，方便定位慢在哪一跳、错在哪一环。这一章从落地角度讲 OpenTelemetry 的接入层次、trace 上下文怎么跨服务传播、头部采样与尾部采样的取舍，以及把追踪跑起来要核对什么。指标与日志在对应章节，这里聚焦追踪接入。

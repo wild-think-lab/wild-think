@@ -5,6 +5,16 @@ summary: 掌握列表、字典、集合的增删查改与切片，学会两类�
 minutes: 40
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
+- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
+- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
+
+**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
+
+> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
+
 ## 一、先弄懂它是什么
 
 日常处理最多的就是一批数据：有序列表、按键字典、去重集合。选对容器、用对操作，代码又短又快；推导式是从旧容器造新容器的紧凑写法，但不是越紧凑越好。这一章讲三类容器常用操作与复杂度、推导式与生成器的取舍、嵌套推导的可读性边界，以及排序与配对的常用组合。变量与类型在变量那一章。

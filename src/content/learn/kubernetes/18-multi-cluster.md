@@ -5,6 +5,19 @@ summary: 管理多集群上下文并防误操作，以 Git 为唯一真相做分
 minutes: 45
 ---
 
+## 前置条件（先确认，再动手）
+
+- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
+- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
+- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+
+**还没有集群？** 两种方式：
+
+- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
+- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
+
+> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
+
 ## 一、先弄懂它是什么
 
 多集群像手里攥着好几把钥匙：生产一把、测试一把、备区一把。钥匙必须挂牌写清名字，开门前先核对手上这把是哪把；进错房间、删错数据的代价无法挽回。布置房间不靠现场记忆，而是把标准布置图存进唯一的图纸柜，每次开工照着图纸核对，摆歪了就照图纸扳回来。多集群管理是在一套终端里安全地连接、区分和操作多个 Kubernetes 集群，靠 kubeconfig 上下文隔离目标集群，靠 GitOps 把集群状态对齐到 Git 里的声明式清单，并按固定顺序做跨集群灾备切换。集群高可用搭建与 etcd 快照恢复在对应章节，本章聚焦上下文隔离、声明式分发与切换流程。

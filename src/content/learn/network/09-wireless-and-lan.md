@@ -5,6 +5,17 @@ summary: 讲清频段信道与干扰，理解 VLAN 广播域与跨网转发，�
 minutes: 40
 ---
 
+## 前置条件（先确认，再动手）
+
+- **主机**：一台 Linux（虚拟机即可），能 `sudo`
+- **网络**：至少一块网卡、一个网关；想练双机互通可再开一台虚拟机
+- **工具**：`iproute2`（`ip`/`ss` 自带）、`tcpdump`、`dig`（`bind-utils`/`dnsutils`）、`ipcalc`
+- **前置章节**：[第 1 章](/wild-think/learn/network/01-layers-and-encapsulation/) 已跑过 ping 与抓包
+
+**装工具**：`sudo dnf install -y tcpdump bind-utils ipcalc` 或 `sudo apt install -y tcpdump dnsutils ipcalc`。
+
+> 抓包需要 root；在容器里抓包要加 `--cap-add=NET_ADMIN --net=host`，否则看不到宿主流量。
+
 ## 一、先弄懂它是什么
 
 手机上信号格满，不代表网速快：信号强度只说明离 AP 近，速率还受频段、信道干扰、接入人数与内网转发影响。这一章把无线侧（频段、信道、漫游、认证）和有线侧（VLAN、广播域、网段）放在一起看，解释"满格却慢"通常卡在哪一段。路由与跨网段转发在路由那一章，这里只讲局域网内的分层与隔离。

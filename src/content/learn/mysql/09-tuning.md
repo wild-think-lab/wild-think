@@ -5,6 +5,19 @@ summary: 取基线定位瓶颈，看懂缓冲池命中率与刷盘取舍，理�
 minutes: 45
 ---
 
+## 前置条件（先确认，再动手）
+
+- **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
+- **库表**：已建 `shop` 库（第 1、2 章）
+- **权限**：能建库建表（root 或有 DDL 权限的账号）
+
+**还没装？两条路**：
+
+- **路线 A（裸机）**：`sudo dnf install -y mysql-server` 或 `sudo apt install -y mysql-server`，然后 `systemctl enable --now mysqld`。
+- **路线 B（Docker）**：`docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD=*** -p 3306:3306 mysql:8.0`，再用 `docker exec -it mysql8 mysql -uroot -p` 进入。
+
+> 两种方式 SQL 完全一样，只是"怎么进到客户端"不同。
+
 ## 一、先弄懂它是什么
 
 给汽车做保养，先听发动机声音、看仪表盘读数找毛病，而不是照着网上抄一份零件清单把全车换一遍。数据库调参也是这个顺序：先从状态指标看出当前是 CPU、IO、内存、锁还是连接先卡住，再把对应参数调到合理区间；没有指标支撑的改动，往往只是把问题挪个位置。参数调优是根据实测瓶颈调整运行参数，把内存、IO、连接资源分配到最缺的地方。它不替代 SQL 与索引优化，多数收益先来自把慢语句治好；故障排查路径在故障排查章节，本章讲怎么看指标、怎么定参数、怎么走变更流程。

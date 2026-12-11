@@ -5,6 +5,19 @@ summary: 分清逻辑备份与物理备份的选型边界，打开慢日志聚�
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
+- **库表**：已建 `shop` 库（第 1、2 章）
+- **权限**：能建库建表（root 或有 DDL 权限的账号）
+
+**还没装？两条路**：
+
+- **路线 A（裸机）**：`sudo dnf install -y mysql-server` 或 `sudo apt install -y mysql-server`，然后 `systemctl enable --now mysqld`。
+- **路线 B（Docker）**：`docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD=*** -p 3306:3306 mysql:8.0`，再用 `docker exec -it mysql8 mysql -uroot -p` 进入。
+
+> 两种方式 SQL 完全一样，只是"怎么进到客户端"不同。
+
 ## 一、先弄懂它是什么
 
 想象仓库留底：逻辑备份像是把每件货物抄成一份文字清单，谁都能读、能挑出单件带走，但抄一遍和照单复归都慢；物理备份像是整间仓库连货架原样封存，搬走和复原都快，但换个尺寸的货架就对不上。数据库备份就是给当前数据复制一份留底，好在误删、损坏或换机时能救回来；慢查询治理则是把跑得太慢的语句找出来，逐条压到可接受范围。本章只讲备份怎么选、慢 SQL 怎么发现并排优先级；完整恢复演练剧本在备份恢复章节，EXPLAIN 各字段含义在索引章节。

@@ -5,6 +5,12 @@ summary: ESM 与 CJS 到底差在哪、为什么 tree-shaking 常常失效、语
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「javascript」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 **模块化的本质是"声明依赖 + 隔离作用域"**，不同的规范只在这两件事的实现上不同。这一章落点：ESM/CJS 互操作的真实坑、`package.json` 的 `type`/`exports` 字段、打包产物分析与 tree-shaking 失效原因；构建配置细节不在此展开。

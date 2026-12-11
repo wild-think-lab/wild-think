@@ -5,6 +5,16 @@ summary: 掌握常用标准库的正确写法：路径、JSON、时间处理，�
 minutes: 35
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
+- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
+- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
+
+**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
+
+> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
+
 ## 一、先弄懂它是什么
 
 常规需求——拼路径、计数分组、循环取序列、读写 JSON、解析命令行参数——Python 标准库大多已经提供成熟实现。自己手写容易在跨平台边界、空值、编码上出错。这一章讲几类高频标准库的正确姿势，以及什么时候该用标准库、什么时候引第三方。语言基础在前面章节。

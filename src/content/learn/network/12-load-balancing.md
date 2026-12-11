@@ -5,6 +5,17 @@ summary: 分清四层与七层负载场景，看懂健康检查与会话保持�
 minutes: 45
 ---
 
+## 前置条件（先确认，再动手）
+
+- **主机**：一台 Linux（虚拟机即可），能 `sudo`
+- **网络**：至少一块网卡、一个网关；想练双机互通可再开一台虚拟机
+- **工具**：`iproute2`（`ip`/`ss` 自带）、`tcpdump`、`dig`（`bind-utils`/`dnsutils`）、`ipcalc`
+- **前置章节**：[第 1 章](/wild-think/learn/network/01-layers-and-encapsulation/) 已跑过 ping 与抓包
+
+**装工具**：`sudo dnf install -y tcpdump bind-utils ipcalc` 或 `sudo apt install -y tcpdump dnsutils ipcalc`。
+
+> 抓包需要 root；在容器里抓包要加 `--cap-add=NET_ADMIN --net=host`，否则看不到宿主流量。
+
 ## 一、先弄懂它是什么
 
 商场门口的分流员有两种：一种只看你要去哪个楼层（IP 加端口），动作快、不翻你手里的单子；另一种会先拆开单子看清写的是哪家店（HTTP 域名、路径、请求头），再决定放给谁，还能顺手改地址、换包装。前者对应**四层负载均衡**，后者对应**七层负载均衡**。分流员再勤快，店里柜台本身关了门，顾客照样进不去——负载均衡只负责把请求分发出去，不替后端兜底可用性。

@@ -5,6 +5,17 @@ summary: 看清请求行、头、正文三段结构与状态码归类，掌握 c
 minutes: 35
 ---
 
+## 前置条件（先确认，再动手）
+
+- **主机**：一台 Linux（虚拟机即可），能 `sudo`
+- **网络**：至少一块网卡、一个网关；想练双机互通可再开一台虚拟机
+- **工具**：`iproute2`（`ip`/`ss` 自带）、`tcpdump`、`dig`（`bind-utils`/`dnsutils`）、`ipcalc`
+- **前置章节**：[第 1 章](/wild-think/learn/network/01-layers-and-encapsulation/) 已跑过 ping 与抓包
+
+**装工具**：`sudo dnf install -y tcpdump bind-utils ipcalc` 或 `sudo apt install -y tcpdump dnsutils ipcalc`。
+
+> 抓包需要 root；在容器里抓包要加 `--cap-add=NET_ADMIN --net=host`，否则看不到宿主流量。
+
 ## 一、先弄懂它是什么
 
 HTTP 是应用层协议，规定客户端与服务端之间请求与响应的格式。读懂一次请求由哪几部分组成、状态码怎么归类、耗时花在哪一阶段，才能判断接口慢或错在哪。这一章讲请求三段结构、常见头部、状态码归类、curl 超时参数与分阶段耗时。DNS 解析在 DNS 章节，抓包在抓包章节。

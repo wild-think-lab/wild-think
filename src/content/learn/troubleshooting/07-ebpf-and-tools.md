@@ -5,6 +5,12 @@ summary: 排障工具不是越多越好，关键是知道每个工具能回答�
 minutes: 45
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「troubleshooting」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 类比看病：先量体温血压（top/ss），再听心肺（strace/pidstat），必要时做影像（eBPF 追踪）。这一章讲工具选型：每个工具回答哪类问题、开销多大、生产可用边界；eBPF 在内核可观测体系里的另一路深挖在 Linux 观测专题，这里不展开。

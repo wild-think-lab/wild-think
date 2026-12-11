@@ -5,6 +5,16 @@ summary: 用 with 读写文件并指定编码，读写 JSON 与 CSV，学会异�
 minutes: 40
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
+- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
+- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
+
+**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
+
+> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
+
 ## 一、先弄懂它是什么
 
 去图书馆借书，进门先登记领一张借阅牌，看完把书还回去、牌子注销；中途出事，管理员也得保证牌子被收回。异常处理像柜台预案：碰到可预期的意外，如文件不在、格式坏了，按预案处理；碰到没想到的问题要继续上报，而不是假装没发生。文件读写是把程序数据落盘成文件、或把文件内容读回程序；异常处理是用 `try/except` 接住可预期错误、决定兜底还是继续抛出。`with` 只保证文件用完自动关闭，不保证内容写对；`except` 只该捕获知道怎么处理的错误，裸 `except` 会把真正的 Bug 一起藏起来。

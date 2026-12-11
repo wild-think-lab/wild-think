@@ -5,6 +5,17 @@ summary: 逐字段读懂抓包输出，掌握主机、端口、协议过滤与�
 minutes: 35
 ---
 
+## 前置条件（先确认，再动手）
+
+- **主机**：一台 Linux（虚拟机即可），能 `sudo`
+- **网络**：至少一块网卡、一个网关；想练双机互通可再开一台虚拟机
+- **工具**：`iproute2`（`ip`/`ss` 自带）、`tcpdump`、`dig`（`bind-utils`/`dnsutils`）、`ipcalc`
+- **前置章节**：[第 1 章](/wild-think/learn/network/01-layers-and-encapsulation/) 已跑过 ping 与抓包
+
+**装工具**：`sudo dnf install -y tcpdump bind-utils ipcalc` 或 `sudo apt install -y tcpdump dnsutils ipcalc`。
+
+> 抓包需要 root；在容器里抓包要加 `--cap-add=NET_ADMIN --net=host`，否则看不到宿主流量。
+
 ## 一、先弄懂它是什么
 
 抓包是网络取证的硬证据：包到底到没到、从哪来、有没有响应，比口头猜测可靠。这一章聚焦 tcpdump 命令与过滤器实操：常用选项、主机端口网段与标志位过滤、看应用内容、落盘复盘，以及权限与内核丢包问题。分层取证顺序在诊断章节，抓包分析方法在高级网络章节，这里只讲命令怎么用。

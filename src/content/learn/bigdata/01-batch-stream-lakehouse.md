@@ -5,6 +5,12 @@ summary: 为什么单机数据库撑不住、批处理和流处理各自放过�
 minutes: 45
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「bigdata」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 **大数据的"大"不是指文件大，而是指"单机放不下、单机算不完、单机来不及"。** 这一章讲批/流架构取舍、湖仓表格式解决什么问题、Spark 提交参数与小文件 compaction；HDFS 块副本与 MapReduce 三阶段在 HDFS 那一章，这里不展开。

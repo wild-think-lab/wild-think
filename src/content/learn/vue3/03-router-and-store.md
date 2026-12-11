@@ -5,6 +5,12 @@ summary: 前端路由到底劫持了什么、为什么刷新 404、Pinia 为什�
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「vue3」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 单页应用里，点击链接不刷新整页，由前端路由把路径映射到组件；跨页面复用的数据放进状态管理。这一章讲 vue-router 的守卫与懒加载、`useRoute`/`useRouter` 的边界，Pinia 的 setup 式 store 与 `storeToRefs`，全局状态与本地状态的分界，以及刷新后状态丢失怎么处理。组件通信在组件章节，这里聚焦路由与状态。

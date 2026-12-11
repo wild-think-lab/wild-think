@@ -5,6 +5,17 @@ summary: 讲清域名解析顺序、记录类型、TTL 与缓存，学会用三�
 minutes: 30
 ---
 
+## 前置条件（先确认，再动手）
+
+- **主机**：一台 Linux（虚拟机即可），能 `sudo`
+- **网络**：至少一块网卡、一个网关；想练双机互通可再开一台虚拟机
+- **工具**：`iproute2`（`ip`/`ss` 自带）、`tcpdump`、`dig`（`bind-utils`/`dnsutils`）、`ipcalc`
+- **前置章节**：[第 1 章](/wild-think/learn/network/01-layers-and-encapsulation/) 已跑过 ping 与抓包
+
+**装工具**：`sudo dnf install -y tcpdump bind-utils ipcalc` 或 `sudo apt install -y tcpdump dnsutils ipcalc`。
+
+> 抓包需要 root；在容器里抓包要加 `--cap-add=NET_ADMIN --net=host`，否则看不到宿主流量。
+
 ## 一、先弄懂它是什么
 
 人记域名，机器用 IP 通信，DNS 就是把域名翻译成 IP 的目录服务。这一章讲一次解析走了哪些环节、常见记录类型、TTL 与缓存作用，以及用查询命令读懂解析结果。只讲解析链路本身；连不通时的分层取证顺序在诊断章节。

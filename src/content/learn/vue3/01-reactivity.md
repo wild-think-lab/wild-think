@@ -5,6 +5,12 @@ summary: Proxy 拦截了哪些操作、track 与 trigger 怎么配对、为什�
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「vue3」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 **Vue 3 的响应式没有任何魔法，就是"读的时候记录依赖，写的时候通知依赖"。**

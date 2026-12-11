@@ -5,6 +5,77 @@ summary: 起单机 MinIO，走通 mc 建桶上传下载链路，分清扁平 key
 minutes: 55
 ---
 
+## 前置条件（先确认，再动手）
+
+- **系统**：Rocky Linux 9 / Ubuntu 22.04 及以上，能 `sudo`
+- **网络**：能访问软件源（内网源也行）
+- **前置章节**：第 2 章（弄一台能随便折腾的机器）、第 6 章（软件包管理）
+
+**两条路线，任选一条**：
+
+- **路线 A（推荐，本章按这条写）**：裸机或虚拟机，用 `dnf`/`apt` 直接装服务，`systemctl` 管理。
+- **路线 B（用容器练）**：先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker，用 `docker run` 起同样的服务。**注意：容器里没有 systemd**，凡是 `systemctl` 的步骤要改成 `docker run`/`docker restart`，本章会逐处标注。
+
+> 不会 Docker 不影响学习：路线 A 是主线，路线 B 只是给已有 Docker 的人省事。
+
+### 本章专属：minio 与 mc 这两个命令从哪来
+
+**MinIO 不在系统源里**，`dnf install minio` 装不到。必须从官方下载二进制，或者用容器。三种情况对号入座：
+
+**情况 1：裸机 + 二进制（本章主线，推荐）**
+
+```bash
+# 服务端
+sudo curl -L -o /usr/local/bin/minio \
+  https://dl.min.io/server/minio/release/linux-amd64/minio
+sudo chmod +x /usr/local/bin/minio
+minio --version
+# 预期：minio version RELEASE.2025-xx-xx...
+
+# 客户端 mc
+sudo curl -L -o /usr/local/bin/mc \
+  https://dl.min.io/client/mc/release/linux-amd64/mc
+sudo chmod +x /usr/local/bin/mc
+mc --version
+```
+
+**内网出不去？** 在能上网的机器上下载，`scp` 到目标机 `/usr/local/bin/`，再 `chmod +x`。
+
+**情况 2：裸机 + systemd 托管（做完实验后想常驻）**
+
+```bash
+sudo useradd -r -s /sbin/nologin minio-user
+sudo mkdir -p /data/minio && sudo chown -R minio-user:minio-user /data/minio
+sudo tee /etc/systemd/system/minio.service >/dev/null <<'EOF'
+[Unit]
+Description=MinIO
+After=network.target
+[Service]
+User=minio-user
+Environment="MINIO_ROOT_USER=admin"
+Environment="MINIO_ROOT_PASSWORD=ChangeMe-2026"
+ExecStart=/usr/local/bin/minio server /data/minio --address ":9000" --console-address ":9001"
+Restart=always
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload && sudo systemctl enable --now minio
+systemctl status minio --no-pager | head -5
+```
+
+**情况 3：已有 Docker（不装二进制）**
+
+```bash
+docker run -d --name minio -p 9000:9000 -p 9001:9001 \
+  -v /data/minio:/data \
+  -e MINIO_ROOT_USER=admin -e MINIO_ROOT_PASSWORD='ChangeMe-2026' \
+  minio/minio server /data --console-address ":9001"
+docker logs --tail 10 minio
+# 预期：API: http://...:9000  WebUI: http://...:9001
+```
+
+**mnemonic**：三种情况只是"命令怎么被启动"不同，后面的 `mc` 操作、建桶、上传下载完全一样。
+
 ## 一、先弄懂它是什么
 
 把对象存储想成一间只收包裹的收发室：每个包裹（对象）用一个唯一编号（key）投递，里面可以放图片、安装包、日志归档，不关心目录层级，也不支持像文件系统那样随机改写文件内容。MinIO 是兼容 S3 接口的对象存储，既能单机跑在一块盘上做测试与小规模存档，也能多节点多盘组成分布式集群，靠纠删码把数据打散冗余，扛住部分节点或磁盘故障。本章讲单机与分布式的部署差异、客户端建桶与上传下载、版本控制与生命周期、健康检查与自愈，以及反代、大文件分片和 S3 兼容边界。桶的内部路径仍由 key 决定，传统目录式权限模型不要硬套过来。

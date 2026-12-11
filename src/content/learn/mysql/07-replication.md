@@ -5,6 +5,19 @@ summary: 讲清主从搭建步骤与复制状态关键列，归纳延迟三类�
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
+- **库表**：已建 `shop` 库（第 1、2 章）
+- **权限**：能建库建表（root 或有 DDL 权限的账号）
+
+**还没装？两条路**：
+
+- **路线 A（裸机）**：`sudo dnf install -y mysql-server` 或 `sudo apt install -y mysql-server`，然后 `systemctl enable --now mysqld`。
+- **路线 B（Docker）**：`docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD=*** -p 3306:3306 mysql:8.0`，再用 `docker exec -it mysql8 mysql -uroot -p` 进入。
+
+> 两种方式 SQL 完全一样，只是"怎么进到客户端"不同。
+
 ## 一、先弄懂它是什么
 
 想象复印店：主库是那份原稿，从库是几份复印件，原稿每改一笔，复印件都要跟着描一遍才一致。MySQL 主从复制就是主库把变更写进自己的变更日志，从库连上去拉取日志、按顺序重放，从而得到一份持续更新的数据副本；读流量可以分摊到从库，但副本追上主库需要时间，延迟是常态而不是故障。复制由主库写 binlog、从库 IO 线程拉取落地成 relay log、从库 SQL 线程回放三步组成；它解决读扩展和冗余备份，但不保证从库与主库实时一致。本章讲搭建、延迟来源与读写分离；备份恢复演练在备份章节，自动切换与脑裂防护在高可用章节。

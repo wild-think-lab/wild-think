@@ -5,6 +5,19 @@ summary: 掌握多域名路径、TLS 与注解调优，看懂网关三层模型�
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
+- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
+- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+
+**还没有集群？** 两种方式：
+
+- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
+- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
+
+> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
+
 ## 一、先弄懂它是什么
 
 把入口网关想成园区大门：外面的请求先到大门，按域名、路径、标签分到对应楼栋（后端服务）。Ingress 是第一代入口规则对象，靠注解扩展能力；Gateway API 是新一代标准，把网关实例、路由规则与流量切分拆成独立资源。本章站在演进视角看两者分工与迁移映射，对象基础用法另有章节。

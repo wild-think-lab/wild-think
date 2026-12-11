@@ -5,6 +5,15 @@ summary: 把重复逻辑收进函数、用 local 隔离变量、写带时间戳�
 minutes: 70
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Shell**：bash 4.0+（`bash --version`），Linux / macOS / WSL 均可
+- **权限**：普通用户即可，涉及系统目录时才用 `sudo`
+- **编辑器**：任意文本编辑器，注意保存为 LF 换行
+- **前置章节**：[第 1 章](/wild-think/learn/shell/01-what-is-a-script/) 已跑通第一个脚本
+
+> Windows 用户请用 WSL 或 Git Bash，PowerShell 语法不同，本章命令不适用。
+
 ## 一、先弄懂：为什么脚本需要函数与日志
 
 脚本变长后会出现三个问题：

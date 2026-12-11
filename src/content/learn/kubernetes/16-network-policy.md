@@ -5,6 +5,19 @@ summary: 讲清网络策略白名单语义与 CNI 前提，会写最小隔离策
 minutes: 45
 ---
 
+## 前置条件（先确认，再动手）
+
+- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
+- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
+- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+
+**还没有集群？** 两种方式：
+
+- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
+- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
+
+> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
+
 ## 一、先弄懂它是什么
 
 把集群网络想成一栋开放式办公楼：默认任何房间都能走到任何房间，门不上锁。NetworkPolicy 是给被选中的房间装上门禁：没写进允许清单的人进不来、没写进清单的地方也出不去。门禁只装在被策略选中的房间上，没被选中的房间仍然全通；门禁系统要楼里本来就有，写了规则却没有对应设备，门照样敞开。NetworkPolicy 用选择器圈定 Pod，按 ingress、egress 两个方向写允许清单，白名单语义；它只做三层到四层网段、标签、端口隔离，七层内容过滤与身份授权靠网关或服务网格。CNI/Service 实现原理见第 9 章。

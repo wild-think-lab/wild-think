@@ -5,6 +5,19 @@ summary: StatefulSet 稳定标识、有序启停与专属卷，掌握扩容、�
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
+- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
+- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+
+**还没有集群？** 两种方式：
+
+- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
+- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
+
+> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
+
 ## 一、先弄懂它是什么
 
 把有状态服务想成带固定房号的公寓：副本房号不变，重建回来还住同一间，数据跟着房号走；先住满 0 号再安排 1 号。StatefulSet 为副本提供稳定网络标识、有序启停和一一对应的专属持久卷，配合 PVC、PV、StorageClass 落地数据。本章讲编排、扩容、快照与迁移；绑定流程与访问模式原理另见前置章节。主从复制、选主、一致性仍由应用或 Operator 保证，StatefulSet 只负责身份、顺序与卷对应。

@@ -5,6 +5,12 @@ summary: cmd/internal/pkg 可见性规则、main 只做装配、依赖注入本�
 minutes: 55
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「golang」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 工程目录不是按代码分类堆文件夹，而是按可见性边界和装配位置划线。Go 没有包级访问控制开关，可见性规则靠目录约定配合编译器强制；main 函数只负责把各层拼起来，业务代码不自己造依赖。本章讲 cmd/internal/pkg 可见性规则、main 装配职责、依赖注入本质、装配顺序与配置分层优先级。

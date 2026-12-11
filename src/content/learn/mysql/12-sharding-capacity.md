@@ -5,6 +5,19 @@ summary: 掌握拆分触线判据与垂直、水平拆分差别，选好分片�
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
+- **库表**：已建 `shop` 库（第 1、2 章）
+- **权限**：能建库建表（root 或有 DDL 权限的账号）
+
+**还没装？两条路**：
+
+- **路线 A（裸机）**：`sudo dnf install -y mysql-server` 或 `sudo apt install -y mysql-server`，然后 `systemctl enable --now mysqld`。
+- **路线 B（Docker）**：`docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD=*** -p 3306:3306 mysql:8.0`，再用 `docker exec -it mysql8 mysql -uroot -p` 进入。
+
+> 两种方式 SQL 完全一样，只是"怎么进到客户端"不同。
+
 ## 一、先弄懂它是什么
 
 单库单表撑不住数据量或并发时，才考虑拆分；拆分是用复杂度换容量，不是越早越好。这一章讲什么时候才触线该拆、垂直与水平拆分的差别、分片键怎么选，以及跨片查询、聚合与全局 ID 的代价。这里只讲容量判断与拆分思路，不展开具体分片中间件工具。复制与高可用在高可用章节。

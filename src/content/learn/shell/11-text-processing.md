@@ -5,6 +5,15 @@ summary: 分清 grep 找行、sed 改行、awk 按列算，统计 Top IP、状�
 minutes: 45
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Shell**：bash 4.0+（`bash --version`），Linux / macOS / WSL 均可
+- **权限**：普通用户即可，涉及系统目录时才用 `sudo`
+- **编辑器**：任意文本编辑器，注意保存为 LF 换行
+- **前置章节**：[第 1 章](/wild-think/learn/shell/01-what-is-a-script/) 已跑通第一个脚本
+
+> Windows 用户请用 WSL 或 Git Bash，PowerShell 语法不同，本章命令不适用。
+
 ## 一、先弄懂它是什么
 
 基础三件套解决找行、取列、替换；真实日志排查还会遇到分组汇总、多文件拼接、按多键排序、带引号的 CSV 这类复杂处理。这一章讲进阶部分：用 awk 关联数组做分组计数，用 join 合并两份文件，用 sort 多键排序，以及什么时候 Shell 已经不合适、该换 Python。基础选项与取列在基础三件套那一章，这里不再重复。

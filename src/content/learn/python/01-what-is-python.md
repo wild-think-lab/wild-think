@@ -5,6 +5,16 @@ summary: 把"解释型语言"讲成一句人话，带你把第一行代码跑起
 minutes: 35
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
+- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
+- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
+
+**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
+
+> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
+
 ## 一、先弄懂它是什么
 
 想象你在国外点餐：你不会当地语言，于是找了个翻译，你说一句，他翻一句，后厨立刻做一道。**Python 就是这个翻译**——你写的代码不先整体编译成机器码，而是交给解释器（interpreter），它读一行、执行一行。这一章讲 Python 的执行方式、类型模型与两种运行形态；环境安装与依赖在装环境那一章，流程控制在控制流那一章，这里不展开。

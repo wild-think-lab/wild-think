@@ -5,6 +5,15 @@ summary: 读懂 unit 三段结构，配置用户、重启与资源限制，journ
 minutes: 40
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Shell**：bash 4.0+（`bash --version`），Linux / macOS / WSL 均可
+- **权限**：普通用户即可，涉及系统目录时才用 `sudo`
+- **编辑器**：任意文本编辑器，注意保存为 LF 换行
+- **前置章节**：[第 1 章](/wild-think/learn/shell/01-what-is-a-script/) 已跑通第一个脚本
+
+> Windows 用户请用 WSL 或 Git Bash，PowerShell 语法不同，本章命令不适用。
+
 ## 一、先弄懂它是什么
 
 脚本在自己终端里跑，关掉窗口就停；交付到服务器长期运行，要让系统在开机时拉起、崩溃后自动重启、日志统一收集。systemd 是大多数 Linux 的初始化与服务管理器，用 unit 文件描述一个服务。这一章讲 unit 关键项、启用与启动、日志进 journald、失败重启与退避；脚本错误处理在错误处理那一章。

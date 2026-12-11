@@ -5,6 +5,12 @@ summary: 128MB 块是怎么定的、副本放在哪、MapReduce 的 shuffle 为�
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「bigdata」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 **HDFS 的设计前提是"磁盘会坏，且比 CPU 便宜"**，所以它选择：分块 + 多副本 + 就近读。这一章讲 block 与副本对写入的影响、小文件为什么拖垮 NameNode、MapReduce 的 map/reduce 计数从哪看；流计算与 Spark 在大数据后续章节，这里不展开。

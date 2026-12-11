@@ -5,6 +5,12 @@ summary: 讲透 select/poll/epoll 结构差异与 LT/ET 触发，给出 reactor 
 minutes: 55
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「c」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 epoll 不是更快的 select，而是换了一种通知模型：把每次把关注集合拷进内核，换成内核记住关注集合、只回报就绪项。理解这一层，才看得懂为什么连接数上来后 select/poll 会退化，而 epoll 能扛住更大并发量。这一章讲四层 IO 语义、select/poll/epoll 结构差异、LT/ET 触发方式与 reactor 事件循环骨架。系统调用与文件描述符基础在对应章节，这里聚焦多路复用模型。

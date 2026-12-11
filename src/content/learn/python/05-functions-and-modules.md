@@ -5,6 +5,16 @@ summary: 学会定义函数、参数返回值与局部全局作用域，看懂�
 minutes: 35
 ---
 
+## 前置条件（先确认，再动手）
+
+- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
+- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
+- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
+
+**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
+
+> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
+
 ## 一、先弄懂它是什么
 
 函数把一段逻辑封装成可复用单元，模块把函数和数据拆到文件里，包再组织多个模块。代码重复就拆函数，函数多了就拆模块。这一章讲默认参数的可变对象陷阱、`*args`/`**kwargs`、作用域与 `global`/`nonlocal`、模块导入路径与 `__name__ == "__main__"`、包与相对导入。容器与推导式在对应章节。

@@ -5,6 +5,12 @@ summary: Go 的运行时、GMP 调度、interface 与值语义，先讲清"它�
 minutes: 45
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「golang」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 **Go 的设计目标只有一句话：让"写并发服务"这件事不需要额外学习成本。** 这一章把并发写进语法这件事讲透：goroutine 与 channel 的最小可用例子、共享变量不加锁的竞态怎么复现、`context` 怎么取消，再补一点运行时调度、接口与值语义的基础。

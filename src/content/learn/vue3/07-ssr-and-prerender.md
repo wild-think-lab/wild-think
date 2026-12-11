@@ -5,6 +5,12 @@ summary: 讲清 CSR/SSR/SSG 取舍、hydration 阶段、mismatch 成因、同构
 minutes: 50
 ---
 
+## 前置条件（先确认，再动手）
+
+- 本章属于「vue3」课程，请先完成该课程第 1 章的环境准备
+- 能 `sudo`、能访问软件源或镜像仓库
+- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+
 ## 一、先弄懂它是什么
 
 SSR 不是服务器每次都跑完整应用，而是首屏把组件渲染成 HTML 字符串发给浏览器，客户端再在这份已有 DOM 上接管。这一章讲 CSR、SSR、SSG 三种产物的取舍、hydration 阶段、mismatch 成因、同构限制与服务端取数预渲染。组件响应式与路由基础在对应章节，这里聚焦渲染模式。
