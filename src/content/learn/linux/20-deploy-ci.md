@@ -1,199 +1,229 @@
 ---
-title: 第 20 章 · 代码仓库与 CI 流水线自建
+title: 第 20 章 · 自建代码仓库与 CI 流水线：从提交到部署跑通（手把手）
 module: 进阶篇
-summary: 自建 Gitea 仓库与 Runner，编排构建、测试、部署流水线，管好凭据与制品留存。
-minutes: 50
+summary: 用 Docker 起 Gitea 当仓库，装 act_runner 接任务，写第一条流水线做起构建与测试，最后管好凭据、制品与清理。
+minutes: 90
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：自建 CI 由哪三块组成
 
-把 CI 流水线想成一条工厂装配线：代码从送进门（提交）开始，机器依次做检查、装配、打包，每一步都在干净环境里重复执行；下线的成品贴好唯一标签（制品），不会等到发货前才回炉重做。它解决的不是省事，而是让结果可复现、过程可审计——“在我机器上能跑”的争议，本质是执行环境不统一。自建 Git 服务（本章以 Gitea 为例）托管源码，Runner 在隔离环境执行流水线作业；流水线按 build → test → deploy 顺序，把人肉执行的构建、测试、部署步骤写成可重复执行的脚本。本章流水线做到产出可部署制品为止，真正的上线审批、灰度与回滚属于 CD 环节，也不替代团队的分支与版本规范设计。
+| 组件 | 作用 | 本章选型 |
+| --- | --- | --- |
+| 代码仓库 | 存代码、触发事件 | Gitea |
+| Runner（执行器） | 领任务、拉镜像、跑流水线 | act_runner |
+| 流水线定义 | 写"做什么"的 YAML | `.gitea/workflows/*.yml` |
 
-### CI 与 CD 的边界
+**流程**：你 `git push` → Gitea 发事件 → Runner 领任务 → 在容器里按 YAML 执行 → 结果回写仓库页面。
 
-CI 持续集成是每次提交都自动验证：能编译、测试通过、镜像或制品能构建出来。CD 持续交付/部署是把验证过的制品送到环境；交付是可上线，部署是真正推到生产，中间常有审批。分清边界：CI 到可部署制品为止，上线审批、灰度、回滚另设环节。不要把生产部署动作塞进 CI 作业里跳过审批。
+**为什么要自建**：内网代码不出网、流水线可控、成本低。代价是：备份、升级、安全都得自己管。
 
-### Runner 的隔离与并发
+## 二、动手 A：起 Gitea
 
-Runner 是执行流水线作业的代理，可以是一台机器或一个容器，能跑仓库里的脚本。Runner 能执行仓库里任意脚本，权限很大，要与生产环境隔离。并发数按机器核数设置，避免多个作业互相抢资源；超出的提交排队等待，防止 Runner 被打满。Runner 上不要放生产凭据，外部贡献的 PR 作业不应接入 Secret。
-
-### 三阶段流水线与失败即停
-
-顺序固定为先构建、再测试、后部署；前一阶段没通过，后面阶段不该跑。needs 声明阶段依赖，上游失败下游自动跳过，这就是失败即停。verify 阶段装依赖、静态检查、跑测试、构建出制品；deploy 依赖 verify 通过后才运行。本地过、流水线挂，先比对 CI 环境与本地依赖版本是否锁定，再看作业环境变量是否注入。
-
-### 凭据最小权限与注入
-
-凭据进 Git 历史等于永久泄露。部署密钥适合仓库级、只读场景（拉代码、推制品仓库）；令牌类凭据存进仓库 Secret，作业时通过环境变量注入，不写进 Git 历史。权限按最小范围给，用完即撤。部署阶段拿不到凭据，先查 Secret 是否在对应仓库或环境下、作业是否有权引用；不要为了通过把密钥写进脚本文件提交。
-
-### 制品留存与不可变标签
-
-制品是构建产出的不可变交付物，如 jar、tar、dist 目录；部署用的必须是这个产物。制品必须留存构建时产出的那个文件，部署时不重新现场构建，回滚才知道回到哪一版。每个制品与镜像用唯一不可变 tag，如语义化版本号，不反复覆盖同一个 latest 标签。回滚时说不清线上是哪一版，多半是 latest 反复覆盖、制品没有留存。
-
-### 依赖缓存与环境一致
-
-依赖缓存把已下载的依赖目录缓存下来，下次构建直接复用，避免每次全量下载。缓存 key 按锁文件哈希生成，依赖变更时缓存自动失效。测试本地通过、流水线失败，常见原因是 CI 环境与本地不一致、依赖版本未锁定；用锁文件安装，保证本地与 CI 尽量一致。内网环境核对镜像源与代理配置。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| CI 持续集成 | 每次提交自动验证：能编译、测试通过、制品能构建 |
-| CD 持续交付/部署 | 把验证过的制品送到环境，中间常有审批 |
-| Runner | 执行流水线作业的代理，能跑仓库里的脚本 |
-| 制品 | 构建产出的不可变交付物，部署必须用这个产物 |
-| 部署密钥 | 仓库级 SSH 密钥对，适合只读拉代码或推制品 |
-| Secret 令牌 | 存仓库设置里的凭据，作业时注入环境变量 |
-| 依赖缓存 | 已下载依赖目录缓存复用，避免每次全量下载 |
-| 不可变 tag | 制品或镜像每次构建用唯一标签，不覆盖同一标签 |
-
-合格流水线与脚本堆在本地的差别在可复现、隔离、凭据、制品与阶段顺序：
-
-- 合格：干净环境重复执行，Runner 隔离限并发，凭据 Secret 注入，制品归档唯一标签，build/test/deploy 失败即停。
-- 不合格：凭据进仓库历史，Runner 混生产，部署现场拉源码构建，测试挂了还继续部署，latest 反复覆盖。
-
-**底线：CI 到可部署制品为止；Runner 隔离限并发；凭据最小权限 Secret 注入；制品留存不可变标签；阶段 needs 依赖失败即停；依赖锁文件加缓存；外部 PR 不接生产密钥。**
-
-## 二、动手：从起仓库到三阶段流水线跑通
-
-1. 规划目录、端口与隔离边界：
-
-先把数据目录和端口定下来，Web 端口与 SSH 端口分开，Runner 不和生产业务混在同一台机器上。
+### 第 1 步：准备目录与 compose
 
 ```bash
-sudo mkdir -p /data/gitea
-# 预期：数据目录建好；Web 用 3000，Git SSH 用 222 避开宿主 22
-ss -lntp | grep -E ':3000|:222'
-# 预期：无输出表示端口空闲；被占用先换端口或停掉占用服务
+mkdir -p ~/ci-stack && cd ~/ci-stack
+mkdir -p gitea-data runner-data
+cat > compose.yaml <<'EOF'
+services:
+  gitea:
+    image: gitea/gitea:1.22
+    container_name: gitea
+    restart: unless-stopped
+    environment:
+      - USER_UID=1000
+      - USER_GID=1000
+      - GITEA__server__DOMAIN=10.0.0.10
+      - GITEA__server__SSH_DOMAIN=10.0.0.10
+      - GITEA__server__ROOT_URL=http://10.0.0.10:3000/
+    ports:
+      - "3000:3000"
+      - "2222:22"
+    volumes:
+      - ./gitea-data:/data
+EOF
+docker compose up -d
+docker compose ps
+# 预期：gitea Up，端口 3000/2222 映射
 ```
 
-数据目录 /data/gitea 含仓库与配置，必须单独备份；SSH 端口对外暴露时注意与宿主 sshd 区分。
+### 第 2 步：初始化
 
-2. 起 Gitea 服务并挂出数据卷：
+浏览器打开 `http://10.0.0.10:3000`，首屏是安装页：
 
-仓库数据、账号配置都在数据目录里，必须挂到宿主机持久化；容器重建或升级时数据卷不丢。
+- 数据库选 SQLite3（实验环境够用，生产换 MySQL/PG）；
+- 管理员账号自己设，**密码存进密码管理器**；
+- 点"立即安装"，完成后登录。
 
 ```bash
-sudo docker run -d --name gitea \
-  -p 3000:3000 -p 222:22 \
-  -v /data/gitea:/data \
-  -v /etc/localtime:/etc/localtime:ro \
-  registry.example.com/gitea/gitea:1.22
-# 预期：容器 running；浏览器打开 127.0.0.1:3000 进入初始化页面建管理员账号
+curl -sS -o /dev/null -w '%{http_code}\n' http://10.0.0.10:3000/
+# 预期：200
 ```
 
-页面打不开先 docker logs gitea 看启动报错；数据目录权限不对会导致初始化失败，确认属主可被容器内进程读写。
+## 三、动手 B：装 Runner 并注册
 
-3. 注册 Runner 明确隔离与并发：
+### 第 1 步：取注册令牌
 
-Runner 能执行仓库里任意脚本，权限很大；要与生产环境隔离，并发数按机器核数设置。
+Gitea 页面：**站点管理 → Actions → Runner → 创建 Runner**，复制 token（一次性显示）。
+
+### 第 2 步：启动 act_runner
 
 ```bash
-act_runner register --instance http://git.example.com --token your-runner-token --name runner-1
-# 预期：注册成功，Runner 出现在仓库设置列表
-act_runner daemon
-# 预期：守护进程在线，等待领取作业
+docker run -d --name act_runner --restart unless-stopped \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v ~/ci-stack/runner-data:/data \
+  -e GITEA_INSTANCE_URL=http://10.0.0.10:3000 \
+  -e GITEA_RUNNER_REGISTRATION_TOKEN=<粘贴token> \
+  -e GITEA_RUNNER_NAME=runner-1 \
+  -e GITEA_RUNNER_LABELS=ubuntu-latest:docker://gitea/runner-images:ubuntu-latest \
+  gitea/act_runner:latest
+docker logs --tail 20 act_runner
+# 预期：runner registered successfully / polling
 ```
 
-注册成功但流水线一直 pending，先确认 Runner 进程在线、runs-on 标签与注册时声明匹配；外部贡献 PR 作业不接 Secret。
+回到 Gitea 的 Runner 页面，状态应为 **Idle**。
 
-4. 写 build → test → deploy 三阶段流水线：
+**注意**：挂 `docker.sock` 等于把宿主机 Docker 控制权交给 Runner —— 实验可以，生产必须用独立构建机或 rootless 方案。
 
-顺序固定为先构建、再测试、后部署；needs 声明阶段依赖，上游失败下游自动跳过。
+## 四、动手 C：写第一条流水线
+
+### 第 1 步：仓库里放一个最小项目
+
+```bash
+mkdir -p ~/demo-app && cd ~/demo-app
+git init -b main
+cat > app.sh <<'EOF'
+#!/bin/bash
+echo "hello from app"
+EOF
+chmod +x app.sh
+```
+
+### 第 2 步：写 workflow
+
+```bash
+mkdir -p .gitea/workflows
+cat > .gitea/workflows/ci.yml <<'EOF'
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 环境信息
+        run: |
+          uname -a
+          bash --version | head -1
+      - name: 语法检查
+        run: bash -n app.sh
+      - name: 运行
+        run: ./app.sh
+      - name: 产物
+        run: |
+          mkdir -p out
+          ./app.sh > out/result.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: result
+          path: out/
+EOF
+```
+
+### 第 3 步：推到 Gitea 触发
+
+```bash
+git add -A
+git -c user.name='dev' -c user.email='dev@example.com' commit -m "init ci"
+git remote add origin http://10.0.0.10:3000/admin/demo-app.git
+git push -u origin main
+```
+
+页面 **Actions** 标签里应能看到运行记录，点进去看每一步日志。失败时**先看红色那一步的原始输出**，不要只看摘要。
+
+## 五、动手 D：加一段"部署"（用 SSH 到目标机）
+
+### 第 1 步：在 Gitea 里配密钥
+
+仓库 **设置 → Actions → Secrets**，新增：
+
+- `DEPLOY_HOST`
+- `DEPLOY_USER`
+- `DEPLOY_KEY`（目标机的部署私钥）
+
+### 第 2 步：workflow 里用
 
 ```yaml
-# .gitea/workflows/build.yml
-name: build
-on: [push]
-jobs:
-  verify:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: 缓存依赖
-        uses: actions/cache@v4
-        with:
-          path: node_modules
-          key: deps-${{ hashFiles('package-lock.json') }}
-      - run: npm ci
-      - run: npm run lint
-      - run: npm test
-      - run: npm run build
   deploy:
-    needs: verify
+    needs: build-test
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 下载制品并部署到预发
-        run: ./scripts/deploy.sh
-        env:
-          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+      - name: 写密钥
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H "${{ secrets.DEPLOY_HOST }}" >> ~/.ssh/known_hosts
+      - name: 部署
+        run: |
+          ssh "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
+            'cd /opt/demo-app && git pull --ff-only && systemctl restart demo-app'
 ```
 
-本地过、流水线挂，先比对锁文件安装与 CI 环境变量、服务依赖是否一致。
+`needs` 保证顺序；`if` 保证只在 main 分支部署。
 
-5. 管凭据、留制品：
+## 六、判据表
 
-凭据进 Git 历史等于永久泄露；制品必须留存构建时产出的文件，部署不重新现场构建。
-
-```bash
-mkdir -p /artifacts/app-1.0.0
-cp -r dist/* /artifacts/app-1.0.0/
-docker tag app:1.0.0 registry.example.com/app:1.0.0
-docker push registry.example.com/app:1.0.0
-```
-
-部署密钥适合仓库级只读场景；令牌存 Secret 按环境注入，权限最小范围给，用完即撤。
-
-## 三、判据表
-
-| 现象 | 最可能原因 | 先看什么 |
+| 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| Runner 已注册作业一直 pending | Runner 不在线，或 runs-on 标签不匹配 | 查 daemon 进程状态，核对流水线 runs-on 与 Runner 标签 |
-| 作业卡在依赖下载阶段 | 没配缓存，或内网访问依赖源慢 | 配依赖缓存目录，核对内网镜像源与锁文件 |
-| 测试本地通过流水线失败 | CI 环境与本地不一致，依赖版本未锁定 | 比对锁文件，检查 CI 环境变量与服务依赖 |
-| 部署阶段读不到凭据 | Secret 没注入，或作业权限不足 | 仓库设置查 Secret 是否存在，核对引用语法与 Runner 权限 |
-| 回滚说不清线上哪一版 | latest 反复覆盖、制品没留存 | 检查制品归档目录与镜像 tag，改用唯一版本标签 |
-| 多个提交把机器资源打满 | 没有并发限制，作业全量并行 | 按核数设 Runner 并发，超出部分排队 |
-| 外部 PR 作业能摸到生产密钥 | Runner 对不可信代码权限过大 | 隔离 Runner，外部 PR 不接 Secret，必要时手动放行 |
+| Runner 状态离线 | token 错/网络不通 | 看 `docker logs act_runner` |
+| 流水线一直 queued | 没有匹配 label 的 Runner | label 与 `runs-on` 对齐 |
+| `permission denied` 部署失败 | 私钥权限/known_hosts | 700/600 + `ssh-keyscan` |
+| 制品上传失败 | 路径写错/超大小 | 检查 `path` 与存储配额 |
+| 每次都全量重建 | 没缓存 | 加 actions/cache 或构建镜像预装依赖 |
+| 密码出现在日志里 | 用了明文而非 secrets | 全部走 Secrets |
 
-## 四、五个坑
+## 七、五个坑
 
-1. **把密码令牌写进仓库文件**
-   现象：凭据进入 Git 历史，即使后来删除，历史记录里仍能翻出来。
-   原因：图方便把部署密钥或口令填进脚本、配置文件提交。
-   怎么避免：所有凭据走 Secret 注入，仓库里只留占位符。
+1. **Runner 挂 `docker.sock` 上生产**
+   现象：流水线等于宿主机 root。
+   怎么避免：独立构建机、rootless、限制仓库权限。
 
-2. **Runner 和生产业务同机构建**
-   现象：构建编译打包把 CPU 内存抢光，业务被拖垮。
-   原因：为省机器把执行流水线的 Runner 放在生产主机上。
-   怎么避免：Runner 独立机器或隔离容器，与生产在资源和凭据上分开。
+2. **把 secret 写进 workflow**
+   现象：日志与 Git 里都能看到。
+   怎么避免：只放 Secrets，日志里打码。
 
-3. **部署时重新拉源码现场构建**
-   现象：线上跑的制品与验证过的版本对不上，出问题无法回溯回滚。
-   原因：流水线只跑测试，部署脚本在目标机现拉代码现打包。
-   怎么避免：部署必须使用构建阶段留存的制品。
+3. **部署用 root 直连**
+   现象：被入侵即整机。
+   怎么避免：专用部署用户 + 限定命令的 `authorized_keys`。
 
-4. **阶段顺序乱测试挂了还继续部署**
-   现象：没过测试的代码被送到环境，问题被更快推上线。
-   原因：部署步骤写在测试前面，或阶段间没有依赖声明。
-   怎么避免：固定 build → test → deploy 顺序，用 needs 保证上游失败下游不跑。
+4. **不清理制品**
+   现象：磁盘被历史产物塞满。
+   怎么避免：设置保留天数，定期 `docker system df` 检查。
 
-5. **用 latest 标签反复覆盖推镜像**
-   现象：仓库里看不出哪个版本在跑，回滚不知道回到哪个镜像。
-   原因：每次构建都推同一个 latest 标签，制品不可追溯。
-   怎么避免：每个制品与镜像用唯一不可变 tag，归档留存可追溯版本。
+5. **CI 与生产共用一台机**
+   现象：构建抢资源，把线上拖垮。
+   怎么避免：构建机独立，或至少加资源限额。
 
-## 五、检查清单
+## 八、本章要点与练习
 
-```text
-[ ] Gitea 数据目录已挂出并纳入备份，Web 与 SSH 端口规划明确、避开宿主 22
-[ ] Runner 与生产环境隔离，并发数按核数设置，进程在线能领取作业
-[ ] 流水线按 build、test、deploy 三阶段编排，needs 声明依赖，上游失败下游不跑
-[ ] 依赖走缓存目录，锁文件参与安装，本地与 CI 环境尽量一致
-[ ] 凭据走 Secret 注入，部署密钥按只读最小权限配置，仓库文件无明文口令
-[ ] 制品构建后归档留存，镜像与制品使用唯一版本标签，不用 latest 覆盖
-[ ] 清楚 CI 与 CD 边界：流水线到可部署制品为止，上线审批与灰度另设环节
-[ ] 外部贡献的 PR 作业不接入生产 Secret
-[ ] 依赖缓存 key 按锁文件哈希生成，依赖变更时缓存自动失效
-[ ] 练习目录独立，敢重跑流水线验证阶段失败即停与制品归档
-```
+**要点**
+
+- 自建 CI 三块：仓库、Runner、workflow YAML。
+- Runner 注册靠一次性 token，label 必须与 `runs-on` 对齐。
+- 流水线失败先看具体步骤日志，不看摘要。
+- 凭据全部走 Secrets，日志里不能有明文。
+- 制品要设保留策略，否则磁盘必满。
+
+**练习**
+
+1. 起 Gitea + Runner，跑通一条"语法检查 + 运行 + 上传制品"的流水线。
+2. 故意让 `bash -n` 失败，观察页面提示与日志定位过程。
+3. 配一个只在 main 分支执行的部署 job，用 `needs` 串起构建。
+4. 统计一次流水线的耗时分布，指出最慢的一步并给出优化方向。

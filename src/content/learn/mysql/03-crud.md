@@ -1,168 +1,213 @@
 ---
-title: 第 3 章 · 增删改查：把 SQL 写对，而不是写多
+title: 第 3 章 · 增删改查：把 SQL 写对，而不是写多（手把手）
 module: 入门篇
-summary: 理清查询执行顺序与表连接分工，更新前先验证范围，会看会话状态分辨在跑还是等锁。
-minutes: 35
+summary: 先背下 SQL 执行顺序，再逐条练 INSERT/SELECT/UPDATE/DELETE，重点讲"改之前先 SELECT 验证范围"和怎么用 EXPLAIN 看清有没有走索引。
+minutes: 80
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：SQL 的执行顺序不是书写顺序
 
-想象快递分拣线：先从车上卸包即 FROM，按地址分出本区包裹即 WHERE，再按线路捆成组即 GROUP BY，最后贴上面单、按发车时间排序即 SELECT、ORDER BY。SQL 写在纸上的顺序和它实际执行的顺序不是一回事，按执行顺序想问题，很多别名不能用、分页很慢的疑问自己就解开了。增删改查就是对表中的行做四种操作：SELECT 找行、INSERT 加行、UPDATE 改行、DELETE 删行。这一章重点是把查询条件写准、把改动范围先框住，避免一条语句误伤全表。索引优化是让同一条 SQL 跑得更快的手段，在索引章节展开。
+你写的：
 
-### 查询执行顺序
+```sql
+SELECT status, COUNT(*) AS c
+FROM orders
+WHERE created_at >= '2026-12-01'
+GROUP BY status
+HAVING COUNT(*) > 10
+ORDER BY c DESC
+LIMIT 5;
+```
 
-数据库解析语句的先后是 FROM/JOIN → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT。写在纸上 SELECT 在最前，执行时它在 WHERE 之后，这决定了 WHERE 里用不上 SELECT 刚起的别名，而 ORDER BY 在其后可以用别名。按执行顺序理解，别名报错与分页慢的问题都能对上号。
+数据库实际按这个顺序执行：
 
-### WHERE 筛行与 JOIN 分工
+```
+FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT
+```
 
-WHERE 是分组、取列之前先筛行的条件子句。JOIN 把两张表按关联列拼成一张宽结果，分内连接与左连接。内连接只保留两边都匹配上的行；左连接以左表为准，右表匹配不到的列补 NULL。关联条件写在 ON 里，筛主表的条件写在 WHERE 里；右表条件若放进 WHERE，左连接会退化成内连接。
+**三个直接后果**：
 
-### 更新前先框定范围
+1. `WHERE` 里不能用 `SELECT` 里起的别名（那时还没算）；
+2. `HAVING` 过滤聚合结果，`WHERE` 过滤原始行；
+3. `LIMIT` 最后生效，所以"分页越深越慢"。
 
-MySQL 不会提示这次要改多少行，条件写错就是全表改。任何写操作先跑同条件 SELECT，核对行数和样本，再执行 UPDATE 或 DELETE。大表更新要分批按 id 切，每批约一千行，批间短暂停顿；业务高峰不要做大范围更新，否则长时间持锁并产生大量 binlog。
-
-### 行锁与会话状态
-
-InnoDB 改动一行时锁住该行，别的会话改同一行就得排队。PROCESSLIST 是当前实例上正在跑或挂着的会话列表，能看到谁在干什么；State 是会话当前所处的内部状态，等锁、排序、发送数据都会写成不同字样。State 写 Waiting for lock 一类字样说明在等锁，写 Sending data、Sorting result 说明正在跑。
-
-### 分页与批量操作
-
-游标分页用 WHERE id 小于上一页最后 id 翻页，避免深翻页扫大量行。批量操作是一条语句处理多行，行数过大会长时间持锁、占 binlog。批量插入一条语句塞几千行比循环单行插快得多，但单条太大反而占锁占内存，需要分批。
-
-### 内连接与左连接的退化边界
-
-左连接后又在 WHERE 里写右表非空条件，匹配不到的左表行会被 WHERE 筛掉，左连接退化成内连接。要保留左表全部行，右表条件必须放进 ON。判断 JOIN 是否退化，看结果行数是否只剩两边都匹配的行。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 执行顺序 | FROM/JOIN→WHERE→GROUP BY→HAVING→SELECT→ORDER BY→LIMIT |
-| WHERE | 取列分组前先筛行，用不上 SELECT 别名 |
-| JOIN | 按关联列拼宽结果，分内连接与左连接 |
-| 内连接 | 只保留两边都匹配的行 |
-| 左连接 | 以左表为准，右表匹配不到补 NULL |
-| 游标分页 | 用 id 条件翻页，避免深翻页扫大量行 |
-| 批量操作 | 一条处理多行，过大会长时间持锁 |
-| 行锁 | 改一行锁住该行，他会话排队 |
-| PROCESSLIST | 当前正在跑或挂着的会话列表 |
-| State | 会话内部状态，区分在跑还是等锁 |
-
-合格 SQL 写法与把 SQL 写多的差别在执行顺序、连接分工、写前验证、会话判读、分页方式：
-
-- 合格：条件精准写明确列名，关联列类型对齐，写操作先 SELECT 验证范围，大表分批，卡顿先看 PROCESSLIST State，深翻页用游标。
-- 不合格：SELECT 取全列，关联列类型不一致隐式转换，不验证就 UPDATE，批量一条塞太大，慢了只怀疑索引不看锁等待。
-
-**底线：按执行顺序理解语句，WHERE 在前不能用 SELECT 别名；JOIN 条件写 ON，右表条件别放进 WHERE；写操作先 SELECT 框范围；大表分批避开高峰；用 State 分辨在跑还是等锁；深翻页用游标分页替代大 OFFSET。**
-
-## 二、动手：在订单表上跑通查询、更新与会话查看
-
-1. 准备订单与用户数据：
+## 二、动手 A：INSERT（先准备数据）
 
 ```sql
 USE shop;
-CREATE TABLE IF NOT EXISTS users (
-  id    BIGINT UNSIGNED PRIMARY KEY,
-  name  VARCHAR(50) NOT NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO users (name,email) VALUES
+  ('小红','hong@example.com'),
+  ('小刚','gang@example.com');
 
-INSERT INTO users (id, name) VALUES (1001, '张三'), (1002, '李四');
-INSERT INTO orders (order_no, user_id, amount, status, created_at) VALUES
-('NO20261201002', 1001, 199.00, 1, '2026-12-01 09:10:00'),
-('NO20261201003', 1002, 58.50, 0,  '2026-12-01 09:20:00');
--- 预期：orders 共 3 行，users 共 2 行
+INSERT INTO orders (user_id,amount,status,created_at) VALUES
+  (1, 99.90, 1, '2026-12-01 10:00:00'),
+  (1, 15.00, 0, '2026-12-05 12:30:00'),
+  (2, 240.00, 1, '2026-12-06 09:15:00');
+SELECT * FROM orders;
+# 预期：3 行，id 自增
 ```
 
-2. 按执行顺序写查询，分清 WHERE 与 JOIN：
+**批量插入比逐条快一个量级**：一次 `INSERT` 多组值，减少往返与事务开销。
+
+## 三、动手 B：SELECT（五个最常用招式）
 
 ```sql
-SELECT o.id, o.order_no, u.name, o.amount
+-- 1 选列，不要 SELECT *
+SELECT id, amount, status FROM orders WHERE user_id = 1;
+
+-- 2 条件：范围 + 排序
+SELECT id, amount FROM orders
+WHERE created_at >= '2026-12-01' AND amount > 50
+ORDER BY amount DESC;
+
+-- 3 聚合 + 分组
+SELECT user_id, COUNT(*) AS cnt, SUM(amount) AS total
+FROM orders GROUP BY user_id;
+
+-- 4 连接（JOIN）
+SELECT o.id, u.name, o.amount
 FROM orders o
 JOIN users u ON u.id = o.user_id
-WHERE o.status = 1
-ORDER BY o.created_at DESC
-LIMIT 20;
--- 预期：只返回 status=1 的订单，应看到 1 行（199.00 那条）
+WHERE o.status = 1;
+
+-- 5 分页
+SELECT id FROM orders ORDER BY id LIMIT 10 OFFSET 20;
 ```
 
-3. 更新前先 SELECT 验证范围：
+**JOIN 的三种**要分清：
+
+| 类型 | 结果 |
+| --- | --- |
+| `INNER JOIN` | 两边都匹配的行 |
+| `LEFT JOIN` | 左表全保留，右表没匹配补 NULL |
+| `RIGHT JOIN` | 反之（可用 LEFT 改写） |
+
+**`SELECT *` 为什么不好**：多读列、可能带大字段、索引覆盖失效、表结构变了应用会崩。
+
+## 四、动手 C：UPDATE（改之前先验证）
 
 ```sql
-SELECT id, order_no, status, created_at
-FROM orders
-WHERE status = 0 AND created_at < '2026-12-01 10:00:00';
--- 预期：看到 1 行待支付订单（58.50 那条），确认无误再往下走
+-- 第 1 步：先 SELECT 同样的 WHERE，确认影响范围
+SELECT id, status FROM orders WHERE status = 0 AND created_at < '2026-12-06';
+# 预期：只有你打算改的那几行
 
-UPDATE orders
-SET status = 2, updated_at = NOW(3)
-WHERE status = 0 AND created_at < '2026-12-01 10:00:00';
--- 预期：Query OK，影响 1 行；再 SELECT 复核该行 status 已变为 2
+-- 第 2 步：开事务改
+START TRANSACTION;
+UPDATE orders SET status = 2
+WHERE status = 0 AND created_at < '2026-12-06';
+# 预期：Rows matched: 1  Changed: 1
+SELECT id, status FROM orders WHERE id IN (2);
+COMMIT;   -- 确认无误再提交；不对就 ROLLBACK;
 ```
 
-4. 用 SHOW PROCESSLIST 读懂会话：
+**红线三条**：
+
+1. `UPDATE` 不带 `WHERE` 会改全表；
+2. 生产必须先 `SELECT` 同条件验证行数；
+3. 大批量改分批做（每批几千行），避免长事务与锁等待。
+
+## 五、动手 D：DELETE 与"软删除"
+
+```sql
+START TRANSACTION;
+DELETE FROM orders WHERE status = 2 AND created_at < '2026-01-01';
+SELECT ROW_COUNT();   -- 确认删了几行
+ROLLBACK;             -- 先回滚演练，确认后再真正 COMMIT
+```
+
+**生产更推荐软删除**：加 `deleted_at DATETIME NULL`，查询带 `WHERE deleted_at IS NULL`。好处是可恢复、可审计。
+
+```sql
+ALTER TABLE orders ADD COLUMN deleted_at DATETIME NULL;
+UPDATE orders SET deleted_at = NOW() WHERE id = 2;
+SELECT * FROM orders WHERE deleted_at IS NULL;
+```
+
+## 六、动手 E：用 EXPLAIN 看有没有走索引
+
+```sql
+EXPLAIN SELECT id, amount FROM orders WHERE user_id = 1 ORDER BY created_at DESC;
+```
+
+看四列就够：
+
+| 列 | 关注点 |
+| --- | --- |
+| `type` | `const`/`ref`/`range` 好；`ALL` 是全表扫 |
+| `key` | 实际用了哪个索引；`NULL` = 没走 |
+| `rows` | 预估扫描行数，越小越好 |
+| `Extra` | `Using index` 好；`Using filesort`/`Using temporary` 要警惕 |
+
+```sql
+-- 对比：有索引 (user_id, created_at)
+EXPLAIN SELECT * FROM orders WHERE user_id = 1;
+-- 预期：type=ref, key=idx_user_created
+
+-- 反例：对索引列做函数运算
+EXPLAIN SELECT * FROM orders WHERE DATE(created_at) = '2026-12-01';
+-- 预期：type=ALL —— 索引失效
+```
+
+**索引失效的常见写法**：列上做函数、隐式类型转换（字符串列传数字）、`LIKE '%x'` 前置通配、`OR` 跨不同列。
+
+## 七、动手 F：看会话是在跑还是等锁
 
 ```sql
 SHOW PROCESSLIST;
--- 预期：返回多行，含 Id、User、Host、db、Command、Time、State、Info 八列
+-- 或
+SELECT id,user,time,state,LEFT(info,60) FROM information_schema.processlist
+WHERE command <> 'Sleep' ORDER BY time DESC;
 ```
 
-5. 各列读法对照：
+`state` 里出现 `Waiting for ... lock` 就是被锁住了；`time` 很大说明长查询。处置：先 `EXPLAIN` 优化，别一上来 `KILL`。
 
-```text
-Id 会话编号，KILL 加编号可终止；Command 多为 Query 或 Sleep
-State 写 Waiting for lock 说明等锁，写 Sending data、Sorting result 说明在跑
-```
+## 八、判据表
 
-## 三、判据表
-
-| 现象 | 最可能原因 | 先看什么 |
+| 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| where 子句报未知列别名 | WHERE 用了 SELECT 才起的别名，WHERE 在前 | 别名挪到 ORDER BY，WHERE 写原列表达式 |
-| 左连接结果只剩两边匹配的行 | WHERE 写右表非空条件，LEFT JOIN 退化成 INNER | 右表条件移到 ON，核对结果行数 |
-| UPDATE 后改错一批行 | 没先 SELECT 验证，条件过宽命中全表 | 用备份或 binlog 回滚；以后先 SELECT 看样本行数 |
-| 更新卡住别的会话跟着堵 | 大范围更新持锁，或等别人放行锁 | PROCESSLIST 看 State 是否含 Waiting for lock |
-| 深翻页 OFFSET 很大很慢 | 先取前 N 行再丢掉，扫描量随页码变大 | 改游标分页：WHERE id 小于 last_id 排序取限 |
-| 会话 Time 很大 Command 是 Sleep | 事务开着没提交，或连接闲置 | 看 Info 与 innodb_trx，确认是否长事务 |
-| JOIN 慢走不到索引 | 关联列类型不一致触发隐式转换 | EXPLAIN 看两边是否走索引，对齐列类型长度 |
+| `UPDATE` 影响 0 行 | WHERE 太严或值不匹配 | 先 `SELECT` 同条件 |
+| 修改后数据没变 | 忘了 `COMMIT` | 检查事务是否提交 |
+| `Lock wait timeout exceeded` | 长事务占锁 | 查 `processlist`，缩短事务 |
+| 查询突然变慢 | 没走索引/数据量涨 | `EXPLAIN` 看 `type`/`rows` |
+| 分页越翻越慢 | 深 `OFFSET` | 用"上次最大 id"游标分页 |
+| `DELETE` 后空间没降 | InnoDB 不归还磁盘 | 属正常，需重建表才回收 |
 
-## 四、五个坑
+## 九、五个坑
 
-1. **SELECT 全列取**
-   现象：多取用不上的字段，网络传输与缓存占用增加。
-   原因：写习惯用星号，表结构一改下游字段容易错位。
-   怎么避免：写明确列名，只取当前页面要展示的几列。
+1. **`UPDATE`/`DELETE` 不带 `WHERE`**
+   现象：全表被改/被删。
+   怎么避免：先 `SELECT` 验证，事务里执行，必要时先备份。
 
-2. **关联列类型不一致**
-   现象：JOIN 时索引用不上，退化成逐行比对。
-   原因：关联列一个大整数一个字符串，发生隐式类型转换。
-   怎么避免：建表时关联列类型长度对齐，EXPLAIN 确认两边走索引。
+2. **`SELECT *` + 大表**
+   现象：IO 与网络放大。
+   怎么避免：只取需要的列。
 
-3. **不验证就 UPDATE 或 DELETE**
-   现象：条件写错导致全表被改。
-   原因：MySQL 不提示改动行数，写前没框范围。
-   怎么避免：写操作先跑同条件 SELECT 核对行数样本，大表分批执行。
+3. **在索引列上做函数**
+   现象：全表扫。
+   怎么避免：改写成范围条件（`>= 当日 00:00 AND < 次日 00:00`）。
 
-4. **把批量操作当成越快越好**
-   现象：单条过大占内存占锁，中途失败回滚代价高。
-   原因：一条 INSERT 塞几千行，未分批。
-   怎么避免：每批几百到一千行分组插入，主键顺序递增写入。
+4. **长事务不提交**
+   现象：锁堆积、undo 膨胀。
+   怎么避免：事务尽量短，改完立刻提交。
 
-5. **只看语句不看会话状态**
-   现象：查询慢就怀疑索引，实际在等锁。
-   原因：没先看 State 与 Time，误判成执行慢。
-   怎么避免：卡顿先 SHOW PROCESSLIST，等锁靠缩短事务、对齐加锁顺序解决。
+5. **`LIKE '%关键词'`**
+   现象：索引失效。
+   怎么避免：前置通配改用全文索引或搜索引擎。
 
-## 五、检查清单
+## 十、本章要点与练习
 
-```
-[ ] 能背出 SELECT 执行顺序，解释 WHERE 为何不能用 SELECT 别名
-[ ] 能分清内连接与左连接，知道右表条件放进 ON 才不退化
-[ ] 写 UPDATE 前能先 SELECT 出样本与行数，确认范围再执行
-[ ] 大表更新知道分批按 id 切，不在业务高峰做大范围改动
-[ ] 能读懂 PROCESSLIST 的 Id、User、Host、db、Command、Time、State、Info
-[ ] 能根据 State 字样判断会话在跑还是在等锁
-[ ] 深翻页知道用游标分页替代大 OFFSET
-[ ] 写查询养成列明确列名的习惯，不用星号取全列
-[ ] 关联列类型长度对齐，用 EXPLAIN 确认 JOIN 走索引
-[ ] 有练习表 shop.orders，敢反复改条件验证影响行数
-```
+**要点**
+
+- 执行顺序：FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT。
+- `WHERE` 过滤行，`HAVING` 过滤聚合。
+- UPDATE/DELETE 必须先 SELECT 验证范围，事务内执行。
+- 软删除优于物理删除。
+- `EXPLAIN` 看 `type`、`key`、`rows`、`Extra` 四列。
+
+**练习**
+
+1. 造 10 条订单，用 GROUP BY 统计每个用户的订单数与总金额。
+2. 用 `LEFT JOIN` 找出"没有任何订单的用户"。
+3. 对 `UPDATE` 做一次"SELECT 验证 → 事务 → 检查 ROW_COUNT → COMMIT"的完整流程。
+4. 用 `EXPLAIN` 对比"索引列直接比较"与"索引列套函数"的 `type` 差异。
+5. 用游标分页（`WHERE id > 上次最大 id LIMIT 10`）替代深 OFFSET，比较耗时。
