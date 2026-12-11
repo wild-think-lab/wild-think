@@ -1,235 +1,236 @@
 ---
-title: 第 4 章 · 流程控制：if、for、while
+title: 第 4 章 · 流程控制：if、for、while（手把手，缩进就是语法）
 module: 入门篇
-summary: 讲清缩进即语法、条件判断与两类循环，练会循环跳出与区间边界，打出九九乘法表。
-minutes: 35
+summary: 从"缩进错了就报错"讲起，一步步写条件、三类循环、break/continue/else，最后用嵌套循环打出九九乘法表并解释边界为什么差一。
+minutes: 70
 ---
 
-## 一、先弄懂它是什么
-
-想象快递分拣员：到一件包裹先判断目的地，该走哪个篮子走哪个；同一流水线上来一批包裹，就得重复处理每一件。程序里 **`if` 负责做选择，`for` 和 `while` 负责把一件事重复做**；没有它们，程序只能从头到尾直着跑一遍。这一章讲条件判断、两类循环、区间与结构化匹配；语言本质在 Python 是什么那一章，环境安装在装环境那一章，这里不展开。
-
-### 缩进即语法
-
-Python 不用大括号表示一段代码属于谁，而是靠**缩进（行首空格）**——缩进不是排版习惯，是语法本身；缩进错了要么直接报错，要么逻辑悄悄跑偏。统一用 4 个空格，编辑器把 Tab 展开为空格。
-
-### if/elif/else 与真值判断
+## 一、先弄懂：Python 靠缩进划分代码块
 
 ```python
+if score >= 60:
+    print("及格")      # 4 个空格，属于 if
+print("结束")          # 顶格，不属于 if
+```
+
+**两条硬规则**：
+
+1. 冒号 `:` 后面必须换行并缩进；
+2. 同一块内缩进必须一致（**统一 4 个空格，不要混 Tab**）。
+
+缩进错会直接报：
+
+```
+IndentationError: expected an indented block
+IndentationError: unindent does not match any outer indentation level
+```
+
+**这是 Python 新手第一个高频错误**，编辑器里打开"显示空白字符"能立刻看出问题。
+
+## 二、动手 A：if / elif / else
+
+```bash
+cat > grade.py <<'EOF'
+score = int(input("分数: "))
+
 if score >= 90:
     level = "A"
-elif score >= 75:
-    level = "B"
-else:
-    level = "C"
-```
-
-`elif` 从上往下命中第一条就停。真值判断里：非空字符串、非零数字、非空列表/字典算真；空字符串 `""`、`0`、空列表 `[]`、`None` 算假。判断相等用 `==`，不要写成赋值 `=`。
-
-```
-and（且）：两边都真才真
-or（或）：一边真就真
-not（非）：取反
-```
-
-### for/while 与 else 子句
-
-```python
-for i in range(5):
-    if i == 3:
-        break
-else:
-    print("循环正常结束，没有 break")
-```
-
-循环的 `else` 在**没有被 break 打断**时执行；被 break 跳出则不进 else。`while` 同理：条件变假正常退出走 else，break 跳出不走。
-
-### range 与切片
-
-```
-range(5)：0 到 4，右边界不含本身
-range(1, 11)：1 到 10
-range(0, 10, 2)：0 2 4 6 8，第三个参数是步长
-```
-
-切片同样左闭右开：`lst[1:4]` 取下标 1、2、3，不含 4；`lst[:3]` 从头取，`lst[2:]` 取到末尾，`lst[::-1]` 反转。
-
-### match 结构化匹配
-
-Python 3.10+ 的 `match` 按形状匹配值，适合多分支枚举与解包：
-
-```python
-match command:
-    case "start":
-        do_start()
-    case "stop":
-        do_stop()
-    case _:
-        unknown()
-```
-
-也能解包序列与按字段匹配；简单两三分支用 `if/elif` 即可，分支多且结构固定再上 match。
-
-### 提前返回替代深层嵌套
-
-```
-差：if 条件成立 { 再 if 内层 { 再 if 更深 { ... } } }
-好：先把不成立的情况 return/raise 掉，主逻辑保持一层缩进
-```
-
-判据：函数缩进超过三层，先想能不能把边界情况提前返回，而不是继续往里套。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 布尔值 | 判断结果只有 `True`/`False`，非空非零算真 |
-| for 循环 | 遍历可迭代对象逐个处理 |
-| while 循环 | 条件成立就重复，必须有一步让条件变假 |
-| break | 立刻结束整个循环 |
-| continue | 跳过本次剩下语句，进入下一次迭代 |
-| range | 生成连续整数，左闭右开 |
-| 切片 | `lst[起:止:步长]`，左闭右开 |
-
-一套合格的控制流写法与一套不合格的，差别在缩进正确、区间清楚、循环退出条件明确、嵌套能摊平：
-
-- 合格：if/elif 命中即停，真值判断分得清，range 与切片边界算对，break/continue 用对，边界情况提前返回。
-- 不合格：混用 Tab 空格，以为 range 含上界，while 不更新条件变量，边遍历边删列表，嵌套堆到三四层。
-
-**底线：缩进是语法；条件从上往下命中第一条；range/切片左闭右开；while 必须让条件变假；break 结束循环、continue 跳过本次；深层嵌套先提前返回摊平。**
-
-## 二、动手：让程序先判断、再重复
-
-1. 跑通最小 if，确认缩进：
-
-```python
-# ~/py-lab/flow.py
-if True:
-    print("在 if 里面")
-print("在外面")
-# 预期：先输出 在 if 里面，再输出 在外面
-```
-
-报 `IndentationError` 就是行首空格不一致或混用 Tab 空格。
-
-2. if/elif/else 分级判断：
-
-```python
-score = 76
-if score >= 90:
-    level = "A"
-elif score >= 75:
+elif score >= 80:
     level = "B"
 elif score >= 60:
     level = "C"
 else:
     level = "D"
-print(f"{score} 分，等级 {level}")
-# 预期：76 分，等级 B
+
+print(f"{score} 分 → {level}")
+EOF
+python3 grade.py
 ```
 
-分级结果和预期相反，先核对比较符号方向。
+**执行顺序是从上到下，命中一个就跳出**。所以 `>= 90` 必须写在 `>= 80` 前面，顺序颠倒会把 95 分判成 B。
 
-3. for 遍历列表、range 与切片：
+条件组合：
+
+```python
+age, has_id = 20, True
+if age >= 18 and has_id:
+    print("可入场")
+if not has_id or age < 18:
+    print("不可入场")
+```
+
+`and` / `or` / `not`，不要写成 `&&` / `||` / `!`。
+
+## 三、动手 B：for 循环（遍历一切可迭代对象）
 
 ```python
 for i in range(5):
-    print(i)
-# 预期：0 1 2 3 4，不含 5
-
-nums = [10, 20, 30, 40, 50]
-print(nums[1:4])
-# 预期：[20, 30, 40]
+    print(i, end=" ")
+# 预期：0 1 2 3 4
 ```
 
-需要序号时用 `enumerate` 同时给序号和元素。
+**`range` 的三个形态**（最容易错的地方）：
 
-4. while、break、continue 与循环 else：
+| 写法 | 产生 | 长度 |
+| --- | --- | --- |
+| `range(5)` | 0,1,2,3,4 | 5 |
+| `range(1,6)` | 1,2,3,4,5 | 5 |
+| `range(0,10,2)` | 0,2,4,6,8 | 5 |
+| `range(5,0,-1)` | 5,4,3,2,1 | 5 |
+
+**`range(a, b)` 不含 b** —— 这条记不住，边界必错。
+
+遍历容器：
 
 ```python
-n = 0
-while n < 3:
+names = ["小红", "小刚"]
+for n in names:
     print(n)
-    n += 1
-# 预期：0、1、2 后退出
 
-for port in range(80, 90):
-    if port == 85:
-        continue
-    if port == 88:
-        break
-    print(port)
-# 预期：80 到 87（跳过 85，到 88 停）
+for idx, n in enumerate(names, start=1):
+    print(idx, n)
+
+user = {"name": "小红", "age": 20}
+for k, v in user.items():
+    print(k, v)
 ```
 
-写 while 前先想清楚哪一步让条件变假；真跑成死循环按 `Ctrl+C` 中断。
+## 四、动手 C：while 与"什么时候用哪个"
 
-5. 打九九乘法表，练嵌套与提前返回思路：
+```python
+n = 3
+while n > 0:
+    print(n)
+    n -= 1
+print("发射")
+```
+
+| 循环 | 用在哪 |
+| --- | --- |
+| `for` | 次数确定、遍历集合 |
+| `while` | 条件满足就继续、次数不确定（等状态、重试） |
+
+**while 必写退出条件**，否则死循环（Ctrl+C 停）。
+
+```python
+# 重试三次的典型写法
+attempt = 0
+while attempt < 3:
+    attempt += 1
+    print(f"第 {attempt} 次尝试")
+```
+
+## 五、动手 D：break / continue / else
 
 ```python
 for i in range(1, 10):
-    row = ""
-    for j in range(1, i + 1):
-        row += f"{j}x{i}={i*j}  "
-    print(row)
-# 预期：三角形状的九九乘法表
+    if i == 3:
+        continue        # 跳过本次，继续下一轮
+    if i == 6:
+        break           # 直接结束整个循环
+    print(i, end=" ")
+# 预期：1 2 4 5
 ```
 
-写不出完整表格就先缩小范围只打 1 到 3，跑通再扩。
+`for...else` 很少见但很有用：**循环正常跑完（没被 break）才执行 else**。
 
-**演练要求**：能写 if/elif/else 分级；说清真值判定；会用 for 遍历列表与 range；while 指出条件变假的一步；分清 break/continue；range 与切片边界算对；能用提前返回摊平嵌套。
+```python
+target = 7
+for i in range(1, 6):
+    if i == target:
+        print("找到了")
+        break
+else:
+    print("没找到")
+# 预期：没找到
+```
 
-## 三、判据表
+## 六、动手 E：嵌套循环打九九乘法表
 
-| 现象 | 最可能原因 | 先看什么 |
+```python
+for i in range(1, 10):          # 行
+    for j in range(1, i + 1):   # 列，到 i 为止
+        print(f"{j}×{i}={i*j}", end="\t")
+    print()                     # 每行结束换行
+```
+
+输出前三行：
+
+```
+1×1=1
+1×2=2   2×2=4
+1×3=3   2×3=6   3×3=9
+```
+
+**为什么是 `range(1, i+1)`**：第 i 行要 j 从 1 到 i，而 `range` 不含右端，所以写 `i+1`。**这个 +1 就是"差一错误"的典型**。
+
+## 七、动手 F：用循环处理真实任务
+
+```python
+# 统计一段文本里每个词出现次数
+text = "a b a c b a"
+counts = {}
+for w in text.split():
+    counts[w] = counts.get(w, 0) + 1
+print(counts)
+# 预期：{'a': 3, 'b': 2, 'c': 1}
+
+# 过滤 + 转换
+nums = [1, 2, 3, 4, 5, 6]
+evens_sq = [n*n for n in nums if n % 2 == 0]
+print(evens_sq)
+# 预期：[4, 16, 36]
+```
+
+列表推导式是 for 的紧凑写法，熟练后优先用。
+
+## 八、判据表
+
+| 报错/现象 | 原因 | 修法 |
 | --- | --- | --- |
-| `IndentationError: unexpected indent` | 行首多空格或混用 Tab 空格 | 报错行的行首空白，统一 4 空格 |
-| `IndentationError: expected an indented block` | if/for 下一行忘了缩进 | 冒号后语句缩进一层 |
-| 循环只跑到 4，想跑到 5 | range 右边界不含本身 | 上界加 1，如 `range(1, 11)` |
-| 程序卡住不退出 | while 条件永远成立 | Ctrl+C 中断，查条件更新语句 |
-| 结果漏掉部分元素 | 一边遍历一边删改列表 | 遍历副本或用推导式生成新列表 |
-| 条件成立却没进分支 | 比较符号写反或 `=`/`==` 混用 | 核对方向，相等判断用 `==` |
-| 切片少取最后一个 | 切片左闭右开 | 上界位置是否需要 +1 |
-| 循环 else 意外执行 | 以为 else 对应最后一轮 | else 在未被 break 打断时才执行 |
+| `IndentationError` | 缩进不一致/缺块 | 统一 4 空格，冒号后必须有块 |
+| `SyntaxError: expected ':'` | 忘了冒号 | 补 `:` |
+| 循环少执行/多执行一次 | `range` 右端不含 | 检查 `+1` |
+| 死循环 | while 没改条件变量 | 循环体内更新变量 |
+| `NameError` 在循环内 | 变量作用域/拼写 | 检查定义 |
+| 修改列表时遍历 | 边遍历边删 | 遍历副本 `list(a)` |
 
-## 四、五个坑
+## 九、五个坑
 
 1. **Tab 与空格混用**
-   现象：代码看着整齐，一跑就 `IndentationError`。
-   原因：同一层块里空白字符类型不一致。
-   怎么避免：编辑器把 Tab 展开成 4 个空格，统一缩进。
+   现象：看着对齐却报 IndentationError。
+   怎么避免：编辑器设"Tab 转 4 空格"。
 
-2. **以为 `range(1, 10)` 包含 10**
-   现象：循环少跑一次，计数、列表、乘法表差最后一行。
-   原因：range 左闭右开，上界本身不取。
-   怎么避免：要包含几，上界就写几加一。
+2. **`range(len(x))` 取下标**
+   现象：代码啰嗦易越界。
+   怎么避免：直接 `for x in items` 或 `enumerate`。
 
-3. **while 忘了更新条件变量**
-   现象：程序卡死、CPU 占满、终端不退出。
-   原因：循环体没有一步把条件往假的方向推。
-   怎么避免：先写好变量递增或退出条件，再填循环体。
+3. **while 里忘了更新条件**
+   现象：CPU 打满。
+   怎么避免：循环体内第一行就写更新。
 
-4. **遍历列表同时删改它**
-   现象：索引错位，元素被跳过或重复处理，结果少东西且不报错。
-   原因：边遍历边 remove/pop 打乱下标。
-   怎么避免：遍历副本，或用推导式生成新列表。
+4. **边遍历边删元素**
+   现象：漏删/索引错乱。
+   怎么避免：`for x in list(items):` 或倒序遍历。
 
-5. **缩进把语句归错块**
-   现象：本该执行一次的重复跑，或本该重复的只跑一次，且不报错。
-   原因：Python 靠缩进决定归属，多缩进一层就换了块。
-   怎么避免：改完逻辑先核对每行缩进层级。
+5. **`if x = 1`**
+   现象：SyntaxError。
+   怎么避免：比较用 `==`。
 
-## 五、检查清单
+## 十、本章要点与练习
 
-```
-[ ] 能写 if/elif/else 分级判断，说出命中第一条就停
-[ ] 知道 and/or/not 对应且或非，能组合两个条件
-[ ] 说清真值判定：空串/0/空列表/None 为假
-[ ] 会用 for 遍历列表、字符串和 range
-[ ] 知道 range 与切片左闭右开，上界不含本身
-[ ] 会写 while，并指出哪一步让条件变假
-[ ] 能分清 break 结束整个循环、continue 跳过本次
-[ ] 知道循环 else 在未被 break 打断时执行
-[ ] 能用 match 做多分支结构化匹配（3.10+）
-[ ] 边界情况用提前返回摊平深层嵌套
-```
+**要点**
+
+- 缩进即语法，冒号后必须有块，统一 4 空格。
+- if 从上到下命中即止，范围大的条件放前面。
+- `range(a,b)` 不含 b，这是差一错误的根源。
+- for 用于确定次数/遍历，while 用于条件驱动。
+- `break` 结束循环，`continue` 跳过本轮，`for...else` 处理"没找到"。
+
+**练习**
+
+1. 写分数分级程序，覆盖 90/85/60/59 四个边界各测一次。
+2. 用 `for` 打印 1–100 的偶数平方，再用列表推导式重写一遍。
+3. 用 `while` 实现"最多重试 3 次，成功即退出"。
+4. 打出完整九九乘法表，解释 `range(1, i+1)` 的 `+1` 为什么必须有。
+5. 统计一段文本词频，并按次数降序输出前 3。
