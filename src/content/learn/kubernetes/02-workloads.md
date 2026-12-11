@@ -1,194 +1,227 @@
 ---
-title: 第 2 章 · Pod 与工作负载：Deployment、StatefulSet、DaemonSet
+title: 第 2 章 · Pod 与工作负载：为什么不是"直接跑容器"（手把手）
 module: 入门篇
-summary: 理清工作负载三层管理关系，分清各类控制器适用场景，会查看发布状态并回滚。
-minutes: 35
+summary: 先弄懂 Pod 为什么要包一层、三种控制器各管什么，再动手做副本、滚动更新、回滚和 StatefulSet 稳定标识。
+minutes: 70
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：Pod 与容器的关系
 
-把工作负载想成一条工厂管理链：Deployment 攥着编制，ReplicaSet 把人数补到编制数，Pod 是干活的工人；每层只管下一层。本章讲 Deployment、StatefulSet、DaemonSet，顺带说明 Job/CronJob 的完成语义。控制器不替你写业务代码，也不保证启动慢、探针配错时能顺利就绪。
+**Pod 是最小调度单元，一个 Pod 里可以有多个容器，它们共享网络命名空间和存储卷**：
 
-### Deployment 与 ReplicaSet 版本链
+- 共享同一个 IP 和一个端口空间 → 同 Pod 内容器用 `localhost` 互访；
+- 共享挂载的卷；
+- 一起被调度到同一节点，一起生一起死。
 
-Deployment 管 ReplicaSet，不直接管 Pod。每次改镜像或模板，Deployment 生成新 ReplicaSet，旧 ReplicaSet 逐步收缩；回滚就是切回旧 ReplicaSet。Pod 是最小调度单位，ReplicaSet 保证副本数，Deployment 声明副本数、镜像并负责滚动更新与回滚。
+**为什么要包这一层？** 因为真实应用常有"主容器 + 辅助容器"：
 
-### rollout 三命令与发布状态
+| 模式 | 辅助容器做什么 | 例子 |
+| --- | --- | --- |
+| sidecar | 增强主容器（代理、日志收集） | istio-proxy、fluent-bit |
+| initContainer | 主容器启动**前**跑完就退出 | 等数据库就绪、拉配置、改权限 |
+| ambassador | 代理对外访问 | 本地代理连外部服务 |
 
-`rollout status` 确认更新是否推进完成，卡住说明新副本没就绪；`rollout history` 列各 revision 与镜像；`rollout undo` 回滚，`--to-revision` 指定历史版本。发布完成以 status 打到 successfully rolled out、AVAILABLE 达 DESIRED 为准。
+`initContainer` 的语义要记死：**按顺序串行执行，全部成功才启动主容器；失败则按 restartPolicy 重试。**
 
-### StatefulSet 的稳定标识与有序扩缩
+## 二、先弄懂：三种控制器
 
-StatefulSet 为有状态服务提供稳定网络名（web-0、web-1）、稳定卷与有序启停，重建后仍挂回原来那块卷；副本间数据复制要应用自己完成。数据库、消息队列这类服务选 StatefulSet，而不是 Deployment。
+| 控制器 | 管什么 | 适用 | 关键特性 |
+| --- | --- | --- | --- |
+| Deployment | 无状态副本 | Web、API | 滚动更新、回滚、扩缩 |
+| StatefulSet | 有状态副本 | 数据库、消息队列 | 稳定网络标识、有序启停、专属 PVC |
+| DaemonSet | 每节点一份 | 日志采集、网络插件 | 节点增减自动跟随 |
+| Job / CronJob | 跑完即止 | 批处理、定时任务 | 成功即完成 |
 
-### DaemonSet 节点全覆盖与容忍
+**选择口诀**：能无状态就别用 StatefulSet；要在每个节点都跑就用 DaemonSet；一次性的用 Job。
 
-DaemonSet 保证每个符合条件的节点跑一个 Pod，常用于日志采集、监控代理、节点级代理；新节点加入自动补一份。节点有污点或调度约束时，靠 tolerations 把 Pod 调度上去；它不维持固定副本数，副本数等于符合条件的节点数。
+## 三、动手 A：Deployment 三副本
 
-### Job 与 CronJob 的完成语义
-
-Job 跑到指定数量 Pod 成功退出即完成，失败按策略重试；CronJob 按时间计划派生 Job，类似 crontab。长驻进程不该用 Job；定时任务、批处理才用 Job/CronJob，注意并发策略与历史 Job 保留数量。
-
-### 选型判据与 maxSurge/maxUnavailable
-
-无状态服务选 Deployment；有稳定身份与持久卷需求选 StatefulSet；每节点一份选 DaemonSet；一次性或定时任务选 Job/CronJob。滚动更新由 `maxSurge`（最多多出副本）与 `maxUnavailable`（最多不可用副本）控制，`maxUnavailable: 0` 保证更新期容量不减但要多预留资源。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| Pod | 最小调度单位，一个或几个容器共享网络、存储与生命周期，一般不手写 |
-| ReplicaSet | 直接管 Pod 的控制器，保证任意时刻有指定数量 Pod 在运行 |
-| Deployment | 管 ReplicaSet 的上层控制器，声明副本数与镜像，负责滚动更新与回滚 |
-| StatefulSet | 为有状态服务提供稳定网络名、稳定存储与有序启停的控制器 |
-| DaemonSet | 保证每个符合条件节点跑一个 Pod 的控制器，常用于采集与代理 |
-| selector | 按标签条件圈定 Pod 范围，Deployment 与模板标签必须对得上 |
-| rollout | Deployment 发布动作线，可查状态、看历史、回滚到旧版本 |
-| maxSurge/maxUnavailable | 控制滚动更新期最多多出与最多不可用的副本数 |
-
-合格选型与随手起 Pod 的差别在控制器匹配、版本链清楚、发布状态确认与选型边界：
-
-- 合格：无状态用 Deployment、有状态用 StatefulSet、节点级用 DaemonSet，rollout status 确认完成。
-- 不合格：绕过控制器手写 Pod，数据库塞进 Deployment，采集组件用固定副本 Deployment，改完镜像不看 status。
-
-**底线：Deployment 管 RS、RS 管 Pod；发布以 AVAILABLE 达 DESIRED 为准；有状态选 StatefulSet、节点级选 DaemonSet；更新容量由 maxSurge 与 maxUnavailable 控制。**
-
-## 二、动手：写第一个 Deployment 并看懂三层关系
-
-1. 确认前提：当前命名空间与已有工作负载：
-
-动手前先看清已有哪些控制器，避免名字冲突。
+### 第 1 步：写清单
 
 ```bash
-kubectl get deploy,rs,pods -n default
-# 预期：列出 Deployment、ReplicaSet 与 Pod；空列表说明当前命名空间还没有工作负载
-```
-
-命令提示找不到资源类型时，先确认集群可连通，再核对拼写。
-
-2. apply 一个完整 Deployment，声明三个副本：
-
-副本数、镜像、端口、资源请求和标签一次写全，selector 与模板标签必须完全一致。
-
-```yaml
+mkdir -p ~/k8s-lab && cd ~/k8s-lab
+cat > deploy.yaml <<'EOF'
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: order-api
-  namespace: default
+  name: web
 spec:
   replicas: 3
   selector:
     matchLabels:
-      app: order-api
+      app: web
   template:
     metadata:
       labels:
-        app: order-api
+        app: web
     spec:
       containers:
-      - name: api
-        image: registry.example.com/order-api:1.4.2
-        ports:
-        - containerPort: 8080
-        resources:
-          requests:
-            cpu: 100m
-            memory: 128Mi
-          limits:
-            cpu: "1"
-            memory: 512Mi
+        - name: web
+          image: nginx:1.27-alpine
+          ports:
+            - containerPort: 80
+          resources:
+            requests: { cpu: "50m", memory: "64Mi" }
+            limits:   { cpu: "200m", memory: "128Mi" }
+EOF
+kubectl apply -f deploy.yaml
+# 预期：deployment.apps/web created
+kubectl rollout status deploy/web
+# 预期：deployment "web" successfully rolled out
+kubectl get pods -l app=web -o wide
+# 预期：3 个 Pod，Running，分布在不同节点（kind 单节点则同节点）
+```
+
+### 第 2 步：看清三层关系
+
+```bash
+kubectl get deploy,rs,pod -l app=web
+# 预期：Deployment web → ReplicaSet web-xxxxxxxx → 3 个 Pod
+```
+
+**这三层必须分清**：Deployment 管版本，ReplicaSet 管副本数，Pod 干活。每次改镜像会新建一个 ReplicaSet，旧的留着以便回滚。
+
+### 第 3 步：扩容与缩容
+
+```bash
+kubectl scale deploy/web --replicas=5
+kubectl get pod -l app=web --no-headers | wc -l
+# 预期：5
+kubectl scale deploy/web --replicas=2
+# 预期：很快降到 2
+```
+
+真实环境更推荐改 YAML 里的 `replicas` 再 apply，避免"集群里的值和文件不一致"。
+
+## 四、动手 B：滚动更新与回滚
+
+### 第 1 步：改镜像触发滚动
+
+```bash
+kubectl set image deploy/web web=nginx:1.28-alpine
+kubectl rollout status deploy/web
+# 预期：Waiting for deployment ... rollout 完成后 successfully rolled out
+kubectl rollout history deploy/web
+# 预期：REVISION 1、2 两条
+```
+
+滚动过程中旧 Pod 逐渐减少、新 Pod 逐渐就绪，**服务不中断**（前提是探针配好、副本 ≥2）。
+
+### 第 2 步：回滚
+
+```bash
+kubectl rollout undo deploy/web
+kubectl rollout status deploy/web
+kubectl get deploy web -o jsonpath='{.spec.template.spec.containers[0].image}'; echo
+# 预期：nginx:1.27-alpine
+```
+
+**注意**：`undo` 默认回上一个版本，`--to-revision=1` 可指定；回滚本身也是一次新的滚动发布。
+
+### 第 3 步：暂停与恢复（灰度小技巧）
+
+```bash
+kubectl rollout pause deploy/web
+kubectl set image deploy/web web=nginx:1.28-alpine
+kubectl get pods -l app=web   # 预期：还没变
+kubectl rollout resume deploy/web
+kubectl rollout status deploy/web
+```
+
+## 五、动手 C：StatefulSet 的"稳定"到底稳在哪
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: db-headless
+spec:
+  clusterIP: None
+  selector: { app: db }
+  ports: [{ port: 3306 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db
+spec:
+  serviceName: db-headless
+  replicas: 2
+  selector:
+    matchLabels: { app: db }
+  template:
+    metadata:
+      labels: { app: db }
+    spec:
+      containers:
+        - name: mysql
+          image: mysql:8.0
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-secret, key: root }
 ```
 
 ```bash
-kubectl apply -f order-api.yaml
-# 预期：deployment.apps/order-api created；等控制器补齐副本
+kubectl create secret generic db-secret --from-literal=root=change-me
+kubectl apply -f sts.yaml
+kubectl get pod -l app=db -w
+# 预期：db-0 先 Running 且 Ready，db-1 才开始创建
+kubectl get pvc
+# 预期：每个副本一个 PVC（需先有 StorageClass 或手动 PV）
 ```
 
-selector 的 matchLabels 必须和 template.metadata.labels 完全一致，对不上时 apply 直接报错。
+三条"稳定"：
 
-3. 顺着三层关系往下看：Deployment → ReplicaSet → Pod：
+1. **名字稳定**：`db-0`、`db-1`，重启后名字不变；
+2. **网络稳定**：配合 headless Service，`db-0.db-headless` 可解析；
+3. **存储稳定**：每个序号绑定自己的 PVC，重建后还挂原来那块。
 
-`-o wide` 能看到 Pod 落在哪台节点、拿到什么 IP。
+## 六、判据表
 
-```bash
-kubectl get deploy order-api
-# 预期：DESIRED 3、CURRENT 3、UP-TO-DATE 3、AVAILABLE 3；AVAILABLE 是真正接流量的数量
-kubectl get pods -o wide
-# 预期：列出三个 Pod 的 IP 与所在节点
-```
-
-Deployment 变动生成或更新 ReplicaSet，ReplicaSet 保证 Pod 数量；不要直接手写 Pod，没有控制器兜底，Pod 被删或节点故障后不会自动重建。
-
-4. 滚动更新：改镜像，看状态、历史与回滚：
-
-```bash
-kubectl set image deploy/order-api api=registry.example.com/order-api:1.4.3
-# 预期：旧 Pod 逐步终止、新 Pod 逐步就绪
-kubectl rollout status deploy/order-api
-# 预期：最后一行 successfully rolled out；卡住说明有新副本没就绪
-kubectl rollout history deploy/order-api
-# 预期：列出 revision 1、revision 2 与各自镜像
-kubectl rollout undo deploy/order-api
-# 预期：回滚到上一版本
-```
-
-新 Pod 一直不就绪，rollout status 会卡住；先读 Events 找原因。
-
-5. 对照 StatefulSet、DaemonSet 的适用场景：
-
-无状态、有状态、节点级三类负载分别对应 Deployment、StatefulSet、DaemonSet，按身份与卷需求选控制器。
-
-## 三、判据表
-
-| 现象 | 最可能原因 | 先看什么 |
+| 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| apply 报 selector 与模板标签不一致 | matchLabels 和 template.labels 没写一致 | 对照 YAML 两段标签，改成完全相同的键值再 apply |
-| Deployment 的 AVAILABLE 长期少于 DESIRED | 新副本没通过就绪检查或资源不足 | get pods -o wide 看 READY，describe pod 读 Events |
-| Pod 一直 Pending、Unschedulable | 节点资源不够或有调度约束 | describe pod Events 查 FailedScheduling，get nodes -o wide 看资源 |
-| Pod 状态 ImagePullBackOff | 镜像名、tag 拼错或仓库没给凭据 | Events 看拉取失败消息，核对镜像地址与 imagePullSecret |
-| Pod 反复重启、CrashLoopBackOff | 应用启动即退出，配置错或连不上依赖 | logs --previous 读上次崩溃日志，再看退出码 |
-| rollout status 一直不结束 | 新副本不就绪，旧副本不敢全停 | 先 describe 新 Pod，修好就绪检查后更新继续推进 |
-| 回滚后行为还是旧版本 | 回滚到的 revision 不对或配置残留 | rollout history 核对 revision，undo --to-revision 指定版本 |
+| 滚动更新卡住不结束 | 新 Pod 一直没 Ready | `describe` 看探针；`rollout undo` 先回滚 |
+| 副本数不到期望 | 资源不足/污点/亲和性 | `describe pod` 看 Events |
+| StatefulSet 只起了 db-0 | db-0 未 Ready，按序等待 | 先修 db-0，别急着扩 |
+| PVC 一直 Pending | 没有可用 PV 或 StorageClass | `describe pvc` 看 Provisioning 事件 |
+| DaemonSet 少一个节点 | 该节点有污点或不可调度 | `describe ds` 看 desired/current |
+| `kubectl scale` 后又变回去 | 有 HPA 或 GitOps 在覆盖 | 检查 HPA 与同步源 |
 
-## 四、五个坑
+## 七、五个坑
 
-1. **绕过 Deployment 直接手写 Pod**
-   现象：节点故障、Pod 被删后业务不补位，副本数也没人维持。
-   原因：裸 Pod 没有控制器兜底，删除或节点异常后不会自动重建。
-   怎么避免：正式负载一律交给 Deployment 这类控制器，临时验证镜像可用 kubectl run。
+1. **改 Deployment 的 selector**
+   现象：apply 报 `selector is immutable`。
+   怎么避免：selector 一旦创建不可改，改标签就删了重建。
 
-2. **把有状态数据库塞进 Deployment**
-   现象：重建后 Pod 身份随机、卷对不上，数据连接错乱。
-   原因：Deployment 的 Pod 名字随机、存储不固定，不满足有状态身份与持久卷要求。
-   怎么避免：数据库、消息队列这类服务选 StatefulSet，配独立持久卷。
+2. **没有探针就上线**
+   现象：滚动更新把流量打到还没起来的 Pod。
+   怎么避免：readinessProbe 必备。
 
-3. **每台节点都要一份的服务用 Deployment**
-   现象：新增节点后采集或代理缺一份，监控出现空洞。
-   原因：Deployment 维持固定副本数，不会随节点数自动补 Pod。
-   怎么避免：节点级组件用 DaemonSet，由控制器按符合条件的节点全覆盖。
+3. **用 StatefulSet 跑无状态服务**
+   现象：扩缩慢、PVC 一堆。
+   怎么避免：无状态一律 Deployment。
 
-4. **改完镜像不看 rollout status 就宣布发布完成**
-   现象：控制器还在逐步替换，新副本没就绪时误以为已经全量。
-   原因：发布是否完成要看 AVAILABLE 达 DESIRED，而不是命令是否返回。
-   怎么避免：每次发布固定跑 rollout status，看到 successfully rolled out 再往下走。
+4. **直接 `kubectl edit` 改线上**
+   现象：文件和集群不一致，下次 apply 覆盖回去。
+   怎么避免：改文件 + apply，Git 作唯一来源。
 
-5. **以为三个副本挂一个也能照常滚动**
-   现象：峰值时容量不足，更新期间可用副本更少，业务被打满。
-   原因：单实例扛不住峰值，滚动更新期可用副本还会进一步减少。
-   怎么避免：按峰值容量留副本余量；需要更新期容量不减就设 maxUnavailable: 0 并多预留资源。
+5. **回滚后忘记查实际镜像**
+   现象：以为回滚了其实没有。
+   怎么避免：`jsonpath` 打出 image 确认。
 
-## 五、检查清单
+## 八、本章要点与练习
 
-```text
-[ ] 能说清 Deployment 管 ReplicaSet、ReplicaSet 管 Pod，Pod 是最小调度单位
-[ ] 知道正式负载不直接手写 Pod，裸 Pod 被删后不会自动重建
-[ ] 能写出完整 Deployment YAML，selector 与模板标签保持一致并成功 apply
-[ ] 会用 get deploy、get rs、get pods -o wide 依次核对三层对象、节点与 Pod IP
-[ ] 会用 rollout status 确认更新完成，history 看版本，undo 回滚到指定 revision
-[ ] 会 describe 控制器与 Pod，Events 按倒序从最后几条读起
-[ ] 能按 FailedScheduling、ImagePullBackOff、CrashLoopBackOff、Unschedulable 对上大致根因
-[ ] 分得清 Deployment、StatefulSet、DaemonSet 与 Job/CronJob 各自适合的场景
-[ ] 理解 maxSurge 与 maxUnavailable 对滚动更新期容量的实际影响
-[ ] 在练习目录保留各控制器 YAML 副本，改动前先在测试命名空间验证
-```
+**要点**
+
+- Pod 是多容器共享网络与卷的最小单元；initContainer 串行前置，sidecar 并行增强。
+- Deployment → ReplicaSet → Pod 三层，改镜像产生新 RS 以便回滚。
+- 滚动更新与回滚都是声明式操作，undo 也是一次发布。
+- StatefulSet 的稳定 = 名字 + 网络标识 + 专属 PVC，代价是有序启动。
+- DaemonSet 每节点一份，Job 跑完即止。
+
+**练习**
+
+1. 用 Deployment 起 3 副本，改镜像、看 RS 变化、`undo` 回滚，逐步记录。
+2. 写一个带 initContainer 的 Pod，让 init 容器等一个 Service 可解析后再启动主容器。
+3. 用 StatefulSet + headless Service 起两个副本，验证 `db-0.db-headless` 可解析、名字重启不变。

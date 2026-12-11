@@ -1,152 +1,177 @@
 ---
-title: 第 1 章 · Kubernetes 到底解决了什么问题
+title: 第 1 章 · Kubernetes 到底解决了什么问题（手把手起步）
 module: 入门篇
-summary: 讲清声明式期望状态与调谐循环，分清控制平面和节点分工，学会读懂集群现状。
-minutes: 32
+summary: 先讲清声明式与调谐循环，再装一个本地集群，用五个 kubectl 命令看懂集群、跑起第一个 Pod。
+minutes: 60
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：它替你做哪四件事
 
-把集群想成餐厅总调度：你在下单页写清楚三桌客人、每桌上这套餐，调度员负责安排出品、盯住每道菜有没有端上桌、哪道菜坏了重做，换菜单时一桌一桌换而不是全店停业。Kubernetes（简称 K8s）就是这个总调度，调度对象是跑在容器里的应用。K8s 是一个容器编排平台：你提交期望状态，即要几个副本、用什么镜像、怎么发布，它负责把副本排到合适机器上、盯住状态、坏了自愈、按节奏滚动更新。它不负责把代码打成镜像，不替你写业务逻辑，也不保证应用本身没有 Bug。
+单机 Docker 有四个绕不过去的问题：**放哪台机器、挂了谁重启、几个副本、怎么不中断换版本**。Kubernetes（下称 k8s）把这四件事变成"声明 + 自动对齐"。
 
-### 要解决的三类问题
+**核心机制只有一句话**：你写"期望状态"（要 3 个副本、镜像 v2），k8s 的控制器不断对比"实际状态"，不一致就动手修 —— 这个循环叫**调谐（reconcile）**。
 
-手动管理多台机器上的应用，痛点集中在三处：副本排到哪台机器、挂了怎么拉起来、发布怎么不停机更新。K8s 用调度解决副本落点，用自愈循环解决故障重启，用滚动更新解决版本替换。多副本、多服务、机器成规模之后，这些事手工维护成本高且容易出错，编排平台把它们变成集群的标准能力。
+这就是**声明式**和**命令式**的区别：
 
-### 容器、Pod 与节点
+| 方式 | 你做的事 | 系统做的事 |
+| --- | --- | --- |
+| 命令式 `docker run` | 一步步下指令 | 只执行，不管后续 |
+| 声明式 `kubectl apply` | 写"我要什么" | 持续对齐，挂了自动补 |
 
-容器是打包好的应用运行单元，K8s 调度的就是它。Pod 是 K8s 最小调度单位，一个或几个容器共享网络与存储，是被调度的基本盘子。节点（Node）是一台被纳入集群的机器，物理机或虚拟机，分控制平面节点和工作节点。Pod 只能排到 Ready 的节点上。
+**必须理解**：`kubectl apply` 返回 success 只代表"期望状态被接受"，不代表"已经跑起来"。所以后面每一步都要 `get` 看实际状态。
 
-### 控制平面与节点分工
+## 二、先弄懂：集群里谁在干活
 
-控制平面是集群大脑，负责存配置、做调度、驱动控制器收敛状态。API server 是集群唯一入口，所有命令和组件都通过它读写集群数据；etcd 是配置数据库，集群所有对象的期望状态都存在这里。节点组件跑在每台机器上，把控制平面的决定落到本机容器；kubelet 是每个节点上的代理，负责在本机拉镜像、起容器、上报状态。
+| 组件 | 位置 | 职责 | 白话 |
+| --- | --- | --- | --- |
+| `kube-apiserver` | 控制面 | 唯一入口，读写 etcd | 所有命令都先到它 |
+| `etcd` | 控制面 | 存全部集群状态 | 集群的"账本"，坏了就全丢 |
+| `kube-scheduler` | 控制面 | 决定 Pod 放哪个节点 | 分配工位 |
+| `controller-manager` | 控制面 | 跑各种调谐控制器 | 发现不一致就去修 |
+| `kubelet` | 节点 | 管本机容器生命周期 | 工位上的班长 |
+| `kube-proxy` | 节点 | 实现 Service 转发 | 门口的引路人 |
+| 容器运行时 | 节点 | 真正跑容器（containerd） | 干活的 |
 
-### 声明式与期望状态
+**排障方向感**：Pod 起不来先看 kubelet 所在节点和事件；Service 不通先看 kube-proxy 与 Endpoints；`kubectl` 卡住先看 apiserver 与 etcd。
 
-声明式是你只写要什么结果，不写一步步怎么做；怎么做由控制器循环完成。期望状态是 YAML 里声明的副本数、镜像、端口等目标值，是集群收敛的依据。kubectl 只是 API server 的客户端，所有改动先写入 etcd，再由各节点组件落地；绕过 API server 去机器上手动重启容器，改动会被控制器循环拉回原状。
+## 三、动手 A：起一个本地集群
 
-### 调谐循环与自愈
-
-控制器持续比对期望状态与实际状态，不一致就拉平，这个后台循环叫调谐循环。自愈就来自这个循环：副本数掉了就补起，容器退了就按策略重启。循环反复看现状、对比期望、补齐差异，集群逐渐收敛到声明的目标。命令式思路是一台台手动重启、手动改配置，等于回到手工部署；声明式做法是改期望状态，让控制器去收敛，命令式操作只适合临时排障。
-
-### K8s 的能力边界
-
-镜像仍要自己用 Dockerfile 构建并推到仓库，K8s 只负责把已存在的镜像跑起来。一台机器、一个后台程序，用 Docker Compose 或 systemd 就够；K8s 带来的调度、网络、存储复杂度是为多副本、多服务场景准备的，小场景引入它是纯负担。具体工作负载对象的 YAML 写法在后续章节，本章只讲平台定位与现状读法。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 容器 | 打包好的应用运行单元 |
-| Pod | 最小调度单位，一个或几个容器共享网络存储 |
-| 节点 | 纳入集群的机器，分控制平面与工作节点 |
-| 控制平面 | 存配置、做调度、驱动收敛的大脑 |
-| 控制器 | 比对期望与现状、不一致就拉平的循环 |
-| 声明式 | 只写目标结果，做法由循环完成 |
-| 期望状态 | 声明的副本数、镜像、端口等目标值 |
-| 调谐循环 | 看现状、对比期望、补齐差异的反复过程 |
-
-合格平台理解与把 K8s 当打包工具的差别在问题对应准、控制平面节点分清、声明式思路、边界清楚：
-
-- 合格：理解调度、自愈、滚动更新三类问题，控制平面存期望、节点组件落地，改期望状态让循环收敛，知道不打镜像不写业务。
-- 不合格：以为 K8s 编译代码，kubectl 当登录机器操作，一台台手动重启，单机单应用硬上 K8s。
-
-**底线：K8s 是容器编排平台，靠声明式期望状态与调谐循环做调度、自愈与滚动更新；控制平面存配置做调度，节点组件在本机落地；kubectl 是 API server 客户端；平台不负责打镜像与业务代码；小场景不必上 K8s。**
-
-## 二、动手：连上练习集群并读懂第一批命令
-
-1. 确认客户端装好且集群可连通：
+### 第 1 步：装工具
 
 ```bash
+# kind：用 Docker 容器当节点，最适合练习
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64
+chmod +x ./kind && sudo mv ./kind /usr/local/bin/kind
+kind version
+# 预期：kind v0.23.0 ...
+```
+
+kubectl：
+
+```bash
+curl -LO "https://dl.k8s.io/release/$(curl -Ls https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+chmod +x kubectl && sudo mv kubectl /usr/local/bin/
 kubectl version --client
-kubectl cluster-info
-# 预期：打印客户端版本与控制平面地址；connection refused 先查 kubeconfig 地址
+# 预期：Client Version: v1.x
 ```
 
-2. 列出节点读 Ready 状态：
+### 第 2 步：创建集群
 
 ```bash
+kind create cluster --name lab
+# 预期：末尾出现 "Set kubectl context to kind-lab"
+kubectl cluster-info
+# 预期：Kubernetes control plane is running at https://127.0.0.1:xxxxx
 kubectl get nodes
-kubectl get nodes -o wide
-# 预期：列出节点 NAME、STATUS、ROLES、版本；Ready 表示可承接 Pod
+# 预期：lab-control-plane   Ready   control-plane
 ```
 
-3. 列出全部命名空间的 Pod：
+`Ready` 是第一个要认的状态。`NotReady` 通常是 CNI 网络插件没起来（kind 自带 kindnet，一般不会有问题）。
+
+### 第 3 步：看全集群在跑什么
 
 ```bash
 kubectl get pods -A
-kubectl get pods -A -o wide
-# 预期：看到所有命名空间 Pod 的 READY、STATUS、RESTARTS 与所在节点
+# 预期：kube-system 下有 etcd、apiserver、scheduler、controller-manager、coredns、kindnet 等
+kubectl get ns
+# 预期：default / kube-system / kube-public / kube-node-lease
 ```
 
-4. describe 读对象 Events 段：
+`-A` 看所有命名空间，这是排障第一习惯 —— 只看 default 会漏掉系统组件。
+
+## 四、动手 B：跑第一个 Pod
+
+### 第 1 步：命令式先跑一个（只为看现象）
 
 ```bash
-kubectl describe node 节点名
-kubectl describe pod Pod名 -n 命名空间
-# 预期：Events 段按时间倒序列出创建、调度、拉镜像、启动等事件
+kubectl run hello --image=nginx:alpine --port=80
+kubectl get pod hello -w
+# 预期：ContainerCreating → Running，按 Ctrl+C 退出
+kubectl describe pod hello | tail -20
+# 预期：Events 里能看到 Scheduled / Pulled / Created / Started
 ```
 
-5. 按 Events Reason 归类问题：
+### 第 2 步：换成声明式
 
-```text
-FailedScheduling 指向调度问题
-Failed to pull image 指向镜像问题
-Killing 指向容器被终止
-# 预期：先看最后几条 Reason 与消息，再决定下一步查哪一环
+```bash
+mkdir -p ~/k8s-lab && cd ~/k8s-lab
+cat > pod.yaml <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  containers:
+    - name: web
+      image: nginx:alpine
+      ports:
+        - containerPort: 80
+EOF
+kubectl apply -f pod.yaml
+# 预期：pod/web created
+kubectl get pod web -o wide
+# 预期：READY 1/1，STATUS Running，能看到所在 NODE 与 Pod IP
 ```
 
-## 三、判据表
+### 第 3 步：五个必会命令
 
-| 现象 | 最可能原因 | 先看什么 |
+```bash
+kubectl get pod web -o yaml | head -30     # 看完整定义与状态
+kubectl describe pod web                   # 看事件与容器状态细节
+kubectl logs web                           # 看应用输出
+kubectl exec -it web -- sh                 # 进容器
+kubectl delete -f pod.yaml                 # 按文件删除
+```
+
+**注意**：直接 `kubectl run` 出来的 Pod 没有控制器管，删了就没了，也不会自愈。这正是下一章 Deployment 要解决的问题。
+
+## 五、判据表
+
+| 现象 | 含义 | 下一步 |
 | --- | --- | --- |
-| kubectl 提示 command not found | 本机没装客户端或没进 PATH | command -v kubectl，按环境补装 |
-| connection refused 到 API server | 集群没起或 kubeconfig 地址不对 | kubectl config view 核对地址，确认集群在运行 |
-| 节点 NotReady | 节点代理 kubelet 异常或资源耗尽 | describe node 看 Events 与 Conditions |
-| 业务 Pod 全是 Pending | 无可调度节点或资源不足 | get nodes 看 Ready，describe pod 查 FailedScheduling |
-| ImagePullBackOff | 镜像地址 tag 或仓库凭据不对 | describe pod 看拉取失败消息与仓库密钥 |
-| READY 0/1 但状态 Running | 容器在跑就绪检查没通过 | describe pod 看就绪探针结果与 Events |
-| Events 长时间没有新记录 | 看的对象不是出问题那个 | 核对命名空间与对象名，get pods -A 全量找 |
-| 手动重启容器后被拉回原状 | 绕过 API server 改了节点本地 | 回到改期望状态，由控制器收敛 |
+| `Pending` | 没调度成功 | `describe` 看 Events：资源不足/污点/镜像拉不到 |
+| `ContainerCreating` 很久 | 拉镜像或挂卷慢 | `describe` 看具体事件 |
+| `ImagePullBackOff` | 镜像名错/仓库需要认证 | 核对镜像地址与 imagePullSecret |
+| `CrashLoopBackOff` | 容器起来又退出 | `logs --previous` 看上次崩溃日志 |
+| `Running` 但 READY 0/1 | 探针没过 | `describe` 看 Readiness 失败原因 |
+| `kubectl` 连不上 | 上下文或 apiserver 问题 | `kubectl config current-context`、`cluster-info` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把 K8s 当成打包工具**
-   现象：新手问为什么 K8s 不帮忙编译代码。
-   原因：混淆镜像构建与集群调度。
-   怎么避免：镜像自己用 Dockerfile 构建推送，K8s 只负责把已有镜像跑起来。
+1. **以为 apply 成功就上线成功**
+   现象：CI 全绿，服务不通。
+   怎么避免：apply 之后必须 `kubectl rollout status` 或 `get pod` 验证。
 
-2. **以为 kubectl 直接登录机器操作进程**
-   现象：手动改机器上容器，改动被拉回原状。
-   原因：kubectl 只是 API server 客户端，改动先写 etcd 再落地。
-   怎么避免：所有变更经 API server 写入期望状态，不绕过它手动改节点。
+2. **只看 default 命名空间**
+   现象：找不到"消失的"组件。
+   怎么避免：习惯 `-A`。
 
-3. **用命令式思路写 K8s**
-   现象：一台台重启服务、手动改配置，回到手工部署。
-   原因：没按声明式收敛。
-   怎么避免：改 YAML 期望状态让控制器收敛，命令式操作只用于临时排障。
+3. **忘记切换 context**
+   现象：命令打到了测试集群/生产集群。
+   怎么避免：`kubectl config current-context` 常看，多集群用别名区分。
 
-4. **单机单应用也硬上 K8s**
-   现象：小场景引入调度网络存储复杂度，纯负担。
-   原因：场景与平台规模不匹配。
-   怎么避免：单机器单后台用 Compose 或 systemd，多副本多服务才上 K8s。
+4. **用 `kubectl run` 当部署手段**
+   现象：Pod 挂了不会重建。
+   怎么避免：练习可以，真实负载一律写 YAML + 控制器。
 
-5. **只看 Running 就以为服务好了**
-   现象：READY 0/1，流量接不进来，服务时好时坏。
-   原因：Running 只代表进程在跑，不代表就绪。
-   怎么避免：Running 之外看 READY、Events 与日志，确认就绪检查通过。
+5. **删集群不清理**
+   现象：本地 Docker 磁盘被 kind 节点占满。
+   怎么避免：`kind delete cluster --name lab`，并定期 `docker system df`。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 能用 version 与 cluster-info 确认客户端装好、集群可连通
-[ ] 会用 get nodes 与 -o wide 读出节点数量、Ready 状态与机器
-[ ] 会用 get pods -A 看全部命名空间，知道不加 -A 只看当前空间
-[ ] 能读懂 Pending、Running、CrashLoopBackOff、ImagePullBackOff 与 0/1
-[ ] 知道 kubectl 只是 API server 客户端，改动先写 etcd 再落地
-[ ] 会用 describe 打开 Events 段，按倒序从最后几条读起
-[ ] 能说清 K8s 负责调度自愈，不负责打镜像与业务代码
-[ ] 理解声明式与命令式的差别，改期望状态而非手动改机器
-[ ] 知道 Running 不等于就绪，READY 与 Events 要一起看
-[ ] 在练习目录保留 YAML 副本，出问题先 describe 再动手
-```
+**要点**
+
+- k8s 的核心是"声明期望状态 + 控制器持续调谐"。
+- 控制面四件套：apiserver、etcd、scheduler、controller-manager；节点三件套：kubelet、kube-proxy、运行时。
+- apply 成功 ≠ 跑起来，必须查实际状态。
+- 五个必会命令：get / describe / logs / exec / delete。
+- Pod 裸跑不自愈，需要控制器。
+
+**练习**
+
+1. 用 kind 起集群，`get pods -A` 把 kube-system 的组件与职责对应起来写一遍。
+2. 故意写错镜像名，观察 `ImagePullBackOff`，并用 describe 找到原因。
+3. 写一个 Pod YAML 起 nginx，用 `exec` 进容器改首页，再从外部验证改动只在这个 Pod 内。
