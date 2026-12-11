@@ -1,8 +1,8 @@
 ---
-title: 第 7 章 · 文件读写与异常处理
+title: 第 7 章 · 文件读写与异常处理（手把手）
 module: 熟练篇
-summary: 用 with 读写文件并指定编码，读写 JSON 与 CSV，学会异常接住、兜底与再抛出。
-minutes: 40
+summary: 从 with 写读一个文本文件开始，逐步处理编码、逐行读大文件、读写 JSON 与 CSV，再把崩溃改成可重试、可兜底的异常结构。
+minutes: 75
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,176 +10,490 @@ minutes: 40
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
-- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
-- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
+- **Python 3.10+**：`python3 -V`
+- **工作目录**：`mkdir -p ~/py-lab && cd ~/py-lab`
+- **一个可写目录**：本章会创建 `data/` 放测试文件
 
-**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
-
-> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
-
-## 一、先弄懂它是什么
-
-去图书馆借书，进门先登记领一张借阅牌，看完把书还回去、牌子注销；中途出事，管理员也得保证牌子被收回。异常处理像柜台预案：碰到可预期的意外，如文件不在、格式坏了，按预案处理；碰到没想到的问题要继续上报，而不是假装没发生。文件读写是把程序数据落盘成文件、或把文件内容读回程序；异常处理是用 `try/except` 接住可预期错误、决定兜底还是继续抛出。`with` 只保证文件用完自动关闭，不保证内容写对；`except` 只该捕获知道怎么处理的错误，裸 `except` 会把真正的 Bug 一起藏起来。
-
-### 文件句柄与 with 上下文管理器
-
-文件句柄是打开文件后拿到的操作对象，用它读或写，用完要释放。手写 `open()` 和 `close()`，中途抛异常就跳过关闭，句柄长期不释放，跑久了报 `Too many open files`。`with open(...) as f:` 是上下文管理器写法，退出块时自动关闭文件，即使块内报错也不漏。文件操作一律走 `with`，不自己开关文件。
-
-### 编码与文件模式
-
-编码是文字存成字节的规则；中文文件统一显式写 `encoding="utf-8"`，不写参数时 Windows 默认可能是 GBK，读 UTF-8 文件就乱码，换台机器又变好，很难复现。文件模式分 `r` 读、`w` 写并清空、`a` 追加、`x` 不存在才创建。`w` 一打开就先清空原文件，哪怕后面写失败，原内容也已经没了；只想追加用 `a`，想不存在才创建用 `x`。二进制图片压缩包才用 `rb`，不需要编码参数。
-
-### JSON 与 CSV 读写
-
-JSON 是结构化文本格式，用 `json` 模块读写，键值对存配置；`ensure_ascii=False` 让中文写成中文，而不是 Unicode 转义。CSV 是逗号分列的表格文本，用内置 `csv` 模块读，别手 `split(",")`；字段里带逗号会被错切，写 CSV 时 `newline=""`，读用 `csv.DictReader` 按列名取。
-
-### 异常的接住、兜底与再抛出
-
-可能出错的代码放 try，匹配到的错误放 except 处理。`else` 只在 try 没抛错时执行，`finally` 无论成败都跑清理。只捕获知道怎么处理的异常类型，处理不了就 `raise` 往上交。`raise` 把异常再抛出去交给上层，而不是悄悄吞掉。别写 `except Exception: pass`，它会把文件缺失、格式坏、拼写错全吞掉，问题藏到更后面。
-
-### 路径拼接的正确做法
-
-目录和文件名用 `/`、`\` 硬拼，换平台分隔符就错，父目录不存在还要自己建。优先用 `pathlib.Path` 拼接路径，父目录用 `mkdir(parents=True, exist_ok=True)` 一次性建好。路径里混进不可见字符会报 embedded null byte，检查文件名和字符串来源，去掉粘贴带入的空白。
-
-### 异常类型要对得上
-
-不同错误对应不同类型：路径不对或父目录不存在是 `FileNotFoundError`；JSON 被改坏、多余逗号或引号不配对是 `JSONDecodeError`；配置缺字段是 `KeyError`。捕获前先分清错误类型，别用一个宽 except 盖住所有分支。读配置缺字段可改用 `get()`，先打印读到的字典核对键名。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 文件句柄 | 打开文件后拿到的操作对象，用完释放 |
-| with | 退出块自动关闭文件的上下文写法 |
-| 编码 | 文字存成字节的规则，显式指定 utf-8 |
-| 文件模式 | r 读、w 清空写、a 追加、x 新建 |
-| JSON | 结构化文本格式，json 模块读写 |
-| CSV | 逗号分列表格文本，csv 模块解析 |
-| try/except | 接住并处理匹配到的异常 |
-| raise | 把异常再抛出交给上层 |
-
-合格文件处理与乱猜的差别在用 with 自动关闭、编码显式、格式走模块、异常按类型接、路径用 Path：
-
-- 合格：with 读写并指定 utf-8，JSON/CSV 走对应模块，except 只接能处理的类型，处理不了 raise，路径用 pathlib 拼。
-- 不合格：自己开关文件，靠默认编码，手 split 拆 CSV，裸 except 吞错，硬拼路径字符串。
-
-**底线：文件操作用 with 自动关闭；文本显式写 encoding=utf-8；JSON 用 json、CSV 用 csv 模块；except 只接可处理类型，否则 raise；路径用 pathlib 拼接并先建父目录。**
-
-## 二、动手：读写一个文件，再接住一次报错
-
-1. 写一个文本文件：
-
-```python
-with open("notes.txt", "w", encoding="utf-8") as f:
-    f.write("第一行\n")
-    f.write("第二行\n")
-# 预期：notes.txt 被创建，里面有两行中文
+```bash
+cd ~/py-lab
+python3 -V
+mkdir -p data
+# 预期：Python 3.10+，data 目录已建
 ```
 
-2. 读回来逐行处理：
+**没装 Python：**
 
-```python
-with open("notes.txt", "r", encoding="utf-8") as f:
-    for line in f:
-        print(line.rstrip())
-# 预期：依次打印两行，中间不多出空行
+```bash
+# Ubuntu / Debian
+sudo apt update && sudo apt install -y python3 python3-venv
+
+# Rocky / Alma 9
+sudo dnf install -y python3.12
+
+# 虚拟环境
+python3 -m venv .venv && source .venv/bin/activate
 ```
 
-3. 读写 JSON 配置：
+Windows：`py -3 -m venv .venv`，激活 `.venv\Scripts\activate`，命令里 `python3` 换成 `python`。
+
+## 一、先弄懂：文件、编码、异常三件事
+
+### 打开文件的两种方式
 
 ```python
-import json
-data = {"hosts": [{"name": "web1", "ip": "192.0.2.10"}]}
-with open("cfg.json", "w", encoding="utf-8") as f:
-    json.dump(data, f, ensure_ascii=False, indent=2)
-with open("cfg.json", encoding="utf-8") as f:
-    cfg = json.load(f)
-print(cfg["hosts"][0]["ip"])   # 预期：192.0.2.10
+f = open("a.txt")       # 手动关，容易忘
+f.close()
+
+with open("a.txt") as f:  # 自动关，异常也会关
+    ...
 ```
 
-4. try/except 接住错误：
+**只用 `with`**。忘记 `close()` 会导致文件句柄泄漏，程序跑久了报 `Too many open files`。
+
+### 编码：中文乱码的唯一原因
+
+Python 3 在 Linux 上默认编码是 UTF-8，但 **Windows 默认是 GBK**。同一个文件在 Windows 写、Linux 读，就会出现 `UnicodeDecodeError` 或乱码。
+
+**规则：只要读写的文件可能含中文，就显式写 `encoding="utf-8"`**，不依赖系统默认。
+
+### 文本模式 vs 二进制模式
+
+| 模式 | 说明 | 用在 |
+| --- | --- | --- |
+| `"r"` | 读文本 | 日志、配置、CSV |
+| `"w"` | 写文本，**清空原文件** | 生成新文件 |
+| `"a"` | 追加 | 写日志 |
+| `"x"` | 只在文件不存在时创建 | 防止覆盖 |
+| `"rb"/"wb"` | 二进制 | 图片、压缩包 |
+
+**`"w"` 是覆盖不是追加**，这是新手最容易丢数据的地方。
+
+### 异常处理的三段式
 
 ```python
 try:
-    with open("cfg.json", encoding="utf-8") as f:
-        cfg = json.load(f)
-except FileNotFoundError:
-    print("配置文件不存在，用默认值"); cfg = {}
-except json.JSONDecodeError as e:
-    print(f"配置格式坏了：{e}"); raise
+    可能出错的代码
+except 具体异常 as e:
+    出错了怎么办
 else:
-    print("配置读取成功")
+    没出错时执行
 finally:
-    print("清理动作无论成败都执行")
+    无论成败都执行（清理）
 ```
 
-5. 读写 CSV：
+**只接你知道怎么处理的异常**。`except Exception: pass` 会把所有错误吞掉，包括你写错的变量名。
 
-```python
+## 二、动手 A：文本文件的写与读
+
+### 第 1 步：写文件
+
+```bash
+cat > file_write.py <<'EOF'
+from pathlib import Path
+
+p = Path("data/hello.txt")
+
+with p.open("w", encoding="utf-8") as f:
+    f.write("第一行：你好\n")
+    f.write("第二行：wild-think\n")
+    f.writelines(["第三行：a\n", "第四行：b\n"])
+
+print("写入完成，大小:", p.stat().st_size, "字节")
+EOF
+python3 file_write.py
+# 预期：写入完成，大小: 约 60 字节
+```
+
+**注意 `\n`**：`write()` 不会自动换行，不写 `\n` 所有内容会挤在一行。
+
+### 第 2 步：三种读法
+
+```bash
+cat > file_read.py <<'EOF'
+from pathlib import Path
+
+p = Path("data/hello.txt")
+
+# 1. 一次读完
+text = p.read_text(encoding="utf-8")
+print("read_text:")
+print(text)
+
+# 2. 按行读成列表
+lines = p.read_text(encoding="utf-8").splitlines()
+print("行数:", len(lines))
+for i, line in enumerate(lines, 1):
+    print(f"  {i}: {line!r}")
+
+# 3. 流式逐行读（大文件唯一正确姿势）
+print("逐行读:")
+with p.open("r", encoding="utf-8") as f:
+    for line in f:
+        print("  >", line.rstrip("\n"))
+EOF
+python3 file_read.py
+# 预期：
+# read_text: 四行内容
+# 行数: 4
+#   1: '第一行：你好'
+#   ...
+# 逐行读: 四行，每行前缀 >
+```
+
+**大文件别用 `read()`**：一个 2 GB 日志读进内存会直接 OOM。`for line in f` 是按块读，内存占用恒定。
+
+### 第 3 步：编码踩坑与修复
+
+```bash
+cat > enc_bug.py <<'EOF'
+from pathlib import Path
+
+p = Path("data/gbk.txt")
+
+# 故意用 GBK 写中文
+p.write_bytes("这是 GBK 编码的内容\n".encode("gbk"))
+
+try:
+    print(p.read_text(encoding="utf-8"))
+except UnicodeDecodeError as e:
+    print("读取失败:", e)
+    print("正确读法:", p.read_text(encoding="gbk").strip())
+EOF
+python3 enc_bug.py
+# 预期：
+# 读取失败: 'utf-8' codec can't decode byte 0xd5 in position 0: invalid continuation byte
+# 正确读法: 这是 GBK 编码的内容
+```
+
+**排查乱码的顺序**：先确认文件真实编码（`file -i data/gbk.txt`），再用对应编码读，最后考虑转成 UTF-8 统一。
+
+```bash
+file -i data/gbk.txt
+# 预期：charset=iso-8859-1 或 unknown-8bit（说明不是 UTF-8）
+```
+
+### 第 4 步：追加与安全创建
+
+```bash
+cat > file_append.py <<'EOF'
+from pathlib import Path
+
+log = Path("data/app.log")
+
+# 追加：多次运行不会丢历史
+for i in range(3):
+    with log.open("a", encoding="utf-8") as f:
+        f.write(f"run {i}\n")
+
+print(log.read_text(encoding="utf-8"))
+
+# 安全创建：文件已存在就报错，防止覆盖
+try:
+    with log.open("x", encoding="utf-8") as f:
+        f.write("only if new")
+except FileExistsError as e:
+    print("已存在，拒绝覆盖:", e)
+EOF
+python3 file_append.py
+# 预期：打印三次 run 0/1/2；再打印 "已存在，拒绝覆盖"
+```
+
+## 三、动手 B：JSON 与 CSV
+
+### 第 1 步：JSON 读写
+
+```bash
+cat > json_demo.py <<'EOF'
+import json
+from pathlib import Path
+
+servers = [
+    {"name": "web-01", "ip": "10.0.0.11", "role": "web", "cpu": 35.5},
+    {"name": "db-01",  "ip": "10.0.0.21", "role": "db",  "cpu": 82.0},
+]
+
+p = Path("data/servers.json")
+
+# 写：ensure_ascii=False 才能保留中文，indent 让文件可读
+with p.open("w", encoding="utf-8") as f:
+    json.dump(servers, f, ensure_ascii=False, indent=2)
+
+print(p.read_text(encoding="utf-8"))
+
+# 读
+data = json.loads(p.read_text(encoding="utf-8"))
+print("类型:", type(data).__name__, "条数:", len(data))
+print("第一台:", data[0]["name"], data[0]["cpu"])
+EOF
+python3 json_demo.py
+# 预期：打印带缩进的 JSON；"类型: list 条数: 2"；"第一台: web-01 35.5"
+```
+
+**`ensure_ascii=False` 不加会变成 `\u4e2d\u6587`**，人能读但没法直接改。中文配置务必加。
+
+### 第 2 步：JSON 解析失败的两种典型
+
+```bash
+cat > json_bad.py <<'EOF'
+import json
+
+cases = [
+    '{"a": 1,}',                 # 多余逗号
+    "{'a': 1}",                  # 单引号
+    '{"a": 1} extra',            # 尾部多余内容
+]
+
+for s in cases:
+    try:
+        json.loads(s)
+        print("OK:", s)
+    except json.JSONDecodeError as e:
+        print(f"失败: {s!r} -> {e.msg} (line {e.lineno} col {e.colno})")
+EOF
+python3 json_bad.py
+# 预期：三条都失败，分别提示 Expecting property name / Expecting property name enclosed in double quotes / Extra data
+```
+
+**JSON 只认双引号**，Python 字典的 repr（单引号）不是合法 JSON。要互转用 `json.dumps`。
+
+### 第 3 步：CSV 读写
+
+```bash
+cat > csv_demo.py <<'EOF'
 import csv
-with open("data.csv", "w", newline="", encoding="utf-8") as f:
-    w = csv.writer(f)
-    w.writerow(["name", "size"])
-    w.writerow(["report, v2", "1024"])
-with open("data.csv", newline="", encoding="utf-8") as f:
+from pathlib import Path
+
+p = Path("data/servers.csv")
+
+rows = [
+    {"name": "web-01", "ip": "10.0.0.11", "cpu": "35.5"},
+    {"name": "db-01",  "ip": "10.0.0.21", "cpu": "82.0"},
+]
+
+# 写：newline="" 是 Windows 下防空行的关键
+with p.open("w", encoding="utf-8", newline="") as f:
+    writer = csv.DictWriter(f, fieldnames=["name", "ip", "cpu"])
+    writer.writeheader()
+    writer.writerows(rows)
+
+print(p.read_text(encoding="utf-8"))
+
+# 读
+with p.open("r", encoding="utf-8", newline="") as f:
     for row in csv.DictReader(f):
-        print(row["name"], row["size"])
-# 预期：字段带逗号也不会被错切
+        cpu = float(row["cpu"])
+        flag = "HIGH" if cpu > 80 else "ok"
+        print(f"{row['name']:8} {row['ip']:12} {cpu:5.1f} {flag}")
+EOF
+python3 csv_demo.py
+# 预期：
+# name,ip,cpu
+# web-01,10.0.0.11,35.5
+# db-01,10.0.0.21,82.0
+# web-01   10.0.0.11    35.5 ok
+# db-01    10.0.0.21    82.0 HIGH
 ```
 
-## 三、判据表
+**`newline=""` 不能省**：不加的话 Windows 上每行之间会多一个空行。
+
+## 四、动手 C：把崩溃改成可处理的异常
+
+### 第 1 步：先看没有异常处理会怎样
+
+```bash
+cat > err_crash.py <<'EOF'
+from pathlib import Path
+
+def load_config(path):
+    return Path(path).read_text(encoding="utf-8")
+
+print(load_config("data/not-exist.conf"))
+EOF
+python3 err_crash.py
+# 预期：Traceback ... FileNotFoundError: [Errno 2] No such file or directory: 'data/not-exist.conf'
+# 后面的代码全部不执行
+```
+
+### 第 2 步：分层接住具体异常
+
+```bash
+cat > err_handle.py <<'EOF'
+import json
+from pathlib import Path
+
+def load_config(path):
+    p = Path(path)
+    try:
+        text = p.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        print(f"[WARN] {p} 不存在，使用默认配置")
+        return {}
+    except PermissionError:
+        print(f"[ERROR] {p} 无读权限")
+        raise
+    except UnicodeDecodeError:
+        print(f"[ERROR] {p} 编码不是 UTF-8")
+        raise
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        print(f"[ERROR] {p} JSON 格式错: {e.msg} 第 {e.lineno} 行")
+        raise ValueError(f"配置文件格式错误: {p}") from e
+
+print("缺失文件:", load_config("data/not-exist.conf"))
+EOF
+python3 err_handle.py
+# 预期：[WARN] data/not-exist.conf 不存在，使用默认配置
+#      缺失文件: {}
+```
+
+**三个要点**：
+
+- `FileNotFoundError` 能兜底就给默认值；
+- `PermissionError`、`UnicodeDecodeError` 兜不住，打完日志要 `raise`，别假装成功；
+- `raise ... from e` 保留原始异常链，排查时能看到根因。
+
+### 第 3 步：else / finally 与重试
+
+```bash
+cat > err_finally.py <<'EOF'
+import time
+from pathlib import Path
+
+def read_with_retry(path, retries=3, delay=0.5):
+    p = Path(path)
+    for attempt in range(1, retries + 1):
+        try:
+            return p.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            print(f"第 {attempt} 次：文件还没出现，等 {delay}s")
+            time.sleep(delay)
+    raise FileNotFoundError(f"{path} 重试 {retries} 次仍不存在")
+
+# else/finally 演示
+def parse_int(s):
+    try:
+        v = int(s)
+    except ValueError:
+        print(f"不是整数: {s!r}")
+        v = None
+    else:
+        print("解析成功:", v)
+    finally:
+        print("-- 本轮结束 --")
+    return v
+
+parse_int("42")
+parse_int("abc")
+
+try:
+    read_with_retry("data/later.txt", retries=2, delay=0.2)
+except FileNotFoundError as e:
+    print("最终失败:", e)
+EOF
+python3 err_finally.py
+# 预期：
+# 解析成功: 42
+# -- 本轮结束 --
+# 不是整数: 'abc'
+# -- 本轮结束 --
+# 第 1 次：文件还没出现，等 0.2s
+# 第 2 次：文件还没出现，等 0.2s
+# 最终失败: data/later.txt 重试 2 次仍不存在
+```
+
+### 第 4 步：自定义异常，让调用方分得清
+
+```bash
+cat > err_custom.py <<'EOF'
+class ConfigError(Exception):
+    """配置相关错误基类"""
+
+class ConfigMissing(ConfigError):
+    pass
+
+class ConfigInvalid(ConfigError):
+    pass
+
+def load(name):
+    if name != "good":
+        raise ConfigMissing(f"缺少配置: {name}")
+    return {"ok": True}
+
+for n in ["good", "bad"]:
+    try:
+        print(n, "->", load(n))
+    except ConfigInvalid:
+        print(n, "-> 格式错，需要人工修")
+    except ConfigMissing as e:
+        print(n, "-> 缺失，用默认值:", e)
+EOF
+python3 err_custom.py
+# 预期：
+# good -> {'ok': True}
+# bad -> 缺失，用默认值: 缺少配置: bad
+```
+
+**自定义异常的价值**：调用方可以 `except ConfigMissing` 只处理"缺配置"，其它错误继续往上抛，不会一锅端。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| FileNotFoundError | 文件路径不对或父目录不存在 | 核对相对路径，用 Path 确认文件在不在 |
-| 中文乱码或方块 | 读写没指定 encoding | 所有文本 open 显式写 encoding=utf-8 |
-| JSONDecodeError | JSON 被改坏、逗号引号不配对 | 用 json.loads 单独解析那段文本定位行 |
-| KeyError 读配置 | 配置缺字段或键名拼写不一致 | 改用 get()，打印读到的字典核对键 |
-| embedded null byte | 路径混进不可见字符 | 检查文件名与字符串来源，去空白 |
-| CSV 字段被错切 | 用 split 而不是 csv 模块 | 改用 DictReader，写时 newline 为空 |
-| 出错却没有提示 | 裸 except 把异常吞掉 | 去掉 except Exception pass，按类型处理或 raise |
-| 句柄耗尽 Too many open files | 不用 with 未及时关闭 | 文件操作改走 with 上下文管理器 |
+| `UnicodeDecodeError` | 文件不是 UTF-8 / 没写 encoding | `file -i 文件名`，试 `gbk` |
+| 写到文件里的中文变 `\uXXXX` | JSON 没加 `ensure_ascii=False` | `json.dump(..., ensure_ascii=False)` |
+| `FileNotFoundError` | 路径相对当前工作目录 | `Path.cwd()`、用绝对路径 |
+| `PermissionError` | 文件属主/权限 | `ls -l`，别用 root 乱写 |
+| `IsADirectoryError` | 把目录当文件读 | 先 `p.is_file()` |
+| 文件内容被清空 | 用了 `"w"` 而不是 `"a"` | 检查 mode |
+| `Too many open files` | 忘了 close | 全部改 `with` |
+| CSV 多空行 | 没写 `newline=""` | 打开时加参数 |
+| 异常被吞、程序静默出错 | `except Exception: pass` | 改成具体异常并打日志 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **不用 with，自己开关文件**
-   现象：跑久了报 Too many open files，句柄长期不释放。
-   原因：中途抛异常跳过了 close。
-   怎么避免：文件操作一律走 with，退出块自动关闭，报错也不漏。
+1. **不写 encoding**
+   现象：本机好好的，换台机器就乱码或报错。
+   原因：依赖系统默认编码（Windows GBK / Linux UTF-8）。
+   怎么避免：所有 `open` 显式 `encoding="utf-8"`。
 
-2. **不写 encoding 靠默认值**
-   现象：读 UTF-8 中文乱码，换台机器又变好。
-   原因：不同系统终端默认编码不一致。
-   怎么避免：所有文本 open 显式写 encoding=utf-8，二进制才用 rb。
+2. **用 `"w"` 追加日志**
+   现象：每次运行日志只剩最后一次。
+   原因：`"w"` 先截断文件。
+   怎么避免：追加用 `"a"`，要防覆盖用 `"x"`。
 
-3. **w 模式覆盖原文件**
-   现象：写失败但原内容已经被清空丢数据。
-   原因：w 一打开就先清空。
-   怎么避免：确认要覆盖再用 w，追加用 a，不存在才创建用 x。
+3. **`read()` 读大文件**
+   现象：内存飙到几个 G 然后 OOM。
+   原因：一次性读进内存。
+   怎么避免：`for line in f` 流式处理，或分块 `f.read(8192)`。
 
-4. **裸 except 吞掉所有错误**
-   现象：程序表面跑完，问题攒到更后面才爆，查都没法查。
-   原因：except Exception pass 把缺失、损坏、拼写错全接住忽略。
-   怎么避免：只捕获能处理的类型，处理不了 raise 往上交。
+4. **裸 `except:` 一锅端**
+   现象：程序不崩，但结果就是不对，也看不到错。
+   原因：把所有异常（包括 KeyboardInterrupt、NameError）都吞了。
+   怎么避免：只接具体异常；兜不住的记录后 `raise`。
 
-5. **手拼路径字符串**
-   现象：换平台分隔符就错，父目录不存在还要自己建。
-   原因：目录文件名用斜杠硬拼。
-   怎么避免：优先 pathlib.Path 拼接，父目录 mkdir parents 一次性建好。
+5. **JSON 当 Python 字典用**
+   现象：`json.loads("{'a':1}")` 报错。
+   原因：JSON 只认双引号、不认 Python 字面量。
+   怎么避免：用 `json.dumps` 生成，别手拼字符串。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 会用 with open 读写文本文件，并显式写 encoding=utf-8
-[ ] 能说出 r、w、a、x 四种模式差别，知道 w 会先清空
-[ ] 会用 json.dump/json.load 读写配置，知道 ensure_ascii=False 作用
-[ ] 会用 csv.DictReader 读表格，不再用 split 手拆
-[ ] 能写出 try/except/else/finally，说清 else 与 finally 何时执行
-[ ] 知道只捕获能处理的异常，处理不了用 raise 继续抛出
-[ ] 能解释裸 except 的代价，不写 except Exception pass 藏 Bug
-[ ] 会用 pathlib 拼接路径并一次性建父目录
-[ ] 认得 FileNotFoundError、JSONDecodeError、KeyError 各自对应场景
-[ ] 在练习目录存过脚本，删配置、改坏 JSON 重跑两种分支
-```
+**要点**
+
+- 只用 `with open(...)`，永远显式 `encoding="utf-8"`；
+- `"w"` 覆盖、`"a"` 追加、`"x"` 防覆盖；
+- 大文件流式读，别 `read()` 全量；
+- JSON 用 `ensure_ascii=False`，CSV 用 `newline=""`；
+- 异常只接具体类型，兜不住要 `raise`，重试用循环 + 退避。
+
+**练习**
+
+1. 写一个函数，把 `data/` 下所有 `.log` 文件按行合并到一个 `all.log`，保留原文件名前缀。
+2. 生成 10 万行 CSV，再用 `DictReader` 统计每台主机的平均 CPU，比较一次性读与流式读的内存差异。
+3. 故意造一个 GBK 文件，写脚本自动检测编码并转成 UTF-8。
+4. 给"读配置"函数加重试：文件不存在时等 1 秒重试 3 次，仍失败抛自定义异常。
+5. 用 `try/except/else/finally` 写一个"安全写文件"函数：写失败不残留半个文件（先写临时文件再 `replace`）。

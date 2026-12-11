@@ -1,8 +1,8 @@
 ---
-title: 第 11 章 · 自己装一个集群：kubeadm 从零到可用
+title: 第 11 章 · 自己装一个集群：kubeadm 从零到可用（手把手）
 module: 熟练篇
-summary: kubeadm 初始化、加节点、装 CNI，含升级、回滚与初始化失败排查。
-minutes: 55
+summary: 两台空机器，从关 swap、装 containerd、配内核参数开始，逐步 kubeadm init、装 Flannel、join worker，每步给预期输出与初始化失败的排查路径。
+minutes: 110
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,169 +10,403 @@ minutes: 55
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 机器要求（两台）
 
-- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
-- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
-- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+本章从"空机器"装起，**不能用 kind**，必须两台真实/虚拟 Linux。
 
-**还没有集群？** 两种方式：
-
-- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
-- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
-
-> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
-
-## 一、先弄懂它是什么
-
-把装集群想成搭一套共享工作台：控制平面是调度与台账中心，工作节点是干活的工位，网络插件负责工位之间互相喊话，kubeadm 是把这些部件按标准组装起来的工具。从零到可用，要先把每台机器的基础环境收拾干净，再初始化控制平面、装网络、加入工作节点，最后按五项验收确认真的能用。本章讲 kubeadm init 的前置条件、容器运行时配置、Pod 网段与 CNI 选择、join 令牌、kubeconfig 与权限，以及装完必验的节点、CoreDNS、CNI、DNS 解析、Pod 通信。生产高可用控制平面另有章节，这里聚焦单控制平面集群跑通。
-
-### 集群组件与 kubeadm 角色
-
-控制平面跑 kube-apiserver、etcd、kube-controller-manager、kube-scheduler；工作节点跑 kubelet、容器运行时与 kube-proxy。kubeadm 负责初始化控制平面、生成证书与令牌、输出加入命令，不替代 CNI 网络插件，也不安装运行时本身。`kubeadm init` 拉起控制平面组件，`kubeadm join` 用令牌把节点加入集群。组件版本要与 kubeadm 版本匹配，节点间时间同步、主机名解析与端口互通是前置条件。
-
-### 前置：swap 与内核参数
-
-Kubernetes 默认要求关闭 swap：kubelet 在开启 swap 的节点上可能异常或拒绝启动，先临时停用并在 fstab 里注释掉 swap 条目。内核参数按容器网络要求开启：桥接网桥过滤、转发，加载对应模块，配置持久化加载。时间用 chrony 或 systemd-timesyncd 同步，证书与调度依赖正确时间。主机名唯一且可互相解析，防火墙放行 apiserver、节点通信与 CNI 所需端口。基础环境没收拾干净，init 或节点加入会在中途报错。
-
-### 容器运行时与 cgroup 驱动
-
-每台节点先装容器运行时，本批以 containerd 为例。kubelet 与运行时的 cgroup 驱动要一致，推荐 systemd 驱动；containerd 配置 `SystemdCgroup = true`，与 kubelet 配置对齐。驱动不一致会导致容器生命周期管理异常，节点 NotReady。运行时先能拉取基础镜像，再谈 kubelet 接入。镜像仓库地址、沙箱镜像版本按发行版文档核对，版本错配会拉不到 pause 镜像。
-
-### init 参数与 CNI 网段
-
-`kubeadm init` 指定 `--apiserver-advertise-address` 与 `--pod-network-cidr`，Pod 网段要与所选 CNI 默认网段一致，否则插件与集群网段冲突。CNI 在 init 之后安装：常用插件各有默认网段与模式，先选定插件再回填对应 cidr。控制平面组件镜像版本由 kubeadm 拉取，离线环境要预先导入镜像。init 成功后会输出 join 命令与管理员 kubeconfig 位置；网段与 CNI 不匹配，Pod 会一直起不来或跨节点不通。
-
-### join 令牌与节点加入
-
-控制平面 init 输出的 join 命令带令牌与哈希，工作节点执行后加入集群。令牌有时效，过期可在控制平面用 `kubeadm token create` 重新生成；加入时还要核对 CA 证书哈希。节点加入后先在控制平面看节点状态，NotReady 多半是运行时、cgroup 驱动或 CNI 未就绪。多控制平面高可用加入另有参数，本批工作节点用标准 join。
-
-### kubeconfig 与装完验收五项
-
-init 完成后 admin kubeconfig 放在 `/etc/kubernetes/admin.conf`，复制到用户 `.kube/config` 即可用 kubectl 访问集群；权限按集群角色控制，不把 admin 配置到处分发。装完必验五项：节点都 Ready、CoreDNS 副本运行、CNI 插件就绪、Pod 域名能解析、跨节点 Pod 能互通。五项全过才算可用；缺一项继续排查，不要急于部署业务。
-
-## 二、动手：用 kubeadm 装出一个可用集群
-
-1. 节点前置：关 swap、配内核参数与时间同步：
-
-所有工作节点与控制平面先做同一套基础准备。
+| 节点 | 配置 | 说明 |
+| --- | --- | --- |
+| master（控制面） | 2 核 2 GB 起，推荐 2C4G | 2G 能跑，但装完 CNI 后偏紧 |
+| worker | 2 核 2 GB | 只跑业务 Pod |
+| 网络 | 两机能互通，master 能出网 | 拉镜像、装包都要网 |
 
 ```bash
-swapoff -a
-# 并在 /etc/fstab 注释 swap 条目
-cat <<EOF >/etc/sysctl.d/k8s.conf
-net.bridge.bridge-nf-call-iptables=1
-net.bridge.bridge-nf-call-ip6tables=1
-net.ipv4.ip_forward=1
+hostnamectl   # 两台分别设 master / worker
+ip -br a      # 记下 master 的 IP，比如 10.0.0.10
+ping -c 2 <另一台IP>
+# 预期：能通，丢包 0%
+```
+
+**没有两台机器？** 用虚拟机开两台（VirtualBox/VMware 都行），网络选"桥接"或"NAT + 端口转发"，确保两机能互 ping。云主机记得安全组放行内网互通。
+
+- **系统**：Ubuntu 22.04 / Debian 12，或 Rocky 9 / Alma 9。**CentOS 7 不建议**：内核太旧，kubeadm 从 1.25 起对 cgroup 与内核参数要求更高。
+- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/)（概念）、[第 10 章](/wild-think/learn/kubernetes/10-rbac-security/)（装完要配权限）。
+
+## 一、先弄懂：kubeadm 到底装了什么
+
+`kubeadm` 不是"一键装 K8s 的魔法"，它只做三件事：
+
+1. **生成证书与配置**：CA、apiserver、etcd、kubelet 的证书，全部落到 `/etc/kubernetes/pki`；
+2. **起静态 Pod**：apiserver、controller-manager、scheduler、etcd 由 kubelet 以静态 Pod 方式拉起；
+3. **生成 join 命令**：让 worker 用 token 加入。
+
+它**不装**：容器运行时（containerd）、CNI 网络插件、Ingress、监控。这些要自己补——所以"init 成功但节点 NotReady"是正常现象，装完 CNI 才 Ready。
+
+### 集群里各组件的位置
+
+| 组件 | 跑在哪 | 作用 |
+| --- | --- | --- |
+| etcd | master（静态 Pod） | 存所有集群状态 |
+| kube-apiserver | master（静态 Pod） | 唯一入口，所有请求走它 |
+| kube-controller-manager | master（静态 Pod） | 控制器循环 |
+| kube-scheduler | master（静态 Pod） | 决定 Pod 调度到哪 |
+| kubelet | 每个节点（systemd 服务） | 管本节点容器 |
+| containerd | 每个节点（systemd 服务） | 真正跑容器 |
+| kube-proxy / CNI | 每个节点（DaemonSet/Pod） | 网络与转发 |
+
+**关键认知**：kubelet 是 systemd 服务，不是 Pod；apiserver 是 Pod，但由 kubelet 拉起（静态 Pod）。这两层别混。
+
+### 三个前置条件，少一个都起不来
+
+- **swap 必须关**：kubelet 默认拒绝在开着 swap 的机器上启动；
+- **cgroup driver 必须一致**：containerd 用 `systemd`，kubelet 也要 `systemd`；
+- **br_netfilter 与 ip_forward**：不开的话 Pod 跨节点不通、Service 转发失效。
+
+## 二、动手 A：两台机器都做的基础配置
+
+以下命令**两台机器都要执行**。
+
+### 第 1 步：关 swap、设主机名、同步时间
+
+```bash
+# 关 swap（临时 + 永久）
+sudo swapoff -a
+sudo sed -i '/\sswap\s/s/^/#/' /etc/fstab
+free -h
+# 预期：Swap 行 total 0B
+
+# 主机名（master 上）
+sudo hostnamectl set-hostname master
+# worker 上
+sudo hostnamectl set-hostname worker
+```
+
+```bash
+# 时间同步（Ubuntu）
+sudo apt install -y chrony && sudo systemctl enable --now chrony
+# Rocky
+sudo dnf install -y chrony && sudo systemctl enable --now chronyd
+
+chronyc tracking | head -3
+# 预期：Leap status : Normal
+```
+
+### 第 2 步：内核模块与 sysctl
+
+```bash
+cat <<EOF | sudo tee /etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
 EOF
-sysctl --system
-timedatectl set-ntp true
+
+sudo modprobe overlay
+sudo modprobe br_netfilter
+
+cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+
+sudo sysctl --system
+# 预期：最后几行显示上述三个参数被写入
+
+sysctl net.ipv4.ip_forward
+# 预期：net.ipv4.ip_forward = 1
+
+lsmod | grep -E 'overlay|br_netfilter'
+# 预期：两个模块都在
 ```
 
-主机名唯一、节点间可解析；防火墙按文档放行端口，时间不同步会让证书校验异常。
+### 第 3 步：装并配置 containerd
 
-2. 装 containerd 并对齐 systemd cgroup 驱动：
+```bash
+# Ubuntu / Debian
+sudo apt install -y containerd
 
-运行时先自检验能拉镜像，cgroup 驱动与 kubelet 保持一致。
+# Rocky / Alma 9
+sudo dnf install -y containerd
 
-```toml
-# containerd config.toml 中 SystemdCgroup = true
-[plugins."io.containerd.grpc.v1.cri"]
-  SystemdCgroup = true
+sudo mkdir -p /etc/containerd
+containerd config default | sudo tee /etc/containerd/config.toml >/dev/null
+
+# 关键两处：SystemdCgroup 改 true，sandbox 镜像换成国内可达的（可选）
+sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+grep SystemdCgroup /etc/containerd/config.toml
+# 预期：SystemdCgroup = true
+
+sudo systemctl enable --now containerd
+sudo systemctl status containerd --no-pager | head -5
+# 预期：active (running)
+```
+
+**为什么必须改 `SystemdCgroup`**：kubelet 默认用 systemd 管理 cgroup，containerd 默认用 cgroupfs，两者不一致会导致 kubelet 起不来、Pod 反复重启。
+
+### 第 4 步：装 kubelet / kubeadm / kubectl
+
+```bash
+# Ubuntu / Debian
+sudo apt install -y apt-transport-https ca-certificates curl gpg
+sudo mkdir -p /etc/apt/keyrings
+curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.29/deb/Release.key \
+  | sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.29/deb/ /' \
+  | sudo tee /etc/apt/sources.list.d/kubernetes.list
+sudo apt update
+sudo apt install -y kubelet kubeadm kubectl
+sudo apt-mark hold kubelet kubeadm kubectl
 ```
 
 ```bash
-systemctl enable --now containerd
-# 预期：运行时活跃；再核对 pause 镜像与仓库配置
+# Rocky / Alma 9
+cat <<EOF | sudo tee /etc/yum.repos.d/kubernetes.repo
+[kubernetes]
+name=Kubernetes
+baseurl=https://pkgs.k8s.io/core:/stable:/v1.29/rpm/
+enabled=1
+gpgcheck=1
+gpgkey=https://pkgs.k8s.io/core:/stable:/v1.29/rpm/repodata/repomd.xml.key
+exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni
+EOF
+
+sudo setenforce 0
+sudo sed -i 's/^SELINUX=enforcing$/SELINUX=permissive/' /etc/selinux/config
+
+sudo dnf install -y kubelet kubeadm kubectl --disableexcludes=kubernetes
+sudo systemctl enable --now kubelet
 ```
 
-驱动不一致时节点 NotReady，回到 containerd 与 kubelet 的 cgroup 配置逐项对齐。
+```bash
+kubeadm version
+# 预期：kubeadm version: &version.Info{Major:"1", Minor:"29", ...}
+kubelet --version
+# 预期：Kubernetes v1.29.x
+```
 
-3. 初始化控制平面并选定 CNI 网段：
+**版本必须三个一致**（kubelet / kubeadm / kubectl）。不一致时 `kubeadm init` 会警告甚至失败。
 
-按所选 CNI 默认网段填 pod-network-cidr，init 后先装网络插件。
+## 三、动手 B：初始化控制面
+
+### 第 1 步：预检
 
 ```bash
-kubeadm init \
+# 只在 master 上
+sudo kubeadm init --dry-run
+```
+
+重点看输出末尾：`[preflight] All checks passed`。若报错：
+
+| 报错 | 原因 | 处置 |
+| --- | --- | --- |
+| `[ERROR Swap]: running with swap on is not supported` | swap 没关 | `swapoff -a` 并注释 fstab |
+| `[ERROR FileContent--proc-sys-net-bridge...]` | br_netfilter 没开 | 回到第 2 步 |
+| `[ERROR Port-6443] Port 6443 is in use` | 有旧的 apiserver / 别的服务占用 | `ss -ltnp \| grep 6443` 找到并停掉 |
+| `[ERROR CRI]: container runtime is not running` | containerd 没起 | `systemctl status containerd` |
+
+### 第 2 步：正式 init
+
+```bash
+sudo kubeadm init \
   --apiserver-advertise-address=10.0.0.10 \
-  --pod-network-cidr=10.244.0.0/16
+  --pod-network-cidr=10.244.0.0/16 \
+  --kubernetes-version=v1.29.0
 ```
+
+```text
+预期最后几行：
+Your Kubernetes control-plane has initialized successfully!
+
+To start using your cluster, you need to run the following as a regular user:
+
+  mkdir -p $HOME/.kube
+  sudo cp -i /etc/kubernetes/admin.conf $HOME/.kube/config
+  sudo chown $(id -u):$(id -g) $HOME/.kube/config
+
+Then you can join any number of worker nodes by running the following on each as root:
+
+kubeadm join 10.0.0.10:6443 --token xxxxxx.xxxxxxxx \
+        --discovery-token-ca-cert-hash sha256:xxxx
+```
+
+**把最后那条 `kubeadm join` 整条复制下来存好**，token 默认 24 小时过期。
+
+### 第 3 步：配 kubeconfig
 
 ```bash
 mkdir -p $HOME/.kube
 sudo cp -i /etc/kubernetes/admin.conf $HOME/.kube/config
 sudo chown $(id -u):$(id -g) $HOME/.kube/config
-# 预期：kubectl 可访问集群；随后按文档装选定的 CNI 插件
-```
 
-init 失败先看日志里是镜像拉取、端口占用还是前置参数问题；CNI 未装前节点处于 NotReady 属正常。
-
-4. 工作节点 join，并完成五项验收：
-
-用 init 输出的命令加入；令牌过期就重新生成，加入后逐项验收。
-
-```bash
-# 控制平面：过期令牌重新生成
-kubeadm token create --print-join-command
-# 工作节点：执行输出的 join 命令
 kubectl get nodes
-# 预期：节点加入；状态转为 Ready 在 CNI 就绪后
+# 预期：master   NotReady   control-plane   1m
 ```
+
+**`NotReady` 是正常的**——还没装 CNI。
 
 ```bash
 kubectl get pods -n kube-system
-# 预期：CoreDNS 与 CNI 插件运行；再起测试 Pod 验 DNS 与跨节点通信
+# 预期：etcd、kube-apiserver、kube-controller-manager、kube-scheduler 是 Running
+#       coredns 是 Pending（等 CNI）
 ```
 
-验收五项：节点 Ready、CoreDNS 运行、CNI 就绪、Pod 能解析域名、跨节点 Pod 互通；任一项不通过回到对应层排查。
+### 第 4 步：装 Flannel
 
-## 三、判据表
+```bash
+kubectl apply -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+# 预期：namespace/kube-flannel created，多个资源 created
+
+kubectl get pods -n kube-flannel
+# 预期：kube-flannel-ds-xxxx   1/1   Running
+```
+
+如果拉不到镜像，先手动拉：
+
+```bash
+docker pull docker.io/flannel/flannel:v0.24.0
+docker pull docker.io/flannel/flannel-cni-plugin:v1.4.0-flannel1
+# containerd 用 crictl：
+# sudo crictl pull docker.io/flannel/flannel:v0.24.0
+```
+
+```bash
+kubectl get nodes
+# 预期：master   Ready   control-plane   3m
+kubectl get pods -n kube-system
+# 预期：coredns 变成 Running
+```
+
+**master 默认不可调度**，实验单机可以打掉污点：
+
+```bash
+kubectl taint nodes master node-role.kubernetes.io/control-plane:NoSchedule-
+```
+
+## 四、动手 C：加入 worker 并验证
+
+### 第 1 步：在 worker 上执行 join
+
+```bash
+# 在 worker 上，粘贴 init 输出的那条命令
+sudo kubeadm join 10.0.0.10:6443 --token xxxxxx.xxxxxxxx \
+  --discovery-token-ca-cert-hash sha256:xxxx
+```
+
+```text
+预期最后一行：
+This node has joined the cluster
+```
+
+**join 失败怎么办**：
+
+| 报错 | 原因 | 处置 |
+| --- | --- | --- |
+| `connection refused` | master 6443 不通 / 防火墙 | 放行 6443、10250、8472/UDP |
+| `x509: certificate has expired` | token 过期 | master 上 `kubeadm token create --print-join-command` 重新生成 |
+| `[ERROR CRI]: container runtime is not running` | worker 的 containerd 没起 | `systemctl enable --now containerd` |
+| `[ERROR Swap]` | worker 没关 swap | 回到第二节第 1 步 |
+| `port 10250 is in use` | 有旧 kubelet | `systemctl stop kubelet`，清理后重试 |
+
+### 第 2 步：验证集群
+
+```bash
+kubectl get nodes -o wide
+# 预期：master、worker 都 Ready，INTERNAL-IP 正确
+
+kubectl get pods -A
+# 预期：kube-system 与 kube-flannel 下所有 Pod Running
+```
+
+### 第 3 步：跑一个跨节点验证的 Deployment
+
+```bash
+kubectl create deployment web --image=nginx:1.25-alpine --replicas=2
+kubectl scale deployment web --replicas=4
+
+kubectl get pods -o wide
+# 预期：4 个 Pod 分布在 master 与 worker 上（去掉污点后）
+
+kubectl expose deployment web --port=80 --type=NodePort
+kubectl get svc web
+# 预期：PORT(S) 80:3xxxx/TCP，记下 NodePort
+```
+
+```bash
+# 在另一台机器上访问（IP 换成节点 IP，端口换成 NodePort）
+curl -sS -o /dev/null -w '%{http_code}\n' http://10.0.0.11:3xxxx
+# 预期：200
+```
+
+### 第 4 步：证书与节点维护
+
+```bash
+# 看证书到期时间
+sudo kubeadm certs check-expiration
+# 预期：列出 apiserver、etcd 等证书的 RESIDUAL TIME
+
+# 续期（升级前必做）
+sudo kubeadm certs renew all
+
+# 看 join token
+kubeadm token list
+# 预期：TOKEN  TTL  EXPIRES  ...
+```
+
+**升级顺序**（了解即可，别在实验集群练）：先升 master 的 kubeadm → `kubeadm upgrade plan` → `kubeadm upgrade apply` → 升 kubelet/kubectl → 再逐台升 worker（先 drain）。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| kubelet 起不来或节点 NotReady | swap 未关、cgroup 驱动不一致 | 查 swap 状态、containerd SystemdCgroup 与 kubelet 配置 |
-| init 中途拉不到镜像 | 仓库地址、pause 镜像版本或网络问题 | 看 init 日志，核对镜像仓库与沙箱镜像版本 |
-| Pod 跨节点不通 | CNI 未装或网段与 pod-network-cidr 不符 | 查 CNI 插件状态，核对插件默认网段 |
-| 工作节点 join 报令牌无效 | 令牌过期或 CA 哈希不符 | 控制平面重新 create token，核对 join 参数 |
-| kubectl 无法访问 API | kubeconfig 未复制或权限不对 | 核对 admin.conf 路径与 .kube/config 属主 |
-| CoreDNS Pending | 节点资源不足或 CNI 未就绪 | 看节点可分配量与 kube-system 插件状态 |
-| 证书时间校验失败 | 节点时间未同步 | timedatectl 核对时间与时区，开启 NTP |
+| `kubeadm init` 报 swap | swap 没关 | `free -h`、`/etc/fstab` |
+| 节点一直 NotReady | CNI 没装 / Pod 没起 | `kubectl get pods -n kube-flannel` |
+| coredns 一直 Pending | 同上，等 CNI | `kubectl describe pod -n kube-system coredns-xxx` |
+| kubelet 反复重启 | cgroup driver 不一致 | `journalctl -u kubelet -n 50`，查 `SystemdCgroup` |
+| join 报 token 过期 | 超过 24 小时 | `kubeadm token create --print-join-command` |
+| Pod 跨节点不通 | 8472/UDP 被防火墙拦 | 放行 VXLAN 端口，`ip route` 看路由 |
+| `kubectl` 报 `connection refused` | kubeconfig 没配 / apiserver 没起 | `ls ~/.kube/config`，`crictl ps` 看 apiserver |
+| 节点磁盘压力驱逐 Pod | 镜像与日志占满 | `df -h`，`crictl rmi --prune` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **忘了关 swap 就装 kubelet**
-   现象：kubelet 启动异常，节点反复 NotReady。
-   原因：容器运行时与调度依赖关闭 swap，临时停用还没改 fstab。
-   怎么避免：swapoff 并注释 fstab 条目，重启后仍保持关闭再装组件。
+1. **不关 swap 直接 init**
+   现象：kubelet 起不来，`journalctl` 里全是 `running with swap on is not supported`。
+   原因：kubelet 的硬性检查。
+   怎么避免：`swapoff -a` + 注释 fstab，重启后再确认。
 
-2. **运行时与 kubelet cgroup 驱动不一致**
-   现象：容器生命周期异常，节点状态不稳。
-   原因：一边 systemd 驱动，另一边 cgroupfs 驱动。
-   怎么避免：两边统一为 systemd，改完重启运行时与 kubelet 核对。
+2. **containerd 与 kubelet 的 cgroup 不一致**
+   现象：init 成功，但 kubelet 一直 CrashLoop，节点 NotReady。
+   原因：containerd 用 cgroupfs、kubelet 用 systemd。
+   怎么避免：`SystemdCgroup = true`，改完 `systemctl restart containerd`。
 
-3. **pod-network-cidr 与 CNI 默认网段冲突**
-   现象：Pod 起不来或跨节点网络不通。
-   原因：先选了插件却填错网段，两套网络地址打架。
-   怎么避免：先定 CNI 插件，按其默认网段回填 init 参数。
+3. **init 完就以为集群好了**
+   现象：节点 NotReady，coredns Pending，以为装失败。
+   原因：kubeadm 不装 CNI。
+   怎么避免：init 后立刻装 Flannel/Calico，再 `get nodes`。
 
-4. **节点加入后不看五项验收就部署业务**
-   现象：业务上线后 DNS 或 Pod 通信接连出问题。
-   原因：CoreDNS、CNI、跨节点互通尚未验证。
-   怎么避免：按节点、CoreDNS、CNI、DNS、Pod 通信五项逐项验收通过再上业务。
+4. **token 存太久导致 join 失败**
+   现象：第二天加节点报 `token expired`。
+   原因：默认 TTL 24 小时。
+   怎么避免：加节点前 `kubeadm token create --print-join-command` 现取。
 
-5. **admin kubeconfig 随意分发**
-   现象：普通账号拿到集群全权访问凭据。
-   原因：把 admin.conf 当作普通配置到处拷贝。
-   怎么避免：kubectl 配置按需复制，用户权限走角色绑定，admin 配置受控保管。
+5. **master 上跑满业务**
+   现象：控制面被业务 Pod 拖垮，apiserver 超时。
+   原因：打掉污点后又没做资源预留。
+   怎么避免：实验可以，生产保留污点；至少给 kube-system 配 requests/limits。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-1. [ ] 能说清控制平面与工作节点各自跑哪些组件
-2. [ ] 会在所有节点关 swap、配内核转发参数并开启时间同步
-3. [ ] 装 containerd 并把 SystemdCgroup 与 kubelet cgroup 驱动对齐
-4. [ ] 知道 --pod-network-cidr 要与所选 CNI 默认网段一致
-5. [ ] init 后能复制 admin.conf 为 kubeconfig 并使用 kubectl
-6. [ ] 会用 kubeadm token create 重新生成过期 join 命令
-7. [ ] 工作节点 join 后能在控制平面看到并转为 Ready
-8. [ ] 装完核对节点 Ready、CoreDNS 运行、CNI 插件就绪
-9. [ ] 验证过 Pod 域名解析与跨节点 Pod 通信
-10. [ ] 能按验收五项判断集群是否真正可用，而非仅组件在跑
+**要点**
+
+- kubeadm 只装控制面与证书，CNI 与运行时自己补；
+- 三个前置：关 swap、cgroup 一致、br_netfilter + ip_forward；
+- 版本三件套必须一致（kubelet/kubeadm/kubectl）；
+- init 后 NotReady 正常，装完 CNI 才 Ready；
+- join token 24 小时过期，现用现取。
+
+**练习**
+
+1. 从零重装一遍，记录从 `kubeadm init` 到节点 Ready 的总耗时。
+2. 故意不装 CNI，观察 coredns 的 Pending 事件，再装上验证恢复。
+3. 把 `SystemdCgroup` 改回 false，重启后观察 kubelet 报错，再改回来。
+4. 用 `kubectl taint` 恢复 master 的 NoSchedule，验证新 Pod 不再调度上去。
+5. 跑 `kubeadm certs check-expiration`，记录所有证书到期时间。

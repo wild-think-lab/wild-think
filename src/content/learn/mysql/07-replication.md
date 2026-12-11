@@ -1,8 +1,8 @@
 ---
-title: 第 7 章 · 复制与高可用：主从、延迟与切换
+title: 第 7 章 · 复制与高可用：主从搭建到切换（手把手）
 module: 熟练篇
-summary: 讲清主从搭建步骤与复制状态关键列，归纳延迟三类来源，理解读写分离与强制走主库的场景。
-minutes: 50
+summary: 用两个 MySQL 实例从零搭主从：配 server-id、建复制账号、一致性备份、CHANGE REPLICATION SOURCE、验证同步，再讲延迟来源与手动切换。
+minutes: 100
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,178 +10,353 @@ minutes: 50
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
-- **库表**：已建 `shop` 库（第 1、2 章）
-- **权限**：能建库建表（root 或有 DDL 权限的账号）
+主从至少要**两个 MySQL 实例**。下面用 Docker 起两个最省事，没有 Docker 就用两台虚拟机。
 
-**还没装？两条路**：
+| 方案 | 需要 | 适合 |
+| --- | --- | --- |
+| A 同机两个容器（本章按这条写） | Docker、4 GB 内存 | 单机练习 |
+| B 两台虚拟机 / 云主机 | 各装 MySQL 8.0 | 更接近生产 |
 
-- **路线 A（裸机）**：`sudo dnf install -y mysql-server` 或 `sudo apt install -y mysql-server`，然后 `systemctl enable --now mysqld`。
-- **路线 B（Docker）**：`docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD=*** -p 3306:3306 mysql:8.0`，再用 `docker exec -it mysql8 mysql -uroot -p` 进入。
-
-> 两种方式 SQL 完全一样，只是"怎么进到客户端"不同。
-
-## 一、先弄懂它是什么
-
-想象复印店：主库是那份原稿，从库是几份复印件，原稿每改一笔，复印件都要跟着描一遍才一致。MySQL 主从复制就是主库把变更写进自己的变更日志，从库连上去拉取日志、按顺序重放，从而得到一份持续更新的数据副本；读流量可以分摊到从库，但副本追上主库需要时间，延迟是常态而不是故障。复制由主库写 binlog、从库 IO 线程拉取落地成 relay log、从库 SQL 线程回放三步组成；它解决读扩展和冗余备份，但不保证从库与主库实时一致。本章讲搭建、延迟来源与读写分离；备份恢复演练在备份章节，自动切换与脑裂防护在高可用章节。
-
-### 复制链路三步
-
-binlog 是主库记录每次数据变更的日志，复制的源头，格式常见为 ROW。relay log 是从库 IO 线程拉回的 binlog 先落地成中继日志，SQL 线程再回放它。回放是从库把 relay log 里的变更按顺序重新执行一遍，追上主库进度。IO 线程负责拉 binlog，SQL 线程负责回放，两个线程都正常运行才算链路通。
-
-### server-id、GTID 与复制位点
-
-server-id 是实例唯一编号，主从之间必须不同，复制靠它识别节点。GTID 是全局事务 ID，每个事务在集群内有唯一编号，从库按编号自动定位位点。复制位点是 binlog 文件名加偏移量标记回放进度；GTID 模式下用事务编号代替。GTID 模式下不用手工记 file 加 pos，从库连上主库后用 SOURCE_AUTO_POSITION=1 自动补齐缺失事务。
-
-### 异步与半同步复制
-
-异步复制是主库提交后不等从库确认就返回，主库宕机可能丢最后一段未传的日志。半同步复制是至少一个从库确认收到 binlog 主库才返回，超时后退化为异步。两者取舍在数据安全与写入延迟之间：异步性能好但有丢段风险，半同步更稳但受从库确认与网络影响。
-
-### 复制状态关键列
-
-启动后看状态，四个关键列决定链路是否正常。Replica_IO_Running 与 Replica_SQL_Running 均为 Yes 才算链路通；Seconds_Behind_Source 是延迟秒数；Last_Error 有内容先看报错行与对应位点。IO 线程停在 Connecting 多为网络或账号问题，SQL 线程停多为回放冲突。
-
-### 延迟三类主要来源
-
-一是大事务与长 DDL：主库一条更新百万行或改表结构，从库只能等整条事务回放完，延迟集中出现。二是回放线程粒度：老版本 SQL 线程单线程串行重放，主库并发写入在从库排队，开并行复制能缓解，但按组提交粒度并行，跨组事务仍串行。三是从库自身慢查询与锁：从库跑报表、长查询占 CPU 或 IO 或持锁，回放线程被挤在后面。网络与 IO 抖动是补充来源。
-
-### 读写分离与强制走主库
-
-读写分离是写走主库、读分摊到从库的部署方式，要接受副本延迟。常见两种做法：应用侧多数据源，代码里维护两个数据源，查走从库、写走主库；或中间件代理层按语句类型路由。延迟期间从库是旧数据，写后立即读、资金核对、刚下单要看订单这类场景必须强制走主库。
-
-### 从库只读与结构一致边界
-
-从库应开 read_only 与 super_read_only，防止有人直连从库改数据导致分叉。主从表结构与过滤规则要严格一致：主库有的库表从库没有，回放到对应语句直接停止。read_only 不影响复制线程回放，但超级用户仍需 super_read_only 进一步限制。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| binlog | 主库记录变更的日志，复制源头 |
-| relay log | 从库拉回的中继日志，SQL 线程回放它 |
-| 回放 | 从库按顺序重放变更追上主库 |
-| server-id | 实例唯一编号，主从必须不同 |
-| GTID | 全局事务 ID，按编号自动定位位点 |
-| 异步复制 | 主库提交不等从库确认即返回 |
-| 半同步复制 | 至少一从库确认收到才返回，超时退化 |
-| 读写分离 | 写走主库、读分摊从库，接受延迟 |
-| 复制位点 | binlog 文件名加偏移，GTID 用事务编号 |
-| 脑裂 | 两节点都被当主库接受写入，数据分叉 |
-
-合格复制架构与忽视延迟的差别在链路状态、延迟判读、结构一致、读写边界、从库只读：
-
-- 合格：两线程都 Yes，延迟结合 relay 空间与位点判断，主从结构过滤一致，写后读与资金查询走主库，从库开只读。
-- 不合格：只信延迟秒数，结构过滤不一致，所有读压从库不管延迟，从库跑大报表不限流，复制账号授权过宽。
-
-**底线：复制分 binlog、IO 拉取、SQL 回放三步；两线程都 Yes 链路才通；延迟看大事务、回放粒度、从库负载三类来源；并行复制缓解回放排队；写后立即读与资金核对强制走主库；从库开只读，结构与过滤规则两边一致。**
-
-## 二、动手：搭一套主从并读懂复制状态
-
-1. 确认版本、编号与网络互通：
-
-```sql
-SELECT @@server_id, @@log_bin, @@gtid_mode;
--- 预期：主库 server_id 为 1，log_bin 为 ON，gtid_mode 为 ON
+```bash
+docker version
+docker run --rm hello-world
+# 预期：Hello from Docker!
 ```
 
-2. 主库创建复制账号并写配置：
+**没装 Docker：**
+
+```bash
+# Ubuntu / Debian
+sudo apt install -y docker.io && sudo systemctl enable --now docker
+
+# Rocky / Alma 9
+sudo dnf install -y docker-ce && sudo systemctl enable --now docker
+```
+
+- **前置章节**：[第 1 章](/wild-think/learn/mysql/01-what-is-a-database/)（装 MySQL）、[第 6 章](/wild-think/learn/mysql/06-backup-and-slow-query/)（备份，本章用它做初始同步）。
+- **端口**：3307 给主、3308 给从，别和本机 3306 冲突。
+
+## 一、先弄懂：复制到底在复制什么
+
+主库把每个改动写进 **binlog**，从库的 **IO 线程**把 binlog 拉过来写到本地 **relay log**，**SQL 线程**再重放。三个线程，缺一不可。
+
+```
+主库: 业务写 → binlog
+              │  (IO 线程拉取)
+从库: relay log → (SQL 线程重放) → 从库数据
+```
+
+### 三个线程与两个关键状态
+
+| 线程 | 在哪 | 挂了的表现 |
+| --- | --- | --- |
+| Binlog Dump | 主库 | 从库 `Replica_IO_Running: No`，主库 `SHOW PROCESSLIST` 看不到 dump 线程 |
+| Replica IO | 从库 | 拉不到 binlog，通常是网络/账号/位点问题 |
+| Replica SQL | 从库 | 拉到了但重放失败，`Last_SQL_Error` 有具体报错 |
 
 ```sql
-CREATE USER 'repl'@'192.0.2.11' IDENTIFIED BY 'repl-pass-001';
-GRANT REPLICATION SLAVE ON *.* TO 'repl'@'192.0.2.11';
--- 预期：账号创建成功，SHOW GRANTS 能看到 REPLICATION SLAVE 权限
+SHOW REPLICA STATUS\G
 ```
+
+只看四个字段就够判断：
+
+- `Replica_IO_Running: Yes`
+- `Replica_SQL_Running: Yes`
+- `Seconds_Behind_Source`
+- `Last_IO_Error` / `Last_SQL_Error`
+
+### 复制格式：ROW 是默认也是推荐
+
+- **STATEMENT**：记 SQL 原文，`NOW()`、`UUID()` 在从库重放会不一致；
+- **ROW**：记每一行的前后值，最安全，日志量大；
+- **MIXED**：自动切换。
+
+MySQL 8 默认 `ROW`，**别改回 STATEMENT**。
+
+### GTID 与传统位点
+
+- **传统位点**：`SOURCE_LOG_FILE` + `SOURCE_LOG_POS`，位点错一位就不同步；
+- **GTID**：每个事务有全局唯一 ID，从库自动找位置，切换不用算位点。
+
+生产建议开 GTID；本章先用传统位点讲清原理，最后给 GTID 差异。
+
+### 延迟从哪来
+
+1. **大事务**：一次删 100 万行，从库要重放很久；
+2. **从库回放能力不足**：主库并发高，从库追不上（MySQL 8 支持并行复制缓解）；
+3. **从库资源不足**：磁盘慢、CPU 被大查询占住。
+
+## 二、动手 A：起两个实例并配主库
+
+### 第 1 步：建网络、起两个容器
+
+```bash
+docker network create mysql-repl
+
+docker run -d --name mysql-a --network mysql-repl \
+  -e MYSQL_ROOT_PASSWORD='ChangeMe-2026' \
+  -p 3307:3306 \
+  mysql:8.0 \
+  --server-id=1 --log-bin=mysql-bin --binlog-format=ROW
+
+docker run -d --name mysql-b --network mysql-repl \
+  -e MYSQL_ROOT_PASSWORD='ChangeMe-2026' \
+  -p 3308:3306 \
+  mysql:8.0 \
+  --server-id=2 --log-bin=mysql-bin --binlog-format=ROW
+
+docker ps
+# 预期：mysql-a、mysql-b 都是 Up
+```
+
+```bash
+sleep 10
+docker exec -it mysql-a mysql -uroot -p'ChangeMe-2026' -e \
+  "SELECT @@server_id, @@log_bin, @@binlog_format;"
+# 预期：1 | 1 | ROW
+
+docker exec -it mysql-b mysql -uroot -p'ChangeMe-2026' -e "SELECT @@server_id;"
+# 预期：2
+```
+
+**`server-id` 必须不同**，相同会导致复制起不来。
+
+### 第 2 步：主库建库建表造数据
+
+```bash
+docker exec -it mysql-a mysql -uroot -p'ChangeMe-2026' <<'SQL'
+CREATE DATABASE IF NOT EXISTS shop;
+USE shop;
+CREATE TABLE IF NOT EXISTS account (
+  id BIGINT UNSIGNED PRIMARY KEY,
+  name VARCHAR(50) NOT NULL,
+  balance DECIMAL(12,2) NOT NULL DEFAULT 0
+) ENGINE=InnoDB;
+INSERT INTO account VALUES (1,'A',1000.00),(2,'B',1000.00);
+SELECT * FROM account;
+SQL
+# 预期：2 行数据
+```
+
+### 第 3 步：建复制账号
+
+```bash
+docker exec -it mysql-a mysql -uroot -p'ChangeMe-2026' <<'SQL'
+CREATE USER 'repl'@'%' IDENTIFIED WITH caching_sha2_password BY 'Repl-2026';
+GRANT REPLICATION SLAVE ON *.* TO 'repl'@'%';
+FLUSH PRIVILEGES;
+SELECT user, host, plugin FROM mysql.user WHERE user='repl';
+SQL
+# 预期：repl | % | caching_sha2_password
+```
+
+**为什么用 `caching_sha2_password`**：MySQL 8 默认插件，要求加密连接；从库不是 TLS 时就要加 `GET_SOURCE_PUBLIC_KEY=1`（第 5 步写）。
+
+### 第 4 步：做一致性备份并记位点
+
+```bash
+docker exec mysql-a sh -c \
+  'mysqldump -uroot -pChangeMe-2026 --single-transaction --source-data=2 --databases shop' \
+  > /tmp/shop-initial.sql
+
+head -30 /tmp/shop-initial.sql | grep -E 'SOURCE_LOG_FILE'
+# 预期：-- CHANGE REPLICATION SOURCE TO SOURCE_LOG_FILE='mysql-bin.000003', SOURCE_LOG_POS=157;
+```
+
+记下这两个值。MySQL 8.0.23 之前是 `--master-data=2` 与 `CHANGE MASTER TO`，新版改成 `source` 系列。
+
+### 第 5 步：从库导入并配置复制
+
+```bash
+docker exec -i mysql-b mysql -uroot -p'ChangeMe-2026' < /tmp/shop-initial.sql
+docker exec -it mysql-b mysql -uroot -p'ChangeMe-2026' -e "USE shop; SELECT COUNT(*) FROM account;"
+# 预期：2
+```
+
+```bash
+docker exec -it mysql-b mysql -uroot -p'ChangeMe-2026' <<'SQL'
+CHANGE REPLICATION SOURCE TO
+  SOURCE_HOST='mysql-a',
+  SOURCE_PORT=3306,
+  SOURCE_USER='repl',
+  SOURCE_PASSWORD='Repl-2026',
+  SOURCE_LOG_FILE='mysql-bin.000003',
+  SOURCE_LOG_POS=157,
+  GET_SOURCE_PUBLIC_KEY=1;
+
+START REPLICA;
+SQL
+# 预期：两条 Query OK
+```
+
+把文件名与位点换成你备份头里的实际值。
+
+### 第 6 步：验证复制状态
+
+```bash
+docker exec -it mysql-b mysql -uroot -p'ChangeMe-2026' -e "SHOW REPLICA STATUS\G" \
+  | grep -E 'Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source|Last_IO_Error|Last_SQL_Error'
+# 预期：
+# Replica_IO_Running: Yes
+# Replica_SQL_Running: Yes
+# Seconds_Behind_Source: 0
+# Last_IO_Error:
+# Last_SQL_Error:
+```
+
+**出了错怎么办**：
+
+| 报错 | 原因 | 处置 |
+| --- | --- | --- |
+| `Authentication requires secure connection` | 没加 `GET_SOURCE_PUBLIC_KEY=1` | 重跑 `CHANGE ... GET_SOURCE_PUBLIC_KEY=1` |
+| `Can't connect to MySQL server` | 容器网络不通 | `docker exec mysql-b ping mysql-a` |
+| `Access denied for user 'repl'` | 密码错 / host 不是 `%` | 主库核对 `mysql.user` |
+| `Could not find first log file` | 位点/文件名错，binlog 被清 | 重做备份取新位点 |
+| `Duplicate entry`（SQL 线程） | 从库已有冲突数据 | 清库重导，别急着跳过事务 |
+| `Table doesn't exist` | 备份没包含该表 | 确认 `--databases shop` |
+
+### 第 7 步：验证"写主读从"
+
+```bash
+docker exec -it mysql-a mysql -uroot -p'ChangeMe-2026' -e \
+  "USE shop; UPDATE account SET balance=balance-100 WHERE id=1; SELECT * FROM account WHERE id=1;"
+# 预期：900.00
+
+sleep 1
+docker exec -it mysql-b mysql -uroot -p'ChangeMe-2026' -e \
+  "USE shop; SELECT * FROM account WHERE id=1;"
+# 预期：900.00
+
+docker exec -it mysql-b mysql -uroot -p'ChangeMe-2026' -e \
+  "USE shop; UPDATE account SET balance=0 WHERE id=1;"
+# 预期：ERROR 1290 (HY000): running with the --read-only option
+```
+
+**`read_only` 对 root 无效**，彻底防写要 `SET GLOBAL super_read_only=ON;`。
+
+## 三、动手 B：延迟观察与手动切换
+
+### 第 1 步：制造一次延迟
+
+```bash
+docker exec -it mysql-a mysql -uroot -p'ChangeMe-2026' <<'SQL'
+USE shop;
+SET SESSION cte_max_recursion_depth = 300000;
+INSERT INTO account (id, name, balance)
+WITH RECURSIVE seq AS (SELECT 1000 AS n UNION ALL SELECT n+1 FROM seq WHERE n < 200000)
+SELECT n, CONCAT('u', n), 0 FROM seq;
+SQL
+
+docker exec -it mysql-b mysql -uroot -p'ChangeMe-2026' -e "SHOW REPLICA STATUS\G" \
+  | grep -E 'Seconds_Behind_Source|Replica_SQL_Running'
+# 预期：Seconds_Behind_Source 从 0 涨到几十秒，再回落
+```
+
+生产上用 `pt-heartbeat` 测真实延迟：`Seconds_Behind_Source` 在大事务下可能显示 0 但实际没追完（它按事件时间戳算）。
+
+### 第 2 步：手动切换（演练）
+
+```bash
+# 1. 确认追平
+docker exec -it mysql-b mysql -uroot -p'ChangeMe-2026' -e "SHOW REPLICA STATUS\G" | grep Seconds_Behind_Source
+# 预期：0
+
+# 2. 从库停止复制、清配置、解除只读
+docker exec -it mysql-b mysql -uroot -p'ChangeMe-2026' <<'SQL'
+STOP REPLICA;
+RESET REPLICA ALL;
+SET GLOBAL read_only = OFF;
+SET GLOBAL super_read_only = OFF;
+SQL
+
+# 3. 验证新主可写
+docker exec -it mysql-b mysql -uroot -p'ChangeMe-2026' -e \
+  "USE shop; INSERT INTO account VALUES (9999,'new',1); SELECT * FROM account WHERE id=9999;"
+# 预期：写入成功
+```
+
+**切换后必须做**：
+
+1. 应用连接串指向新主（或改 VIP/代理）；
+2. 旧主恢复后作为新主的从库重新加入（反向复制）；
+3. 检查脑裂：旧主若还活着且可写，数据会分叉。
+
+**生产别手工切**：用 MHA、Orchestrator、InnoDB Cluster 或云托管高可用组，手工只适合演练。
+
+### 第 3 步：GTID 模式（生产推荐）
 
 ```ini
-server_id = 1
-log_bin = /var/lib/mysql/binlog
+# my.cnf
 gtid_mode = ON
 enforce_gtid_consistency = ON
-binlog_format = ROW
 ```
-
-3. 从库指向主库并启动复制：
 
 ```sql
 CHANGE REPLICATION SOURCE TO
-  SOURCE_HOST='192.0.2.10',
+  SOURCE_HOST='mysql-a',
   SOURCE_USER='repl',
-  SOURCE_PASSWORD='repl-pass-001',
+  SOURCE_PASSWORD='Repl-2026',
   SOURCE_AUTO_POSITION=1;
-START REPLICA;
--- 预期：语句执行成功；旧版本写法是 CHANGE MASTER TO 加 START SLAVE
 ```
 
-4. 读复制状态关键列：
+好处：切换不用算位点。代价：少数非事务性语句受限（如旧版本 `CREATE TABLE ... SELECT`）。
 
-```sql
-SHOW REPLICA STATUS\G
--- 预期：两线程均为 Yes，Seconds_Behind_Source 为 0 或很小，Last_Error 为空
-```
+## 四、判据表
 
-5. 观察延迟并判断来源：
-
-```ini
-replica_parallel_workers = 8
-replica_parallel_type = LOGICAL_CLOCK
-```
-
-```sql
-SHOW REPLICA STATUS\G
--- 预期：看 Seconds_Behind_Source 与 Relay_Log_Space；relay 持续增长说明回放跟不上
-```
-
-## 三、判据表
-
-| 现象 | 最可能原因 | 先看什么 |
+| 现象 | 最可能原因 | 先跑什么 |
 | --- | --- | --- |
-| IO 线程是 Connecting | 网络不通、账号密码错，或主库 binlog 被清理 | repl 账号从从库试连主库，核对 Last_IO_Error |
-| SQL 线程是 No | 回放冲突：主键重复、表不存在、结构不一致 | 看 Last_SQL_Error 与位点，逐表核对结构 |
-| 延迟持续几百秒 | 大事务、回放单线程，或从库被查询挤占 | 看 Relay_Log_Space 与从库 CPU/IO，核对并行参数 |
-| 延迟只在业务高峰出现 | 并行复制没开或并行度不够 | 检查 replica_parallel_workers 与 type |
-| 刚写完主库从库读到旧值 | 读写分离命中延迟中的从库 | 该场景强制走主库，或读前核对回放位点 |
-| 从库被业务写入后数据分叉 | read_only 没开，有人直连从库改数据 | 核对 read_only 与 super_read_only |
-| 回放停止报表不存在 | 主从表结构或过滤规则不一致 | 逐表核对库表与 replicate 过滤规则 |
+| `Replica_IO_Running: Connecting` | 网络不通 / 账号密码错 | `docker exec mysql-b ping mysql-a`，核对 `mysql.user` |
+| `Replica_IO_Running: No` + 1236 | 位点过期 / binlog 被清 | 重做初始同步取新位点 |
+| `Replica_SQL_Running: No` + 1062 | 从库有冲突数据 | 清库重导 |
+| `Seconds_Behind_Source` 持续增大 | 大事务 / 从库资源不足 | `SHOW PROCESSLIST` 看 SQL 线程 |
+| 主库写、从库看不到 | SQL 线程停了 | `SHOW REPLICA STATUS` 的 `Last_SQL_Error` |
+| 从库能写 | `read_only` 没开 / 用 root 写 | 开 `super_read_only=ON` |
+| 切换后数据不一致 | 脑裂 | 停旧主写入，`pt-table-checksum` 比对 |
+| 主库无 dump 线程 | 从库没连上 | 先解决 IO 线程 |
 
-## 四、五个坑
+## 五、五个坑
 
-1. **只看延迟秒数为 0 就认为没延迟**
-   现象：秒数临时归零，relay log 却还在积压。
-   原因：新版本语义下秒数可能临时归零，单看一列不准。
-   怎么避免：同时看 Relay_Log_Space、回放位点与主库写入量。
+1. **两台 `server-id` 相同**
+   现象：复制起不来，错误日志报 server id 冲突。
+   原因：拓扑靠 server-id 区分实例。
+   怎么避免：唯一，且写进配置文件而不是启动参数。
 
-2. **主从表结构或过滤规则不一致**
-   现象：回放到对应语句直接停止。
-   原因：主库有的库表从库没有，过滤规则两边不一致。
-   怎么避免：搭建后逐表核对结构，过滤规则两边严格一致。
+2. **不做初始一致性备份直接 CHANGE**
+   现象：`Duplicate entry` 或数据缺口。
+   原因：从库起点与主库不一致。
+   怎么避免：`mysqldump --single-transaction --source-data=2` 做基线，导完再配复制。
 
-3. **把所有读都压到从库不管延迟**
-   现象：延迟期间读到旧数据，下单后看不到订单、余额对不上。
-   原因：未区分写后读与普通列表读。
-   怎么避免：写后立即读和资金查询走主库，普通列表读才分摊从库。
+3. **用 root 当复制账号**
+   现象：从库被拿下 = 主库也被拿下。
+   原因：权限过大。
+   怎么避免：单独 `repl` 账号，只给 `REPLICATION SLAVE`。
 
-4. **在从库上跑大报表不做限流**
-   现象：报表占满资源，回放线程被挤住，延迟越拉越大。
-   原因：分析型查询和回放抢从库资源。
-   怎么避免：报表走独立只读实例或离线链路，不和回放抢资源。
+4. **以为 `Seconds_Behind_Source=0` 就是没延迟**
+   现象：切过去发现少了最后几秒数据。
+   原因：大事务下该值不准。
+   怎么避免：用 `pt-heartbeat` 或 `WAIT_FOR_EXECUTED_GTID_SET` 判断真实追平。
 
-5. **复制账号授权范围过宽**
-   现象：repl 账号可用任意地址连接，密码留在命令行历史。
-   原因：授权用百分号通配，密码未走配置或密钥管理。
-   怎么避免：按来源网段限定到从库地址，密码用配置文件或密钥管理存放。
+5. **手工切换不检查旧主**
+   现象：切换后两边都在写，数据分叉。
+   原因：旧主恢复后自动可写。
+   怎么避免：切换流程强制 `super_read_only=ON` 锁旧主，确认后再反向重建复制。
 
-## 五、检查清单
+## 六、本章要点与练习
 
-```
-[ ] 能说出复制三步：主库写 binlog、从库 IO 拉取、SQL 线程回放
-[ ] 会配置 server_id、log_bin、gtid_mode、binlog_format 等主库参数
-[ ] 能用 CHANGE REPLICATION SOURCE TO 指向主库并 START REPLICA
-[ ] 会读 IO 线程、SQL 线程、延迟秒数、Last_Error 关键列
-[ ] 能归纳延迟三类主要来源，说出并行复制缓解哪一类
-[ ] 知道读写分离两种做法，以及哪些场景必须强制走主库
-[ ] 会核对从库 read_only、表结构与过滤规则是否一致
-[ ] 能区分异步与半同步复制的取舍和退化条件
-[ ] 知道 GTID 自动定位位点，非 GTID 部署用文件名加偏移量
-[ ] 有两台练习实例，敢反复停启复制对照状态列变化
-```
+**要点**
+
+- 复制三线程：主库 dump、从库 IO、从库 SQL；
+- `server-id` 唯一、`binlog_format=ROW`、初始同步用一致性备份；
+- MySQL 8 新语法：`CHANGE REPLICATION SOURCE TO` / `SHOW REPLICA STATUS`；
+- `caching_sha2_password` 非 TLS 场景要 `GET_SOURCE_PUBLIC_KEY=1`；
+- 延迟看大事务与从库资源，切换要防脑裂。
+
+**练习**
+
+1. 把 `server-id` 故意改成相同，重启从库，记录报错原文。
+2. 主库执行 `DELETE` 10 万行，观察 `Seconds_Behind_Source` 曲线。
+3. `STOP REPLICA SQL_THREAD` 后主库写入，再启动，观察追平过程。
+4. 完成一次手动切换，并把旧主作为从库重新加入。
+5. 开启 GTID，用 `SOURCE_AUTO_POSITION=1` 重建复制，对比与传统位点的差异。

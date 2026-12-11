@@ -1,8 +1,8 @@
 ---
-title: 第 24 章 · 部署 Harbor 镜像仓库与镜像治理
+title: 第 24 章 · 部署 Harbor 镜像仓库：HTTPS 与镜像治理（手把手）
 module: 进阶篇
-summary: 部署 Harbor 配 HTTPS，建项目与机器人账号，打通复制、扫描、GC、配额与备份。
-minutes: 45
+summary: 先备好 Docker 与证书，用离线包一步步装 Harbor，再建项目、推拉镜像、开机器人账号、跑 GC 与备份，每步给预期输出和报错处置。
+minutes: 100
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,173 +10,359 @@ minutes: 45
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 机器要求
 
-- **系统**：Rocky Linux 9 / Ubuntu 22.04 及以上，能 `sudo`
-- **网络**：能访问软件源（内网源也行）
-- **前置章节**：第 2 章（弄一台能随便折腾的机器）、第 6 章（软件包管理）
+Harbor 自带 PostgreSQL、Redis、Registry、Core、Jobservice、Trivy 等容器，**必须有 Docker**。
 
-**两条路线，任选一条**：
+| 项目 | 最低 | 说明 |
+| --- | --- | --- |
+| CPU / 内存 | 2 核 / 4 GB | 2G 会在扫描镜像时 OOM |
+| 磁盘 | 40 GB | 镜像层很占空间，记得留 data_volume |
+| 端口 | 80、443 | 443 用于 HTTPS，80 可跳转 |
+| 域名 | 可用 IP 也行 | 但 HTTPS 证书必须匹配访问地址 |
 
-- **路线 A（推荐，本章按这条写）**：裸机或虚拟机，用 `dnf`/`apt` 直接装服务，`systemctl` 管理。
-- **路线 B（用容器练）**：先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker，用 `docker run` 起同样的服务。**注意：容器里没有 systemd**，凡是 `systemctl` 的步骤要改成 `docker run`/`docker restart`，本章会逐处标注。
+```bash
+docker version
+# 预期：Client 与 Server 两段都有，Server 段 Version 正常
 
-> 不会 Docker 不影响学习：路线 A 是主线，路线 B 只是给已有 Docker 的人省事。
+docker compose version
+# 预期：Docker Compose version v2.x
+```
 
-## 一、先弄懂它是什么
+**Docker 还没装？**
 
-Harbor 是带权限、扫描、复制与治理的私有镜像仓库，在原生 registry 之上加了项目隔离、机器人账号、保留策略与垃圾回收。本章讲 Harbor 组件与端口、`harbor.yml` 关键项、登录与 insecure-registry、项目与机器人账号权限、保留策略与垃圾回收，以及复制到远端与镜像签名入口。
+```bash
+# Ubuntu / Debian
+sudo apt install -y docker.io docker-compose-v2
+sudo systemctl enable --now docker
 
-### Harbor 组件与端口
+# Rocky / Alma 9
+sudo dnf install -y dnf-plugins-core
+sudo dnf config-manager --add-repo https://download.docker.com/linux/rhel/docker-ce.repo
+sudo dnf install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+sudo systemctl enable --now docker
 
-核心组件：core 提供 Web 与 API，registry 存镜像层，database 存元数据，redis 做缓存与任务队列，jobservice 跑复制与扫描任务。Web/API 端口 80/443，registry 由 core 代理。部署以 compose 起一套容器，数据落 `data_volume` 目录，升级与备份围绕该目录。
+# 验证（两种系统一致）
+docker run --rm hello-world
+# 预期：Hello from Docker!
+```
 
-### harbor.yml 关键项
+**没有 compose v2 的旧系统**：Harbor 2.x 的 `install.sh` 需要 `docker compose`（空格，不是横杠）。装不上就升级 Docker，别改脚本硬凑。
 
-`harbor.yml` 定部署基线：`hostname` 是仓库访问域名或 IP，`data_volume` 是镜像与元数据落盘目录，`https` 配证书与端口，`http` 可临时用于测试。改完执行 `install.sh` 或 `prepare` 重新生成配置。hostname 与客户端 `docker login`、镜像 tag 前缀必须一致。
+### 前置章节
 
-### 登录与 insecure-registry
+- [第 6 章](/wild-think/learn/linux/06-package-management/)（装包）
+- [第 13 章](/wild-think/learn/linux/13-deploy-web/)（Nginx 与 80/443，理解端口冲突）
+- [Docker 第 7 章](/wild-think/learn/docker/07-registry/)（镜像仓库概念）
 
-客户端 `docker login <hostname>` 用项目账号或机器人账号登录。自签证书或 HTTP 仓库需在 daemon 配 `insecure-registries`，否则客户端拒绝连接；正式环境用受信证书走 HTTPS，不长期依赖 insecure。登录凭证按项目隔离，不共用管理员账号推业务镜像。
+## 一、先弄懂：Harbor 比 registry 多了什么
 
-### 项目与机器人账号
+Docker 官方的 `registry:2` 只能存镜像，没有用户、没有权限、没有界面。
 
-项目是权限与可见性边界：私有项目需授权才能拉取，公开项目可匿名拉。机器人账号（robot account）为 CI/CD 推送生成专用凭证，限定项目与动作（push/pull），过期可轮换，不把个人管理员密码写进流水线。成员角色按开发、维护、访客区分。
+Harbor 在 registry 外面加了一层"企业能力"：
 
-### 保留策略与垃圾回收
-
-保留策略按规则清理旧镜像（按天数、标签数、是否打标签），减少冗余层。垃圾回收（GC）删除无引用的层释放磁盘；GC 期间 registry 需暂停写入或按维护窗口执行。先跑保留策略清标签，再 GC 收层；配额限制项目占用容量，防止单项目写满。
-
-### 复制与签名入口
-
-复制（replication）把项目镜像同步到远端仓库或另一套 Harbor，用于多地域容灾与分发。镜像签名在项目与策略层配置入口，配合扫描结果决定准入。备份围绕 data_volume 与 database，不在本章展开快照流程。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 能力 | 解决什么问题 |
 | --- | --- |
-| Harbor core | 提供 Web 界面与 API 的核心组件 |
-| data_volume | 镜像层与元数据落盘的宿主目录 |
-| insecure-registry | 客户端允许连接非受信/HTTP 仓库的配置 |
-| 机器人账号 | 为 CI 推送生成的限定项目与动作的专用凭证 |
-| 保留策略 | 按规则清理旧镜像标签与版本 |
-| 垃圾回收 GC | 删除无引用镜像层释放磁盘的任务 |
-| 复制 | 把项目镜像同步到远端仓库的策略 |
+| 项目管理 | 按项目隔离镜像，`library/nginx` 与 `prod/nginx` 互不干扰 |
+| 基于角色的权限 | 开发者只能推 dev 项目，运维能删镜像 |
+| 机器人账号 | CI 用它推镜像，不暴露真人密码 |
+| 镜像扫描（Trivy） | 推上来就知道有没有 CVE |
+| 垃圾回收（GC） | 删了 tag 磁盘不释放，要手动 GC |
+| 远程复制 | 多地机房同步镜像 |
+| 配额 | 防止某个项目把盘写满 |
 
-合格仓库部署与裸 registry 的差别在域名证书一致、凭证按项目收窄、策略清旧、GC 收层、复制可容灾：
+### 三个必须先分清的概念
 
-- 合格：HTTPS 与 hostname 一致，机器人账号推 CI，保留策略清旧，维护窗口 GC，配额与复制就位。
-- 不合格：长期 insecure 连接，管理员密码进流水线，不清理旧镜像，GC 与配额缺失，磁盘被层写满。
+- **registry**：真正存 blob 和 manifest 的组件（Harbor 内部跑一个）；
+- **project（项目）**：镜像的命名空间，`harbor.lab/library/nginx:1.25` 里的 `library` 就是项目；
+- **robot account（机器人账号）**：专给 CI 用的账号，权限只到项目级，可随时吊销。
 
-**底线：hostname 与登录/tag 前缀一致；正式走受信 HTTPS；CI 用机器人账号；先保留策略清标签再 GC 收层；配项目配额；复制用于多地域分发。**
+### HTTPS 不是可选项
 
-## 二、动手：从离线安装到 push 一个镜像
+Docker 默认只信任 HTTPS 仓库。用 HTTP 就得改每台机器的 `daemon.json` 加 `insecure-registries`，机器一多就是灾难。**实验也建议直接上自签 HTTPS**，后面少踩一堆坑。
 
-1. 准备 harbor.yml 关键项：
+## 二、动手 A：准备证书与配置
+
+### 第 1 步：生成自签证书（有正式证书就跳过）
+
+```bash
+sudo mkdir -p /data/cert && cd /data/cert
+
+sudo openssl req -x509 -nodes -newkey rsa:4096 -days 3650 \
+  -keyout harbor.key -out harbor.crt \
+  -subj "/CN=harbor.lab" \
+  -addext "subjectAltName=DNS:harbor.lab,IP:10.0.0.30"
+
+sudo chmod 600 harbor.key
+ls -l /data/cert
+# 预期：harbor.crt 与 harbor.key 都在，key 权限 600
+```
+
+把 `harbor.lab` 解析到这台机器：客户端加 hosts，或在 DNS 里加 A 记录。
+
+```bash
+getent hosts harbor.lab
+# 预期：10.0.0.30  harbor.lab
+```
+
+### 第 2 步：下载并解压离线安装包
+
+```bash
+cd /opt
+sudo curl -sSL -o harbor.tgz \
+  https://github.com/goharbor/harbor/releases/download/v2.11.0/harbor-offline-installer-v2.11.0.tgz
+sudo tar -xzf harbor.tgz -C /opt
+cd /opt/harbor
+ls
+# 预期：harbor.yml.tmpl、install.sh、prepare、common.sh 等
+```
+
+**下载慢/404**：版本号去 `https://github.com/goharbor/harbor/releases` 查最新，替换 URL 两处。
+
+### 第 3 步：改 harbor.yml
+
+```bash
+sudo cp harbor.yml.tmpl harbor.yml
+sudo vi harbor.yml
+```
+
+只改这几处，其余保持默认：
 
 ```yaml
-hostname: harbor.internal.example.com
-data_volume: /data/harbor
+hostname: harbor.lab          # 必须与证书 SAN 一致
+
+http:
+  port: 80
+
 https:
   port: 443
-  certificate: /etc/harbor/ssl/harbor.crt
-  private_key: /etc/harbor/ssl/harbor.key
+  certificate: /data/cert/harbor.crt
+  private_key: /data/cert/harbor.key
+
+harbor_admin_password: ChangeMe-2026    # 首次登录用，登录后改
+
+data_volume: /data/harbor               # 镜像与数据库都在这
+
+trivy:
+  ignore_unfixed: false
+  skip_update: false
 ```
 
-执行 `./install.sh` 生成并启动 compose 组件。
+**`hostname` 写成 IP 也行**，但证书 SAN 里必须有这个 IP，否则 Docker 报 `x509: certificate is valid for harbor.lab, not 10.0.0.30`。
 
-2. 客户端登录仓库：
+### 第 4 步：执行安装
 
 ```bash
-docker login harbor.internal.example.com
-# 预期：Login Succeeded；自签证书需先导入受信或配 insecure-registries
+cd /opt/harbor
+sudo ./install.sh --with-trivy
 ```
 
-镜像 tag 前缀与 hostname 一致：`harbor.internal.example.com/app/web:v1`。
-
-3. 建项目并生成机器人账号：
-
-在 Web 项目里新建私有项目，生成机器人账号，限定 push 权限与有效期；流水线用该账号登录推送，不写管理员密码。
-
-4. 配置保留策略并跑垃圾回收：
+```text
+预期最后几行：
+✔ ----Harbor has been installed and started successfully.----
+```
 
 ```bash
-# 保留策略：在项目策略页按天数/标签数清理旧版本
-# GC：在维护窗口触发垃圾回收，删除无引用层
-docker-compose -f docker-compose.yml stop registry
-./garbage-collect.sh
-docker-compose -f docker-compose.yml start registry
+sudo docker compose ps
+# 预期：harbor-core、harbor-db、harbor-jobservice、harbor-portal、
+#       harbor-redis、harbor-registry、nginx、trivy 全部 Up (healthy)
 ```
 
-GC 前确认保留策略已清掉待删标签；配额在项目设置里限制容量。
+**出了错怎么办**：
 
-5. 推送并核对复制与签名入口：
+| 现象 | 原因 | 处置 |
+| --- | --- | --- |
+| `port 80 is already in use` | 宿主有 Nginx/Apache | 停掉，或改 `http.port: 8080` 并同步改访问地址 |
+| `Cannot connect to the Docker daemon` | Docker 没起 | `systemctl enable --now docker` |
+| `ERROR: for nginx Cannot start service` | 证书路径错 / 权限不足 | `ls -l` 确认 cert 可读，写绝对路径 |
+| 装完 curl 报证书错误 | 自签证书不被信任 | 客户端把 `harbor.crt` 放进 `/etc/docker/certs.d/harbor.lab/ca.crt` |
+| 内存 2G 装到一半 OOM | 资源不足 | 加到 4G，或先关 Trivy（不推荐） |
+
+## 三、动手 B：登录、建项目、推拉镜像
+
+### 第 1 步：网页登录
+
+浏览器打开 `https://harbor.lab`，自签证书会警告，点"继续访问"。账号 `admin`，密码是 `harbor.yml` 里设的。
+
+登录后第一件事：右上角改密码。第二件事：**Administration → Users → 新建普通用户** `dev`，角色给 Developer。
+
+### 第 2 步：建项目
+
+**Projects → New Project**：
+
+- 名称：`library`
+- 访问级别：Private
+- 存储配额：5 GB
+
+```text
+预期：项目列表出现 library，类型 Private
+```
+
+### 第 3 步：客户端信任证书并登录
 
 ```bash
-docker push harbor.internal.example.com/app/web:v1
-# 预期：项目仓库出现该镜像；复制策略把它同步到远端，签名/扫描在项目策略配置
+# 在客户端机器上（不是 Harbor 服务器）
+sudo mkdir -p /etc/docker/certs.d/harbor.lab
+sudo scp root@10.0.0.30:/data/cert/harbor.crt /etc/docker/certs.d/harbor.lab/ca.crt
+
+docker login harbor.lab -u dev
+# 输入密码
+# 预期：Login Succeeded
 ```
 
-6. 核对项目配额、账号权限与复制目标：
+**报 `x509: certificate signed by unknown authority`**：ca.crt 没放对目录，或文件名不是 `ca.crt`。目录名必须与登录地址完全一致。
 
-私有项目设容量配额，机器人账号只授推送或拉取，复制策略填对远端地址与凭证。
+### 第 4 步：打 tag、推、拉
 
 ```bash
-# Web 项目设置：配额限制存储容量；机器人账号勾选 push/pull 与有效期
-# 复制规则：源项目 -> 远端 Harbor，方向为推送，失败重试可配
+docker pull nginx:1.25-alpine
+docker tag nginx:1.25-alpine harbor.lab/library/nginx:1.25-alpine
+docker push harbor.lab/library/nginx:1.25-alpine
+# 预期：一串层上传，最后 1.25-alpine: digest: sha256:... size: ...
+
+docker rmi harbor.lab/library/nginx:1.25-alpine
+docker pull harbor.lab/library/nginx:1.25-alpine
+# 预期：Pull complete
 ```
 
-复制任务在 jobservice 执行，失败看任务日志核对远端连通与凭证；签名在项目策略层开启，配合扫描结果决定镜像准入。备份围绕 data_volume 与 database 定期做，不在本章展开快照流程。
+```bash
+curl -k -u dev:密码 "https://harbor.lab/v2/library/nginx/tags/list"
+# 预期：{"name":"library/nginx","tags":["1.25-alpine"]}
+```
 
-## 三、判据表
+### 第 5 步：建机器人账号给 CI 用
+
+**项目 library → Robot Accounts → New Robot Account**：
+
+- 名称：`ci-pusher`
+- 权限：勾 `push`、`pull`（不要给 delete）
+- 过期时间：90 天
+
+创建后显示一次 **token**，立刻存进 CI 的 secret。
+
+```bash
+docker login harbor.lab -u 'robot$library+ci-pusher' --password-stdin <<< '<token>'
+# 预期：Login Succeeded
+```
+
+## 四、动手 C：扫描、GC、配额与备份
+
+### 第 1 步：触发漏洞扫描
+
+网页：**library → nginx → 勾选镜像 → Scan**。
+
+```text
+预期：状态 Queued → Scanning → Success，点进去能看到 CVE 列表与严重级别
+```
+
+### 第 2 步：删 tag 后跑垃圾回收
+
+关键认知：**网页删掉 tag/artifact，磁盘不会立刻释放**，blob 还留着。
+
+```bash
+cd /opt/harbor
+sudo docker compose stop
+
+sudo docker run -it --name gc --rm \
+  --volumes-from registry \
+  -v /data/harbor/registry:/var/lib/registry \
+  goharbor/registry-photon:v2.11.0 garbage-collect \
+  /etc/registry/config.yml --delete-untagged=true
+
+sudo docker compose start
+docker system df
+# 预期：镜像占用下降
+```
+
+**顺序别反**：先 `stop` 再 GC 再 `start`。GC 期间仓库只读，别在业务高峰做。
+
+### 第 3 步：配额生效验证
+
+项目 library 配额设成 5 GB 后，反复推不同 tag 会收到：
+
+```text
+PROJECT_QUOTA_EXCEEDED
+```
+
+网页 **Projects → library → 配额** 能看到已用/上限。
+
+### 第 4 步：备份
+
+```bash
+cd /opt/harbor && sudo docker compose stop
+
+sudo tar -czf /backup/harbor-data-$(date +%F).tar.gz /data/harbor
+sudo tar -czf /backup/harbor-config-$(date +%F).tar.gz /opt/harbor/harbor.yml /data/cert
+
+sudo docker compose start
+ls -lh /backup/
+# 预期：两个包，data 包几百 MB 起
+```
+
+恢复：同版本 Harbor → 解压配置到原位 → 解压 data → `./install.sh` → 启动。
+
+### 第 5 步：配一条复制规则（可选）
+
+**Administration → Registries → New Endpoint** 填对端地址与凭据，**Replications → New Rule** 选源项目、目标端点、触发方式。
+
+```text
+预期：点 Replicate 后任务 In Progress → Succeeded
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| docker login 被拒绝证书错误 | 自签证书未受信或未配 insecure | 导入受信证书，或临时配 insecure-registries |
-| push 报 repository 不存在 | 项目未建或 tag 前缀与 hostname 不符 | 核对项目名、hostname 与镜像 tag 前缀 |
-| 机器人账号推不上去 | 账号未授 push 权限或已过期 | 核对机器人账号项目、动作与有效期 |
-| 磁盘被镜像层占满 | 无保留策略与 GC，配额未设 | 配保留策略清旧标签，维护窗口 GC，设项目配额 |
-| GC 后层仍占用 | 保留标签仍引用该层 | 先确认待删镜像无引用，再跑 GC |
-| 远端仓库收不到镜像 | 复制策略或目标地址/凭证错 | 查 replication 任务状态、远端地址与凭证 |
-| 客户端访问域名解析不到 | hostname 与实际访问地址不一致 | 统一 DNS、/etc/hosts 与 harbor.yml hostname |
+| `docker login` 报 x509 | 客户端没信任 CA | `/etc/docker/certs.d/<host>/ca.crt` |
+| `no such host` | 域名没解析 | `getent hosts harbor.lab` |
+| push 报 `denied` | 权限不足 / 配额满 | 项目成员角色、配额页 |
+| `413 Request Entity Too Large` | 前置代理限制上传 | 检查前置 Nginx 的 `client_max_body_size` |
+| 删镜像磁盘没降 | 没跑 GC | `docker system df` |
+| 扫描一直 Queued | Trivy 没起 / 库更新失败 | `docker compose ps`、`docker logs trivy` |
+| 网页 502 | core 或 nginx 挂了 | `docker compose ps`、`docker logs harbor-core` |
+| 重启后数据没了 | `data_volume` 指向临时目录 | 核对 `harbor.yml` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **长期用 insecure-registry 跑生产**
-   现象：连接不加密，凭证与镜像可被中间人截获。
-   原因：自签或 HTTP 图省事一直放开。
-   怎么避免：正式环境部署受信证书走 HTTPS，insecure 仅限测试。
+1. **用 HTTP 图省事**
+   现象：每台客户端都要改 `insecure-registries`，换台机器就推不上去。
+   原因：Docker 默认只信任 HTTPS。
+   怎么避免：一开始就上证书，自签也比 HTTP 强。
 
-2. **管理员密码写进 CI 流水线**
-   现象：凭证泄露后可动所有项目。
-   原因：没建专用机器人账号。
-   怎么避免：按项目生成机器人账号，限定 push/pull 与有效期，定期轮换。
+2. **hostname 与证书 SAN 不一致**
+   现象：浏览器能开，`docker login` 报证书不匹配。
+   原因：证书只对某个域名/IP 有效。
+   怎么避免：证书 SAN 同时写域名和 IP，`harbor.yml` 与之对齐。
 
-3. **只堆镜像不清旧版本**
-   现象：项目塞满历史 tag，冗余层占满磁盘。
-   原因：缺保留策略与配额。
-   怎么避免：按天数/标签数配保留策略，设项目配额，定期 GC。
+3. **删镜像就以为磁盘释放了**
+   现象：删了几十个 tag，磁盘没降。
+   原因：registry 内容寻址存储，blob 要 GC 才回收。
+   怎么避免：删完定期 GC，监控磁盘水位。
 
-4. **在业务高峰直接跑 GC**
-   现象：registry 暂停写入，推送与拉取受影响。
-   原因：GC 需要停 registry，未选维护窗口。
-   怎么避免：低峰窗口执行，先停 registry 再 GC，完成后启动。
+4. **CI 用 admin 账号推镜像**
+   现象：CI 配置泄露 = 仓库被清空。
+   原因：图省事用管理员账号。
+   怎么避免：每项目一个机器人账号，只给 push/pull，设过期时间。
 
-5. **hostname 与客户端 tag 前缀不一致**
-   现象：push 到错误地址或解析失败。
-   原因：部署域名、登录地址、镜像 tag 前缀各写各的。
-   怎么避免：三处统一为同一 hostname，DNS 与 hosts 对齐。
+5. **只备份镜像不备份数据库**
+   现象：恢复后项目、用户、权限全没了。
+   原因：元数据在 PostgreSQL 里，也在 data_volume 内。
+   怎么避免：整个 data_volume 打包，别只拷 registry 目录。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 说得出 core/registry/database/redis/jobservice 职责与主要端口
-[ ] 会配 harbor.yml 的 hostname、data_volume 与 https 证书
-[ ] 理解 docker login 地址与镜像 tag 前缀必须一致
-[ ] 知道自签/HTTP 仓库的 insecure-registries 配置与正式替代
-[ ] 会建私有项目并生成限定动作与有效期的机器人账号
-[ ] 理解保留策略清理旧标签、GC 回收无引用层的先后关系
-[ ] 会在维护窗口执行 GC，并配项目容量配额
-[ ] 理解复制策略用于多地域同步与容灾分发
-[ ] 知道镜像签名与扫描在项目策略层配置入口
-[ ] 在练习目录保留 harbor.yml、登录与推送命令示例
-```
+**要点**
+
+- Harbor = registry + 权限 + 扫描 + GC + 复制；
+- HTTPS 是硬要求，证书 SAN 必须覆盖访问地址；
+- 项目是命名空间，机器人账号是 CI 专用身份；
+- 删镜像不释放磁盘，要手动 GC；
+- 备份整个 `data_volume` + `harbor.yml` + 证书。
+
+**练习**
+
+1. 建 `dev` 用户，只加入 `library` 项目给 Developer，验证能推不能删。
+2. 给项目设 1 GB 配额，推几个大镜像触发 `PROJECT_QUOTA_EXCEEDED`。
+3. 推 `nginx:1.14`，跑扫描并记录高危 CVE 数量。
+4. 删一个 tag，记录 GC 前后 `docker system df` 的差异。
+5. 用机器人账号在脚本里完成 login → build → push，确认不用人工输密码。
