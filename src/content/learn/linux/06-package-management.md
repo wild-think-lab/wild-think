@@ -1,183 +1,221 @@
 ---
-title: 第 6 章 · 软件包管理：装、卸、查、升级
+title: 第 6 章 · 软件包管理：装、卸、查、升级（手把手，apt 与 dnf 对照）
 module: 入门篇
-summary: 对照 apt 与 dnf/yum 命令，看懂仓库与依赖，会修失效源并反查文件归属。
-minutes: 35
+summary: 先讲清仓库、包、依赖三件事，再按"更新索引→装→查→升→删→修源"六步在两种发行版上各走一遍。
+minutes: 70
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：装一个软件到底发生了什么
 
-系统上的软件通过包管理器安装、卸载、查询与升级；包管理器维护软件清单、依赖关系与文件归属。RHEL 系用 dnf（旧称 yum），Debian 系用 apt。这一章对照两类命令讲常用操作、怎么反查文件属于哪个包、仓库与优先级、依赖冲突处置，以及升级与回滚。安装练习机在搭实验机那一章。
+你在终端敲 `apt install nginx`，背后是四步：
 
-### 安装、卸载与查询
+1. **读仓库索引**：`/etc/apt/sources.list`（或 `sources.list.d/`）里配的仓库地址，索引文件列出"有哪些包、什么版本、依赖谁"；
+2. **解析依赖**：nginx 依赖 `libpcre`、`zlib` 等，工具算出要装的一串包；
+3. **下载并校验**：从仓库下载 `.deb`/`.rpm`，用 GPG 签名校验来源；
+4. **解包 + 执行安装脚本**：把文件铺到系统，跑 `postinst` 之类脚本。
 
-```
-dnf：install 安装、remove 卸载、list installed 已装、provides 查命令归属
-apt：install 安装、remove 卸载、list --installed 已装、dpkg -S 查文件归属
-```
+所以**"装不上"通常不是命令错，而是索引旧、源不可达、签名不认、依赖冲突**这四类。
 
-先更新包索引再安装；卸载注意是否连带移除依赖。查询已装包用于核对环境与复现问题。
+两个大家族对照：
 
-### 反查文件归属
-
-线上某个命令或配置文件来自哪个包，用包管理器反查：
-
-```
-rpm -ql 包名：列出该包安装的所有文件
-dpkg -L 包名：Debian 系列文件清单
-rpm -qf 文件：查文件属于哪个包
-dpkg -S 文件：Debian 系反查文件归属
-```
-
-改坏某个系统文件时，反查归属再决定重装还是还原配置。
-
-### 仓库配置与优先级
-
-包从配置的仓库下载；仓库地址、启用状态、优先级决定装到哪个源的版本。多个仓库提供同名包时，按优先级与版本选择。仓库失效会导致装不上或更新失败，先核对源配置与可达性。仓库配置一般放在专门的源配置目录，改动后刷新索引再安装；第三方源要确认可信，避免引入不可维护的包。
-
-### 依赖冲突处置
-
-包之间有版本依赖要求，安装时管理器自动解析；冲突表现为版本互斥、依赖缺失。处置顺序：先更新索引，再看冲突双方要求，不要强行跳过依赖。保留配置文件与手动改动，卸载升级前确认哪些配置被覆盖。
-
-### 升级与回滚
-
-升级更新包到新版本，注意服务兼容性；关键环境先看更新内容与变更记录。回滚在支持的前提下降级到旧版本；配置与数据改动不能靠包回滚恢复。生产环境升级前备份配置，分批次进行。
-
-### 包文件与本地配置的区别
-
-包里自带一份默认配置，安装后常被复制成可编辑的配置文件；之后改的是本地副本，不是包内文件。升级覆盖程序文件时，包管理器通常保留本地配置并提示差异。卸载不会自动删本地配置，重装也不会自动还原你改过的内容。改动配置前先备份原文件，出问题再对照还原。
-
-### 软件来源与手动编译的边界
-
-包管理器能管的是仓库里打包好的软件；仓库没有、需要从源码编译的程序，包管理器管不到它的文件与依赖。手动编译安装的程序，升级、卸载、文件归属都要自己维护。优先用仓库包；确需源码安装，记录编译步骤与安装路径，避免后续无法清理。同一台机器上既有仓库包又有手动编译程序时，注意命令与库路径不要互相覆盖，排查问题先确认这个命令来自哪一类来源。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| dnf/yum | RHEL 系包管理器 |
-| apt | Debian 系包管理器 |
-| 依赖 | 软件运行需要的其他包 |
-| 仓库 | 提供软件包的来源配置 |
-| 文件归属 | 某文件由哪个包安装 |
-| 优先级 | 多仓库同名包的选择顺序 |
-| 依赖冲突 | 包之间版本要求互斥 |
-| 回滚 | 降级恢复到旧版本 |
-
-合格包管理与乱装的差别在命令分清体系、文件会反查、仓库先核对、冲突不硬跳、升级有备份：
-
-- 合格：先更新索引再安装，rpm/dpkg 反查文件归属，核对仓库优先级，冲突看依赖要求，升级前备份配置。
-- 不合格：两套命令混用，文件来源查不到，失效源不核对就重试，强跳依赖，升级不备份配置。
-
-**底线：RHEL 系 dnf、Debian 系 apt；文件归属用 -qf/-S 反查；仓库先核对可达与优先级；冲突看依赖不强跳；升级备份配置，回滚只回包不回数据。**
-
-## 二、动手：装一个包，再把它查清楚
-
-1. 更新索引并安装：
-
-```bash
-# RHEL 系
-dnf install -y nginx
-# Debian 系
-apt update && apt install -y nginx
-# 预期：解析依赖后安装；索引过期先更新再装
-```
-
-安装失败先看是仓库不可达还是依赖冲突，方向不同。
-
-2. 查询已安装包：
-
-```bash
-dnf list installed | grep nginx
-apt list --installed | grep nginx
-# 预期：确认包已安装及版本；用于核对环境一致性
-```
-
-3. 反查命令与文件归属：
-
-```bash
-rpm -qf /usr/sbin/nginx
-dpkg -S /usr/sbin/nginx
-# 预期：打印该文件所属包名；改坏文件先反查归属
-```
-
-```bash
-rpm -ql nginx
-dpkg -L nginx
-# 预期：列出该包安装的全部文件清单
-```
-
-4. 查看仓库与来源：
-
-```bash
-dnf repolist
-apt sources.list
-# 预期：列出可用仓库与配置；装不上先核对源可达与优先级
-```
-
-仓库失效或禁用，对应包就找不到；多源同名按优先级选择。
-
-5. 升级与核对变更：
-
-```bash
-dnf update nginx
-apt upgrade nginx
-# 预期：更新到仓库可用版本；升级前确认配置与服务兼容性
-```
-
-升级前备份配置文件；回滚在包管理器支持下降级，数据改动另行备份恢复。
-
-## 三、判据表
-
-| 现象 | 最可能原因 | 先看什么 |
+| 事情 | Debian/Ubuntu（apt/dpkg） | RHEL/CentOS/Rocky（dnf/rpm） |
 | --- | --- | --- |
-| 安装提示找不到包 | 仓库未启用或索引过期 | 更新索引，核对仓库配置与可达性 |
-| 不知道命令来自哪个包 | 未反查文件归属 | rpm -qf 或 dpkg -S 查文件所属包 |
-| 依赖冲突安装失败 | 包之间版本要求互斥 | 看冲突双方要求，不强行跳过依赖 |
-| 装到了非预期版本 | 多仓库优先级配置问题 | 核对仓库优先级与版本来源 |
-| 卸载后配置残留 | 配置文件被保留未清理 | 区分程序文件与配置文件，按需处理 |
-| 升级后服务异常 | 新版行为或配置不兼容 | 看更新变更记录，对照配置改动回退 |
-| 文件被误改不知怎么还原 | 未确认文件归属 | 反查归属包，用重装还原默认文件 |
-| 两套体系命令混用报错 | 系统包管理器用错 | 确认 RHEL 系用 dnf、Debian 系用 apt |
+| 仓库配置 | `/etc/apt/sources.list*` | `/etc/yum.repos.d/*.repo` |
+| 更新索引 | `apt update` | `dnf makecache` |
+| 装包 | `apt install nginx` | `dnf install nginx` |
+| 查已装 | `apt list --installed` | `dnf list installed` |
+| 查包内文件 | `dpkg -L nginx` | `rpm -ql nginx` |
+| 反查文件属于谁 | `dpkg -S /usr/sbin/nginx` | `rpm -qf /usr/sbin/nginx` |
+| 卸载（保配置） | `apt remove` | `dnf remove` |
+| 卸载（含配置） | `apt purge` | 手动删 `/etc/*.conf` |
 
-## 四、五个坑
+## 二、动手 A：Debian 系六步走
 
-1. **两套包管理器命令混用**
-   现象：在 apt 系统上跑 dnf 命令报错。
-   原因：没认清系统所属体系。
-   怎么避免：先确认发行版，RHEL 系用 dnf，Debian 系用 apt。
+### 第 1 步：看源与更新索引
 
-2. **不反查文件归属就改系统文件**
-   现象：改坏文件不知属于哪个包，无法还原。
-   原因：没用 -qf/-S 查归属。
-   怎么避免：动系统文件前反查所属包，默认文件可重装还原。
-
-3. **依赖冲突强行跳过**
-   现象：装完服务起不来，缺关键依赖。
-   原因：为装上包忽略版本冲突。
-   怎么避免：先解析冲突双方要求，协调版本后再装，不强跳依赖。
-
-4. **仓库失效不核对盲目重试**
-   现象：反复安装都找不到包。
-   原因：源不可达或被禁用，未先检查仓库。
-   怎么避免：先看仓库列表与可达性，修源再安装。
-
-5. **升级前不备份配置**
-   现象：升级后配置被覆盖，服务行为变化。
-   原因：未区分包文件与本地配置改动。
-   怎么避免：升级前备份配置，确认新版兼容再切流量。
-
-## 五、检查清单
-
+```bash
+cat /etc/apt/sources.list
+ls /etc/apt/sources.list.d/
+sudo apt update
+# 预期：末尾 Hit/Get 若干，无 "GPG error" 或 "404"
 ```
-[ ] 分得清 RHEL 系 dnf 与 Debian 系 apt
-[ ] 会用 install、remove 安装卸载包
-[ ] 会用 list installed 核对已装包与版本
-[ ] 会用 rpm -qf、dpkg -S 反查文件归属
-[ ] 会用 rpm -ql、dpkg -L 列出包文件清单
-[ ] 了解仓库配置、启用状态与优先级
-[ ] 安装失败先区分仓库不可达还是依赖冲突
-[ ] 知道依赖冲突要协调版本，不强跳跳过
-[ ] 升级前备份配置，理解回滚只回包不回数据
-[ ] 有练习目录，敢装一个包并反查其文件归属与来源仓库
+
+**常见失败**：`Release file ... is not valid yet` → 系统时间不对（见第 30 章 chrony）；`404` → 发行版代号写错（如 `bookworm` 写成 `bullseye`）。
+
+### 第 2 步：装
+
+```bash
+sudo apt install -y nginx
+# 预期：Reading package lists... Setting up nginx ...
+systemctl is-active nginx
+# 预期：active
 ```
+
+### 第 3 步：查
+
+```bash
+apt policy nginx
+# 预期：Installed / Candidate 两个版本号，以及来自哪个源
+dpkg -L nginx | head
+# 预期：列出包安装的所有文件路径
+dpkg -S /usr/sbin/nginx
+# 预期：nginx: /usr/sbin/nginx
+```
+
+### 第 4 步：升级（只升安全补丁更稳）
+
+```bash
+sudo apt list --upgradable
+sudo apt upgrade -y
+# 生产更推荐只升安全源：
+# sudo apt install -y unattended-upgrades
+```
+
+### 第 5 步：卸
+
+```bash
+sudo apt remove -y nginx        # 保留 /etc 配置
+sudo apt purge -y nginx         # 连配置一起删
+sudo apt autoremove -y          # 清不再需要的依赖
+```
+
+### 第 6 步：锁版本（防止被顺手升级）
+
+```bash
+sudo apt-mark hold nginx
+apt-mark showhold
+# 预期：nginx
+sudo apt-mark unhold nginx
+```
+
+## 三、动手 B：RHEL 系六步走
+
+### 第 1 步：看源
+
+```bash
+ls /etc/yum.repos.d/
+dnf repolist
+# 预期：列出 repo id、名字、包数量
+sudo dnf makecache
+# 预期：Metadata cache created
+```
+
+### 第 2 步：装
+
+```bash
+sudo dnf install -y nginx
+# 预期：Complete!
+systemctl enable --now nginx
+systemctl is-active nginx
+```
+
+### 第 3 步：查
+
+```bash
+dnf info nginx
+rpm -ql nginx | head
+rpm -qf /usr/sbin/nginx
+# 预期：nginx-1.x.x-x.el9.x86_64
+```
+
+### 第 4 步：升级
+
+```bash
+dnf check-update
+sudo dnf update -y
+# 只升安全：sudo dnf update --security -y
+```
+
+### 第 5 步：卸
+
+```bash
+sudo dnf remove -y nginx
+```
+
+### 第 6 步：锁版本
+
+```bash
+sudo dnf install -y 'dnf-command(versionlock)'
+sudo dnf versionlock add nginx
+dnf versionlock list
+```
+
+## 四、动手 C：修一次坏源（真实高频问题）
+
+### 场景：`apt update` 报 GPG 错误
+
+```bash
+sudo apt update 2>&1 | tail -5
+# 预期：NO_PUBKEY xxxxxxxx
+```
+
+处理思路（以官方源为例）：
+
+```bash
+# 1 确认源地址与发行版代号正确
+grep -r . /etc/apt/sources.list.d/ | head
+# 2 重新导入官方 key（示例：用 keyrings 目录，避免 apt-key 弃用告警）
+sudo install -d -m 0755 /etc/apt/keyrings
+# 3 校验后 apt update 应恢复
+sudo apt update
+```
+
+**红线**：不要随手 `--allow-unauthenticated` 或 `trusted=yes` 糊过去 —— 那等于关掉签名校验，装什么进来都不知道。
+
+### 场景：dnf 报 `Cannot download repomd.xml`
+
+```bash
+curl -I https://mirrors.aliyun.com/rocky/9/BaseOS/x86_64/os/repodata/repomd.xml
+# 预期：HTTP/1.1 200
+```
+
+200 说明网络通，那就是 `.repo` 里 `baseurl` 写错；不通就查 DNS 与出口防火墙。
+
+## 五、判据表
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `apt update` 404 | 发行版代号错/源已归档 | 改成正确代号或归档地址 |
+| `NO_PUBKEY` | 缺仓库签名公钥 | 导入官方 key 到 keyrings |
+| `Unable to locate package` | 索引没更新或包名错 | `apt update` / `dnf search` 确认包名 |
+| 依赖冲突 | 混装第三方源 | 找出冲突包，禁用多余源 |
+| `disk full` 安装中断 | `/var` 或 `/` 满 | 见第 9 章，先清缓存 `apt clean` |
+| 装完命令找不到 | 未在 PATH 或装的是 lib 包 | `rpm -ql/-L` 查真实路径 |
+
+## 六、五个坑
+
+1. **不 `update` 直接 `install`**
+   现象：包版本很旧或找不到。
+   怎么避免：装之前先更新索引。
+
+2. **混用多个第三方源**
+   现象：依赖互相打架。
+   怎么避免：同一软件只留一个源，优先级用 `pin`/`priority` 管。
+
+3. **生产机随手 `upgrade` 全量**
+   现象：内核/驱动变更引发不可预期故障。
+   怎么避免：只升安全更新，重大升级先在测试机做。
+
+4. **用 `apt-key` 老写法**
+   现象：新版本 apt 告警且后续失效。
+   怎么避免：key 放 `/etc/apt/keyrings/`，源里 `signed-by=` 指定。
+
+5. **卸载后配置残留导致"重装没用"**
+   现象：改过的配置还在。
+   怎么避免：`purge` 或手动清理 `/etc` 下残留。
+
+## 七、本章要点与练习
+
+**要点**
+
+- 装包四步：读索引 → 解依赖 → 校验下载 → 解包执行脚本。
+- 失败四类：索引旧、源不通、签名不认、依赖冲突。
+- 对照记：`apt/dpkg` ↔ `dnf/rpm`，`-L`/`-S` 与 `-ql`/`-qf`。
+- 生产只升安全补丁，关键包用 hold/versionlock 锁版本。
+- 永不关闭签名校验。
+
+**练习**
+
+1. 在两种发行版上各装一次 nginx，用 `-L`/`-ql` 找出二进制与配置文件的路径。
+2. 故意把源地址改错，观察报错，再改回并 `update` 成功。
+3. 对 nginx 做一次 hold/versionlock，验证 `upgrade` 时它被跳过。

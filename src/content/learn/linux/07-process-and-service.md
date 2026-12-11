@@ -1,185 +1,223 @@
 ---
-title: 第 7 章 · 进程与服务：让程序在后台活下去
+title: 第 7 章 · 进程与服务：让程序在后台活下去（手把手）
 module: 入门篇
-summary: 看懂进程树与 ps/top，分清两种 kill 信号，读懂 systemctl 状态四行。
-minutes: 30
+summary: 先看懂进程、PID、父子关系，再动手写一个自己的 systemd 服务，把启停、开机自启、日志、崩溃自愈全部跑通。
+minutes: 75
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：进程、线程、服务
 
-程序是静态文件，运行起来就是进程。这一章讲进程怎么被查看、怎么发信号停止、怎么交给 systemd 在后台长期存活。日志内容排查在后续章节，这里聚焦进程与服务本身。
+**进程**是正在运行的程序实例，有自己的 PID、内存空间、打开的文件。**服务（daemon）**是长期在后台跑、没有终端交互的进程。
 
-### 进程与进程树
+**父子关系很重要**：你敲的 `bash` 是父进程，它启动的 `sleep` 是子进程。父进程被 `SIGKILL` 杀掉时，子进程可能变孤儿，被 PID 1（systemd）接管。
 
-每个进程有编号 PID，由父进程启动，形成进程树。父进程退出后，子进程可能被收养或结束。看进程树能理清谁启动了谁、服务挂在哪个父进程下。终端退出时，前台进程随之结束；要长期存活需要脱离终端。
+**PID 1 是 systemd**：它是所有服务的祖先，负责启动、守护、收尸。所以"让程序在后台活下去"这件事，现代 Linux 基本都交给 systemd，而不是 `nohup &`。
 
-### ps 与 top
+| 手段 | 能否开机自启 | 崩溃自动拉起 | 适合 |
+| --- | --- | --- | --- |
+| `nohup cmd &` | 不能 | 不能 | 临时实验 |
+| `screen`/`tmux` | 不能 | 不能 | 交互式长任务 |
+| cron `@reboot` | 能 | 不能 | 简单一次性 |
+| **systemd 服务** | 能 | 能（`Restart=`） | **生产标准** |
 
-```
-ps：快照，列出当前进程的 PID、用户、CPU、内存、命令
-top：动态刷新，按资源占用排序，看实时负载
-```
+## 二、动手 A：先学会看进程
 
-`ps` 适合一次性筛选定位进程；`top` 适合观察哪个进程持续吃 CPU 或内存。两者都看 PID 与资源占用，先定位再判断是否异常。
-
-### 两种 kill 信号
-
-```
-TERM（15）：优雅终止，通知进程自行清理后退出
-KILL（9）：强制杀死，内核直接收回，进程来不及清理
-```
-
-先 TERM 让进程保存状态、释放资源；不响应再 KILL。KILL 是兜底手段，可能留下临时文件或不一致状态。信号发给 PID，不要凭命令名盲目杀。
-
-### 后台与会话
-
-直接在终端跑的程序随终端关闭而终止。后台运行可加 `&`，但仍依附会话；要真正脱离终端长期存活，交给 systemd 管理。后台进程的输出、重启、开机自启都需要服务化方案。
-
-### systemd 与服务
-
-systemd 是系统初始化与服务管理器，把程序定义成 unit 服务。服务配置描述启动命令、工作目录、重启策略与用户。`systemctl` 控制启动、停止、重启与状态查看。服务化后，进程崩溃可按策略重启，开机可自启。
-
-### systemctl 状态四行
-
-```
-Loaded：服务单元是否加载
-Active：当前是否在运行（running 或 failed）
-Main PID：主进程编号
-CGroup：该服务进程所在控制组
-```
-
-读状态先看 Active 是 running 还是 failed；failed 再看 Main PID 与 CGroup。状态正常不代表业务正常，只说明进程在跑；业务层面的问题另查。
-
-### 服务化的好处
-
-服务化解决后台存活、崩溃重启、开机自启与统一管理。相比手动 `nohup` 加后台，systemd 提供重启策略、状态查看与日志归集。把长期运行的程序交给服务管理，而不是挂在某个终端会话上。
-
-### 进程资源占用与信号的进一步认识
-
-判断进程是否异常，要看它占用的 CPU、内存与其预期是否相符。`top` 里持续占满单核或内存不断上涨，往往对应业务死循环、内存泄漏或请求堆积；偶发的高占用可能只是瞬时任务。先盯住 PID，观察占用是否持续，再决定是否干预。多个进程构成服务时，主进程负责拉起子进程，子进程的状态也归在同一服务下；看问题时顺着进程树找到主进程，避免只处理表象。
-
-信号是进程间通知的一种方式。TERM 是请进程退出，进程可以在收到后保存状态、关闭连接、清理临时文件；KILL 由内核直接终止，进程没有机会响应。除了终止类信号，还有其他通知进程的信号，但日常运维最常用到的就是优雅终止与强制杀死这两类。发信号前确认 PID 与所属用户，避免把信号发给不该动的进程。服务化之后，停止、重启由 systemd 按单元配置统一触发，比手动逐个找进程更可控。
-
-服务单元里的重启策略只在进程退出时生效，要区分退出原因：正常退出、异常崩溃、被手动停止，是否自动拉起各有配置。开机自启通过 enable 建立指向，使系统启动到对应运行级别时自动拉起服务。理解这两层之后，就能判断一个程序是该交给服务管理，还是只在需要时手动运行；长期常驻、要求崩溃自愈的进程才服务化，一次性脚本不必套服务单元。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 进程 | 运行起来的程序实例 |
-| PID | 进程编号 |
-| 进程树 | 父子进程的启动关系 |
-| TERM | 优雅终止信号 |
-| KILL | 强制杀死信号 |
-| systemd | 系统初始化与服务管理器 |
-| unit | 服务配置单元 |
-| CGroup | 服务进程所属控制组 |
-
-合格进程服务管理与随手后台跑的差别在进程可定位、信号分先后、服务化管理、状态读得懂、存活有保障：
-
-- 合格：ps/top 定位 PID，先 TERM 不响应再 KILL，程序交给 systemd，读懂 Loaded/Active/PID/CGroup，崩溃按策略重启。
-- 不合格：凭名字乱杀，上来 KILL，程序挂终端会话，退出就没了，看不懂服务状态。
-
-**底线：进程有 PID 与父子关系；ps 看快照、top 看动态；先 TERM 优雅退出，KILL 兜底；长期存活交给 systemd；状态四行先看 Active；服务化提供重启与自启。**
-
-## 二、动手：看清进程，再把程序交给 systemd
-
-1. 查看进程快照：
+### 第 1 步：看全景与树
 
 ```bash
-ps aux | grep nginx
-# 预期：列出 nginx 相关进程的 PID、用户、CPU、内存与命令行
+ps aux --sort=-%cpu | head -5
+# 预期：CPU 占用最高的 5 个进程
+ps -ef --forest | head -20
+# 预期：树状结构，能看出父子关系
 ```
 
-2. 动态观察资源占用：
+### 第 2 步：实时看
 
 ```bash
-top
-# 预期：实时刷新进程列表，按 CPU/内存排序；q 退出
+top -b -n1 | head -15
+# 预期：load average、内存、CPU 汇总 + 前几个进程
 ```
 
-3. 先优雅停止再强制：
+**读懂 load average**：三个数分别是 1/5/15 分钟平均负载。对比**核数**（`nproc`）才有意义：8 核机器 load 8 表示满载，超过就是排队。
+
+### 第 3 步：找端口归属
 
 ```bash
-kill 1234
-kill -9 1234
-# 预期：先 TERM 通知退出；不响应再用 KILL 兜底
+ss -ltnp
+# 预期：Local Address:Port 与 users:(("nginx",pid=1234,...))
+sudo ss -ltnp | grep :80
+# 预期：能定位到监听 80 的进程
 ```
 
-4. 写一个最小服务单元：
+## 三、动手 B：信号的正确用法
 
-```ini
+```bash
+sleep 300 &
+# 预期：[1] 23456
+kill -TERM %1
+# 预期：进程正常退出（收到 SIGTERM，可做清理）
+jobs
+# 预期：[1]+ Terminated
+```
+
+| 信号 | 编号 | 含义 | 用途 |
+| --- | --- | --- | --- |
+| SIGTERM | 15 | 请求终止 | **默认先发它**，让程序清理 |
+| SIGKILL | 9 | 强制杀死 | 卡死不响应时才用 |
+| SIGHUP | 1 | 挂起/重载 | 很多服务用它重读配置 |
+| SIGINT | 2 | 中断 | 等价 Ctrl+C |
+
+**顺序原则**：先 `TERM`，等 5–10 秒，还在再 `KILL`。直接 `kill -9` 会让程序来不及落盘、留脏锁。
+
+## 四、动手 C：写一个自己的 systemd 服务
+
+### 第 1 步：准备一个会"一直跑"的脚本
+
+```bash
+sudo mkdir -p /opt/heartbeat
+sudo tee /opt/heartbeat/beat.sh >/dev/null <<'EOF'
+#!/bin/bash
+while true; do
+  echo "$(date '+%F %T') heartbeat"
+  sleep 10
+done
+EOF
+sudo chmod 755 /opt/heartbeat/beat.sh
+sudo useradd -r -s /sbin/nologin beat 2>/dev/null || true
+sudo chown -R beat:beat /opt/heartbeat
+```
+
+### 第 2 步：写 unit 文件
+
+```bash
+sudo tee /etc/systemd/system/heartbeat.service >/dev/null <<'EOF'
 [Unit]
-Description=demo service
+Description=Heartbeat demo service
+After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/demo
+Type=simple
+User=beat
+Group=beat
+ExecStart=/opt/heartbeat/beat.sh
 Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
+EOF
 ```
 
-5. 控制并查看状态：
+字段含义，逐条对应：
+
+| 字段 | 作用 |
+| --- | --- |
+| `After=network.target` | 网络就绪后再启动（只保证顺序，不保证网络可用） |
+| `Type=simple` | 主进程前台运行（最常见） |
+| `Restart=on-failure` | 非 0 退出才重启；`always` 则任何退出都重启 |
+| `WantedBy=multi-user.target` | `enable` 时挂到多用户运行级，实现开机自启 |
+
+### 第 3 步：加载、启动、验证
 
 ```bash
-systemctl daemon-reload
-systemctl enable --now demo
-systemctl status demo
-# 预期：Loaded 已加载，Active 为 running，显示 Main PID 与 CGroup
+sudo systemctl daemon-reload
+sudo systemctl start heartbeat
+systemctl status heartbeat --no-pager
+# 预期：Active: active (running)，下面有 Main PID
+journalctl -u heartbeat -n 5 --no-pager
+# 预期：几行 heartbeat 时间戳
 ```
 
-## 三、判据表
+### 第 4 步：开机自启与自愈
 
-| 现象 | 最可能原因 | 先看什么 |
+```bash
+sudo systemctl enable heartbeat
+systemctl is-enabled heartbeat
+# 预期：enabled
+
+# 制造崩溃，看是否自动拉起
+sudo pkill -f beat.sh
+sleep 8
+systemctl is-active heartbeat
+# 预期：active（on-failure 已拉起）
+systemctl show heartbeat -p NRestarts
+# 预期：NRestarts=1
+```
+
+### 第 5 步：改配置的正确姿势
+
+```bash
+sudo systemctl edit --full heartbeat   # 直接改 unit
+# 或 systemctl edit heartbeat 写 override（推荐，升级不丢）
+sudo systemctl daemon-reload
+sudo systemctl restart heartbeat
+```
+
+**改完 unit 必须 `daemon-reload`**，否则改动静默不生效 —— 这是新手最常踩的一脚。
+
+## 五、动手 D：四行状态怎么读
+
+```bash
+systemctl status nginx --no-pager
+```
+
+输出四行要点：
+
+1. `Loaded:` 是否 enabled、unit 文件路径；
+2. `Active:` active (running) / failed / inactive；
+3. `Main PID:` 主进程号；
+4. 末尾最近几行日志（真正的失败原因常在这里）。
+
+失败时按这个顺序：`status` → `journalctl -u xxx -n 50` → `journalctl -u xxx -p err`。
+
+## 六、判据表
+
+| 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| 找不到进程 | 进程已退出或命令名记错 | ps 按 PID 或命令行重新筛选 |
-| 进程持续吃 CPU | 业务死循环或负载过高 | top 定位占用进程再判断 |
-| TERM 后进程不退出 | 进程未处理终止信号 | 等待后再用 KILL 兜底 |
-| 终端关闭程序就停 | 进程依附会话未服务化 | 改由 systemd 管理 |
-| 服务 Active 为 failed | 启动命令或依赖出错 | 看 Main PID 与服务单元配置 |
-| 重启后服务没起来 | 未设置开机自启 | systemctl enable 启用自启 |
-| 崩溃后不自动拉起 | 缺重启策略 | 配置 Restart 策略 |
-| 状态 running 但业务异常 | 进程在跑不代表业务正常 | 另查业务响应与依赖 |
+| `Active: failed` | ExecStart 路径错/权限错 | 看 journal，手动跑 ExecStart |
+| 启动即退出 `status=203/EXEC` | 文件不存在或不可执行 | 检查路径与 `chmod +x` |
+| `status=200/CHDIR` | `WorkingDirectory` 不存在 | 建目录或删该行 |
+| 改了 unit 没变化 | 没 `daemon-reload` | `daemon-reload` + `restart` |
+| 开机没起来 | 只 start 没 enable | `systemctl enable` |
+| `Address already in use` | 端口被占 | `ss -ltnp \| grep <port>` |
 
-## 四、五个坑
+## 七、五个坑
 
-1. **上来就 KILL**
-   现象：进程被强杀留下临时文件或不一致。
-   原因：跳过优雅终止。
-   怎么避免：先 TERM，给进程清理时间，不响应再 KILL。
+1. **用 `nohup &` 跑生产服务**
+   现象：机器重启就没了，崩了没人管。
+   怎么避免：一律写 systemd unit。
 
-2. **凭命令名乱杀进程**
-   现象：误杀同名其他进程。
-   原因：未核对 PID。
-   怎么避免：先 ps 定位 PID，确认后再发信号。
+2. **`ExecStart` 用相对路径**
+   现象：启动失败，报找不到命令。
+   怎么避免：写绝对路径，必要时设 `WorkingDirectory`。
 
-3. **程序挂终端后台跑**
-   现象：终端退出后程序消失。
-   原因：未脱离会话服务化。
-   怎么避免：长期程序交给 systemd，不依赖手动 nohup。
+3. **`Type=simple` 但程序自己 fork 到后台**
+   现象：systemd 以为进程退了，反复重启。
+   怎么避免：程序前台跑；必须后台的用 `Type=forking` 并配 `PIDFile`。
 
-4. **看不懂服务状态**
-   现象：failed 不知从哪入手。
-   原因：不会读状态四行。
-   怎么避免：先看 Active，再看 Main PID 与配置项。
+4. **用 root 跑服务**
+   现象：被突破即整机沦陷。
+   怎么避免：建系统用户，`User=` 指定，只给必要目录权限。
 
-5. **以为 running 就业务正常**
-   现象：进程在跑但接口不可用。
-   原因：混淆进程存活与业务可用。
-   怎么避免：进程状态之外，另查业务响应与依赖。
+5. **日志写文件而不是 journal**
+   现象：`journalctl` 看不到，还得自己配轮转。
+   怎么避免：输出到 stdout/stderr，交给 journald。
 
-## 五、检查清单
+## 八、本章要点与练习
 
-```
-[ ] 说得出进程与程序的区别及 PID 含义
-[ ] 理解父子进程与进程树关系
-[ ] 会用 ps 看快照、top 看动态资源占用
-[ ] 分得清 TERM 优雅终止与 KILL 强制杀死
-[ ] 知道先 TERM 不响应再 KILL 的顺序
-[ ] 理解终端退出会带走依附会话的前台进程
-[ ] 认得 systemd unit 的启动命令与重启策略
-[ ] 会用 systemctl 启停、启用自启与查状态
-[ ] 读得懂 Loaded、Active、Main PID、CGroup 四行
-[ ] 有练习目录，敢写一个最小服务单元并查看其状态
-```
+**要点**
+
+- 服务交给 systemd，不用 `nohup &` 当生产方案。
+- 信号先 TERM 后 KILL，`-9` 是最后手段。
+- 一个 unit 五段：Unit / Service / Install 加关键字段。
+- 改 unit 必须 `daemon-reload`；开机自启靠 `enable`。
+- `status` 四行 + `journalctl -u` 是排障主线。
+
+**练习**
+
+1. 按本章写一个 heartbeat 服务，验证启停、自愈（`NRestarts` 增加）、开机自启。
+2. 故意把 `ExecStart` 改成不存在的路径，记录 `203/EXEC` 并修复。
+3. 给服务加 `User=` 非 root，验证它无权写 `/root`，但能写自己的目录。
+4. 用 `ss -ltnp` 找出本机 22 端口归谁，再用 `systemctl status` 对上 unit 名。
