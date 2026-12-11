@@ -1,203 +1,394 @@
 ---
-title: 第 5 章 · HTTP：一次请求长什么样
+title: 第 5 章 · HTTP：一次请求长什么样（手把手）
 module: 熟练篇
-summary: 看清请求行、头、正文三段结构与状态码归类，掌握 curl 三个超时参数与分阶段耗时看法。
-minutes: 35
+summary: 从"页面打不开到底是哪一段慢"讲起，用 curl 把 DNS、TCP、TLS、等待、下载五个阶段拆开计时，再逐段读懂请求头、响应头与状态码，最后排掉 301、401、502、413 四类常见问题。
+minutes: 100
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；curl 参数两边一致，但装的版本可能不同（CentOS 7 的 curl 7.29 不支持 `--compressed` 的部分组合）。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **主机**：一台 Linux（虚拟机即可），能 `sudo`
-- **网络**：至少一块网卡、一个网关；想练双机互通可再开一台虚拟机
-- **工具**：`iproute2`（`ip`/`ss` 自带）、`tcpdump`、`dig`（`bind-utils`/`dnsutils`）、`ipcalc`
-- **前置章节**：[第 1 章](/wild-think/learn/network/01-layers-and-encapsulation/) 已跑过 ping 与抓包
-
-**装工具**：`sudo dnf install -y tcpdump bind-utils ipcalc` 或 `sudo apt install -y tcpdump dnsutils ipcalc`。
-
-> 抓包需要 root；在容器里抓包要加 `--cap-add=NET_ADMIN --net=host`，否则看不到宿主流量。
-
-## 一、先弄懂它是什么
-
-HTTP 是应用层协议，规定客户端与服务端之间请求与响应的格式。读懂一次请求由哪几部分组成、状态码怎么归类、耗时花在哪一阶段，才能判断接口慢或错在哪。这一章讲请求三段结构、常见头部、状态码归类、curl 超时参数与分阶段耗时。DNS 解析在 DNS 章节，抓包在抓包章节。
-
-### 请求三段结构
-
-```
-请求行：方法、路径、协议版本
-请求头：键值对，描述客户端与请求属性
-请求正文：携带的数据，GET 通常无正文
-```
-
-响应对应也有状态行、响应头、响应正文。请求行说明要做什么，头部描述附加信息，正文放实际数据。读报文先分行，再逐段看头部字段。
-
-### 方法与语义
-
-```
-GET：取数据，幂等无正文
-POST：提交数据，可能产生副作用
-PUT：整体替换，幂等
-DELETE：删除资源
-```
-
-方法表达对资源的操作意图；GET 不该改服务端状态。方法与路径定位资源，头部与正文补充细节。
-
-### 常见请求头
-
-```
-Host：目标主机
-Content-Type：正文格式
-Authorization：认证凭证
-Accept：期望的响应格式
-User-Agent：客户端标识
-```
-
-头部是键值对，大小写不敏感；多个字段描述不同侧面。服务端按 Host 区分同一主机上的多个站点。
-
-### 状态码归类
-
-```
-2xx：成功，请求被正常处理
-3xx：重定向，需要进一步跳转
-4xx：客户端错误，请求本身有问题
-5xx：服务端错误，服务处理失败
-```
-
-状态码第一位定类别：2 成功、3 跳转、4 客户端、5 服务端。看到 4xx 先查自己的请求，5xx 查服务端。常见 200、301/302、400、401、403、404、500、502、504。
-
-### 响应正文与编码
-
-响应正文格式由 Content-Type 说明；JSON、HTML、二进制各有解析方式。正文大小与压缩在头部有对应字段。状态码成功不代表业务成功，正文里还可能带业务错误信息。
-
-理解这一点要分清两个层次：传输层只负责把字节送达并给出处理结果类别，业务是否成功由应用自己在正文里表达。常见做法是接口统一返回结构化正文，外层有状态标识与提示信息，HTTP 状态码与业务返回码并不一一对应。读响应时先看状态码判断这次通信是否被服务端正常接收，再解析正文里的业务字段；不能因为 200 就跳过正文校验，也不能看到业务错误就反过来质疑 HTTP 状态码。
-
-### 头部字段的取舍
-
-头部承载的是元信息，不是业务数据。Host 决定访问哪个站点，Content-Type 说明正文编码与格式，Authorization 携带认证凭证，Accept 表达客户端期望的响应类型。头部字段按约定命名，服务端按需读取；自定义字段也要遵循键值对格式。把业务参数堆进头部会让接口难以维护，参数与正文各归其位，报文才清晰。
-
-### curl 超时与分阶段耗时
-
-```
---connect-timeout：连接阶段时限
---max-time：整个请求总时限
---resolve 类参数：指定解析
-```
-
-分阶段耗时可看 DNS、连接、TLS、首字节、总耗时。慢在连接还是慢在响应，对应不同环节；`curl -w` 输出各阶段时间。超时参数防止请求无限挂住。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 请求行 | 方法、路径、协议版本 |
-| 请求头 | 描述请求属性的键值对 |
-| 请求正文 | 请求携带的数据 |
-| 状态码 | 三位数字的处理结果分类 |
-| 4xx | 客户端请求错误 |
-| 5xx | 服务端处理错误 |
-| Content-Type | 正文格式说明 |
-| 分阶段耗时 | DNS/连接/TLS/首字节各段时间 |
-
-合格报文判读与只看状态码的差别在三段结构清楚、方法语义明白、状态码按位归类、耗时分阶段定位：
-
-- 合格：分行读请求行头正文，按方法判断意图，状态码先归类 4 还是 5，用 curl 阶段耗时定位慢在哪段。
-- 不合格：把正文与头部混看，方法语义不清，4xx 找服务端，只看总耗时分不清连接还是响应慢。
-
-**底线：请求分行、头、正文；方法表达操作意图；状态码首位定 2/3/4/5；超时设防挂住；耗时分 DNS、连接、TLS、首字节各段判断。**
-
-## 二、动手：用 curl 把一次请求的全程看清楚
-
-1. 发请求看响应头与正文：
+- 一台 Linux（Rocky 9 / Ubuntu 22.04）
+- `curl`（`curl --version`，建议 7.6x 以上）
+- 可选：本机 nginx 跑一个测试站
+- 工作目录：`mkdir -p ~/net-lab && cd ~/net-lab`
 
 ```bash
-curl -i https://example.com/api
-# 预期：-i 带回响应头；先看状态行与头部，再看正文
+cd ~/net-lab
+curl --version | head -2
+# 预期：curl 7.x 或 8.x，带 libcurl/…
 ```
 
-2. 看分阶段耗时：
+**没装**：`sudo dnf install -y curl` 或 `sudo apt install -y curl`。
+
+## 一、先弄懂：一次 HTTP 请求的五段时间
+
+```
+[0] DNS 解析          name lookup
+[1] TCP 三次握手      connect
+[2] TLS 握手（HTTPS）appconnect
+[3] 发送请求 → 首字节  starttransfer（服务端处理时间）
+[4] 接收正文          total
+```
+
+分别对应 curl 的 `time_namelookup`、`time_connect`、`time_appconnect`、`time_starttransfer`、`time_total`。
+
+**这五段决定了"慢"到底慢在哪**：
+
+| 慢的阶段 | 说明 | 典型原因 |
+| --- | --- | --- |
+| namelookup | DNS 慢 | nameserver 不可达、解析链长 |
+| connect | 网络或服务不可达 | 防火墙、路由、端口没开 |
+| appconnect | TLS 慢 | 证书链长、握手参数差、跨洋 RTT |
+| starttransfer | 服务端慢 | 应用卡、数据库慢、上游超时 |
+| total | 传输慢 | 带宽小、正文大、压缩没开 |
+
+**不要用"网页慢"这一句话去排查**，先把五段拆出来。
+
+### 请求与响应的结构
+
+```http
+POST /api/orders HTTP/1.1          ← 请求行：方法 路径 版本
+Host: api.example.com              ← 请求头
+Content-Type: application/json
+Content-Length: 42
+
+{"item":"x"}                       ← 请求体
+```
+
+```http
+HTTP/1.1 502 Bad Gateway           ← 状态行
+Server: nginx/1.24.0               ← 响应头
+Content-Type: text/html
+Content-Length: 157
+
+<html>...                          ← 响应体
+```
+
+**方法语义**：GET 查（幂等）、POST 建（非幂等）、PUT 全量改（幂等）、PATCH 局部改、DELETE 删（幂等）。**幂等性决定能不能安全重试**。
+
+**状态码分段**：
+
+| 段 | 含义 | 排查方向 |
+| --- | --- | --- |
+| 2xx | 成功 | — |
+| 3xx | 重定向 | Location 头、循环跳转 |
+| 4xx | 客户端错 | 参数、认证、权限、体积 |
+| 5xx | 服务端错 | 应用日志、上游、超时 |
+
+## 二、动手 A：五段计时
+
+### 第 1 步：写出计时模板
 
 ```bash
-curl -w "dns=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} first=%{time_starttransfer} total=%{time_total}\n" -o /dev/null https://example.com
-# 预期：输出各阶段耗时；首字节慢偏服务处理，连接慢偏网络
+cat > timing.txt <<'EOF'
+    time_namelookup:  %{time_namelookup}s
+       time_connect:  %{time_connect}s
+    time_appconnect:  %{time_appconnect}s
+   time_pretransfer:  %{time_pretransfer}s
+ time_starttransfer:  %{time_starttransfer}s
+                     ----------
+         time_total:  %{time_total}s
+EOF
+
+curl -sS -o /dev/null -w @timing.txt https://example.com
+# 预期：六行时间，total 一般 < 1s
 ```
 
-3. 设置超时：
+**`-o /dev/null` 丢掉正文**，只看时间；`-w @file` 从文件读格式，避免命令行转义地狱。
+
+### 第 2 步：读懂一次真实结果
 
 ```bash
-curl --connect-timeout 5 --max-time 15 https://example.com/api
-# 预期：连接 5 秒、整体 15 秒上限；超时即退出不挂住
+curl -sS -o /dev/null -w @timing.txt https://www.baidu.com
+# 示例输出：
+#     time_namelookup:  0.012s
+#        time_connect:  0.035s
+#     time_appconnect:  0.098s
+#  time_starttransfer:  0.152s
+#          time_total:  0.161s
 ```
 
-4. 指定方法与正文：
+算法：
+
+- DNS：`namelookup`
+- TCP：`connect - namelookup`
+- TLS：`appconnect - connect`
+- 服务端：`starttransfer - appconnect`
+- 下载：`total - starttransfer`
+
+### 第 3 步：故意制造每一段变慢
 
 ```bash
-curl -X POST https://example.com/api \
-  -H "Content-Type: application/json" \
-  -d '{"name":"demo"}'
-# 预期：POST 带 JSON 正文；头部声明正文格式
+# DNS 慢：指定一个不可达 DNS
+curl -sS -o /dev/null -w @timing.txt --dns-servers 192.0.2.1 https://example.com
+# 预期：报错或 namelookup 明显变长
+
+# 连接慢：连一个黑洞地址
+curl -sS -o /dev/null -w @timing.txt --connect-timeout 3 http://192.0.2.1
+# 预期：curl: (28) Connection timed out
+
+# 服务端慢：请求一个 sleep 接口（下面自建）
 ```
 
-5. 跟踪重定向与状态码：
+自建一个"服务端慢"的测试站：
 
 ```bash
-curl -L -o /dev/null -w "%{http_code}\n" https://example.com
-# 预期：-L 跟随跳转；输出最终状态码，3xx 看跳转去向
+cat > slow_server.py <<'EOF'
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/slow"):
+            time.sleep(3)
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+
+HTTPServer(("127.0.0.1", 8088), H).serve_forever()
+EOF
+
+python3 slow_server.py &
+sleep 1
+curl -sS -o /dev/null -w @timing.txt http://127.0.0.1:8088/slow
+# 预期：time_starttransfer ≈ 3s，time_total ≈ 3s
 ```
 
-## 三、判据表
+**这就是"服务端慢"的特征**：`starttransfer - appconnect` 很大，其它段正常。
+
+## 三、动手 B：完整看一次请求与响应
+
+### 第 1 步：`-v` 看握手与头部
+
+```bash
+curl -sv http://127.0.0.1:8088/ 2>&1 | head -20
+# 预期：
+# > GET / HTTP/1.1
+# > Host: 127.0.0.1:8088
+# > User-Agent: curl/...
+# > Accept: */*
+# < HTTP/1.0 200 OK
+# < Content-Type: text/plain
+```
+
+**`>` 是发出去的，`<` 是收回来的**，这是读 curl 日志的基本规则。
+
+### 第 2 步：只看响应头
+
+```bash
+curl -sSI https://example.com
+# 预期：HTTP/2 200 与若干响应头
+
+curl -sS -D - -o /dev/null http://127.0.0.1:8088/
+# 预期：-D - 把响应头打到 stdout
+```
+
+### 第 3 步：常用的四个请求头
+
+```bash
+# 带 Host（虚拟主机测试）
+curl -sS -H 'Host: demo.local' http://127.0.0.1:8088/ -o /dev/null -w '%{http_code}\n'
+
+# 带认证
+curl -sS -H 'Authorization: Bearer test-token' http://127.0.0.1:8088/ -o /dev/null -w '%{http_code}\n'
+
+# JSON 请求体
+curl -sS -X POST -H 'Content-Type: application/json' \
+  -d '{"item":"x"}' http://127.0.0.1:8088/ -o /dev/null -w '%{http_code}\n'
+
+# 跟随重定向并看最终地址
+curl -sSL -o /dev/null -w '%{url_effective} %{http_code}\n' http://github.com
+# 预期：https://github.com/ 200
+```
+
+**`-L` 不加就会停在 301**，这是"curl 拿到 301 但浏览器正常"的原因。
+
+### 第 4 步：模拟慢客户端与限速（测超时逻辑）
+
+```bash
+curl -sS --max-time 2 http://127.0.0.1:8088/slow -o /dev/null
+# 预期：curl: (28) Operation timed out after 2002 milliseconds
+
+curl -sS --limit-rate 10k -o /tmp/big.bin https://example.com -w '%{speed_download}\n'
+# 预期：速度被限制在 10k 附近
+```
+
+## 四、动手 C：四类高频状态码怎么排
+
+### 第 1 步：301/302 重定向
+
+```bash
+curl -sSI http://github.com | head -3
+# 预期：HTTP/1.1 301 Moved Permanently 与 Location: https://github.com/
+
+curl -sSI -L http://github.com | grep -E "^HTTP|^location" -i
+# 预期：先 301 再 200（或 301→301→200）
+```
+
+**排查看三点**：
+
+1. `Location` 指向哪里（是否指向自己 → 死循环）；
+2. `-L` 后 `%{num_redirects}` 是多少（`>5` 一般异常）；
+3. 跳转链里是否 http→https→http 反复。
+
+```bash
+curl -sS -o /dev/null -L -w 'redirects=%{num_redirects} final=%{url_effective}\n' http://github.com
+# 预期：redirects=1 或 2
+```
+
+### 第 2 步：401/403 认证与权限
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8088/admin
+# 预期：200（我们的 mock 不做鉴权）
+
+# 真实场景用 nginx 造 401
+```
+
+用 nginx 造一个 401：
+
+```bash
+docker run -d --name nginx-auth -p 8089:80 nginx:1.27-alpine
+docker exec nginx-auth sh -c 'printf "server{listen 80;location / {auth_basic \"x\";auth_basic_user_file /etc/nginx/.htpasswd;root /usr/share/nginx/html;}}" > /etc/nginx/conf.d/default.conf && nginx -s reload'
+
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8089/
+# 预期：401
+
+curl -sSI http://127.0.0.1:8089/ | grep -i www-authenticate
+# 预期：WWW-Authenticate: Basic realm="x"
+```
+
+| 码 | 含义 | 先查 |
+| --- | --- | --- |
+| 401 | 未认证 | `WWW-Authenticate`、token 是否带 |
+| 403 | 已认证但无权限 | 文件权限、目录索引、IP 白名单 |
+| 404 | 资源不存在 | 路径、rewrite、root 配置 |
+| 405 | 方法不允许 | 用了 POST 但只允许 GET |
+
+### 第 3 步：502/504 网关错误
+
+```bash
+# 造一个 502：把 nginx 的上游指向不存在的端口
+docker run -d --name nginx-502 -p 8090:80 nginx:1.27-alpine
+docker exec nginx-502 sh -c 'printf "server{listen 80;location / {proxy_pass http://127.0.0.1:9999;}}" > /etc/nginx/conf.d/default.conf && nginx -s reload'
+
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8090/
+# 预期：502
+
+docker logs nginx-502 2>&1 | tail -3
+# 预期：connect() failed (111: Connection refused) while connecting to upstream
+```
+
+**502 的定位口诀**：网关连不上上游 → 看上游进程、端口、`proxy_pass` 地址。
+
+```bash
+# 造 504：上游挂着不返回
+docker exec nginx-502 sh -c 'printf "server{listen 80;location / {proxy_pass http://127.0.0.1:8088/slow;proxy_read_timeout 2s;}}" > /etc/nginx/conf.d/default.conf && nginx -s reload'
+```
+
+```bash
+# 注意：容器内 127.0.0.1 指容器自己，这里仅演示配置写法；
+# 实际测试把 proxy_pass 换成宿主机 IP 或 link 别名
+```
+
+**504 的定位口诀**：上游没在超时时间内响应 → 查应用耗时与 `proxy_read_timeout`。
+
+### 第 4 步：413 请求体过大
+
+```bash
+head -c 3000000 /dev/zero > /tmp/3mb.bin
+curl -sS -o /dev/null -w '%{http_code}\n' -F 'file=@/tmp/3mb.bin' http://127.0.0.1:8089/
+# 预期：413（nginx 默认 client_max_body_size 1m）
+```
+
+处置：nginx 加 `client_max_body_size 50m;`；k8s Ingress 加 `nginx.ingress.kubernetes.io/proxy-body-size: 50m`。
+
+## 五、动手 D：把排查做成一条命令
+
+```bash
+cat > httpcheck.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+URL=${1:?用法: $0 <url>}
+
+echo "== 头部与状态 =="
+curl -sSI --max-time 10 "$URL" | head -5
+
+echo "== 五段耗时 =="
+curl -sS -o /dev/null --max-time 10 -w \
+'DNS=%{time_namelookup}s TCP=%{time_connect}s TLS=%{time_appconnect}s TTFB=%{time_starttransfer}s TOTAL=%{time_total}s CODE=%{http_code}\n' \
+"$URL"
+
+echo "== 跳转链 =="
+curl -sS -o /dev/null -L --max-time 10 -w 'redirects=%{num_redirects} final=%{url_effective}\n' "$URL"
+EOF
+
+chmod +x httpcheck.sh
+./httpcheck.sh https://example.com
+# 预期：三段输出，CODE=200
+```
+
+## 六、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 返回 404 | 路径不存在或拼写错 | 核对请求路径与路由 |
-| 返回 401/403 | 未认证或无权限 | 核对认证凭证与授权范围 |
-| 返回 500 | 服务端内部异常 | 查服务端日志与报错堆栈 |
-| 返回 502/504 | 网关或上游不可用、超时 | 核对上游服务与网关链路 |
-| 连接阶段耗时高 | 网络或握手慢 | 看 time_connect 与 time_appconnect |
-| 首字节耗时高 | 服务处理慢 | 看 time_starttransfer 与后端耗时 |
-| 正文解析失败 | Content-Type 与实际不符 | 核对响应格式与编码 |
-| 跟随跳转后状态不符 | 重定向目标异常 | 用 -L 逐步看各跳状态码 |
+| `namelookup` 很长 | DNS 慢/不可达 | `dig`、`resolv.conf` |
+| `connect` 超时 | 端口/防火墙/路由 | `ss -lntp`、`telnet ip port` |
+| `appconnect` 很长 | TLS 握手慢 | `openssl s_client`、证书链 |
+| `starttransfer` 很长 | 服务端慢 | 应用日志、上游耗时 |
+| `total` 远大于 `starttransfer` | 下载慢/正文大 | 压缩、限速、带宽 |
+| 301 循环 | Location 指回自己 | `-L -w num_redirects` |
+| 401 但 token 已带 | 头名或前缀错 | `-v` 看实际发出的头 |
+| 403 | 文件权限/目录禁止 | nginx `error.log` |
+| 502 | 上游连不上 | 上游进程、`proxy_pass` |
+| 504 | 上游超时 | 应用耗时、`proxy_read_timeout` |
+| 413 | 请求体超限 | `client_max_body_size` |
 
-## 四、五个坑
+## 七、五个坑
 
-1. **把 4xx 当服务端问题排查**
-   现象：客户端错误却去翻服务日志。
-   原因：未按状态码首位归类。
-   怎么避免：4xx 先核对请求路径、参数、认证与权限。
+1. **只看"慢"不看分段**
+   现象：优化半天代码，其实慢在 DNS。
+   怎么避免：先跑五段计时。
 
-2. **只看总耗时分不清瓶颈**
-   现象：接口慢但不知卡在网络还是后端。
-   原因：未看分阶段耗时。
-   怎么避免：用 curl -w 看 DNS、连接、首字节各段时间定位。
+2. **`curl` 不带 `-L` 就下结论**
+   现象：拿到 301 以为服务坏了。
+   怎么避免：`-L` + `%{num_redirects}`。
 
-3. **不设超时参数**
-   现象：请求挂住不返回。
-   原因：缺连接与整体时限。
-   怎么避免：配 connect-timeout 与 max-time，超时退出。
+3. **用 `ping` 判断 HTTP 是否可用**
+   现象：能 ping 通但 502。
+   怎么避免：HTTP 层用 curl，网络层才用 ping。
 
-4. **混淆请求头与正文**
-   现象：该放正文的数据塞进头部。
-   原因：没分清三段结构。
-   怎么避免：方法路径放行，属性进头部，业务数据进正文并声明 Content-Type。
+4. **忽略 Host 头**
+   现象：IP 直接访问正常，域名访问 404。
+   怎么避免：`-H 'Host: xxx'` 模拟真实请求。
 
-5. **2xx 就认为业务成功**
-   现象：状态成功但正文是业务失败。
-   原因：未读正文业务字段。
-   怎么避免：状态码通过后再核对正文返回码与提示。
+5. **拿 5xx 去查客户端**
+   现象：让前端改代码，实际是上游挂了。
+   怎么避免：按状态码分段定位，5xx 先看服务端日志。
 
-## 五、检查清单
+## 八、本章要点与练习
 
-```
-[ ] 认得请求行、请求头、请求正文三段结构
-[ ] 理解 GET/POST/PUT/DELETE 的方法语义
-[ ] 知道常见请求头 Host、Content-Type、Authorization 的作用
-[ ] 会按首位归类 2xx/3xx/4xx/5xx 状态码
-[ ] 认得常见 401/403/404/500/502/504 含义
-[ ] 会用 curl -i 查看响应头与正文
-[ ] 会用 -w 读取各阶段耗时
-[ ] 会设置 connect-timeout 与 max-time
-[ ] 理解 3xx 重定向需跟随并核对去向
-[ ] 有练习目录，敢用 curl 走完一次请求并读状态码与阶段耗时
-```
+**要点**
+
+- 五段计时：DNS、TCP、TLS、TTFB、下载，`-w` 一次拿全；
+- `>` 发出、`<` 收到，`-v` 是读 HTTP 的基本功；
+- 301 看 Location 与跳转次数，401/403 看认证头与权限，502 看上游连通，504 看上游耗时；
+- 413 是体积限制，改 `client_max_body_size`。
+
+**练习**
+
+1. 用 `-w` 测 3 个站点的五段耗时，指出各自最慢的一段。
+2. 造一个 401 场景，用 `-v` 确认请求头里到底有没有带认证。
+3. 造 502 并只看 nginx 日志就定位到"上游拒绝连接"。
+4. 上传 3MB 文件复现 413，改配置后成功。
+5. 把 `httpcheck.sh` 的输出整理成表格，对比两个环境的差异。
