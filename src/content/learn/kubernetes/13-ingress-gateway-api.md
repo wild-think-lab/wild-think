@@ -1,8 +1,8 @@
 ---
-title: 第 13 章 · Ingress 与 Gateway API 实战
+title: 第 13 章 · Ingress 与 Gateway API 实战（手把手）
 module: 熟练篇
-summary: 掌握多域名路径、TLS 与注解调优，看懂网关三层模型及 404、502 排查指向。
-minutes: 50
+summary: 从"Service 只能内网访问，怎么让外部进来"讲起，装 ingress-nginx、配多域名与路径、上 TLS、调超时与大文件，再对比 Gateway API 的三层模型与 404/502 排查顺序。
+minutes: 110
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,225 +10,434 @@ minutes: 50
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
-- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
-- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| 集群 | 已有 kubeadm 或 kind 集群 | 第 11 章的成果 |
+| kubectl | 能 `get nodes` 且 Ready | `kubectl get nodes` |
+| 镜像 | 能拉到 `ingress-nginx` | 拉不动先配代理或私有仓库 |
+| 域名 | 本地 hosts 可改 | 用 `demo.local`、`api.demo.local` |
+| 端口 | 节点 80/443 空闲 | 别被宿主 nginx 占用 |
 
-**还没有集群？** 两种方式：
+```bash
+kubectl get nodes
+# 预期：至少 1 个节点 Ready
+kubectl create namespace demo 2>/dev/null || true
+```
 
-- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
-- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
+**节点上没有 80 端口**：`kind` 集群需在创建时加 `extraPortMappings`；kubeadm 集群直接看节点 `ss -lntp | grep :80` 是否被占用。
 
-> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
+## 一、先弄懂：三层访问模型
 
-## 一、先弄懂它是什么
+```
+外部用户
+   │  DNS: demo.local → 节点 IP
+   ▼
+Ingress Controller（一个跑在集群里的 nginx Pod，用 NodePort/LoadBalancer 暴露）
+   │  按 Host + Path 路由
+   ▼
+Service（ClusterIP，给一组 Pod 做负载均衡）
+   │
+   ▼
+Pod
+```
 
-把入口网关想成园区大门：外面的请求先到大门，按域名、路径、标签分到对应楼栋（后端服务）。Ingress 是第一代入口规则对象，靠注解扩展能力；Gateway API 是新一代标准，把网关实例、路由规则与流量切分拆成独立资源。本章站在演进视角看两者分工与迁移映射，对象基础用法另有章节。
+三层的分工：
 
-一句话定义：本章讲 Ingress 注解能力边界（重写、限流、灰度）、IngressClass 隔离、Gateway API 三层模型与角色分工、Ingress 到 HTTPRoute 的映射，以及按 header 与权重的流量切分。不讲外部访问排查链路与 Service 对象基础。
+| 层 | 解决什么 | 出问题看谁 |
+| --- | --- | --- |
+| Ingress | 域名/路径路由、TLS 终止 | `kubectl describe ingress`、controller 日志 |
+| Service | Pod 发现与四层负载 | `kubectl get endpoints` |
+| Pod | 真正处理请求 | `kubectl logs`、`kubectl exec curl` |
 
-### Ingress 与网关在链路中的位置
+**Ingress 只是一个 YAML 规则，自己不干活**——必须有 Controller 在跑。这是新手最常见的误解：写了 Ingress 没装 Controller，访问当然 404。
 
-请求先到入口控制器（Nginx、Traefik、Envoy 等），控制器按规则把流量转给集群内 Service，再到 Pod。Ingress 规则描述"哪个域名路径转发到哪个 Service"，控制器才是跑数据面的组件。一个集群可并存多个控制器，各自接管不同 IngressClass；Ingress 对象本身不转发流量，只提供配置。规则不生效先查控制器是否在跑、规则是否绑对 class。
+### Ingress 与 Gateway API 的关系
 
-### Ingress 注解的能力边界
+Ingress 是 2015 年的老 API，注解（annotation）塞满了各家实现自己的私货。Gateway API 是新一代：
 
-标准 Ingress 只规定 host/path/后端的基本模型，重写路径、限流、超时、灰度权重这些能力靠控制器特定注解实现。注解是厂商绑定的：Nginx 的注解换到 Traefik 不生效，不同控制器同名注解语义也可能不同。边界要认清：注解能做的是数据面策略调优，不能替代 Service 发现、健康检查与服务版本管理。把关键策略写进注解后要在对应控制器上验证，跨控制器迁移时注解需要重写。
+```
+GatewayClass（谁提供实现）→ Gateway（监听什么端口/域名）→ HTTPRoute（怎么转发）
+```
 
-### 多控制器并存与 IngressClass 隔离
+| 对比 | Ingress | Gateway API |
+| --- | --- | --- |
+| 角色分离 | 无，一个对象搞定 | 基础设施方管 Gateway，业务方管 Route |
+| 协议 | HTTP/HTTPS | HTTP、TCP、gRPC、TLS |
+| 扩展 | 靠 annotation | 靠 CRD 字段，规范化 |
+| 现状 | 仍广泛使用 | 新项目推荐，生态在迁移 |
 
-多个入口控制器可并存，各自通过 IngressClass 声明接管哪类规则。Ingress 用 `ingressClassName` 绑定 class，未指定时落到默认 class。隔离意义：一套规则不被两个控制器同时解析，避免重复转发或策略冲突。新增控制器核对其注册的 class 名称；现有 Ingress 指向旧 class 时流量不会自动切走。排障先确认规则被哪个控制器监听，再看数据面策略。
+**本章顺序**：先把 Ingress 走通（90% 场景够用），再看 Gateway API 的结构差异。
 
-### Gateway API 三层模型与角色分工
+## 二、动手 A：装 ingress-nginx 并跑通第一个域名
 
-Gateway API 把入口拆成三层：`GatewayClass` 是网关类型模板，由平台团队提供；`Gateway` 是实际网关实例，监听端口与 TLS 归它管；`HTTPRoute` 是路由规则，把 host/path/header 映射到后端 Service。平台管 class 与 Gateway，业务管自己的 HTTPRoute，规则与实例解耦。一个 Gateway 可挂多条 HTTPRoute，一条 HTTPRoute 也可被多个 Gateway 引用。
+### 第 1 步：装 controller
 
-### Ingress 到 HTTPRoute 的映射
+```bash
+kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.11.2/deploy/static/provider/baremetal/deploy.yaml
+# 预期：namespace/ingress-nginx created、deployment、service 等一堆 created
+```
 
-Ingress 的 host/path 后端映射到 HTTPRoute 的 `hostnames` 与 `rules.matches`；注解里的重写、权重、超时对应 HTTPRoute 过滤器与流量拆分字段。TLS 证书在 Ingress 挂规则上，在 Gateway API 挂 Gateway 监听器上。迁移是把"控制器私有注解"翻译成"标准过滤器"；旧 Ingress 与新 HTTPRoute 过渡期可并存，按 class 与网关分别接管。
+```bash
+kubectl -n ingress-nginx get pods
+# 预期：ingress-nginx-controller-xxxx 1/1 Running
+```
 
-### 按 header 与权重的流量切分
+**Pod 卡在 `ImagePullBackOff`**：镜像 `registry.k8s.io/ingress-nginx/controller` 拉不到。处置：给节点配镜像加速，或把镜像先 `docker pull` + `kind load`/推到私有仓库后改 yaml 里的 image。
 
-流量切分两类：按请求特征（header、cookie、路径）定向特定版本，用于灰度与租户分流；按权重比例在多后端分配，用于金丝雀放量。HTTPRoute 的 `matches` 配 header 与路径条件，`backendRefs` 配权重列表。切分前确认后端版本可并存、健康检查覆盖新版本；权重按观察窗口逐步放大。header 路由依赖请求真实携带该头，反代要透传自定义头。
+### 第 2 步：看它用什么方式暴露
 
-## 二、动手：配好多域名路由、TLS 与 Gateway API 规则
+```bash
+kubectl -n ingress-nginx get svc
+# 预期：ingress-nginx-controller 类型 NodePort（baremetal 版）或 LoadBalancer（云上 pending）
+```
 
-1. 配多域名 Ingress 与 TLS：
+```bash
+kubectl -n ingress-nginx get svc ingress-nginx-controller -o jsonpath='{.spec.ports[*].nodePort}'
+# 预期：类似 30080 30443
+```
 
-Ingress 按 host 分站点，TLS 证书挂在规则上，后端指向对应 Service。
+记住这两个端口：**80 映射到 30080，443 映射到 30443**（具体值以你的输出为准）。
 
-```yaml
-# ingress-site.yaml
+### 第 3 步：部署一个后端应用
+
+```bash
+kubectl -n demo create deployment web --image=nginx:1.27-alpine
+kubectl -n demo expose deployment web --port=80 --target-port=80
+kubectl -n demo get endpoints web
+# 预期：ENDPOINTS 里有 Pod IP:80，不是 <none>
+```
+
+**`<none>`**：selector 和 Pod 标签对不上，或 Pod 没 Ready。
+
+### 第 4 步：写 Ingress
+
+```bash
+cat > demo-ingress.yaml <<'EOF'
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: site
-  annotations:
-    nginx.ingress.kubernetes.io/rewrite-target: /
+  name: demo
+  namespace: demo
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: demo.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: 80
+EOF
+
+kubectl apply -f demo-ingress.yaml
+# 预期：ingress.networking.k8s.io/demo created
+
+kubectl -n demo get ingress
+# 预期：ADDRESS 列有节点 IP（可能要等十几秒）
+```
+
+### 第 5 步：本机验证
+
+```bash
+# Linux/macOS
+echo "$(kubectl get node -o jsonpath='{.items[0].status.addresses[0].address}') demo.local" | sudo tee -a /etc/hosts
+# Windows 改 C:\Windows\System32\drivers\etc\hosts
+
+curl -sS -H "Host: demo.local" http://<节点IP>:30080/ | head -5
+# 预期：<h1>Welcome to nginx!</h1>
+```
+
+**404 而不是 welcome 页**：Host 头不匹配（规则写 `demo.local`，你请求了 IP）；**503**：endpoints 是空的。
+
+## 三、动手 B：多域名、多路径、TLS
+
+### 第 1 步：再加一个后端
+
+```bash
+kubectl -n demo create deployment api --image=hashicorp/http-echo:1.0 -- -text="api ok"
+kubectl -n demo expose deployment api --port=5678 --target-port=5678
+kubectl -n demo get endpoints api
+# 预期：有 IP:5678
+```
+
+### 第 2 步：一个 Ingress 管两个域名
+
+```bash
+cat > multi-ingress.yaml <<'EOF'
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: multi
+  namespace: demo
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: demo.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: {name: web, port: {number: 80}}
+          - path: /api
+            pathType: Prefix
+            backend:
+              service: {name: api, port: {number: 5678}}
+    - host: api.demo.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: {name: api, port: {number: 5678}}
+EOF
+
+kubectl apply -f multi-ingress.yaml
+# 预期：ingress.networking.k8s.io/multi created
+```
+
+```bash
+curl -sS -H "Host: demo.local" http://<节点IP>:30080/api
+# 预期：api ok
+
+curl -sS -H "Host: api.demo.local" http://<节点IP>:30080/
+# 预期：api ok
+```
+
+**`/api` 转发后路径是否带前缀**：`pathType: Prefix` 会原样转发 `/api`，后端若没这个路由就 404，需要用 rewrite 注解。
+
+### 第 3 步：自签证书上 HTTPS
+
+```bash
+openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+  -keyout demo.key -out demo.crt \
+  -subj "/CN=demo.local" \
+  -addext "subjectAltName=DNS:demo.local,DNS:api.demo.local"
+# 预期：生成 demo.key / demo.crt
+```
+
+```bash
+kubectl -n demo create secret tls demo-tls --cert=demo.crt --key=demo.key
+# 预期：secret/demo-tls created
+```
+
+```bash
+cat > tls-ingress.yaml <<'EOF'
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: demo-tls
+  namespace: demo
 spec:
   ingressClassName: nginx
   tls:
-  - hosts: [shop.example.com]
-    secretName: shop-tls
+    - hosts: [demo.local]
+      secretName: demo-tls
   rules:
-  - host: shop.example.com
-    http:
-      paths:
-      - path: /api
-        pathType: Prefix
-        backend:
-          service: { name: api, port: { number: 8080 } }
+    - host: demo.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: {name: web, port: {number: 80}}
+EOF
+
+kubectl apply -f tls-ingress.yaml
 ```
 
 ```bash
-kubectl apply -f ingress-site.yaml
-kubectl get ingress site
-# 预期：ADDRESS 已分配；规则被对应 class 控制器监听
+curl -skS --resolve demo.local:30443:<节点IP> https://demo.local:30443/ | head -3
+# 预期：welcome 页（-k 跳过自签校验）
+
+curl -sSI --resolve demo.local:30443:<节点IP> https://demo.local:30443/ | grep -i strict
+# 预期：strict-transport-security 存在
 ```
 
-注解重写是控制器私有能力；换控制器要核对对应过滤器写法。
-
-2. 核对注解能力边界与限流灰度：
-
-确认重写、限流、灰度依赖具体控制器，不把厂商注解当成跨平台标准。
-
-```text
-# 注解对照（以 Nginx 控制器为例）：rewrite-target 重写、limit-rps 限流、灰度权重仅该控制器生效
-```
+### 第 4 步：用注解调参（真实运维最常用的四个）
 
 ```bash
-kubectl describe ingress site
-# 预期：注解被解析；不生效先确认控制器与 class
+cat > tuned-ingress.yaml <<'EOF'
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: tuned
+  namespace: demo
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "10"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [demo.local]
+      secretName: demo-tls
+  rules:
+    - host: demo.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: {name: web, port: {number: 80}}
+EOF
+
+kubectl apply -f tuned-ingress.yaml
 ```
 
-标准 Ingress 不保证注解跨控制器一致；关键策略在目标控制器验证。
+| 注解 | 默认 | 什么时候改 |
+| --- | --- | --- |
+| `proxy-body-size` | 1m | 上传接口报 413 |
+| `proxy-read-timeout` | 60s | 导出/流式接口报 504 |
+| `ssl-redirect` | true | 想允许 http 调试时设 false |
+| `proxy-buffer-size` | 4k–8k | 大响应头报 502 |
 
-3. 建 Gateway 与 HTTPRoute：
+**`413 Request Entity Too Large`** 就是 `proxy-body-size` 太小；**`504 Gateway Time-out`** 先看后端是否真慢，再看 `proxy-read-timeout`。
 
-Gateway 管监听与 TLS，HTTPRoute 管 host/path 到后端的映射。
+## 四、动手 C：Gateway API 结构对照
 
-```yaml
-# gateway.yaml
+### 第 1 步：装 CRD 与 controller
+
+```bash
+kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.1.0/standard-install.yaml
+# 预期：customresourcedefinition ... created
+
+kubectl get crd | grep gateway
+# 预期：gatewayclasses、gateways、httproutes
+```
+
+**只装 CRD 没有 controller 不生效**，要用 nginx-gateway-fabric 或 envoy-gateway 才能真正转发。本节只做结构认知，不强制装数据面。
+
+### 第 2 步：三段式 YAML
+
+```bash
+cat > gateway-demo.yaml <<'EOF'
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
-metadata: { name: edge }
+metadata:
+  name: demo-gw
+  namespace: demo
 spec:
   gatewayClassName: nginx
   listeners:
-  - name: http
-    port: 80
-    protocol: HTTP
-    hostname: app.example.com
-```
-
-```yaml
-# httproute.yaml
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: demo.local
+---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
-metadata: { name: api-route }
+metadata:
+  name: demo-route
+  namespace: demo
 spec:
-  parentRefs: [{ name: edge }]
-  hostnames: [app.example.com]
+  parentRefs:
+    - name: demo-gw
+  hostnames: [demo.local]
   rules:
-  - matches:
-    - path: { type: Prefix, value: /api }
-    backendRefs:
-    - { name: api, port: 8080 }
+    - matches:
+        - path: {type: PathPrefix, value: /}
+      backendRefs:
+        - name: web
+          port: 80
+EOF
+
+kubectl apply -f gateway-demo.yaml
+# 预期：gateway 与 httproute created（若无 controller，状态会是 NotAccepted，属正常）
 ```
+
+**结构差异记住一句**：Ingress 一个对象写完全部；Gateway API 里 **Gateway 归基础设施方**（端口/证书/域名），**HTTPRoute 归业务方**（路径/后端），职责分开。
+
+### 第 3 步：404/502 的排查顺序
 
 ```bash
-kubectl apply -f gateway.yaml -f httproute.yaml
-kubectl get gateway,httproute   # 预期：Gateway 分配地址，HTTPRoute 状态 Accepted
+# 1. Ingress 规则命中了吗
+kubectl -n demo describe ingress demo | sed -n '/Rules:/,/Events:/p'
+
+# 2. Controller 收到请求了吗
+kubectl -n ingress-nginx logs deploy/ingress-nginx-controller --tail=50 | grep -i "demo.local"
+
+# 3. Service 有后端吗
+kubectl -n demo get endpoints web
+
+# 4. 后端 Pod 自己能响应吗
+kubectl -n demo run tmp --rm -it --image=curlimages/curl --restart=Never -- \
+  curl -sS http://web.demo.svc.cluster.local/
 ```
 
-4. 按 header 与权重切分流量：
+四步走完，问题一定定位在某一层：
 
-header 匹配定向版本，backendRefs 权重做金丝雀放量。
+| 现象 | 指向 | 处置 |
+| --- | --- | --- |
+| 404 + controller 日志无记录 | Ingress 规则/Host 不匹配 | 对齐 `host` 与请求头 |
+| 404 + 日志有 `[demo]` 无匹配 location | path 写错或 pathType 不符 | 改 `Prefix`/`Exact` |
+| 503 + endpoints 为空 | Service selector 不匹配 | 对齐标签 |
+| 502 | 后端端口错 / 上游提前断连 | 核对 `targetPort`、看后端日志 |
+| 504 | 后端处理超时 | 查后端耗时，调 `proxy-read-timeout` |
+| 413 | 请求体超限 | 调 `proxy-body-size` |
+| 证书告警 | Secret 与 hosts 不匹配 | 重签证书，SAN 含域名 |
 
-```yaml
-# httproute-canary.yaml
-spec:
-  rules:
-  - matches:
-    - headers:
-      - name: X-Version
-        value: canary
-    backendRefs:
-    - { name: api-canary, port: 8080, weight: 10 }
-    - { name: api-stable, port: 8080, weight: 90 }
-```
-
-```bash
-kubectl apply -f httproute-canary.yaml
-# 预期：带 X-Version: canary 走灰度，其余按 10/90 分配
-```
-
-权重按观察窗口逐步放大；新版本健康检查通过后再提高比例。
-
-5. 排查 404 与 502 指向：
-
-404 多为规则没匹配上 host/path，502 多为后端不健康或 Service 选不到 Pod。
-
-```bash
-kubectl describe httproute api-route
-# 预期：规则匹配与后端引用状态；未 Accepted 查 parentRef 与 listener
-kubectl get endpoints api
-# 预期：后端有就绪 Pod；Endpoints 为空先查探针与标签
-```
-
-控制器日志看实际命中的路由；反代要透传灰度用的自定义 header。
-
-## 三、判据表
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| Ingress 规则不转发 | 绑定了错误 class，或控制器未监听 | 核对 ingressClassName 与控制器注册的 class |
-| 注解限流/重写不生效 | 注解属另一控制器，语义不通用 | 确认当前控制器支持该注解，查 describe Events |
-| 多控制器重复解析规则 | IngressClass 隔离缺失 | 核对规则 class，避免两个控制器同时接管 |
-| HTTPRoute 状态不 Accepted | parentRef 指向的 Gateway 不存在或不兼容 | describe HTTPRoute 看父引用与监听器状态 |
-| 灰度流量没按比例走 | header 未透传，或权重后端名/端口错 | 查反代头透传与 backendRefs 后端选择 |
-| 访问域名 404 | host/path 规则没匹配上 | 对照路由 hostnames 与 path 规则，看控制器命中日志 |
-| 转发后 502 | Service 无就绪后端或后端不健康 | get endpoints，查后端探针与容器状态 |
+| `ingressClassName` 无效 | 没装 controller 或类名不对 | `kubectl get ingressclass` |
+| ADDRESS 一直空 | controller 未就绪 | `kubectl -n ingress-nginx get pods` |
+| 改 yaml 不生效 | 有多个 Ingress 抢同一 host | `get ingress -A` 全看 |
+| 上传大文件 413 | `proxy-body-size` 默认 1m | 加注解 |
+| 重定向死循环 | `ssl-redirect` + 后端也重定向 | 只在一层做跳转 |
+| 跨域失败 | 没配 CORS 注解 | `enable-cors` 系列注解 |
+| Gateway 状态 NotAccepted | 没装数据面 controller | 看 `kubectl describe gateway` |
+| HTTPS 握手失败 | Secret 缺 key 或域名不含 SAN | `openssl x509 -text` 检查 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把控制器私有注解当成标准能力**
-   现象：换网关后注解失效，重写限流行为丢失。
-   原因：注解与控制器绑定，跨平台不通用。
-   怎么避免：认清注解边界，迁移时翻译成标准过滤器并在目标控制器验证。
+1. **只写 Ingress 不装 Controller**
+   现象：apply 成功，访问一直 404/超时。
+   原因：Ingress 只是规则，没有执行者。
+   怎么避免：先 `kubectl get pods -n ingress-nginx` 确认 controller Running。
 
-2. **多控制器并存却不做 class 隔离**
-   现象：规则被重复解析，流量出现冲突或双发。
-   原因：未用 IngressClass 划分接管范围。
-   怎么避免：每个控制器注册独立 class，规则显式绑定对应 class。
+2. **`/api` 前缀没 rewrite**
+   现象：后端报 404，日志里路径带 `/api`。
+   原因：`Prefix` 原样转发。
+   怎么避免：加 `nginx.ingress.kubernetes.io/rewrite-target: /$2` 并用正则捕获组。
 
-3. **Gateway 与 HTTPRoute 职责混写**
-   现象：业务改动去动网关实例，平台与业务边界不清。
-   原因：没按三层分工，监听 TLS 与路由规则放错对象。
-   怎么避免：平台管 class 与 Gateway，业务只管自己的 HTTPRoute。
+3. **多个 Ingress 抢同一 host 同一路径**
+   现象：行为时好时坏。
+   原因：规则冲突，controller 随机选。
+   怎么避免：`kubectl get ingress -A` 全局检查，host 加前缀区分。
 
-4. **灰度不看健康就放大权重**
-   现象：新版本有问题，放量后错误率随比例上升。
-   原因：跳过观察窗口，权重一次性拉高。
-   怎么避免：先小比例观察新版本指标，健康后逐步提高权重。
+4. **证书域名不全**
+   现象：浏览器/curl 报证书不匹配。
+   原因：SAN 只写了主域名。
+   怎么避免：签发时 `-addext "subjectAltName=DNS:a,DNS:b"`。
 
-5. **header 路由不透传自定义头**
-   现象：按版本分流失效，灰度请求落到稳定版本。
-   原因：反代或网关剥离了自定义请求头。
-   怎么避免：核对反代头透传配置，确认灰度 header 到达后端与路由匹配层。
+5. **用 NodePort 暴露给公网**
+   现象：安全扫描告警，30000+ 端口全开。
+   原因：图省事。
+   怎么避免：前面加 LB/云 SLB，或只对内网开放 NodePort。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 说清 Ingress 规则对象与入口控制器数据面的分层关系
-[ ] Ingress 绑定正确 ingressClassName，多控制器按 class 隔离
-[ ] 认清重写、限流、灰度注解的控制器私有边界
-[ ] 理解 GatewayClass、Gateway、HTTPRoute 三层与平台/业务分工
-[ ] 旧 Ingress 与新 HTTPRoute 过渡期可并存，分别按 class/网关接管
-[ ] TLS 证书在 Ingress 规则或 Gateway 监听器上正确挂载
-[ ] HTTPRoute 规则覆盖 host、path 与必要的 header 匹配条件
-[ ] 金丝雀 backendRefs 权重清晰，新版本健康检查通过再放量
-[ ] 404 先查规则匹配，502 先查 Service Endpoints 与后端探针
-[ ] 灰度自定义 header 在反代与网关链路中完整透传
-```
+**要点**
+
+- Ingress = 规则，Controller 才是执行者；
+- 三层模型：Ingress（路由/TLS）→ Service（发现）→ Pod（处理）；
+- `proxy-body-size`、`proxy-read-timeout`、`ssl-redirect`、`proxy-buffer-size` 是最常用的四个注解；
+- 404/502 排查按规则 → controller 日志 → endpoints → Pod 自测 四步走；
+- Gateway API 把基础设施与业务职责拆成 Gateway 和 HTTPRoute。
+
+**练习**
+
+1. 用两个 host 指向同一个 Service，验证 Host 路由生效。
+2. 上传 20MB 文件复现 413，加 `proxy-body-size: 50m` 后成功。
+3. 故意把 Service 的 selector 改错，观察 503 并恢复。
+4. 用 `rewrite-target` 把 `/api/xxx` 重写成 `/xxx`，在后端镜像里验证。
+5. 用 `kubectl describe gateway` 查看 NotAccepted 的 condition，解释原因。

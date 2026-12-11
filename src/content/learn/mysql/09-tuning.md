@@ -1,8 +1,8 @@
 ---
-title: 第 9 章 · 参数调优：先看瓶颈，再动参数
+title: 第 9 章 · 参数调优：先看瓶颈，再动参数（手把手）
 module: 进阶篇
-summary: 取基线定位瓶颈，看懂缓冲池命中率与刷盘取舍，理清连接池与连接上限的配合。
-minutes: 45
+summary: 从"调优不是抄参数表"讲起，先取基线指标，再依次动缓冲池、刷盘、连接、临时表与排序，每改一项都给对比方法，最后写成一个可回滚的调参流程。
+minutes: 110
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,160 +10,323 @@ minutes: 45
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
-- **库表**：已建 `shop` 库（第 1、2 章）
-- **权限**：能建库建表（root 或有 DDL 权限的账号）
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| MySQL | 8.0+，能改配置文件 | 会重启服务 |
+| 内存 | ≥ 4 GB（本章示例按 4G 机器调） | 缓冲池取值按内存算 |
+| 压测工具 | `sysbench` 1.0+ | 有对比才有结论 |
+| 监控 | 能读 `SHOW GLOBAL STATUS` | 本章用 SQL 取基线 |
 
-**还没装？两条路**：
+```bash
+mysql -uroot -p -e "SELECT VERSION(), @@innodb_buffer_pool_size/1024/1024 AS bp_mb;"
+# 预期：8.0.x | 128（默认 128MB，明显偏小）
+```
 
-- **路线 A（裸机）**：`sudo dnf install -y mysql-server` 或 `sudo apt install -y mysql-server`，然后 `systemctl enable --now mysqld`。
-- **路线 B（Docker）**：`docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD=*** -p 3306:3306 mysql:8.0`，再用 `docker exec -it mysql8 mysql -uroot -p` 进入。
+**装 sysbench：**
 
-> 两种方式 SQL 完全一样，只是"怎么进到客户端"不同。
+```bash
+# Rocky / Alma
+sudo dnf install -y sysbench
+# Ubuntu / Debian
+sudo apt update && sudo apt install -y sysbench
+# 装不上就用源码或 Docker
+docker run --rm --network host severalnines/sysbench sysbench --version
+```
 
-## 一、先弄懂它是什么
+## 一、先弄懂：调优的因果链
 
-给汽车做保养，先听发动机声音、看仪表盘读数找毛病，而不是照着网上抄一份零件清单把全车换一遍。数据库调参也是这个顺序：先从状态指标看出当前是 CPU、IO、内存、锁还是连接先卡住，再把对应参数调到合理区间；没有指标支撑的改动，往往只是把问题挪个位置。参数调优是根据实测瓶颈调整运行参数，把内存、IO、连接资源分配到最缺的地方。它不替代 SQL 与索引优化，多数收益先来自把慢语句治好；故障排查路径在故障排查章节，本章讲怎么看指标、怎么定参数、怎么走变更流程。
+参数不是独立的，改动一定沿着这条链传导：
 
-### 瓶颈先分类再谈参数
+```
+内存分配 → 缓存命中率 → 磁盘 IO → 响应时间 → 并发能力
+```
 
-瓶颈是当前最先卡住的资源，属于 CPU、IO、内存、锁、连接之一。调参前先判断压在哪一类：CPU 高多与慢查询、全表扫描有关；IO 高多与缓存不足、刷盘频繁有关；内存紧张要看缓冲池与连接占用；锁等待多回到事务与加锁顺序；连接打满先查连接泄漏。不同瓶颈对应不同参数，不先分类就动参数，容易改错方向。
+**调优的第一步不是改参数，而是回答"瓶颈在哪"**：
 
-### 基线是对比的前提
+| 瓶颈 | 特征 | 该动的方向 |
+| --- | --- | --- |
+| 内存不足 | 缓冲池命中率低、读磁盘多 | `innodb_buffer_pool_size` |
+| 磁盘慢 | `iostat` 高 await、日志等待 | 刷盘策略、换 SSD |
+| CPU 打满 | `top` 中 mysqld 100% | 慢 SQL、索引、并行度 |
+| 连接不够 | `Too many connections` | `max_connections` + 连接池 |
+| 锁等待 | `innodb_row_lock_time` 高 | 事务粒度、索引、隔离级别 |
 
-基线是调参前记录的指标值，调完用来对比是否真的变好。没有基线，改完只能凭感觉判断快慢；记录连接数、慢查询、锁等待、命中率、物理读等关键计数，调后同一口径再读一次，差别才说明问题。基线还要覆盖业务高峰时段，只看平峰数值看不出真实压力。
+**先定位再动手**：给缓冲池加到 8G 却卡在慢 SQL 上，等于白改还增加 OOM 风险。
 
-### buffer pool 与命中率
-
-buffer pool 是 InnoDB 缓存数据页与索引页的内存区域，命中率决定多少读要落盘。命中率是逻辑读中命中内存的比例，偏低说明缓存不够或数据集太大。先取逻辑读与物理读计数估算命中率；命中率低且物理读持续上涨，先排查是否有大表全表扫描，再考虑扩缓冲池。数据集本来就大于内存时，扩池也要配合归档或分库。
-
-### redo log 与刷盘档位
-
-redo log 是崩溃恢复用的事务日志，刷盘策略决定数据安全与写入速度的取舍。`innodb_flush_log_at_trx_commit` 分三档：1 每次提交都刷盘，最安全；2 提交时写 OS 缓存，断电可能丢最后一秒；0 按周期刷盘，更快但丢得更多。资金、订单类场景用 1，允许少量丢失的场景才降到 2。redo log 文件过小会导致 checkpoint 频繁刷脏页，要按写入量与大事务规模定大小。
-
-### 连接池与连接上限
-
-连接池在应用侧维护一组复用连接，把并发压到可控上限，避免每次请求新建连接。池大小按业务并发估算并留余量；`max_connections` 只是数据库侧最后一道兜底上限，不是性能开关。每个连接都占排序缓冲、连接缓冲等内存，把实例连接数直接调大并不会提升吞吐，反而可能吃满内存、加剧上下文切换。
-
-### 默认参数的边界与变更流程
-
-doublewrite（双写缓冲）防止断电产生半写损坏页，关闭会换来恢复风险；自适应哈希、排序缓冲等默认值在没有对应瓶颈证据时不要照教程改动。每项默认参数都有存在的理由。确定要改后，先评估指标支撑与内存余量，再在单实例或小流量上灰度，观察命中率、连接数、慢查询与错误日志，恶化就退回原值。动态参数先 `SET GLOBAL` 验证，稳定后再写进配置文件持久化，并留一条变更记录：原值、新值、依据、观察时长。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 瓶颈 | 当前最先卡住的资源类别 |
-| 基线 | 调参前记录、用于对比的指标值 |
-| buffer pool | InnoDB 缓存数据页与索引页的内存区 |
-| 命中率 | 逻辑读中命中内存的比例 |
-| redo log | 崩溃恢复用的事务日志 |
-| 刷盘档位 | 提交刷盘策略，安全与速度的取舍 |
-| 连接池 | 应用侧复用连接、限制并发的池 |
-| max_connections | 实例允许的最大连接数兜底上限 |
-
-合格调参与抄参数的差别在先分类瓶颈、有基线对比、命中率看得懂、连接与池分清、变更有回滚：
-
-- 合格：先取基线分类瓶颈，算命中率定位缓存问题，连接由池限制，参数灰度观察并留记录，收益排在 SQL 索引优化之后。
-- 不合格：照抄网上配置，缓冲池盲目调大触发 swap，为提速降刷盘档，先调参数不改 SQL，一次多项改动不留退路。
-
-**底线：先看指标定位瓶颈再动参数；命中率低先查全表扫描再扩池；刷盘档位对齐可容忍丢失窗口；连接池压并发、max_connections 只兜底；默认参数无证据不动；每次只改一两项并可回滚。**
-
-## 二、动手：取基线、看命中率、核对高价值参数
-
-1. 取基线并定位瓶颈方向：
+### 只看三个基线指标就够开工
 
 ```sql
+-- 1. 缓冲池命中率（目标 > 99%）
+SELECT
+  ROUND(100 * (1 - v_reads.VARIABLE_VALUE / v_requests.VARIABLE_VALUE), 2) AS hit_pct
+FROM (SELECT VARIABLE_VALUE FROM performance_schema.global_status
+      WHERE VARIABLE_NAME='Innodb_buffer_pool_reads') v_reads,
+     (SELECT VARIABLE_VALUE FROM performance_schema.global_status
+      WHERE VARIABLE_NAME='Innodb_buffer_pool_read_requests') v_requests;
+
+-- 2. 每秒落盘次数（写压力）
+SHOW GLOBAL STATUS LIKE 'Innodb_data_fsyncs';
+
+-- 3. 连接使用率
 SHOW GLOBAL STATUS LIKE 'Threads_connected';
-SHOW GLOBAL STATUS LIKE 'Max_used_connections';
-SHOW GLOBAL STATUS LIKE 'Slow_queries';
-SHOW GLOBAL STATUS LIKE 'Innodb_row_lock_waits';
--- 预期：连接数、慢查询、锁等待的当前水平就是基线
-```
-
-2. 查看 InnoDB 内部状态：
-
-```sql
-SHOW ENGINE INNODB STATUS\G
--- 预期：输出包含 BUFFER POOL 与 LATEST DETECTED DEADLOCK 等段落
-```
-
-3. 取逻辑读与物理读算命中率：
-
-```sql
-SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_read%';
--- 预期：read_requests 为逻辑读，reads 为物理读；命中率 ≈ 1 - reads/read_requests
-```
-
-4. 核对高价值参数当前取值：
-
-```sql
-SHOW VARIABLES LIKE 'innodb_buffer_pool_size';
-SHOW VARIABLES LIKE 'innodb_log_file_size';
-SHOW VARIABLES LIKE 'innodb_flush_log_at_trx_commit';
 SHOW VARIABLES LIKE 'max_connections';
--- 预期：返回当前取值，对照取舍区间判断是否合理
 ```
 
-5. 变更后回读并对照基线：
+## 二、动手 A：取基线（不改任何参数）
+
+### 第 1 步：准备压测数据
+
+```bash
+mysql -uroot -p -e "CREATE DATABASE IF NOT EXISTS bench;"
+sysbench --db-driver=mysql --mysql-user=root --mysql-password='你的密码' \
+  --mysql-db=bench --table-size=200000 --tables=4 \
+  /usr/share/sysbench/oltp_read_write.lua prepare
+# 预期：4 tables, 200000 records each
+```
+
+**路径不同**：Ubuntu 的 lua 在 `/usr/share/sysbench/`，Rocky 在 `/usr/share/sysbench/`，源码装在 `/usr/local/share/sysbench/`。
+
+### 第 2 步：跑 60 秒基线
+
+```bash
+sysbench --db-driver=mysql --mysql-user=root --mysql-password='你的密码' \
+  --mysql-db=bench --table-size=200000 --tables=4 --threads=8 --time=60 \
+  --report-interval=10 /usr/share/sysbench/oltp_read_write.lua run \
+  | tee /tmp/baseline.txt
+```
+
+关注三行：
+
+```
+SQL statistics:
+    queries performed:  read: xxx  write: xxx  other: xxx  total: xxx
+    transactions:       xxx (xxx per sec.)
+Latency (ms):
+        95th percentile: xx.xx
+```
+
+**把 `transactions per sec` 和 `95th percentile` 抄下来**，这是后面每次改动的对比基准。
+
+### 第 3 步：采集改动前快照
+
+```bash
+mysql -uroot -p -e "
+SHOW GLOBAL VARIABLES WHERE Variable_name IN
+('innodb_buffer_pool_size','innodb_flush_log_at_trx_commit','sync_binlog',
+ 'max_connections','tmp_table_size','sort_buffer_size','innodb_log_file_size',
+ 'innodb_io_capacity','innodb_flush_method');
+" | tee /tmp/vars-before.txt
+```
+
+**没有这份快照就无法回滚**，改参数前必须存。
+
+## 三、动手 B：逐项调，每项都做对比
+
+### 第 1 步：缓冲池（收益最大的一项）
+
+```bash
+sudo tee /etc/mysql/conf.d/99-tuning.cnf >/dev/null <<'EOF'
+[mysqld]
+innodb_buffer_pool_size = 2G
+innodb_buffer_pool_instances = 2
+EOF
+```
+
+Ubuntu 配置目录 `/etc/mysql/mysql.conf.d/`，Rocky 用 `/etc/my.cnf.d/`，按你的发行版放对位置。
+
+**MySQL 8.0 支持在线改**（不用重启）：
+
+```bash
+mysql -uroot -p -e "SET GLOBAL innodb_buffer_pool_size = 2147483648;"
+mysql -uroot -p -e "SELECT @@innodb_buffer_pool_size/1024/1024 AS mb;"
+# 预期：2048
+```
+
+**跑一遍压测对比：**
+
+```bash
+sysbench --db-driver=mysql --mysql-user=root --mysql-password='你的密码' \
+  --mysql-db=bench --table-size=200000 --tables=4 --threads=8 --time=60 \
+  /usr/share/sysbench/oltp_read_write.lua run | grep -E "transactions:|95th"
+# 与 /tmp/baseline.txt 对比：TPS 提升多少、P95 降了多少
+```
+
+经验值：**专用库给物理内存的 50%–70%**，与系统其它服务共存时降到 40%。
+
+### 第 2 步：刷盘策略（可靠性 vs 性能）
 
 ```sql
-SHOW VARIABLES LIKE 'innodb_buffer_pool_size';
--- 预期：返回调整后取值；配合基线状态对比命中率与连接数变化
+-- 默认最安全
+innodb_flush_log_at_trx_commit = 1   -- 每次提交刷盘，不丢数据
+-- 折中（崩溃可能丢 1 秒）
+innodb_flush_log_at_trx_commit = 2   -- 提交写 OS cache，每秒刷盘
+sync_binlog = 1                       -- 每次提交同步 binlog
 ```
 
-## 三、判据表
+```bash
+mysql -uroot -p -e "SET GLOBAL innodb_flush_log_at_trx_commit=2;"
+# 再压测对比
+```
+
+**这是一条不能随便动的线**：改成 2 意味着断电可能丢最近 1 秒事务。金融/订单场景保持 1，日志类可考虑 2。
+
+| 组合 | 丢数据风险 | 性能 |
+| --- | --- | --- |
+| `1 + sync_binlog=1` | 几乎为 0 | 最慢 |
+| `2 + sync_binlog=1` | ≤1 秒 | 中等 |
+| `2 + sync_binlog=0` | ≤1 秒 + binlog 落后 | 快 |
+| `0 + 0` | 可能丢更多 | 最快，不建议生产 |
+
+### 第 3 步：连接数与连接池（最容易被误调）
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Max_used_connections';
+SHOW VARIABLES LIKE 'max_connections';
+```
+
+如果 `Max_used_connections` 远小于 `max_connections`，**不要加 max_connections**——真正的瓶颈可能在应用连接池太小，或者慢 SQL 占着连接不放。
+
+```bash
+mysql -uroot -p -e "SET GLOBAL max_connections=500;"
+mysql -uroot -p -e "SHOW VARIABLES LIKE 'max_connections';"
+# 预期：500
+```
+
+**每个连接约占 256KB–1MB 内存**，500 连接最坏要吃 500MB，缓冲池要相应留出空间。
+
+| 现象 | 原因 | 处置 |
+| --- | --- | --- |
+| `Too many connections` | 连接耗尽 | 先查 `SHOW PROCESSLIST` 有无堆积，再谈加数 |
+| 连接数高但 QPS 低 | 慢 SQL 占连接 | 优化 SQL/索引，加连接没用 |
+| 连接数周期性飙升 | 应用没复用连接 | 上连接池（HikariCP 等） |
+
+### 第 4 步：临时表与排序
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Created_tmp_disk_tables';
+SHOW GLOBAL STATUS LIKE 'Created_tmp_tables';
+```
+
+磁盘临时表占比高（`disk/total > 25%`）说明 `tmp_table_size` + `max_heap_table_size` 太小，或有大字段/大 GROUP BY。
+
+```bash
+mysql -uroot -p -e "
+SET GLOBAL tmp_table_size = 67108864;
+SET GLOBAL max_heap_table_size = 67108864;
+"
+```
+
+**两个必须一起改**，实际生效值取二者较小者。
+
+排序缓冲同理：`sort_buffer_size` 是**每连接**分配，设成 64M × 500 连接 = 32G，会直接 OOM。建议 2–4M，靠索引避免排序才是正解。
+
+### 第 5 步：确认改动是否真的落在配置里
+
+```bash
+mysql -uroot -p -e "SHOW VARIABLES LIKE 'innodb_buffer_pool_size';"
+# 预期：2147483648（临时改的，重启会回到配置文件值）
+
+sudo systemctl restart mysql 2>/dev/null || sudo systemctl restart mysqld
+mysql -uroot -p -e "SHOW VARIABLES LIKE 'innodb_buffer_pool_size';"
+# 预期：仍是 2147483648（说明配置文件生效了）
+```
+
+**`SET GLOBAL` 重启即失效**，一定要同时写进配置文件，否则下次重启"打回原形"。
+
+## 四、动手 C：写成可回滚的调参流程
+
+### 第 1 步：变更单模板
+
+```text
+变更项：innodb_buffer_pool_size 128M → 2G
+理由：命中率 92%，读磁盘多；机器 4G，按 50% 给
+风险：内存占用上升，需确认无其它大内存进程
+回滚：把 99-tuning.cnf 里该行改回 128M，重启
+验证：压测 TPS 与 P95 对比 baseline.txt；命中率 > 99%
+窗口：低峰期，观察 30 分钟
+```
+
+### 第 2 步：变更后核对清单
+
+```bash
+# 1. 参数生效
+mysql -uroot -p -e "SHOW VARIABLES LIKE 'innodb_buffer_pool_size';"
+# 2. 没有错误日志
+sudo tail -50 /var/log/mysql/error.log 2>/dev/null || sudo tail -50 /var/log/mysqld.log
+# 3. 命中率
+#    重跑第一章那段 SQL，看 hit_pct 是否 > 99
+# 4. 业务可用
+mysql -uroot -p -e "SELECT 1;" >/dev/null && echo "db ok"
+```
+
+### 第 3 步：回滚演练
+
+```bash
+sudo cp /tmp/vars-before.txt /tmp/rollback-ref.txt
+sudo rm -f /etc/mysql/conf.d/99-tuning.cnf
+sudo systemctl restart mysql 2>/dev/null || sudo systemctl restart mysqld
+mysql -uroot -p -e "SHOW VARIABLES LIKE 'innodb_buffer_pool_size';"
+# 预期：回到 134217728（128M）
+```
+
+**能回滚才算调完**，只会上不会下的变更迟早出事。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 命中率低于 95% 且物理读在涨 | 缓存不足或工作集大于内存 | 核对缓冲池大小与数据集，查大表全扫 |
-| 调大缓冲池后频繁 swap | 缓冲池超过物理内存挤占其他进程 | 看系统 swap 用量，把池降到内存 60%–70% |
-| 连接数只涨不降多 Sleep | 应用连接泄漏未复用 | 查连接池配置与 wait_timeout |
-| 调高 max_connections 后内存吃紧 | 把连接数当成性能开关 | 回到连接池限并发，设兜底上限 |
-| 写入高峰 checkpoint 刷盘频繁 | redo log 文件过小脏页频繁刷 | 核对 log_file_size 与写入量 |
-| 关掉 doublewrite 后出现损坏页 | 半写页崩溃时无法恢复 | 重新开启 doublewrite，从备份恢复 |
-| 灰度期指标恶化 | 新参数与当前负载不匹配 | 按记录原值退回，不叠加第二个参数 |
-| 回读取值与预期不符 | 被配置文件重载覆盖 | 核对配置文件与当前动态值一致性 |
+| 命中率 < 95% | 缓冲池太小 / 全表扫 | 加大缓冲池，同时查慢 SQL |
+| 命中率高但慢 | SQL 或锁问题 | 慢日志、`innodb_row_lock_time` |
+| `Too many connections` | 连接耗尽 | `SHOW PROCESSLIST` 有无 Sleep 堆积 |
+| 重启后参数变了 | 只用了 `SET GLOBAL` | 写进配置文件 |
+| 改了没效果 | 变量是只读或需重启 | `SHOW VARIABLES` 对比生效值 |
+| 内存暴涨/OOM | `sort_buffer_size` 按连接乘 | 调小，靠索引 |
+| 磁盘临时表多 | `tmp_table_size` 太小 | 两个参数一起加到 64M |
+| 写入抖动 | `innodb_io_capacity` 与盘不匹配 | SSD 设 2000+，机械盘 200 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **照着网上抄一份 my.cnf**
-   现象：改完参数性能不升反降。
-   原因：别人的瓶颈是别人的硬件与业务，抄来的配比打乱本机资源。
-   怎么避免：所有改动由本机指标支撑，先有基线再动手，无基线不调参。
+1. **抄网上的参数表**
+   现象：8G 机器套了 32G 机器的配置，直接起不来。
+   原因：参数与内存、盘型强相关。
+   怎么避免：按本机内存算，每次只改一项并压测对比。
 
-2. **buffer pool 盲目调大**
-   现象：池超过物理内存后系统 swap，磁盘 IO 暴涨。
-   原因：挤占了系统与其他实例内存。
-   怎么避免：留足系统内存，命中率不够先排查全表扫描，再谈扩容。
+2. **只 `SET GLOBAL` 不写配置**
+   现象：重启后性能回落。
+   原因：动态变量不持久。
+   怎么避免：动态改 + 配置文件同步落盘。
 
-3. **为提速把刷盘档位降到 0**
-   现象：断电重启后丢掉最后一段事务。
-   原因：只看写入速度，忽略数据安全窗口。
-   怎么避免：档位取舍对齐业务可容忍丢失窗口，资金订单类保持 1。
+3. **`sort_buffer_size` 设成几百兆**
+   现象：并发一上来 OOM，MySQL 被 kill。
+   原因：该参数是每连接分配。
+   怎么避免：2–4M，靠索引消除排序。
 
-4. **先调参数不改 SQL**
-   现象：慢查询吃掉的 CPU 与 IO 靠调内存补不回来。
-   原因：收益顺序搞反。
-   怎么避免：先修 SQL 与索引，再调缓冲池、日志刷盘，最后才动连接线程。
+4. **为了性能把 `flush_log_at_trx_commit` 改 0**
+   现象：压测很漂亮，断电丢一片订单。
+   原因：牺牲了持久性。
+   怎么避免：按业务选，订单/支付保持 1。
 
-5. **一次改多个参数又不留回滚路径**
-   现象：出问题分不清是哪一项导致。
-   原因：批量改动叠加且无记录。
-   怎么避免：每次只改一两项，灰度观察指标，记录原值与时间，恶化立刻退回。
+5. **不取基线就改**
+   现象：改完说不清有没有变好，也没法回滚。
+   原因：没有 before/after。
+   怎么避免：改前存变量快照 + 压测数据。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 调参前会取基线，记录连接数、慢查询、锁等待等状态值
-[ ] 能算出 buffer pool 命中率，并说出偏低时先排查什么
-[ ] 能解释缓冲池、redo log、刷盘档位各自作用与取舍
-[ ] 说清连接池压并发、max_connections 只是兜底上限
-[ ] 知道 doublewrite 等默认参数为何不能随意关闭
-[ ] 会按评估、灰度、观察、回滚流程改参数并留变更记录
-[ ] 理解调参收益排在 SQL 与索引优化之后
-[ ] 知道缓冲池大小一般取物理内存 60%–70%
-[ ] 能区分动态参数验证与配置文件持久化两步
-[ ] 有练习实例，敢改一个参数对照状态指标前后变化
-```
+**要点**
+
+- 调优顺序：定位瓶颈 → 取基线 → 单项改 → 压测对比 → 落配置 → 能回滚；
+- 缓冲池按物理内存 50%–70%，命中率目标 > 99%；
+- `innodb_flush_log_at_trx_commit` 是可靠性开关，不是性能开关；
+- `max_connections` 不够先看连接是否被慢 SQL 占住；
+- `sort_buffer_size` 按连接乘，最容易造成 OOM。
+
+**练习**
+
+1. 用本章方法给本机做一次完整调优，记录 TPS 与 P95 变化。
+2. 把 `innodb_flush_log_at_trx_commit` 在 1 和 2 之间切换，压测对比并解释差异。
+3. 制造 500 并发连接触发 `Too many connections`，再用 `PROCESSLIST` 定位原因。
+4. 构造一个磁盘临时表查询，调大 `tmp_table_size` 后对比 `Created_tmp_disk_tables`。
+5. 写一份完整变更单，包含回滚步骤，并实际演练一次回滚。

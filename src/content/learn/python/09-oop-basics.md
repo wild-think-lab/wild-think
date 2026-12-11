@@ -1,8 +1,8 @@
 ---
-title: 第 9 章 · 面向对象基础：把数据和行为放进一个盒子
+title: 第 9 章 · 面向对象基础：把数据和行为放进一个盒子（手把手）
 module: 熟练篇
-summary: 搞清类、实例、继承与组合的取舍，学会判断什么时候真该写类，什么时候只是在过度设计。
-minutes: 40
+summary: 从一段用字典硬拼的脚本讲起，逐步引出类、实例、属性、方法、继承与组合，每一步都跑一遍看对象内部状态，最后判断什么该写类、什么不该。
+minutes: 95
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,195 +10,452 @@ minutes: 40
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
-- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
-- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
+- **Python 3.10+**：`python3 -V`
+- **虚拟环境**：按[第 8 章](/wild-think/learn/python/08-venv-and-deps/)建好 `.venv` 并激活
+- **工作目录**：`mkdir -p ~/py-lab/oop && cd ~/py-lab/oop`
 
-**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
-
-> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
-
-## 一、先弄懂它是什么
-
-面向对象把相关的数据和操作这些数据的行为封装到一起，用类作为模板、实例作为具体对象。这一章讲类与实例、`self` 的含义、继承与组合的取舍，以及什么时候真该写类、什么时候是过度设计。函数与模块在对应章节，这里聚焦对象基础。
-
-### 类与实例
-
-```
-类：模板，定义属性与方法
-实例：按类创建的具体对象，各有自己的数据
+```bash
+cd ~/py-lab/oop
+source ~/py-lab/.venv/bin/activate 2>/dev/null || python3 -m venv .venv && source .venv/bin/activate
+python -V
+# 预期：Python 3.10+
 ```
 
-类是图纸，实例是按图纸造出来的东西。同一类的多个实例属性互不影响；方法定义在类上，数据存在实例上。先有类，再实例化出对象使用。
+**Windows**：激活用 `.venv\Scripts\activate`，`python3` 换 `python`。
 
-### self 是什么
+## 一、先弄懂：为什么要类
 
-实例方法第一个参数 `self` 代表当前实例本身，调用时由 Python 自动传入。通过 `self` 访问实例属性与其他方法；漏写 `self`，方法就拿不到实例数据。`self` 是惯例名，本质是指向当前对象的引用。
+先看一段真实会写出来的脚本——用字典表示一台服务器：
 
-### 属性与初始化
-
-`__init__` 在创建实例时初始化属性；属性挂在 `self` 上。构造时校验输入，把对象建立在合法状态。方法是类上定义的函数，操作实例属性；不要把不需要实例数据的逻辑硬塞进方法。
-
-### 继承
-
-继承让子类复用父类属性与方法，再扩展或覆盖。`super()` 调用父类初始化。继承表达"是一种"的关系；多层继承会让层级变深、改动牵连变广。继承是强耦合，改动父类会影响所有子类。
-
-### 组合
-
-组合把其他对象作为属性放进当前对象，表达"有一个"的关系。需要复用多个不同能力时，组合比继承灵活；对象之间松耦合，可独立替换。优先组合，继承只在清晰的"是一种"层级使用。
-
-### 什么时候该写类
-
-```
-该写类：数据与操作紧密绑定、多处复用同一套状态与行为
-不必写类：只是一组相关函数，或只有一份数据加简单处理
+```python
+host = {"name": "srv-1", "cpu": 4, "mem_gb": 16, "running": False}
+host["running"] = True
+print(f'{host["name"]} 内存 {host["mem_gb"]}G')
 ```
 
-类用来组织有状态、有行为的实体；单纯数据变换用函数更直接。为了面向对象而给每个小脚本套类，是过度设计。判断标准：是否有多份独立状态、行为是否围绕这些状态。
+能跑，但问题有三：
 
-### 类设计的常见边界
+1. **拼错键不报错**：`host["memgb"]` 只在运行时 KeyError；
+2. **行为散落**：开机、关机逻辑要写成一堆函数，还要手动把 `host` 传进去；
+3. **无法约束**：谁都能往里塞任意键，数据没有形状。
 
-单一职责：一个类只负责一类相关职责；属性命名表达含义，方法名表达动作。暴露必要接口，内部实现藏在类里。继承层级与组合关系在写之前想清，比事后重构成本低。
+类把"数据（属性）"和"操作这些数据的函数（方法）"**绑定在一起**，形成一个有明确边界的盒子。
 
-判断一个类是否合理，可以问三个问题：它封装的是不是一组互相绑定的数据与行为；它对外暴露的方法是否够用、内部细节是否藏得住；去掉这个类改成函数集合，代码会不会反而更简单。如果答案偏向后者，说明类可能只是形式上的封装。类不是越多越好，合适的抽象让后续复用与修改有落点，不合适的抽象则把简单逻辑绕成多层调用。
+### 类、实例、属性、方法的区别
 
-### 实例状态与类状态的区别
+| 概念 | 含义 | 例子 |
+| --- | --- | --- |
+| 类 | 模板/图纸 | `Server` |
+| 实例/对象 | 按图纸造出来的具体东西 | `srv1 = Server("srv-1")` |
+| 属性 | 挂在对象上的数据 | `srv1.mem_gb` |
+| 方法 | 挂在类上、第一个参数是 `self` 的函数 | `srv1.start()` |
+| `self` | 指"当前这个对象" | 调用时自动传入 |
 
-属性挂在 `self` 上属于每个实例，各实例独立；直接写在类上的变量属于类本身，被所有实例共享。多份独立数据要放实例属性，全局共享的常量或计数才考虑类属性。混用这两者，会出现改了一个实例却影响其他实例的现象。写初始化时先想清哪些数据是每个对象自己的，哪些是整类共有的，再决定挂在哪里。
+**记住一句**：类不会自己干活，`实例.方法()` 才是干活的那一下。
 
-这张表是本节字典：
+### 什么时候该写类，什么时候别写
 
-| 词 | 一句话解释 |
+| 该写类 | 别写类 |
 | --- | --- |
-| 类 | 定义属性与方法的模板 |
-| 实例 | 按类创建的具体对象 |
-| self | 指向当前实例的引用 |
-| __init__ | 初始化实例属性的构造方法 |
-| 继承 | 子类复用并扩展父类，是一种关系 |
-| 组合 | 对象作为属性嵌入，有一个关系 |
-| 过度设计 | 不必要地套用类结构 |
-| 单一职责 | 一个类只承担一类职责 |
+| 一组数据 + 一组只操作这组数据的函数 | 只有一个函数，没有状态 |
+| 需要多个实例各自保存状态 | 纯计算，输入输出即完 |
+| 状态有生命周期（连接、会话、任务） | 只是打包几个常量 |
+| 需要继承/多态扩展 | 用字典 + 几个函数就够 |
 
-合格面向对象与套壳写类的差别在数据行为绑定清楚、self 用对、继承组合按关系选、按需写类：
+**判断标准**：如果一个"类"里只有 `__init__` 和一个方法，且方法不读 `self`，它大概率该是个函数。
 
-- 合格：类封装状态与行为，self 访问实例，"是一种"用继承、"有一个"用组合，有多份状态才写类。
-- 不合格：方法漏 self 拿不到数据，为复用滥用继承，一堆函数硬套类，类职责混杂。
+## 二、动手 A：从字典改造成类
 
-**底线：类是模板、实例是对象；self 代表当前实例；继承表"是一种"、组合表"有一个"且更灵活；多份状态与紧密行为才封装成类；单一职责，避免为面向对象而面向对象。**
-
-## 二、动手：写一个账户类，再故意漏掉 self
-
-1. 定义类与初始化：
+### 第 1 步：写出最小可用的类
 
 ```python
-class Account:
-    def __init__(self, owner, balance=0):
-        self.owner = owner
-        self.balance = balance
-
-    def deposit(self, amount):
-        self.balance += amount
-
-    def describe(self):
-        return f"{self.owner}: {self.balance}"
-```
-
-属性挂在 `self` 上，方法通过 `self` 访问。
-
-2. 创建多个实例：
-
-```python
-a = Account("王伟旭", 100)
-b = Account("同事", 50)
-a.deposit(20)
-print(a.describe(), b.describe())
-# 预期：两个实例余额互不影响，各自独立
-```
-
-3. 观察漏写 self 的问题：
-
-```python
-class Broken:
-    def show(balance):
-        return balance
-# 调用实例方法时第一个参数被传成实例，漏 self 会导致参数对不上
-```
-
-4. 用组合而非继承：
-
-```python
-class Wallet:
-    def __init__(self):
-        self.money = 0
-
-class User:
-    def __init__(self, name):
+# server_v1.py
+class Server:
+    def __init__(self, name: str, cpu: int, mem_gb: int):
         self.name = name
-        self.wallet = Wallet()
-# 预期：User 持有 Wallet 实例，组合表达"有一个钱包"
+        self.cpu = cpu
+        self.mem_gb = mem_gb
+        self.running = False
+
+    def start(self) -> None:
+        if self.running:
+            print(f"{self.name} 已经在运行")
+            return
+        self.running = True
+        print(f"{self.name} 启动完成")
+
+
+srv1 = Server("srv-1", 4, 16)
+srv2 = Server("srv-2", 8, 32)
+
+srv1.start()
+srv1.start()
+print(srv1.running, srv2.running)
 ```
 
-5. 判断是否需要类：
+```bash
+python server_v1.py
+# 预期：
+# srv-1 启动完成
+# srv-1 已经在运行
+# True False
+```
+
+**`True False` 这一行是关键**：两个实例的状态互不影响，因为属性挂在各自对象上。
+
+### 第 2 步：看对象内部到底存了什么
 
 ```python
-# 只有数据变换、无多份状态时，用函数即可
-def discount(price, rate):
-    return price * (1 - rate)
-# 预期：简单计算不需要封装成类
+# inspect_obj.py
+from server_v1 import Server
+
+s = Server("srv-9", 2, 8)
+print(s.__dict__)
+print(type(s), type(Server))
+print(isinstance(s, Server))
 ```
 
-## 三、判据表
+```bash
+python inspect_obj.py
+# 预期：
+# {'name': 'srv-9', 'cpu': 2, 'mem_gb': 8, 'running': False}
+# <class '__main__.Server'> <class 'type'>
+# True
+```
+
+**`__dict__` 里没有方法**：方法是类上的，实例只存数据。这就是为什么两个实例能共享方法却不共享数据。
+
+### 第 3 步：加一个"计算属性"和一个"类属性"
+
+```python
+# server_v2.py
+from server_v1 import Server
+
+
+class Server(Server):
+    # 类属性：所有实例共享
+    kind = "vm"
+
+    def __init__(self, name, cpu, mem_gb):
+        super().__init__(name, cpu, mem_gb)
+        self.tags = []
+
+    # 计算属性：不存数据，按需算
+    @property
+    def spec(self) -> str:
+        return f"{self.cpu}C{self.mem_gb}G"
+
+    def add_tag(self, tag: str) -> None:
+        if tag in self.tags:
+            return
+        self.tags.append(tag)
+
+
+s = Server("srv-3", 4, 16)
+s.add_tag("prod")
+s.add_tag("prod")
+print(s.spec, s.tags, s.kind)
+# 预期：4C16G ['prod'] vm
+
+s.spec = "8C32G"
+# 预期：AttributeError: property 'spec' of 'Server' object has no setter
+```
+
+**`@property` 让方法用起来像属性**，同时挡住赋值——这是"只读派生值"的标准做法。
+
+### 第 4 步：`__repr__` 让调试好过
+
+```python
+# server_v3.py
+class Server:
+    def __init__(self, name, cpu, mem_gb):
+        self.name = name
+        self.cpu = cpu
+        self.mem_gb = mem_gb
+
+    def __repr__(self) -> str:
+        return f"Server(name={self.name!r}, cpu={self.cpu}, mem_gb={self.mem_gb})"
+
+
+print(Server("srv-1", 4, 16))
+print([Server("a", 1, 2), Server("b", 2, 4)])
+# 预期：
+# Server(name='srv-1', cpu=4, mem_gb=16)
+# [Server(name='a', cpu=1, mem_gb=2), Server(name='b', cpu=2, mem_gb=4)]
+```
+
+**没有 `__repr__` 时**，打印出来是 `<__main__.Server object at 0x...>`，排查时毫无信息量。
+
+## 三、动手 B：继承与组合，选哪个
+
+### 第 1 步：继承——"是一种"
+
+```python
+# shapes.py
+from abc import ABC, abstractmethod
+
+
+class Shape(ABC):
+    @abstractmethod
+    def area(self) -> float:
+        ...
+
+    def describe(self) -> str:
+        return f"{type(self).__name__} 面积 {self.area():.2f}"
+
+
+class Circle(Shape):
+    def __init__(self, r: float):
+        self.r = r
+
+    def area(self) -> float:
+        return 3.14159 * self.r ** 2
+
+
+class Rect(Shape):
+    def __init__(self, w: float, h: float):
+        self.w, self.h = w, h
+
+    def area(self) -> float:
+        return self.w * self.h
+
+
+for s in (Circle(2), Rect(3, 4)):
+    print(s.describe())
+```
+
+```bash
+python shapes.py
+# 预期：
+# Circle 面积 12.57
+# Rect 面积 12.00
+```
+
+```python
+Shape()
+# 预期：TypeError: Can't instantiate abstract class Shape without an implementation for abstract method 'area'
+```
+
+**抽象基类的作用**：强制子类实现 `area()`，漏写直接报错，而不是运行时才炸。
+
+### 第 2 步：组合——"有一个"
+
+```python
+# composed.py
+class Disk:
+    def __init__(self, path: str, size_gb: int):
+        self.path = path
+        self.size_gb = size_gb
+
+    def mount(self) -> str:
+        return f"{self.path} 挂载 {self.size_gb}G"
+
+
+class Host:
+    def __init__(self, name: str):
+        self.name = name
+        self.disks: list[Disk] = []
+
+    def attach(self, disk: Disk) -> None:
+        self.disks.append(disk)
+
+    def total_gb(self) -> int:
+        return sum(d.size_gb for d in self.disks)
+
+
+h = Host("srv-1")
+h.attach(Disk("/data", 500))
+h.attach(Disk("/backup", 1000))
+print(h.total_gb(), [d.mount() for d in h.disks])
+# 预期：1500 ['/data 挂载 500G', '/backup 挂载 1000G']
+```
+
+**为什么这里用组合不用继承**：Host 不是一种 Disk，它是"有" Disk。硬用继承会得到 `Host(Disk)` 这种荒谬结构。
+
+| 场景 | 选 |
+| --- | --- |
+| A 是 B 的一种 | 继承 |
+| A 有/使用 B | 组合 |
+| 想复用 B 的代码但不是同类 | 组合 |
+| 多层继承超过 2 层 | 大概率该改成组合 |
+
+### 第 3 步：`super()` 与 MRO
+
+```python
+# mro.py
+class A:
+    def who(self):
+        return "A"
+
+
+class B(A):
+    def who(self):
+        return "B -> " + super().who()
+
+
+class C(A):
+    def who(self):
+        return "C -> " + super().who()
+
+
+class D(B, C):
+    def who(self):
+        return "D -> " + super().who()
+
+
+print(D().who())
+print([c.__name__ for c in D.__mro__])
+# 预期：
+# D -> B -> C -> A
+# ['D', 'B', 'C', 'A', 'object']
+```
+
+**MRO 是"方法查找顺序"**，`super()` 不是"调用父类"，而是"按 MRO 找下一个"。菱形继承时这一点决定一切。
+
+## 四、动手 C：把类用在一个真实小任务里
+
+### 第 1 步：需求
+
+写一个"批量检查主机存活"的小工具，要求：能加主机、能设置超时、能汇总结果。
+
+### 第 2 步：实现
+
+```python
+# checkhosts.py
+from dataclasses import dataclass, field
+
+
+@dataclass
+class HostResult:
+    name: str
+    ok: bool
+    detail: str = ""
+
+
+@dataclass
+class Checker:
+    timeout: float = 1.0
+    hosts: list[str] = field(default_factory=list)
+    results: list[HostResult] = field(default_factory=list)
+
+    def add(self, *names: str) -> "Checker":
+        self.hosts.extend(names)
+        return self
+
+    def run(self, probe) -> list[HostResult]:
+        self.results = [probe(h, self.timeout) for h in self.hosts]
+        return self.results
+
+    def summary(self) -> str:
+        up = sum(r.ok for r in self.results)
+        return f"共 {len(self.results)} 台，在线 {up} 台"
+
+
+def fake_probe(host: str, timeout: float) -> HostResult:
+    return HostResult(host, ok=not host.endswith("9"), detail=f"timeout={timeout}")
+
+
+if __name__ == "__main__":
+    c = Checker(timeout=0.5).add("srv-1", "srv-2", "srv-9")
+    for r in c.run(fake_probe):
+        print(r)
+    print(c.summary())
+```
+
+```bash
+python checkhosts.py
+# 预期：
+# HostResult(name='srv-1', ok=True, detail='timeout=0.5')
+# HostResult(name='srv-2', ok=True, detail='timeout=0.5')
+# HostResult(name='srv-9', ok=False, detail='timeout=0.5')
+# 共 3 台，在线 2 台
+```
+
+**`@dataclass` 省掉了 `__init__`、`__repr__`、`__eq__`**，纯数据容器首选它；`field(default_factory=list)` 避免可变默认值被所有实例共享这个经典坑。
+
+### 第 3 步：验证可变默认值的坑
+
+```python
+class Bad:
+    def __init__(self, items=[]):
+        self.items = items
+
+
+a, b = Bad(), Bad()
+a.items.append(1)
+print(b.items)
+# 预期：[1] —— b 也被污染了
+```
+
+```python
+class Good:
+    def __init__(self, items=None):
+        self.items = [] if items is None else items
+
+
+a, b = Good(), Good()
+a.items.append(1)
+print(b.items)
+# 预期：[]
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 方法访问不到实例属性 | 漏写 self 参数 | 检查实例方法首个参数是否为 self |
-| 多个实例数据互相串 | 属性未挂到 self | 核对属性赋值是否在 self 上 |
-| 继承改动牵连多处 | 父类改动影响所有子类 | 评估是否改用组合松耦合 |
-| 类里混了多类职责 | 单一职责被破坏 | 拆分职责，类只管一类相关逻辑 |
-| 简单脚本硬套一层类 | 过度设计 | 区分有状态实体与纯函数处理 |
-| 子类初始化不完整 | 未调用父类初始化 | 用 super() 调用父类 __init__ |
-| 复用能力想靠多继承 | 继承层级过深 | 优先组合嵌入不同能力对象 |
-| 方法不需要实例数据 | 逻辑放错位置 | 无状态逻辑改为模块函数 |
+| `TypeError: missing 1 required positional argument: 'self'` | 用类名直接调实例方法 | 先实例化再调用 |
+| `AttributeError` | 属性名拼错 / 没在 `__init__` 赋值 | `obj.__dict__` 看有什么 |
+| 两个实例数据串了 | 可变默认值 / 类属性当实例用 | 改 `None` + 在 `__init__` 建 |
+| `super()` 报错 | 多层继承顺序不对 | `Cls.__mro__` |
+| `property` 赋值失败 | 没写 setter | 加 `@x.setter` 或别赋值 |
+| 打印只有内存地址 | 没定义 `__repr__` | 加 `__repr__` |
+| 抽象类不能实例化 | `ABC` + `abstractmethod` 生效 | 实现所有抽象方法 |
+| dataclass 报缺默认值 | 有默认值字段排在有值字段前 | 调整字段顺序 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **方法漏写 self**
-   现象：调用时报参数数量不符，访问不到属性。
-   原因：实例方法首个参数忘了 self。
-   怎么避免：实例方法第一个参数固定写 self，通过它访问实例。
+1. **可变默认参数**
+   现象：第二个实例莫名带着第一个的数据。
+   原因：默认值在函数定义时求值一次，所有实例共享。
+   怎么避免：`def __init__(self, items=None)`，内部再建。
 
-2. **属性没挂到 self**
-   现象：实例间数据互相覆盖或读不到。
-   原因：变量写成局部而非实例属性。
-   怎么避免：初始化与赋值都挂在 self 上。
+2. **类属性当实例状态用**
+   现象：改一个实例，所有实例都变了。
+   原因：类属性是所有实例共享的。
+   怎么避免：状态放 `__init__` 里的 `self.xxx`。
 
-3. **滥用继承复用**
-   现象：层级深，改一处牵连一串子类。
-   原因：把"有一个"误做成"是一种"。
-   怎么避免：优先组合，继承只用于清晰的父子类别关系。
+3. **为了继承而继承**
+   现象：`class Car(Engine)`，越写越乱。
+   原因：不是"是一种"关系。
+   怎么避免：默认用组合，确认是 is-a 才继承。
 
-4. **为面向对象硬写类**
-   现象：小脚本套了一层无状态类。
-   原因：混淆封装必要性与形式。
-   怎么避免：有多份独立状态、行为围绕状态才写类，纯变换用函数。
+4. **一个类几百行干所有事**
+   现象：改一处崩三处。
+   原因：类承担了太多职责。
+   怎么避免：按"数据 + 只操作它的方法"拆，一个类一个变化理由。
 
-5. **类职责混杂**
-   现象：一个类既管数据又管格式又管外部调用。
-   原因：未按单一职责拆分。
-   怎么避免：按职责拆分类，类间通过接口协作。
+5. **重写 `__eq__` 不重写 `__hash__`**
+   现象：对象放进 `set` 报 `unhashable`。
+   原因：Python 里定义 `__eq__` 会自动把 `__hash__` 置 None。
+   怎么避免：同时定义 `__hash__`，或用 `@dataclass(frozen=True)`。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 说得出类与实例的模板—对象关系
-[ ] 理解 self 是指向当前实例的引用
-[ ] 会用 __init__ 初始化实例属性
-[ ] 知道实例方法通过 self 访问属性与方法
-[ ] 理解继承表达"是一种"及 super 调用
-[ ] 理解组合表达"有一个"且更松耦合
-[ ] 能按场景在继承与组合间取舍
-[ ] 会判断何时该封装类、何时用函数即可
-[ ] 理解单一职责对类设计的约束
-[ ] 有练习目录，敢写一个带属性与方法的类并验证实例独立
-```
+**要点**
+
+- 类 = 数据 + 只操作这组数据的函数；`self` 指当前实例；
+- 实例数据在 `__dict__`，方法在类上；
+- `@property` 做只读派生值，`__repr__` 让调试可读；
+- is-a 用继承，has-a 用组合，默认选组合；
+- `super()` 按 MRO 找下一个，不是简单调父类；
+- 纯数据容器用 `@dataclass`，注意可变默认值。
+
+**练习**
+
+1. 把第 7 章的文件处理脚本改成一个 `LogReader` 类，带 `read()`、`stats()` 方法。
+2. 给 `Server` 类加 `stop()`，重复停止不报错，并写 `__repr__`。
+3. 用抽象基类实现"三种存储后端"（local/s3/memory），统一 `put/get` 接口。
+4. 用组合实现 `Cluster` 包含多个 `Server`，提供 `total_cpu()`。
+5. 故意写一个可变默认值导致串数据的类，再用 `None` 写法修好，对比输出。
