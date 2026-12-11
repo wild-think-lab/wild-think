@@ -1,190 +1,191 @@
 ---
-title: 第 9 章 · 磁盘与文件系统：空间去哪了
+title: 第 9 章 · 磁盘与文件系统：空间到底去哪了（手把手）
 module: 入门篇
-summary: 看懂分区与挂载，分清 df、du、inode 三个口径，定位空间被谁占着。
-minutes: 45
+summary: 从分区、挂载讲起，按 df → du → inode → 已删除未释放四层逐步定位，最后动手扩一块盘并挂载。
+minutes: 70
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：盘、分区、文件系统、挂载点
 
-把磁盘想成仓库：一块盘是整间仓库，分区是隔出的隔间，文件系统是隔间里的货架编号规则，挂载点是隔间在目录树上的门牌号——文件必须挂到某个门牌号下，才能被访问到。这一章讲分区与挂载判读、df/du/inode 口径、fstab 与在线扩容顺序；LVM 与 RAID 的卷组规划在专门章节，这里只交代扩容边界。
-
-### 分区表与块设备
+四层关系，一层都不能跳：
 
 ```
-块设备：磁盘、分区、逻辑卷这类按块存取的设备，路径在 /dev 下
-分区表：MSDOS(MBR) 与 GPT 两种，GPT 支持大盘与更多分区
-文件系统：磁盘上组织文件的格式，如 ext4、xfs
-挂载：把文件系统接到某个目录（挂载点）下
+物理盘 /dev/sdb  →  分区 /dev/sdb1  →  文件系统 ext4/xfs  →  挂载点 /data
 ```
 
-### 用 lsblk 与 blkid 判读
+- **分区**只是把盘切开；**文件系统**才让目录、文件、权限有意义；
+- **挂载（mount）** 是把文件系统接到目录树上，`/data` 之前的内容会被"盖住"；
+- 开机自动挂载写在 `/etc/fstab`，**写错会导致开不了机**（后面给安全做法）。
 
-```
-lsblk -f：树形列出块设备、分区、文件系统类型、UUID 与挂载点
-blkid：列出各设备的 UUID 与文件系统类型
-```
+`df` 看"文件系统层还剩多少"，`du` 看"目录里文件占多少"，`lsblk` 看"盘和分区长什么样"——三个工具回答三个不同问题，混用就会得出矛盾结论。
 
-判据：先看结构是哪块盘、哪个分区挂在哪个挂载点；UUID 是设备的稳定标识，重插盘盘符可能变，UUID 不变。
+## 二、动手 A：先看清现状
 
-### df、du、inode 三个口径
-
-```
-df -h：从文件系统层面看整体容量与可用空间
-du -sh 目录：统计目录下文件实际占用大小
-df -i：看 inode 总量、已用、可用与 IUse%
-```
-
-inode 记录文件元信息（属主、权限、数据位置），每个文件占一个；0 字节小文件也占 inode。`df -h` 没满但程序仍报 `No space left on device`，先查 `df -i`，多半是 inode 耗尽。
-
-### df 与 du 对不上的原因
-
-```
-已删除占用文件：rm 删掉目录项但进程仍打开句柄，空间未释放
-保留块：文件系统预留一部分给 root，普通用户可用小于总量
-其它挂载点：统计目录下叠挂了别的文件系统，du 与 df 口径不同
-```
-
-判据：数字对不上时先 `lsof +L1` 找持有进程，再核对预留块与叠挂点，不要反复 du 同一目录。
-
-### fstab 的 UUID 写法
-
-`/etc/fstab` 每行一个挂载项：UUID、挂载点、类型、参数、dump、pass。用 UUID 而不是 `/dev/sda1`，避免盘符变化后挂载错乱。关键挂载项加 `nofail`：盘不在时系统仍能启动，不卡在挂载阶段。改完一定先 `mount -a` 干跑验证。
-
-### 在线扩容顺序
-
-扩容前先分清卷结构与文件系统类型。在线扩容顺序是：先扩底层卷/分区，再扩文件系统。
-
-```
-xfs：xfs_growfs 挂载点；只能扩不能缩
-ext4：resize2fs；缩容必须先卸载，风险高
-```
-
-判据：xfs 设计上只扩不缩；ext4 缩容要卸载文件系统、业务中断且有损坏风险，规划时预留 10~20% 余量。
-
-一套合格的磁盘排查与一套不合格的，差别在结构先看清、口径不混淆、幽灵文件会找、扩容顺序对：
-
-- 合格：lsblk/blkid 看清盘分区与 UUID，df/du/df -i 分开判读，幽灵文件用 lsof +L1 定位，fstab 用 UUID 并 mount -a 验证，扩容先卷后文件系统。
-- 不合格：对着错误目录找大文件，只看空间不看 inode，rm 后不看谁还开着，手改 fstab 不验证就重启，想在线缩 xfs。
-
-**底线：先看清盘分区与挂载点；df 看整体、du 看目录、df -i 看 inode；删文件空间不降查持有进程；fstab 用 UUID 改完 mount -a；扩容先卷后文件系统，xfs 只扩。**
-
-## 二、动手：定位空间去向，核对挂载与扩容边界
-
-1. 看清盘、分区、文件系统与挂载：
+### 第 1 步：盘与分区
 
 ```bash
 lsblk -f
-# 预期：树形列出块设备、分区、文件系统类型、UUID 与挂载点
+# 预期：NAME SIZE FSTYPE MOUNTPOINT，能看到 sda/sdb 与各自分区、文件系统类型
+```
+
+### 第 2 步：文件系统用量
+
+```bash
 df -hT
-# 预期：每个文件系统的容量、已用、可用、使用率、类型、挂载点
-mount | column -t
-# 预期：当前挂载清单，含设备、挂载点、类型与挂载参数
-```
-
-`lsblk` 看结构，`df` 看用量，`mount` 看当前挂载参数；使用率到 100% 的那一行先记下挂载点。
-
-2. 分清 df、du、inode 口径：
-
-```bash
-df -h
-du -sh /var/* 2>/dev/null | sort -h | tail
-# 预期：/var 下各目录实际占用排序，找出最大几个目录
+# 预期：Size/Used/Avail/Use%/Mounted on，含 / 与 /boot
 df -i
-# 预期：inode 总量、已用、可用与 IUse%
+# 预期：Inodes 使用率（小文件多时先看这个）
 ```
 
-`df -h` 没满但仍报 No space left，先查 `df -i`。
-
-3. 找"删了文件空间不降"的幽灵文件：
+### 第 3 步：目录占用
 
 ```bash
-lsof +L1
-# 预期：列出已删除但仍被进程持有的文件，含 PID、大小与进程名
+sudo du -sh /var/* 2>/dev/null | sort -h | tail -5
+# 预期：最大的几个目录，常见是 /var/log、/var/lib/docker
+sudo du -xh / --max-depth=1 2>/dev/null | sort -h | tail
 ```
 
-看到对应进程后按业务重启或重载关闭句柄，空间才还回来；再 `rm` 一遍没有作用。
+`-x` 表示不跨文件系统，避免把挂载的 `/data` 算进 `/`。
 
-4. 核对挂载与 fstab：
+## 三、动手 B：四层定位法（顺序不能换）
+
+### 现象：`No space left on device`，但 `df -h` 显示还有空间
+
+这是最经典的坑，按下面四层查：
+
+**第 1 层：是不是 inode 满了**
 
 ```bash
-blkid
-# 预期：列出各设备 UUID 与文件系统类型
-cat /etc/fstab
-# 预期：每行 UUID、挂载点、类型、参数、dump、pass
-sudo mount -a
-# 预期：按 fstab 重新挂载所有项；报错说明 fstab 有行写错
+df -i /
+# 预期：IUse% 100% 即 inode 耗尽（大量小文件，如 session、缓存）
 ```
 
-fstab 行示例（UUID 写法）：
-
-```
-UUID=8a3f2c1d-xxxx-4e2b-9a11-7c2d0f1e5b66 /data xfs defaults,nofail 0 0
-```
-
-5. 认识扩容边界：
+**第 2 层：是不是有"已删除但被进程占着"的文件**
 
 ```bash
-# 扩容后核对卷与文件系统
+sudo lsof +L1 | head
+# 预期：列出 deleted 但仍被打开的文件；常见于日志被 rm 后进程还开着
+sudo lsof +L1 | awk '{s+=$7} END {print s/1024/1024" MB"}'
+```
+
+修法：重启对应服务（或 `> /proc/<pid>/fd/<n>` 截断），空间立刻释放。**`rm` 不等于释放**，这点必须记住。
+
+**第 3 层：是不是被某个大文件占了**
+
+```bash
+sudo find / -xdev -type f -size +500M -exec ls -lh {} \; 2>/dev/null | sort -k5 -h | tail
+# 预期：列出大于 500M 的文件
+```
+
+**第 4 层：是不是日志没轮转**
+
+```bash
+sudo du -sh /var/log/*
+sudo journalctl --disk-usage
+# 预期：Archived and active journals take up X.XG
+sudo journalctl --vacuum-size=500M
+```
+
+## 四、动手 C：加一块盘并用起来（完整流程）
+
+### 第 1 步：识别新盘
+
+```bash
+lsblk
+# 预期：多出一个没有挂载点、没有分区的 sdb（大小符合）
+```
+
+**红线**：确认盘符！`/dev/sdb` 可能是你的数据盘，也可能是系统的另一块盘，弄错就是数据全毁。用 `lsblk -o NAME,SIZE,SERIAL,MODEL` 对照序列号最稳。
+
+### 第 2 步：分区 + 建文件系统
+
+```bash
+sudo parted /dev/sdb --script mklabel gpt mkpart primary xfs 0% 100%
+sudo mkfs.xfs /dev/sdb1
+# 预期：meta-data=/dev/sdb1 ... 建好
+```
+
+ext4 则用 `sudo mkfs.ext4 /dev/sdb1`。
+
+### 第 3 步：挂载并验证
+
+```bash
+sudo mkdir -p /data
+sudo mount /dev/sdb1 /data
 df -hT /data
-xfs_growfs /data    # xfs 扩文件系统
+# 预期：/dev/sdb1 xfs ... /data
+sudo touch /data/test && ls -l /data/test
 ```
 
-预期：先扩底层卷/分区，再扩文件系统；xfs 只扩，ext4 缩容必须先卸载。
+### 第 4 步：写入 fstab（用 UUID，别用盘符）
 
-**演练要求**：会用 lsblk -f、df -hT、mount 看清结构；说清 df/du/df -i 各回答什么；幽灵文件用 lsof +L1 找；会读 fstab 与 nofail；知道扩容顺序与 xfs/ext4 边界。
+```bash
+sudo blkid /dev/sdb1
+# 预期：UUID="xxxx-xxxx" TYPE="xfs"
+echo "UUID=xxxx-xxxx /data xfs defaults 0 0" | sudo tee -a /etc/fstab
+sudo mount -a
+# 预期：无输出即成功；有报错立刻改掉
+sudo findmnt --verify
+# 预期：0 parse errors
+```
 
-## 三、判据表
+**安全做法**：改 fstab 后必须 `mount -a` 验证，且保留一个 root shell 再重启。fstab 写错会让系统进 emergency mode。
 
-| 现象 | 最可能原因 | 先看什么 |
+### 第 5 步：扩大已有文件系统（LVM 场景）
+
+```bash
+sudo pvs; sudo vgs; sudo lvs
+# 确认有空闲空间
+sudo lvextend -r -l +100%FREE /dev/mapper/vg-root
+# -r 会自动 resize 文件系统
+df -h /
+```
+
+## 五、判据表
+
+| 现象 | 口径 | 命令 |
 | --- | --- | --- |
-| No space left 但 df -h 还有空间 | inode 耗尽而非数据块用完 | df -i 看 IUse% 是否 100% |
-| 删掉大文件后 df 空间没降 | 文件被进程持有未释放 | lsof +L1 找持有该文件的 PID |
-| du 与 df 对不上 | 已删除占用、保留块或其它挂载点 | du -sh 目录与 lsof +L1 分别核对 |
-| 找不到大文件却一直变大 | 海量小文件占满 inode | df -i、du -sh 目录/* 排序 tail |
-| 重启后挂载点没挂上 | fstab 行写错或缺 nofail | cat fstab、mount -a 看报错 |
-| xfs 缩容命令报错 | xfs 不支持缩容 | 规划确认格式；需缩容迁移后重建 |
-| 磁盘突发写满 | 日志暴涨、备份堆积、镜像层或 WAL 未清 | du -sh /var/*、journalctl --disk-usage、docker system df |
-| 换盘后挂载错乱 | fstab 用盘符而非 UUID | fstab 是否写 UUID，blkid 核对 |
+| `df` 显示满 | 文件系统块用量 | `df -h` |
+| `df` 未满却报 No space | inode | `df -i` |
+| 删了文件空间没回来 | 进程持有已删文件 | `lsof +L1` |
+| 某目录异常大 | 单目录 | `du -sh`、`du -xh --max-depth=1` |
+| 找不到大盘 | 分区/未挂载 | `lsblk`、`find -size +500M` |
+| 开机进 emergency | fstab 错 | 控制台 `mount -a` 看报错 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把 du 当成 df**
-   现象：两个命令数字对不上，反复 du 同一目录。
-   原因：du 统计目录文件实际大小，df 看文件系统整体用量，口径不同。
-   怎么避免：先查已删除占用与保留块，再按目录定位大文件。
+1. **`rm` 大文件后空间不释放**
+   现象：`df` 没变。
+   怎么避免：先 `lsof +L1` 找占用进程，重启它或截断 fd。
 
-2. **只看空间不看 inode**
-   现象：0 字节小文件堆满，照样写不进东西。
-   原因：inode 每个文件一条记录，海量小文件先耗尽 inode。
-   怎么避免：空间满先 `df -i`，再查小文件目录。
+2. **`du` 与 `df` 数字差很多**
+   现象：以为工具坏了。
+   怎么避免：`du` 不跨挂载点用 `-x`；差异大就是"已删除未释放"或 inode。
 
-3. **删文件不看谁还开着它**
-   现象：业务进程打开日志时直接 rm，空间不释放。
-   原因：目录项没了但句柄还在。
-   怎么避免：先重载或重启进程，或用截断方式清空文件内容。
+3. **fstab 用 `/dev/sdb1` 写**
+   现象：换机/加盘后盘符变，开机挂载失败。
+   怎么避免：用 `UUID=` 或 `LABEL=`。
 
-4. **手改 fstab 不验证就重启**
-   现象：UUID 抄错或参数写错，系统卡在挂载阶段。
-   原因：改完没干跑验证。
-   怎么避免：改完先 `mount -a`，关键挂载项加 nofail。
+4. **挂载点已有文件被覆盖**
+   现象：数据"消失"。
+   怎么避免：挂载前确认目录为空，或先备份。
 
-5. **想在线缩 xfs**
-   现象：任何在线缩容操作都失败。
-   原因：xfs 设计上只能扩容。
-   怎么避免：规划阶段预留 10~20% 余量；确需缩容迁移数据后重建。
+5. **对根分区随手 `chmod -R` / `rm -rf`**
+   现象：系统报废。
+   怎么避免：对 `/` 的操作先 `ls` 验证路径，必要时先 `echo` 试跑。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 会用 lsblk -f、df -hT、mount 看清盘、分区、文件系统与挂载点
-[ ] 能说清 df、du、df -i 各回答什么，口径不混淆
-[ ] 遇到删文件空间不降，会用 lsof +L1 找持有进程并处理
-[ ] 知道 inode 满的现象、成因（海量小文件）与排查命令
-[ ] 会读 fstab，用 UUID 写法，知道 nofail 作用
-[ ] 改完 fstab 用 mount -a 干跑验证
-[ ] 知道扩容顺序：先扩卷/分区，再扩文件系统
-[ ] 知道 xfs 只扩、ext4 缩容必须先卸载
-[ ] 能列出磁盘满常见原因（日志、备份、幽灵文件、inode、镜像层、WAL）并各给一条命令
-[ ] 会在练习目录造小文件观察 inode 变化，敢删改验证
-```
+**要点**
+
+- 四层：盘 → 分区 → 文件系统 → 挂载点。
+- `df` 看块、`df -i` 看 inode、`du` 看目录，三者口径不同。
+- 空间不足按四层查：inode → 已删未释放 → 大文件 → 日志。
+- fstab 用 UUID，改完必须 `mount -a` 验证。
+- 加盘流程：lsblk 确认 → parted → mkfs → mount → fstab。
+
+**练习**
+
+1. 用 `df -h`、`df -i`、`du -xh --max-depth=1 /` 三个命令各出一份报告，说明差异原因。
+2. 制造"删除日志但空间不释放"的场景（`tail -f` 打开后 `rm`），用 `lsof +L1` 定位并释放。
+3. 给虚拟机加一块 5G 盘，从分区到 fstab 完整挂到 `/data`，重启验证自动挂载。
