@@ -1,223 +1,209 @@
 ---
-title: 第 4 章 · 函数与日志：脚本也要能排障
+title: 第 4 章 · 函数与日志：让脚本能排障（手把手重写一版）
 module: 入门篇
-summary: 重复逻辑收进函数并用局部变量隔离，写出带时间戳和级别的日志，理解脚本安全开关。
-minutes: 35
+summary: 把重复逻辑收进函数、用 local 隔离变量、写带时间戳与级别的日志、打开 set -euo pipefail，最后用 trap 保证异常也留痕。
+minutes: 70
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：为什么脚本需要函数与日志
 
-办公室里有专门负责复印的同事，不用每次都教他操作；**函数（function）就是脚本里这个专职同事**：一段起了名字的重复逻辑，需要时喊名字就行。日志是工单记录：谁、什么时间、做了什么、结果如何，三个月后回来排障全靠它。这一章讲函数定义、局部变量、返回值边界、库文件组织与分级日志；变量参数在变量那一章，重定向管道在重定向那一章，脚本性能在性能那一章，这里不展开。
+脚本变长后会出现三个问题：
 
-### 函数定义与调用
+1. **同一段代码复制五六遍**，改一处漏三处；
+2. **变量互相污染**，函数改坏了主流程的值；
+3. **出问题查不到**，只看到一行 `command failed`。
 
-```bash
-函数名() {
-  # 函数体
-}
-```
+函数解决前两个，日志解决第三个。
 
-调用时写函数名即可；函数必须定义在调用之前，否则报 `command not found: 函数名`。函数参数内部用 `$1`、`$@` 取用，多参数传递用 `"$@"` 保住带空格的值。
-
-### local 与作用域
-
-Shell 变量默认全局：函数内改了同名变量，外层和后续调用都被影响。函数里的临时值先 `local` 声明，只在函数内有效。
+## 二、动手 A：先写一个"能跑但难维护"的版本
 
 ```bash
-ensure_dir() {
-  local dir=$1
-  [ -d "$dir" ] && { echo "目录已存在: $dir"; return 0; }
-  mkdir -p "$dir" && echo "已创建: $dir"
-}
+cat > backup-bad.sh <<'EOF'
+#!/bin/bash
+tar czf /backup/etc-$(date +%F).tar.gz /etc 2>/dev/null
+echo "backup done"
+ls -lh /backup/*.tar.gz | tail -1
+if [ $? -ne 0 ]; then echo "list failed"; fi
+EOF
+chmod +x backup-bad.sh && ./backup-bad.sh
 ```
 
-判据：`local: can only be used in a function` 说明 `local` 写在了函数外面；函数内出现与外层同名变量，先查是否漏了 `local`。
+问题清单：
 
-### return 只返回状态码
+- 路径写死三处，换机器就废；
+- `2>/dev/null` 把错误全吞了；
+- `$?` 判断的是 `ls` 而不是 `tar`；
+- 没有任何时间与级别信息。
 
-```
-return 0/1：只返回 0–255 的退出状态码，表示成败
-echo：回传字符串或数据，由调用方用 $(函数名) 接
-```
-
-判据：`return "web01"` 会报 `return: 需要数值参数`——状态用 return，数据用 echo，这是两者分界线。
-
-### 库文件 source 的组织
-
-重复函数不只在单脚本内复用时，收进独立库文件，需要时 `source` 引入。
+## 三、动手 B：改成函数版
 
 ```bash
-# lib/common.sh
-log() { ... }
-ensure_dir() { ... }
-
-# 主脚本
-source "$(dirname "$0")/lib/common.sh"
-```
-
-判据：库文件只放函数与常量，不在顶层直接执行业务命令；被 source 时变量与函数进入当前脚本作用域。
-
-### 分级日志函数
-
-日志至少四要素：时间、级别、动作、结果。INFO 走 stdout，WARN/ERROR 走 stderr，同时追加到日志文件。
-
-```
-info ：正常流程节点
-warn ：可自愈的异常、降级触发
-error：请求失败、依赖报错，需要关注
-```
-
-### 安全开关底座
-
-```
-set -e：命令失败就退出
-set -u：用到未定义变量就报错
-set -o pipefail：管道任一环失败算整体失败
-```
-
-希望某条命令"失败也继续"，要显式 `cmd || true` 或放进 `if`，否则 `set -e` 把正常情况当异常退出。
-
-一套合格的函数日志脚本与一套不合格的，差别在局部隔离、返回边界清楚、日志可检索、底座开关明确：
-
-- 合格：函数用 local 隔离临时变量，状态用 return、数据用 echo，复用函数进库文件 source 引入，分级日志带时间戳落文件，三开关配齐。
-- 不合格：函数变量污染外层，return 回传字符串，重复逻辑散落各脚本，日志只记结果不记开始，grep 无匹配被 set -e 带崩。
-
-**底线：函数定义先于调用；临时变量 local 隔离；return 只回状态码、数据用 echo；复用函数进库文件 source；日志带时间戳级别并分流 stderr；三开关配齐并显式处理正常失败。**
-
-## 二、动手：把重复逻辑收进函数，把输出写进日志
-
-1. 写函数骨架，底座先放三开关：
-
-```bash
-mkdir -p ~/lab/func && cd ~/lab/func
-cat > tool.sh <<'EOF'
-#!/usr/bin/env bash
+cat > backup-good.sh <<'EOF'
+#!/bin/bash
 set -euo pipefail
-ensure_dir() {
-  local dir=$1
-  [ -d "$dir" ] && { echo "目录已存在: $dir"; return 0; }
-  mkdir -p "$dir" && echo "已创建: $dir"
+
+SRC="${1:-/etc}"
+DST="${2:-/backup}"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+FILE="$DST/$(basename "$SRC")-$STAMP.tar.gz"
+
+log() {
+  local level="$1"; shift
+  printf '%s [%s] %s\n' "$(date '+%F %T')" "$level" "$*"
 }
-ensure_dir ~/lab/app
+
+die() {
+  log ERROR "$*"
+  exit 1
+}
+
+check_env() {
+  [ -d "$SRC" ] || die "源目录不存在: $SRC"
+  mkdir -p "$DST" || die "无法创建目标目录: $DST"
+  command -v tar >/dev/null || die "缺少 tar"
+}
+
+do_backup() {
+  log INFO "开始备份 $SRC -> $FILE"
+  tar czf "$FILE" -C "$(dirname "$SRC")" "$(basename "$SRC")" || die "打包失败"
+  [ -s "$FILE" ] || die "产物为空: $FILE"
+  log INFO "备份完成 $(du -h "$FILE" | cut -f1)"
+  log INFO "校验: $(tar tzf "$FILE" | wc -l) 个条目"
+}
+
+check_env
+do_backup
 EOF
-bash tool.sh
-# 预期：打印 已创建（或目录已存在）/home/.../lab/app
+chmod +x backup-good.sh
+./backup-good.sh /etc /tmp/bk
+# 预期：三行带时间与级别的日志
 ```
 
-调用报 `command not found: ensure_dir`，多半是函数定义写在调用之后。
+四个关键点：
 
-2. 写统一日志函数：时间戳 + 级别 + 落文件：
+| 写法 | 作用 |
+| --- | --- |
+| `local level="$1"` | 变量只在函数内有效，不污染全局 |
+| `"${1:-/etc}"` | 有参用参，无参用默认值 |
+| `printf '%s [%s] %s\n'` | 时间 + 级别 + 内容，机器可解析 |
+| `die()` 里 `exit 1` | 统一失败出口，语义清晰 |
 
-```bash
-cat >> tool.sh <<'EOF'
-LOG_FILE=~/lab/app.log
-log() { local lvl=$1; shift; printf '%s [%s] %s\n' "$(date '+%F %T')" "$lvl" "$*" >> "$LOG_FILE"; }
-info() { log INFO "$*"; }
-warn() { log WARN "$*" >&2; }
-error() { log ERROR "$*" >&2; }
-info "任务开始"; warn "一条警告"; error "一处失败"
-EOF
-bash tool.sh && cat ~/lab/app.log
-# 预期：每行带时间戳、级别和内容，warn/error 同时上 stderr
-```
+**`local` 是必须的**：不写 `local`，函数里的 `i`、`tmp` 会覆盖主流程的同名变量，这类 bug 极难查。
 
-日志写不进去先查目录是否存在、有没有写权限；没有时间戳，查 `date` 与 `printf` 格式串。
-
-3. 抽出库文件并在主脚本 source：
+## 四、动手 C：安全开关三件套
 
 ```bash
-mkdir -p ~/lab/lib
-cat > ~/lab/lib/common.sh <<'EOF'
-log() { local lvl=$1; shift; printf '%s [%s] %s\n' "$(date '+%F %T')" "$lvl" "$*"; }
-info() { log INFO "$*"; }
-warn() { log WARN "$*" >&2; }
-EOF
-cat > ~/lab/main.sh <<'EOF'
-#!/usr/bin/env bash
 set -euo pipefail
-source "$(dirname "$0")/lib/common.sh"
-info "主脚本启动"
-EOF
-bash ~/lab/main.sh
-# 预期：输出带时间戳的 INFO 行
 ```
 
-4. 逐个验证安全开关：
-
-```bash
-bash -c 'set -u; echo "$NO_SUCH_VAR"'
-# 预期：未定义变量报错退出
-bash -c 'set -o pipefail; false | true; echo "退出码: $?"'
-# 预期：退出码非 0；不开 pipefail 时这里是 0
-```
-
-5. 返回值边界：状态用 return，数据用 echo：
-
-```bash
-cat > ret.sh <<'EOF'
-#!/usr/bin/env bash
-get_name() { echo "web01"; }
-host=$(get_name); echo "解析到: $host"
-EOF
-bash ret.sh
-# 预期：解析到: web01
-```
-
-把 `echo "web01"` 改成 `return "web01"` 会报 `return: 需要数值参数`。
-
-**演练要求**：能定义函数并用 local 声明内部变量；知道 return 只回 0/1 状态、数据用 echo；复用函数进库文件 source；写出带时间戳级别的日志函数；info 走 stdout、warn/error 走 stderr；说得出三开关各管什么。
-
-## 三、判据表
-
-| 现象 | 最可能原因 | 先看什么 |
+| 开关 | 作用 | 不写的后果 |
 | --- | --- | --- |
-| command not found: 函数名 | 函数定义在调用之后或名字拼错 | 定义移到调用前；核对函数名拼写 |
-| local: can only be used in a function | local 写在函数外面 | 把变量声明移进函数体内部 |
-| 日志文件无法写入 | 目录不存在或权限不足 | ls -ld 目录，touch 试写 |
-| 未定义变量报错退出 | 开 set -u 引用未赋值变量 | 变量名拼写，用 `${var:-默认}` 兜底 |
-| 管道前段失败脚本照常结束 | 没开 pipefail | 开头确认 set -o pipefail，用 $? 看退出码 |
-| return: 需要数值参数 | 用 return 回传字符串 | 状态用 return 0/1，数据改 echo 回传 |
-| source 后函数仍找不到 | 库文件路径写错或未引入 | 库文件相对路径与 source 语句 |
-| 外层变量被函数改乱 | 函数内临时变量漏写 local | 函数体临时值是否都 local 声明 |
+| `-e` | 任一命令失败即退出 | 中间失败继续跑，产出脏数据 |
+| `-u` | 引用未定义变量即报错 | `rm -rf "$DIR/"` 中 DIR 为空 → 灾难 |
+| `-o pipefail` | 管道任一段失败即算失败 | `tar | gzip` 中 tar 失败被忽略 |
 
-## 四、五个坑
+**`-e` 的三个例外**（这些不会触发退出，要自己判断）：
 
-1. **函数变量不加 local**
-   现象：函数内改了同名变量，外层和后续调用都被影响。
-   原因：Shell 变量默认全局。
-   怎么避免：函数里临时值先 local 声明，只把需要对外暴露的留在全局。
-
-2. **多参数传递丢掉 `"$@"`**
-   现象：带空格参数被分词拆开。
-   原因：内部写 `$1`、`$@` 不包引号。
-   怎么避免：传参和取用两端都加引号，写法 `"$@"`。
-
-3. **想用 return 回传字符串**
-   现象：报 `return: 需要数值参数`。
-   原因：return 只认 0–255 数字。
-   怎么避免：判断成败用 return，拿数据用 echo，调用方 `host=$(函数名)` 接。
-
-4. **日志只记结果、不记开始**
-   现象：真出问题看不出卡在哪一步。
-   原因：只在成功时打一行。
-   怎么避免：每个任务先记开始，再记完成或警告，耗时与目标对象一并写进日志。
-
-5. **以为 set -e 能兜住所有失败**
-   现象：grep 无匹配返回 1，脚本被当异常退出。
-   原因：可选命令的正常失败被 set -e 当作错误。
-   怎么避免：可能正常失败的命令显式 `|| true` 或放进 if 处理。
-
-## 五、检查清单
-
+```bash
+cmd || true                      # 显式允许失败
+if cmd; then ...; fi             # 在条件里
+cmd | grep x || echo "no match"  # 管道最后一段
 ```
-[ ] 能定义函数，定义在调用之前，调用用函数名
-[ ] 函数内临时变量用 local 声明，不污染外层
-[ ] 多参数传递与取用两端都用 "$@"
-[ ] 知道 return 只返回 0/1 状态，回传数据用 echo
-[ ] 复用函数收进库文件，主脚本 source 引入
-[ ] 能写出带时间戳和级别的日志函数并追加到文件
-[ ] 分清 info 走 stdout、warn/error 走 stderr
-[ ] 说得出 -e、-u、pipefail 三部分各管什么
-[ ] grep 无匹配这类正常失败显式 || true 或 if 处理
-[ ] 脚本骨架：日志函数 → 业务函数 → main → main "$@"
+
+## 五、动手 D：trap 保证异常也留痕
+
+```bash
+cat > trap-demo.sh <<'EOF'
+#!/bin/bash
+set -euo pipefail
+LOG=/tmp/trap-demo.log
+
+log() { printf '%s [%s] %s\n' "$(date '+%F %T')" "$1" "${*:2}" | tee -a "$LOG"; }
+
+on_exit() {
+  local rc=$?
+  if [ $rc -ne 0 ]; then
+    log ERROR "脚本异常退出 rc=$rc，行号 $1"
+  else
+    log INFO "脚本正常结束"
+  fi
+}
+trap 'on_exit $LINENO' EXIT
+
+log INFO "步骤1：准备"
+mkdir -p /tmp/trap-test
+log INFO "步骤2：故意失败"
+false
+log INFO "这行不会执行"
+EOF
+chmod +x trap-demo.sh && ./trap-demo.sh; echo "退出码=$?"
+# 预期：最后一行为 ERROR 脚本异常退出 rc=1，退出码=1
 ```
+
+`trap ... EXIT` 无论正常结束还是中途退出都会执行 —— **这就是"出事有痕迹"的最小实现**。
+
+## 六、动手 E：日志该写到哪
+
+| 场景 | 写到哪 | 原因 |
+| --- | --- | --- |
+| 手动运行 | 终端 stdout/stderr | 立刻能看到 |
+| systemd 托管 | stdout，交给 journald | `journalctl -u` 统一查 |
+| cron 定时 | 文件 + logrotate | cron 的 stdout 会邮件/丢弃 |
+| 生产批处理 | 文件 + 时间戳 + 轮转 | 可追溯、可归档 |
+
+cron 里最常见的错误是"只在终端跑过"，正确写法：
+
+```bash
+# crontab -e
+0 3 * * * /opt/scripts/backup-good.sh /etc /backup >> /var/log/backup.log 2>&1
+```
+
+## 七、判据表
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 脚本中途失败但后面还执行 | 没 `set -e` | 加 `set -euo pipefail` |
+| `unbound variable` 报错退出 | 开了 `-u` 且变量为空 | 给默认值 `${X:-}` |
+| 函数改了全局变量 | 缺 `local` | 函数内所有临时变量加 `local` |
+| 日志没有时间 | 用 `echo` | 改 `printf` 带 `date` |
+| 定时任务无输出 | cron 无 TTY | 重定向到文件 |
+| `$?` 判断错对象 | 中间插了别的命令 | 立刻判断，或 `if ! cmd` |
+
+## 八、五个坑
+
+1. **`set -e` 之后仍用 `cmd; echo $?`**
+   现象：脚本提前退出，看不到 `$?`。
+   怎么避免：用 `if ! cmd; then ...; fi`。
+
+2. **`local` 写在函数外**
+   现象：报错或行为异常。
+   怎么避免：`local` 只能在函数体内。
+
+3. **日志里打密码**
+   现象：日志泄漏凭据。
+   怎么避免：敏感值打码，`***`。
+
+4. **`tee` 不带 `-a`**
+   现象：日志被覆盖只剩最后一次。
+   怎么避免：追加用 `tee -a`。
+
+5. **trap 里再出错**
+   现象：清理逻辑本身报错，掩盖原错误。
+   怎么避免：trap 内命令加 `|| true`。
+
+## 九、本章要点与练习
+
+**要点**
+
+- 函数解决重复与变量污染，`local` 是硬要求。
+- 日志三要素：时间、级别、内容，用 `printf` 统一格式。
+- `set -euo pipefail` 是脚本安全带，注意 `-e` 的例外。
+- `trap ... EXIT` 保证异常也留痕。
+- 日志去向要按运行方式选（终端/journal/文件）。
+
+**练习**
+
+1. 把本章的 `backup-bad.sh` 改造成 `backup-good.sh` 并跑通，列出改进点。
+2. 给脚本加 `trap`，故意 `false`，确认日志里有 rc 与行号。
+3. 写一个 `log`/`warn`/`die` 三件套函数库 `lib.sh`，被另一个脚本 `source` 使用。
+4. 把脚本挂到 cron，验证日志落到文件且能被 logrotate 处理。
