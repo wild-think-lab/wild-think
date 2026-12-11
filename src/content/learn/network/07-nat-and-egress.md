@@ -7,6 +7,8 @@ minutes: 40
 
 ## 前置条件（先确认，再动手）
 
+> 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
+
 - **主机**：一台 Linux（虚拟机即可），能 `sudo`
 - **网络**：至少一块网卡、一个网关；想练双机互通可再开一台虚拟机
 - **工具**：`iproute2`（`ip`/`ss` 自带）、`tcpdump`、`dig`（`bind-utils`/`dnsutils`）、`ipcalc`

@@ -7,6 +7,8 @@ minutes: 40
 
 ## 前置条件（先确认，再动手）
 
+> 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
+
 - 本章属于「pm」课程，请先完成该课程第 1 章的环境准备
 - 能 `sudo`、能访问软件源或镜像仓库
 - 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker

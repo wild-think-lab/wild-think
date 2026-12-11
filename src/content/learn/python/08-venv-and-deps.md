@@ -7,6 +7,8 @@ minutes: 30
 
 ## 前置条件（先确认，再动手）
 
+> 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
+
 - **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
 - **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
 - **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE

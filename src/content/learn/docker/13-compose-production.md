@@ -7,6 +7,8 @@ minutes: 70
 
 ## 前置条件（先确认，再动手）
 
+> 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
+
 - **Docker**：已按 [第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好，`docker version` 能同时看到 Client 与 Server
 - **权限**：能执行 `docker`（在 `docker` 组，或用 `sudo`）
 - **磁盘**：至少 10G 可用（镜像与卷会占空间）

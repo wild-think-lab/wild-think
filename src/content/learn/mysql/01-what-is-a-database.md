@@ -7,6 +7,8 @@ minutes: 70
 
 ## 前置条件（先确认，再动手）
 
+> 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
+
 - **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
 - **库表**：已建 `shop` 库（第 1、2 章）
 - **权限**：能建库建表（root 或有 DDL 权限的账号）
