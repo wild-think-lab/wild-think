@@ -103,6 +103,41 @@ chmod +x kubectl &amp;&amp; sudo mv kubectl /usr/local/bin/
 
 kubectl get nodes   # 预期：lab-control-plane  Ready</code></pre>
 
+        <h2>发行版差异：同一步骤，不同命令</h2>
+        <p>
+          本站命令以 <strong>Rocky 9</strong> 和 <strong>Ubuntu 22.04</strong> 双写为主。你手上是 CentOS 7、CentOS 8、Debian，
+          把下面对应列换掉即可，<strong>步骤顺序和验证方法完全一样</strong>。
+        </p>
+        <table>
+          <thead>
+            <tr><th>操作</th><th>CentOS 7</th><th>CentOS 8+ / Rocky / Alma</th><th>Ubuntu 22.04+</th><th>Debian 12</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>装包</td><td><code>yum install -y 包名</code></td><td><code>dnf install -y 包名</code></td><td><code>apt install -y 包名</code></td><td><code>apt install -y 包名</code></td></tr>
+            <tr><td>搜包</td><td><code>yum search 关键词</code></td><td><code>dnf search 关键词</code></td><td><code>apt search 关键词</code></td><td><code>apt search 关键词</code></td></tr>
+            <tr><td>卸载</td><td><code>yum remove 包名</code></td><td><code>dnf remove 包名</code></td><td><code>apt remove 包名</code></td><td><code>apt remove 包名</code></td></tr>
+            <tr><td>更新全部</td><td><code>yum update -y</code></td><td><code>dnf update -y</code></td><td><code>apt update &amp;&amp; apt upgrade -y</code></td><td><code>apt update &amp;&amp; apt upgrade -y</code></td></tr>
+            <tr><td>服务启停</td><td colspan="4"><code>systemctl start/stop/restart 服务名</code>（四种都一样）</td></tr>
+            <tr><td>开机自启</td><td colspan="4"><code>systemctl enable --now 服务名</code></td></tr>
+            <tr><td>看服务日志</td><td colspan="4"><code>journalctl -u 服务名 -n 50 --no-pager</code></td></tr>
+            <tr><td>放行端口</td><td colspan="2"><code>firewall-cmd --add-port=8080/tcp --permanent &amp;&amp; firewall-cmd --reload</code></td><td><code>ufw allow 8080/tcp</code></td><td><code>ufw allow 8080/tcp</code>（默认未装，可 <code>apt install ufw</code>）</td></tr>
+            <tr><td>强制访问控制</td><td colspan="2">SELinux，<code>getenforce</code></td><td>AppArmor，<code>aa-status</code></td><td>AppArmor，<code>aa-status</code></td></tr>
+            <tr><td>改主机名</td><td colspan="4"><code>hostnamectl set-hostname 名字</code></td></tr>
+            <tr><td>看 IP</td><td colspan="4"><code>ip -br a</code>（别再用 ifconfig）</td></tr>
+            <tr><td>装抓包/DNS 工具</td><td colspan="2"><code>yum/dnf install -y tcpdump bind-utils</code></td><td><code>apt install -y tcpdump dnsutils</code></td><td><code>apt install -y tcpdump dnsutils</code></td></tr>
+            <tr><td>默认 Python</td><td>2.7（需另装 3）</td><td>3.9 / 3.12</td><td>3.10</td><td>3.11</td></tr>
+            <tr><td>软件源位置</td><td><code>/etc/yum.repos.d/</code></td><td><code>/etc/yum.repos.d/</code></td><td><code>/etc/apt/sources.list.d/</code></td><td><code>/etc/apt/sources.list.d/</code></td></tr>
+          </tbody>
+        </table>
+
+        <h3>四条必须知道的现实约束</h3>
+        <ol>
+          <li><strong>CentOS 7 已于 2024-06-30 停止维护</strong>，官方源下线。要么把源改成 <code>vault.centos.org</code> 归档地址，要么换 Rocky 9。学命令可以，但别拿它上新生产。</li>
+          <li><strong>CentOS 8 已 EOL</strong>，现在能拿到的是 CentOS Stream 8/9（滚动预览版）。求稳定就用 Rocky 9 或 AlmaLinux 9，命令与 CentOS 8 一致。</li>
+          <li><strong>版本低会装不到新软件</strong>：CentOS 7 的源里没有 Docker CE、MySQL 8、较新 Nginx。教程里凡出现"加官方源"，CentOS 7 一律用 <code>yum-config-manager --add-repo</code>，Rocky 9 用 <code>dnf config-manager --add-repo</code>。</li>
+          <li><strong>Ubuntu/Debian 没有 SELinux、默认不启用 ufw</strong>：讲 SELinux 的章节在 Ubuntu 上会"命令不存在"，这是正常的，不是你没装好——对应看 AppArmor 一节即可。</li>
+        </ol>
+
         <h2>三条通用纪律</h2>
         <ol>
           <li><strong>先验证再继续</strong>：每步都有"预期输出"，对不上就别往下走。</li>
