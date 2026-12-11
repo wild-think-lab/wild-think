@@ -1,8 +1,8 @@
 ---
-title: 第 10 章 · 权限与安全：RBAC、ServiceAccount 与最小化
+title: 第 10 章 · 权限与安全：RBAC 与 ServiceAccount 最小化（手把手）
 module: 熟练篇
-summary: 写最小权限 Role 与绑定，can-i 自查权限，关 SA token 挂载并加固基线。
-minutes: 50
+summary: 从建一个只能看 Pod 的 ServiceAccount 开始，逐步用 can-i 验证边界、故意越权看报错，再关掉自动挂载的 token 并扫一遍集群里过宽的绑定。
+minutes: 80
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,198 +10,321 @@ minutes: 50
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
-- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
-- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+- **集群**：kind / minikube / 云托管都行，`kubectl get nodes` 有 `Ready`
+- **权限**：当前 kubeconfig 是 cluster-admin（要建 Namespace、Role、ClusterRole）
+- **kubectl**：`kubectl version --client` 有输出
+- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/)（起集群）、[第 4 章](/wild-think/learn/kubernetes/04-config-and-secret/)（ConfigMap/Secret）
 
-**还没有集群？** 两种方式：
+```bash
+kubectl config current-context
+kubectl auth can-i '*' '*' --all-namespaces
+# 预期：yes —— 确认你现在是管理员，否则建不了 ClusterRole
+```
 
-- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
-- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
+**没有集群？**
 
-> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
+```bash
+kind create cluster --name lab
+kubectl get nodes
+# 预期：lab-control-plane  Ready
+```
 
-## 一、先弄懂它是什么
+## 一、先弄懂：RBAC 到底在判什么
 
-RBAC 把"谁能对什么资源做什么动作"显式写成规则：角色定义权限集合，绑定把角色授予用户或服务账号。本章讲 Role/ClusterRole 与 Binding 的四象限、`verbs`/`resources`/`resourceNames` 语义、`kubectl auth can-i` 自查、ServiceAccount token 挂载、聚合 ClusterRole 与默认角色的坑，以及审计→收窄→验证的最小化三步。
+Kubernetes 的每个请求都带三个要素：**谁（Subject）**、**对什么（Resource）**、**做什么（Verb）**。RBAC 就是拿这三要素去匹配规则，匹配上就放行。
 
-### Role/ClusterRole 与 Binding 四象限
+### 四个对象，两两配对
 
-Role 权限只在命名空间内生效，ClusterRole 可集群级或被多命名空间复用；RoleBinding 在命名空间内绑定，ClusterRoleBinding 集群级绑定。四象限：Role+RoleBinding 管单命名空间，ClusterRole+ClusterRoleBinding 管集群范围，ClusterRole 配 RoleBinding 可在某命名空间内复用集群角色定义。选择先看权限作用域是单 ns 还是全集群。
+| 对象 | 作用域 | 存什么 |
+| --- | --- | --- |
+| Role | 单个 Namespace | 一组规则：对哪些资源能做哪些动作 |
+| RoleBinding | 单个 Namespace | 把 Role 绑给 用户/组/ServiceAccount |
+| ClusterRole | 全集群 | 同上，但可跨 Namespace |
+| ClusterRoleBinding | 全集群 | 把 ClusterRole 绑给主体，**权限放大到所有 Namespace** |
 
-### verbs、resources、resourceNames 语义
+**记忆法**：`Role` 是"权限清单"，`Binding` 是"发给谁"。清单本身不生效，绑定了才生效。
 
-规则 `rules` 里 `verbs` 是动作（get/list/watch/create/update/delete），`resources` 是对象类型（pods/services 等），`resourceNames` 进一步限定到具体对象名。只给 `get`+`list` 是只读；`watch` 单独列出，别漏。`resourceNames` 收窄到单个对象，但对 list 类动作不生效。权限按动作和对象最小切，不图省事给 `*`。
+### 主体有三种
 
-### can-i 验证
+- **User**：由集群外的认证系统决定（证书 CN、OIDC 用户），k8s 里**不能直接创建**；
+- **Group**：同上，证书里的 O 字段；
+- **ServiceAccount（SA）**：k8s 里的"程序账号"，Pod 用它访问 API。
 
-`kubectl auth can-i <verb> <resource>` 以当前身份判断，`--as` 模拟指定用户或 ServiceAccount 验证绑定是否生效。写完规则必须用 can-i 复核：该有的动作放行，不该有的被拒。can-i 走鉴权链路，比翻 YAML 更直接地反映实际授权结果。
+实验里最方便的是 SA：`system:serviceaccount:<namespace>:<name>`，可以直接 `kubectl --as=` 模拟。
 
-### ServiceAccount 与 token 挂载
-
-Pod 默认挂载所在命名空间的 ServiceAccount token，应用可凭它调 API Server。不需要访问 API 的工作负载设 `automountServiceAccountToken: false` 关掉挂载；需要访问时建专用 SA，按最小权限绑角色，不复用 default SA。token 有效期与轮换按集群基线配置。
-
-### 聚合 ClusterRole 与默认角色坑
-
-Aggregation ClusterRole 通过 label 把多个子角色权限聚合到一个角色，避免手写大规则。默认角色 `cluster-admin` 权限最大不能给业务；`edit`/`view` 等内置角色按需复用。常见坑是把 ClusterRoleBinding 绑到 default SA、给 `*` verbs、复用高权限角色，导致越权。
-
-### 最小化三步法
-
-第一步审计：列出现有主体对各资源的实际权限；第二步收窄：按职责拆角色，去掉通配与多余动作，限定 resourceNames；第三步验证：用 can-i 模拟每个身份复测放行与拒绝。权限收紧后回归业务，确认不误伤再固化。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| Role | 命名空间作用域的权限集合 |
-| ClusterRole | 集群作用域或可跨命名空间复用的权限集合 |
-| RoleBinding/ClusterRoleBinding | 命名空间内或集群级把角色授予主体 |
-| verbs/resources | 允许的动作与作用的对象类型 |
-| resourceNames | 把权限限定到具体对象名 |
-| ServiceAccount | Pod 调 API Server 的身份，token 可关闭挂载 |
-| can-i | kubectl 走鉴权链路判断某动作是否允许 |
-
-合格 RBAC 与大而粗授权的差别在作用域清晰、动作收窄、can-i 复测、SA 最小挂载：
-
-- 合格：单 ns 用 Role+RoleBinding，verbs/resources 最小切，专用 SA 关多余挂载，can-i 验证放行与拒绝。
-- 不合格：`*` 动作通配，ClusterRoleBinding 绑 default SA，复用 cluster-admin，写完不验证。
-
-**底线：先定作用域选 Role 或 ClusterRole；verbs/resources/resourceNames 逐层收窄；can-i --as 复测；不需要 API 的 Pod 关 SA 挂载；避开 cluster-admin 与通配；审计→收窄→验证闭环。**
-
-## 二、动手：配一个只读 Role 并自查权限
-
-1. 写一个命名空间内只读 Role：
-
-只给 get/list/watch，不写改删。
+### 动词与资源怎么写
 
 ```yaml
+verbs: ["get", "list", "watch"]        # 读
+verbs: ["create", "update", "patch", "delete"]  # 写
+resources: ["pods", "pods/log"]        # 子资源用斜杠
+```
+
+**最小权限的常见组合**：看 Pod 列表 = `get/list/watch` + `pods`；看日志再加 `pods/log`；进容器调试要 `pods/exec`（这个非常敏感，等于能执行任意命令）。
+
+### 为什么"默认 SA 自动挂 token"是风险
+
+每个 Pod 默认会被挂一个 SA token（`/var/run/secrets/kubernetes.io/serviceaccount/token`）。一旦容器被拿下，攻击者就能用这个 token 调 API。**不需要访问 API 的 Pod，就应该关掉自动挂载**。
+
+## 二、动手 A：造一个"只能看 Pod"的身份
+
+### 第 1 步：建 Namespace 与 ServiceAccount
+
+```bash
+kubectl create namespace dev
+kubectl create serviceaccount dev-reader -n dev
+# 预期：namespace/dev created；serviceaccount/dev-reader created
+
+kubectl get sa -n dev
+# 预期：default、dev-reader 两行
+```
+
+### 第 2 步：写一个最小 Role
+
+```bash
+cat > /tmp/role-pod-reader.yaml <<'EOF'
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: pod-reader
-  namespace: app
+  namespace: dev
 rules:
-  - verbs: ["get", "list", "watch"]
-    resources: ["pods", "pods/log"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get"]
+EOF
+
+kubectl apply -f /tmp/role-pod-reader.yaml
+# 预期：role.rbac.authorization.k8s.io/pod-reader created
+
+kubectl describe role pod-reader -n dev
+# 预期：Rules 段列出 pods(get,list,watch)、pods/log(get)
 ```
 
-2. 绑定到专用 ServiceAccount：
-
-```yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: pod-reader-binding
-  namespace: app
-subjects:
-  - kind: ServiceAccount
-    name: app-reader
-    namespace: app
-roleRef:
-  kind: Role
-  name: pod-reader
-  apiGroup: rbac.authorization.k8s.io
-```
-
-3. 用 can-i 模拟该 SA 自查：
+### 第 3 步：绑定给 SA
 
 ```bash
-kubectl auth can-i list pods --as=system:serviceaccount:app:app-reader -n app
+kubectl create rolebinding dev-reader-binding \
+  --role=pod-reader \
+  --serviceaccount=dev:dev-reader \
+  -n dev
+# 预期：rolebinding.rbac.authorization.k8s.io/dev-reader-binding created
+```
+
+### 第 4 步：用 can-i 验证边界
+
+```bash
+SA="system:serviceaccount:dev:dev-reader"
+
+kubectl auth can-i list pods -n dev --as=$SA
 # 预期：yes
-kubectl auth can-i delete pods --as=system:serviceaccount:app:app-reader -n app
+
+kubectl auth can-i delete pods -n dev --as=$SA
 # 预期：no
+
+kubectl auth can-i list pods -n default --as=$SA
+# 预期：no —— Role 只在 dev 生效
+
+kubectl auth can-i get secrets -n dev --as=$SA
+# 预期：no
+
+kubectl auth can-i '*' '*' --as=$SA
+# 预期：no —— 这条最重要，确认没有隐藏的宽权限
 ```
 
-只读放行、写改删被拒即符合预期。
-
-4. 不需要访问 API 的 Pod 关闭 token 挂载：
-
-```yaml
-automountServiceAccountToken: false
-```
-
-需要访问时建专用 SA 并按最小权限绑角色，不挂 default。
-
-5. 审计现有绑定并收窄：
+一次看全：
 
 ```bash
-kubectl get rolebindings,clusterrolebindings -A
-# 核对每个主体绑定的角色与作用域，找通配动作与高权限绑定
+kubectl auth can-i --list -n dev --as=$SA
+# 预期：Resources 列只有 pods 与 pods/log，其它为空
 ```
 
-复核时先列出现有授权，再按职责拆角色、去通配，最后 can-i 复测回归。
+### 第 5 步：真跑一次，看边界报错长什么样
 
-6. 用聚合 ClusterRole 组合权限，避开默认高权限角色：
+```bash
+# 用这个身份列 Pod（应该成功）
+kubectl get pods -n dev --as=$SA
+# 预期：No resources found in dev namespace.（空列表也算成功）
 
-子角色打同一聚合标签，父角色通过 selector 收拢权限，避免手写一个大而全的规则。
+# 用这个身份删 Pod（应该被拒）
+kubectl delete pod nope -n dev --as=$SA
+# 预期：Error from server (Forbidden): pods "nope" is forbidden:
+#       User "system:serviceaccount:dev:dev-reader" cannot delete resource "pods" ...
 
-```yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+# 用这个身份看其它 Namespace（应该被拒）
+kubectl get pods -n kube-system --as=$SA
+# 预期：Error from server (Forbidden): pods is forbidden ...
+```
+
+**看到 `Forbidden` 不是坏事，是权限在生效**。真正危险的是"什么都能干却没人发现"。
+
+## 三、动手 B：Pod 里用 SA，并关掉自动挂载
+
+### 第 1 步：起一个用 dev-reader 的 Pod
+
+```bash
+cat > /tmp/pod-sa.yaml <<'EOF'
+apiVersion: v1
+kind: Pod
 metadata:
-  name: app-reader
-  labels:
-    rbac.example.com/aggregate: "true"
-aggregationRule:
-  clusterRoleSelectors:
-  - matchLabels:
-      rbac.example.com/aggregate: "true"
-rules: []
+  name: sa-demo
+  namespace: dev
+spec:
+  serviceAccountName: dev-reader
+  containers:
+  - name: app
+    image: bitnami/kubectl:1.29
+    command: ["sleep", "3600"]
+EOF
+
+kubectl apply -f /tmp/pod-sa.yaml
+kubectl get pod sa-demo -n dev
+# 预期：Running
 ```
 
-`cluster-admin` 只授予必要管理员；`view`/`edit` 等内置角色按需复用，业务身份不直接绑管理员。
+### 第 2 步：在容器里调 API，验证权限
 
-## 三、判据表
+```bash
+kubectl exec -it sa-demo -n dev -- sh
+```
+
+容器内：
+
+```bash
+# 确认 token 挂在哪
+ls /var/run/secrets/kubernetes.io/serviceaccount/
+# 预期：ca.crt  namespace  token
+
+# 用 token 调 API 列 Pod（有权限）
+TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+kubectl --token=$TOKEN --server=https://kubernetes.default.svc \
+  --certificate-authority=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+  get pods
+# 预期：列出 sa-demo 自己
+
+# 删 Pod（无权限）
+kubectl --token=$TOKEN --server=https://kubernetes.default.svc \
+  --certificate-authority=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+  delete pod sa-demo
+# 预期：forbidden
+exit
+```
+
+### 第 3 步：关掉不需要 API 权限的 Pod 的 token
+
+正常业务 Pod 大多不需要调 API，应该显式关掉：
+
+```bash
+cat > /tmp/pod-no-token.yaml <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: no-token
+  namespace: dev
+spec:
+  automountServiceAccountToken: false
+  containers:
+  - name: app
+    image: nginx:1.25-alpine
+EOF
+
+kubectl apply -f /tmp/pod-no-token.yaml
+kubectl exec -it no-token -n dev -- ls /var/run/secrets/kubernetes.io/serviceaccount/
+# 预期：ls: /var/run/secrets/kubernetes.io/serviceaccount/: No such file or directory
+```
+
+也可以在 SA 层面统一关（对该 SA 的所有 Pod 生效）：
+
+```bash
+kubectl patch serviceaccount dev-reader -n dev \
+  -p '{"automountServiceAccountToken": false}'
+```
+
+### 第 4 步：扫一遍集群里过宽的绑定
+
+```bash
+# 谁被绑了 cluster-admin
+kubectl get clusterrolebindings -o json \
+  | jq -r '.items[] | select(.roleRef.name=="cluster-admin") | "\(.metadata.name)\t\(.subjects // [])"'
+# 预期：正常集群只有少数几个系统级绑定；出现陌生 SA 就要查
+
+# 哪些 ClusterRole 带 * 权限
+kubectl get clusterroles -o json \
+  | jq -r '.items[] | select(.rules[]?.verbs[]? == "*") | .metadata.name' | sort -u
+# 预期：cluster-admin、admin、edit 等内置角色；业务自定义角色出现在这里就要警惕
+```
+
+没有 `jq` 就先装：`sudo apt install -y jq` 或 `sudo dnf install -y jq`。
+
+### 第 5 步：收尾清理
+
+```bash
+kubectl delete pod sa-demo no-token -n dev --ignore-not-found
+kubectl delete rolebinding dev-reader-binding -n dev --ignore-not-found
+kubectl delete role pod-reader -n dev --ignore-not-found
+kubectl delete sa dev-reader -n dev --ignore-not-found
+kubectl delete namespace dev
+```
+
+## 四、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| Role 在别的命名空间不生效 | 作用域是 Role，仅当前 ns 有效 | 跨 ns 复用改用 ClusterRole + RoleBinding |
-| 只读角色还能删对象 | verbs 里混入 create/update/delete | 核对 rules.verbs，去掉写改删动作 |
-| 按对象名收窄后 list 仍可见全部 | resourceNames 不约束 list 动作 | 理解 resourceNames 只限定具名 get/update/delete |
-| can-i 放行但 Pod 调用被拒 | SA 名字或命名空间写错绑定 | 核对 subjects 的 SA name/namespace 与 roleRef |
-| Pod 拿到超出需要的 API 权限 | 复用 default SA 或绑了高权限角色 | 建专用 SA，关多余挂载，绑最小角色 |
-| 聚合角色权限与预期不符 | 聚合 label 没匹配到子角色 | 核对 ClusterRole 聚合 selector 与子角色 label |
-| 越权问题难定位 | 没做授权审计 | 导出所有 Binding，按主体梳理实际权限 |
+| `Forbidden: cannot list resource` | Role 没写该资源或没绑定 | `kubectl auth can-i list pods -n X --as=...` |
+| 有 Role 但完全不生效 | RoleBinding 没建 / 绑错 Namespace | `kubectl get rolebinding -n X -o yaml` |
+| SA 在 A 命名空间能用，B 不行 | 用的是 Role 不是 ClusterRole | 需要跨 Namespace 才用 ClusterRole |
+| `pods/log` 403 但 `pods` 能看 | Role 里漏了子资源 `pods/log` | 补 `resources: ["pods/log"]` |
+| `pods/exec` 被拒 | 没给 exec 权限（这是好事） | 确认真需要再开，且限定 Namespace |
+| 容器里调 API 报 401 | token 没挂 / 已过期（1.24+ 默认短期 token） | 看 SA 是否 `automountServiceAccountToken: false` |
+| 删了 SA，Pod 还在跑但 API 401 | Pod 内 token 是旧卷 | 重建 Pod |
+| 业务 Pod 被入侵后能删资源 | 默认挂载了有权限的 SA token | 关自动挂载 + 最小 Role |
 
-## 四、五个坑
+## 五、五个坑
 
-1. **图省事给 `*` 动作或资源**
-   现象：一个角色能改删甚至提升权限。
-   原因：verbs/resources 用通配，没按职责切。
-   怎么避免：按动作与对象最小列，需要什么给什么，can-i 复测。
+1. **图省事直接绑 cluster-admin**
+   现象：一个 CI 的 SA 能删全集群。
+   原因：ClusterRoleBinding + cluster-admin，一行搞定也一行炸掉。
+   怎么避免：先 Role + RoleBinding 限定 Namespace，确实需要跨 Namespace 才用 ClusterRole，且逐条列 verbs。
 
-2. **ClusterRoleBinding 绑 default SA**
-   现象：业务 Pod 都继承到集群级高权限。
-   原因：没建专用身份，复用默认账号做集群绑定。
-   怎么避免：为需要的 Pod 建专用 SA，单 ns 用 RoleBinding。
+2. **给了 `pods/exec` 还以为只是"看日志"**
+   现象：等于给了在任意容器里执行命令的能力，可读 Secret、可横向移动。
+   原因：exec 是高危权限。
+   怎么避免：默认不给；必须给时限定 Namespace 与 SA，并配审计日志。
 
-3. **不需要 API 的 Pod 还挂着 token**
-   现象：攻击面扩大，token 泄露可调 API。
-   原因：默认挂载未关。
-   怎么避免：无 API 访问需求设 automountServiceAccountToken: false。
+3. **RoleBinding 建在错的 Namespace**
+   现象：规则写了却不生效，`can-i` 一直是 no。
+   原因：Role/RoleBinding 都是命名空间级的。
+   怎么避免：`-n` 与 metadata.namespace 必须一致，用 `can-i` 验证。
 
-4. **直接复用 cluster-admin 内置角色**
-   现象：业务身份拥有全集群最高权限。
-   原因：找不到合适角色就绑管理员角色。
-   怎么避免：用 view/edit 或自写最小角色，cluster-admin 只给必要管理员。
+4. **所有 Pod 都自动挂 token**
+   现象：一个前端 Pod 被拿下，攻击者拿到了集群 API 凭据。
+   原因：默认 `automountServiceAccountToken: true`。
+   怎么避免：不需要 API 的 Pod 显式关掉；SA 层面统一关更省事。
 
-5. **写完规则不验证就上线**
-   现象：该放行的被拒、该拒绝的越权放行。
-   原因：没走鉴权链路复测。
-   怎么避免：用 can-i --as 模拟各身份，确认放行与拒绝后再交付。
+5. **只看 Role 不看 ClusterRoleBinding**
+   现象：自查觉得自己很干净，实际有隐藏的宽绑定。
+   原因：排查只扫了 Role。
+   怎么避免：定期跑一遍 `clusterrolebindings` 里绑 cluster-admin 的主体清单。
 
-## 五、检查清单
+## 六、本章要点与练习
 
-```text
-[ ] 分清 Role/ClusterRole 与 RoleBinding/ClusterRoleBinding 的作用域四象限
-[ ] 理解 verbs、resources、resourceNames 的收窄边界与 resourceNames 限制
-[ ] 会用 kubectl auth can-i --as 模拟用户或 SA 验证放行与拒绝
-[ ] 会为 Pod 建专用 ServiceAccount，不复用 default
-[ ] 知道无 API 访问需求时设 automountServiceAccountToken: false
-[ ] 理解聚合 ClusterRole 的 label 匹配机制
-[ ] 能识别并避开 cluster-admin、通配动作等默认角色坑
-[ ] 掌握审计→收窄→验证的最小化三步闭环
-[ ] 核对绑定的 subjects 与 roleRef 类型、名字、命名空间一致
-[ ] 在练习目录保留只读 Role/RoleBinding 与 can-i 示例
-```
+**要点**
+
+- RBAC 判三要素：谁、对什么资源、做什么动作；
+- Role/RoleBinding 是 Namespace 级，ClusterRole/Binding 是全集群；
+- 最小权限从 `get/list/watch` 起步，`pods/exec`、`secrets` 最敏感；
+- `kubectl auth can-i --as=` 是不上生产就能验证权限的唯一办法；
+- 不需要调 API 的 Pod，关掉 token 自动挂载。
+
+**练习**
+
+1. 给 `dev-reader` 加 `deployments` 的读权限，用 `can-i` 验证 `list deployments` 变 yes、`delete` 仍 no。
+2. 建一个只能看某一个 Pod 日志的 Role（用 `resourceNames` 限定），验证其它 Pod 日志 403。
+3. 用 `kubectl auth can-i --list --as=system:serviceaccount:dev:dev-reader` 导出权限清单并存档。
+4. 在 SA 上关自动挂载，重建 Pod 验证 token 目录不存在。
+5. 扫出集群里所有绑了 `cluster-admin` 的主体，逐个说明是否合理。
