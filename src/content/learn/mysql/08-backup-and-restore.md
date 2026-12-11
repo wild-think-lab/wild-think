@@ -1,8 +1,8 @@
 ---
-title: 第 8 章 · 备份与恢复演练：备份只有恢复到能跑才算数
+title: 第 8 章 · 备份与恢复演练：恢复到能跑才算数（手把手）
 module: 熟练篇
-summary: 走通停写入、回全备、重放 binlog、对账切流全链路，掌握恢复后四项核对与备份保留策略。
-minutes: 50
+summary: 走一遍真实事故流程：全备 + binlog 记录位点、模拟误删、重放 binlog 到删除前一秒、四项核对、切流与回滚，再把备份策略写成可执行的 cron。
+minutes: 100
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,165 +10,363 @@ minutes: 50
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
-- **库表**：已建 `shop` 库（第 1、2 章）
-- **权限**：能建库建表（root 或有 DDL 权限的账号）
-
-**还没装？两条路**：
-
-- **路线 A（裸机）**：`sudo dnf install -y mysql-server` 或 `sudo apt install -y mysql-server`，然后 `systemctl enable --now mysqld`。
-- **路线 B（Docker）**：`docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD=*** -p 3306:3306 mysql:8.0`，再用 `docker exec -it mysql8 mysql -uroot -p` 进入。
-
-> 两种方式 SQL 完全一样，只是"怎么进到客户端"不同。
-
-## 一、先弄懂它是什么
-
-给房子拍存档照，照片存了十年却从没真按照片把房子重建过一遍，真塌了才发现缺根梁。备份同理：文件躺在目录里不算数，只有在隔离实例上真恢复起来、数据对得上，这份备份才算可用。恢复演练就是反复把这套从备份到能跑的流程跑熟，让故障时有人敢按步骤执行。这一章讲恢复演练剧本、PITR 时间点恢复、恢复后核对与备份保留策略；逻辑与物理备份的选型对照不在本章展开。
-
-### 备份可用性与演练意义
-
-备份是否可用，不能看文件是否存在，要看能不能在隔离环境还原成可运行的实例。恢复步骤里少一步改属主、漏一个触发器，平时发现不了，真出事时才暴露。定期在隔离实例跑完整演练，记录每步耗时和卡住的位置，故障时流程才是熟的。演练库与生产隔离，避免在生产数据上反复试错。
-
-### 全备与 PITR
-
-全量备份是某一时刻整库数据的完整副本，是恢复流程的起点。PITR（时间点恢复）是全备之后靠重放变更日志补到出事前一秒。重放按 binlog 顺序把变更重新执行一遍，追平到目标时间点。物理备份恢复前要先 prepare 回放 redo 得到一致快照，再 copy-back 拷回数据目录。
-
-### 恢复后四项核对
-
-起库后先对账再谈切流，四项分别是行数、自增最大值、字符集、复制位点。行数等于全备加上重放后的应有数量；自增最大值接续原库当时水平，没有回退到小值；字符集与原库一致，避免中文写入后乱码；复制位点记录当前 binlog 文件名、位点或 GTID，作为之后接回复制的起点。四项对完再看业务关键表样本行，核对金额、状态等字段没有错位。
-
-### 备份副本与保留策略
-
-备份与生产同盘同机，磁盘故障或主机掉电会同时带走数据和备份。按多副本、多介质、异地的思路规划，其中至少一份离线，不可被误写或勒索加密。binlog 保留天数至少覆盖备份周期的两倍，关键库再异地留存一份；binlog 缺一段就跳号补不上，PITR 无从谈起。
-
-### RPO 与 RTO
-
-RPO 是能容忍丢失的数据时间窗口，由备份频率与 binlog 保留决定；RTO 是从故障到恢复可用的耗时目标，演练时实测记录。生产恢复的固定顺序是先停写入或摘流量、恢复全量、重放 binlog、校验四项、应用切到恢复实例。整个流程从停机到可用的耗时就是这次实测 RTO，记进 runbook；旧实例在确认新实例稳定前保留，作为回滚窗口。
-
-### 逻辑与物理恢复的边界
-
-逻辑备份导入小库练手直观，要确认对象清单齐全；物理备份适合大库，prepare 与 copy-back 顺序不能颠倒。copy-back 之前必须先停实例、清空旧数据目录，拷回后再改属主；直接在运行中的数据目录覆盖文件会损坏实例。本章不展开导出工具的参数大全，聚焦恢复剧本与核对。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 全量备份 | 某一时刻整库数据的完整副本 |
-| PITR | 全备后靠重放 binlog 补到目标时间点 |
-| 重放 | 按 binlog 顺序重新执行变更追平位点 |
-| prepare | 物理备份恢复前回放 redo 得到一致快照 |
-| copy-back | 把准备好的备份拷回数据目录 |
-| RPO | 可容忍丢失的数据时间窗口 |
-| RTO | 故障到恢复可用的耗时目标 |
-| 异地副本 | 另一机房或存储的备份，防机房级故障 |
-
-合格备份管理与只存文件的差别在演练跑通过、全备 PITR 分得清、四项对账到位、副本异地离线、RTO 实测：
-
-- 合格：隔离实例反复恢复对账，全备加 binlog 补到目标点，四项核对后再切流，备份异地离线保留，记录实测 RTO。
-- 不合格：从不演练，binlog 留几天，备份与生产同盘，漏导过程触发器，不对账就切流。
-
-**底线：备份只有恢复到能跑才算可用；PITR 靠全备加 binlog 重放；恢复后核对行数、自增、字符集、位点；备份异地离线、binlog 覆盖备份周期两倍；按停写、全备、重放、校验、切流顺序执行并实测 RTO。**
-
-## 二、动手：在隔离实例上走完一次恢复演练
-
-1. 准备隔离实例并确认备份在：
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| MySQL | 8.0+，开启 binlog | `log_bin=ON`，`binlog_format=ROW` |
+| 库 | `shop` + `account` 表（第 5、6 章） | 没有就按下面命令建 |
+| 磁盘 | 5 GB 空闲 | 备份 + binlog + 恢复副本 |
+| 权限 | root | 需要 `RELOAD, REPLICATION CLIENT, LOCK TABLES` |
 
 ```bash
-mysql -h 127.0.0.1 -uroot -p -e "SELECT VERSION();"
-ls -lh /backup/full /backup/shop-*.sql
-# 预期：实例版本与备份来源一致；能看到最近全备与对应 binlog 清单
+mysql -uroot -p -e "SELECT @@log_bin, @@binlog_format, @@datadir;"
+# 预期：1 | ROW | /var/lib/mysql/
 ```
 
-2. 逻辑备份导入演练库：
+**binlog 没开**：在 `my.cnf` 的 `[mysqld]` 下加 `log_bin=mysql-bin`、`binlog_format=ROW`，重启 MySQL。生产改这个要停机窗口，先确认。
+
+**MySQL 没装：**
 
 ```bash
-mysql -h 127.0.0.1 -uroot -p -e "CREATE DATABASE IF NOT EXISTS verify DEFAULT CHARSET utf8mb4;"
-mysql -h 127.0.0.1 -uroot -p verify < /backup/shop-2026-11-27.sql
-# 预期：导入无报错，verify 库下出现 orders、users 等表
+# Ubuntu / Debian
+sudo apt install -y mysql-server && sudo systemctl enable --now mysql
+# Rocky / Alma 9
+sudo dnf install -y mysql-server && sudo systemctl enable --now mysqld
+# 或 Docker
+docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD='ChangeMe-2026' -p 3306:3306 mysql:8.0
 ```
 
-3. 物理备份 prepare 与 copy-back：
+### 本章和上一章的区别
+
+第 6 章讲"怎么备份"，本章讲"**怎么在事故里恢复并切流**"——顺序、核对、回滚，一步错就二次事故。
+
+## 一、先弄懂：恢复的目标不是"有数据"，是"能跑"
+
+一次合格的恢复要同时满足：
+
+1. **数据对**：关键表行数、金额合计、最新订单与业务方对得上；
+2. **能连**：应用连接串指过来就能读写，不是只有 root 能进；
+3. **没副作用**：自增 ID、触发器、存储过程、用户权限都在；
+4. **可回滚**：切流后发现问题，能切回旧库。
+
+### 全备 + binlog 的时间轴
+
+```
+T0 全备（记下 binlog 位点）
+T1 正常写入（binlog 累积）
+T2 误删（DROP TABLE / DELETE）
+T3 恢复：全备 → 重放 T0~T2前一条 COMMIT → 数据回到 T2 之前
+```
+
+**T2 之后的写入会丢**，这是必然的。业务上要接受"回到误删前一刻"，而不是"不丢任何数据"。
+
+### 恢复的三种粒度
+
+| 粒度 | 手段 | 适用 |
+| --- | --- | --- |
+| 全实例 | 全备 + binlog 重放 | 主机损坏、误删库 |
+| 单库 | `mysqldump --databases shop` | 只坏了一个库 |
+| 单表 | `--tables` 或从全备里抽表段 | 误删一张表 |
+
+### 恢复到哪台机器
+
+**绝不直接覆盖生产**。恢复顺序：
+
+```
+新机器/新实例恢复 → 核对 → 应用切流 → 旧库保留只读观察 → 确认后下线
+```
+
+## 二、动手 A：备份与"事故"准备
+
+### 第 1 步：造基础数据
 
 ```bash
-xtrabackup --prepare --target-dir=/backup/full
-systemctl stop mysqld
-rm -rf /var/lib/mysql/*
-xtrabackup --copy-back --target-dir=/backup/full
-chown -R mysql:mysql /var/lib/mysql
-systemctl start mysqld
-# 预期：prepare 输出 completed OK；实例能启动，错误日志无页损坏
+mysql -uroot -p <<'SQL'
+CREATE DATABASE IF NOT EXISTS shop;
+USE shop;
+CREATE TABLE IF NOT EXISTS account (
+  id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  name VARCHAR(50) NOT NULL,
+  balance DECIMAL(12,2) NOT NULL DEFAULT 0,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB;
+INSERT INTO account (name, balance) VALUES ('A',1000.00),('B',1000.00),('C',500.00);
+SELECT COUNT(*), SUM(balance) FROM account;
+SQL
+# 预期：3 | 2500.00
 ```
 
-4. 用 binlog 重放做 PITR：
+### 第 2 步：全备并记录位点
 
 ```bash
-mysqlbinlog --start-datetime="2026-11-27 09:00:00" \
-            --stop-datetime="2026-11-27 10:04:59" \
-  /var/lib/mysql/binlog.000012 | mysql -h 127.0.0.1 -uroot -p verify
-# 预期：09:00 到 10:04:59 的变更补回，10:05 的误操作不进入
+mkdir -p /backup/mysql
+mysqldump -uroot -p \
+  --single-transaction --routines --triggers --events \
+  --source-data=2 --databases shop \
+  > /backup/mysql/full-$(date +%F-%H%M).sql
 ```
 
-5. 恢复后四项核对：
+```bash
+grep -m1 'SOURCE_LOG_FILE' /backup/mysql/full-*.sql
+# 预期：-- CHANGE REPLICATION SOURCE TO SOURCE_LOG_FILE='mysql-bin.000003', SOURCE_LOG_POS=157;
 
-```sql
-SELECT COUNT(*) FROM verify.orders;
-SELECT MAX(id) FROM verify.orders;
-SHOW VARIABLES LIKE 'character_set_server';
--- 预期：行数、自增最大值、字符集与应有水平一致；再记录 binlog 位点或 GTID
+ls -lh /backup/mysql/
+# 预期：full-....sql 存在，几十 KB
 ```
 
-## 三、判据表
+**把位点抄进变更记录**：文件名 + POS + 备份时间，恢复时全靠它。
+
+### 第 3 步：模拟正常业务写入
+
+```bash
+mysql -uroot -p <<'SQL'
+USE shop;
+INSERT INTO account (name, balance) VALUES ('D', 800.00);
+UPDATE account SET balance = balance - 100 WHERE name = 'A';
+SELECT COUNT(*), SUM(balance) FROM account;
+SQL
+# 预期：4 | 3200.00
+```
+
+### 第 4 步：记录"事故前"快照（对账基准）
+
+```bash
+mysql -uroot -p -e "USE shop; SELECT * FROM account ORDER BY id;" | tee /tmp/before-disaster.txt
+# 记录 4 行数据与余额，恢复后逐行比对
+```
+
+### 第 5 步：制造事故
+
+```bash
+mysql -uroot -p -e "USE shop; DROP TABLE account;"
+mysql -uroot -p -e "USE shop; SHOW TABLES;"
+# 预期：空 —— account 没了
+
+date '+%F %T'   # 记下误删时间，比如 2026-12-11 23:30:00
+```
+
+## 三、动手 B：恢复到误删前一秒
+
+### 第 1 步：先恢复到临时实例，别动生产
+
+```bash
+# 用 Docker 起一个临时实例，端口 3309
+docker run -d --name mysql-restore \
+  -e MYSQL_ROOT_PASSWORD='ChangeMe-2026' \
+  -p 3309:3306 mysql:8.0
+
+sleep 15
+docker exec mysql-restore mysql -uroot -p'ChangeMe-2026' -e "SELECT VERSION();"
+# 预期：8.0.x
+```
+
+### 第 2 步：导入全备
+
+```bash
+docker exec -i mysql-restore mysql -uroot -p'ChangeMe-2026' < /backup/mysql/full-2026-12-11-2320.sql
+# 预期：无输出即成功
+
+docker exec mysql-restore mysql -uroot -p'ChangeMe-2026' -e "USE shop; SELECT COUNT(*), SUM(balance) FROM account;"
+# 预期：3 | 2500.00 —— 这是 T0 的状态
+```
+
+### 第 3 步：重放 binlog 到误删前
+
+先确认 binlog 还在主机上：
+
+```bash
+ls -lh /var/lib/mysql/mysql-bin.*
+# 预期：mysql-bin.000003 等文件存在
+```
+
+导出 T0 之后到误删前的 binlog：
+
+```bash
+mysqlbinlog \
+  --start-position=157 \
+  --stop-datetime="2026-12-11 23:29:59" \
+  /var/lib/mysql/mysql-bin.000003 \
+  > /tmp/replay.sql
+
+grep -c "INSERT INTO\|UPDATE" /tmp/replay.sql
+# 预期：大于 0，说明抓到了业务写入
+```
+
+```bash
+docker exec -i mysql-restore mysql -uroot -p'ChangeMe-2026' < /tmp/replay.sql
+# 预期：无输出
+
+docker exec mysql-restore mysql -uroot -p'ChangeMe-2026' -e "USE shop; SELECT COUNT(*), SUM(balance) FROM account;"
+# 预期：4 | 3200.00 —— 回到事故前
+```
+
+**`--stop-datetime` 要早于误删时间 1 秒**。如果误删与正常写入在同一秒，改用 `--stop-position` 精确定位到 DROP 前的 GTID/position。
+
+**用了 GTID 的库**，`mysqlbinlog` 要加 `--skip-gtids` 或按 GTID 集合过滤，否则重放会报 GTID 已存在。
+
+### 第 4 步：四项核对
+
+```bash
+# 1. 行数与金额
+docker exec mysql-restore mysql -uroot -p'ChangeMe-2026' -e \
+  "USE shop; SELECT COUNT(*) AS rows_cnt, SUM(balance) AS total FROM account;"
+# 预期：4 | 3200.00
+
+# 2. 逐行比对
+docker exec mysql-restore mysql -uroot -p'ChangeMe-2026' -e \
+  "USE shop; SELECT * FROM account ORDER BY id;" > /tmp/after-restore.txt
+diff /tmp/before-disaster.txt /tmp/after-restore.txt && echo "逐行一致"
+# 预期：逐行一致
+
+# 3. 结构与索引
+docker exec mysql-restore mysql -uroot -p'ChangeMe-2026' -e "USE shop; SHOW CREATE TABLE account\G" | head -20
+# 预期：主键、AUTO_INCREMENT、updated_at 的 ON UPDATE 都在
+
+# 4. 自增位点
+docker exec mysql-restore mysql -uroot -p'ChangeMe-2026' -e \
+  "USE shop; INSERT INTO account (name,balance) VALUES ('tmp',1); SELECT LAST_INSERT_ID(); DELETE FROM account WHERE name='tmp';"
+# 预期：自增 ID 接在最大值之后，不是从 1 重来
+```
+
+**四项里最容易漏的是第 4 项**：自增位点没恢复对，应用插入会撞主键。
+
+### 第 5 步：切流与回滚预案
+
+演练环境里模拟切流：
+
+```bash
+# 1. 应用侧改连接串指到 3309（临时实例）
+# 2. 确认应用读写正常
+# 3. 旧库设为只读，防止双写
+mysql -uroot -p -e "SET GLOBAL super_read_only=ON;"
+
+# 4. 观察 30 分钟，无异常再下线旧库
+```
+
+**回滚预案**：切流前把旧库连接串备份一份；一旦新库异常，改回连接串并 `SET GLOBAL super_read_only=OFF`。
+
+## 四、动手 C：把备份做成可执行的策略
+
+### 第 1 步：备份脚本
+
+```bash
+sudo tee /usr/local/bin/mysql-backup.sh >/dev/null <<'EOF'
+#!/bin/bash
+set -euo pipefail
+
+BACKUP_DIR=/backup/mysql
+DATE=$(date +%F-%H%M)
+KEEP_DAYS=7
+
+mkdir -p "$BACKUP_DIR"
+
+mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" \
+  --single-transaction --routines --triggers --events \
+  --source-data=2 --databases shop \
+  | gzip > "$BACKUP_DIR/full-$DATE.sql.gz"
+
+# 校验：能解压且包含 CREATE TABLE
+gzip -t "$BACKUP_DIR/full-$DATE.sql.gz"
+zcat "$BACKUP_DIR/full-$DATE.sql.gz" | grep -q "CREATE TABLE" || { echo "备份校验失败"; exit 1; }
+
+# 清理过期
+find "$BACKUP_DIR" -name 'full-*.sql.gz' -mtime +$KEEP_DAYS -delete
+
+echo "backup ok: $BACKUP_DIR/full-$DATE.sql.gz"
+EOF
+
+sudo chmod +x /usr/local/bin/mysql-backup.sh
+```
+
+```bash
+sudo MYSQL_ROOT_PASSWORD='你的密码' /usr/local/bin/mysql-backup.sh
+# 预期：backup ok: /backup/mysql/full-....sql.gz
+```
+
+### 第 2 步：定时任务
+
+```bash
+sudo tee /etc/cron.d/mysql-backup >/dev/null <<'EOF'
+# 每天 2:10 全备
+10 2 * * * root MYSQL_ROOT_PASSWORD='你的密码' /usr/local/bin/mysql-backup.sh >> /var/log/mysql-backup.log 2>&1
+EOF
+
+sudo systemctl restart crond 2>/dev/null || sudo systemctl restart cron
+```
+
+```bash
+tail -5 /var/log/mysql-backup.log
+# 预期：backup ok: ...
+```
+
+**密码不要硬编码在 cron 里**：生产用 `~/.my.cnf`（权限 600）或 `/etc/mysql/backup.cnf`，脚本里 `--defaults-extra-file=`。
+
+### 第 3 步：保留策略
+
+| 备份类型 | 频率 | 保留 | 存哪 |
+| --- | --- | --- | --- |
+| 全备 | 每天 | 7 天 | 本地 + 异地 |
+| binlog | 持续 | ≥ 14 天 | 与数据盘分离 |
+| 月备 | 每月 1 号 | 12 个月 | 对象存储/冷备 |
+| 恢复演练 | 每月 | 记录归档 | 独立实例 |
+
+**3-2-1 原则**：3 份副本、2 种介质、1 份异地。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 导入逻辑备份报对象或 DEFINER 缺失 | 导出没带过程触发器事件或定义者账号缺失 | 回看导出参数，核对 DEFINER 账号 |
-| 物理备份启动报页损坏 | 跳过 prepare 或备份期间文件被改动 | 从备份原件重新 prepare，确认 completed OK |
-| PITR 中途主键冲突 | 起点位点算错，重放了已执行事务 | 核对全备位点与起止时间或 GTID |
-| 恢复后中文乱码 | 实例或库表字符集与原库不一致 | 核对 character_set_server 与库表 charset |
-| 自增 id 比线上小一截 | 旧全备且 binlog 没补全 | 核对 binlog 保留范围，重放后再比 MAX(id) |
-| 备份文件在但导入失败 | 备份为空截断或被同盘故障带走 | 检查文件大小与校验值，找异地副本替换 |
-| 实例拷回后起不来 | 漏掉 chown，mysql 用户读不到文件 | 核对数据目录属主为 mysql |
-| 重放后数据对不上 | 起止时间卡在误操作之后 | 按误操作时间把 stop 卡在出事前一秒 |
+| 备份文件 0 字节 | 密码错但错误被 `>` 吞掉 | 去掉重定向先看屏幕 |
+| `gzip -t` 失败 | 备份中途磁盘满 | `df -h`，检查 dump 退出码 |
+| 恢复报 `Table already exists` | 目标库已有数据 | 用空实例恢复，或加 `--add-drop-table` |
+| 恢复后行数少 | binlog 起点/终点不对 | 核对 `SOURCE_LOG_POS` 与 `--stop-datetime` |
+| 重放报 GTID 已存在 | 没加 `--skip-gtids` | 加参数或按 GTID 过滤 |
+| 应用连上但写入报主键冲突 | 自增位点没恢复 | `SHOW TABLE STATUS` 看 Auto_increment |
+| 恢复后无法登录业务账号 | 用户权限不在 `--databases` 范围 | 单独备份 `mysql` 库或重建用户 |
+| 切流后两边都在写 | 旧库没设只读 | `super_read_only=ON` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **从来没做过恢复演练**
-   现象：真出事才发现恢复步骤跑不通。
-   原因：备份文件存在不等于能恢复。
-   怎么避免：定期在隔离实例跑完整演练，记录每步耗时与卡住位置。
+1. **直接在生产上恢复**
+   现象：恢复一半失败，生产也停了。
+   原因：把"演练"和"救火"混在一起。
+   怎么避免：永远先恢复到临时实例，核对后再切流。
 
-2. **binlog 没留够保留期**
-   现象：全备较旧，中间断档无法 PITR。
-   原因：binlog 只留几天，覆盖不到备份周期。
-   怎么避免：binlog 保留至少覆盖备份周期两倍，关键库异地留存。
+2. **只记全备时间，不记 binlog 位点**
+   现象：binlog 重放起点错，数据多一段或少一段。
+   原因：`--source-data=2` 没看，或看了没存。
+   怎么避免：位点写进变更记录，和备份包放一起。
 
-3. **备份与生产同盘同机**
-   现象：磁盘或主机故障同时带走数据和备份。
-   原因：副本没有独立故障域。
-   怎么避免：多副本多介质，至少一份异地离线，不可被误写加密。
+3. **恢复后不核对自增 ID**
+   现象：应用插入撞主键，报 `Duplicate entry`。
+   原因：只看了行数，没看 `AUTO_INCREMENT`。
+   怎么避免：恢复后插一条再删，确认 ID 接续。
 
-4. **备份账号权限不够或漏导对象**
-   现象：恢复后存储过程、触发器、事件丢失。
-   原因：导出参数未带 routines/triggers/events。
-   怎么避免：导出参数一次带齐，演练库按对象清单逐项核对。
+4. **备份和 binlog 放同一块盘**
+   现象：磁盘坏，两样一起没。
+   原因：没做异地/异盘。
+   怎么避免：binlog 与备份分盘，重要库再传一份到对象存储。
 
-5. **恢复后不对账就切流**
-   现象：乱码、重复 id 在线上才冒出来。
-   原因：四项核对没走完就切流量。
-   怎么避免：校验清单走完整再切，切流前保留旧实例作回滚窗口。
+5. **从不演练**
+   现象：真出事翻文档，发现命令早变了。
+   原因：备份策略只写在文档里，没跑通。
+   怎么避免：每月固定一次恢复演练，记录耗时与踩坑。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 能说出恢复固定顺序：停写入、回全备、重放 binlog、校验、切流
-[ ] 会把逻辑备份导入临时库，核对表、过程、触发器对象齐全
-[ ] 知道 prepare 与 copy-back 各自作用和执行顺序
-[ ] 会用 mysqlbinlog 起止时间做 PITR，卡在出事前一秒
-[ ] 恢复后能核对行数、自增最大值、字符集、复制位点四项
-[ ] 理解 RPO 与 RTO 含义，演练时实测并记录 RTO
-[ ] 知道备份要异地离线各留一份，binlog 覆盖备份周期两倍
-[ ] 理解物理备份拷回前要停实例清目录并改属主
-[ ] 知道 PITR 主键冲突多为起点算错重复回放
-[ ] 有演练目录，敢反复恢复、对账、重建练习库
-```
+**要点**
+
+- 备份只有恢复成功才算数，恢复目标是"数据对 + 能连 + 无副作用 + 可回滚"；
+- 全备记位点，binlog 重放到事故前一秒；
+- 永远先恢复到临时实例，核对四项后再切流；
+- 旧库切流前设 `super_read_only`，防双写；
+- 备份 3-2-1，binlog 保留 ≥ 14 天，每月演练。
+
+**练习**
+
+1. 按本章流程完整走一遍：全备 → 写入 → 删表 → 临时实例恢复 → 四项核对。
+2. 把 `--stop-datetime` 故意设晚 1 分钟（包含 DROP），观察恢复结果，理解为什么要早 1 秒。
+3. 用 `--tables account` 只恢复单表，验证其它表不受影响。
+4. 把备份脚本改成读 `~/.my.cnf`，确认 cron 里不出现明文密码。
+5. 记录一次完整恢复的总耗时（从起临时实例到核对通过），估算 RTO。

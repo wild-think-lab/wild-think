@@ -1,8 +1,8 @@
 ---
-title: 第 8 章 · 虚拟环境与依赖管理
+title: 第 8 章 · 虚拟环境与依赖管理（手把手）
 module: 熟练篇
-summary: 每个项目配一套独立环境，锁定依赖版本，让代码换到另一台机器也能原样跑通。
-minutes: 30
+summary: 从"为什么不能全局装包"讲起，逐步建 venv、锁 requirements、换台机器复原、处理多版本冲突，最后用 pip-tools 与国内镜像把流程做顺。
+minutes: 80
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,184 +10,332 @@ minutes: 30
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
-- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
-- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
-
-**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
-
-> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
-
-## 一、先弄懂它是什么
-
-多个项目共用一套全局 Python 环境，会出现版本互相牵制：A 项目要旧版库，B 项目要新版，装到一起就冲突。虚拟环境给每个项目一套独立的解释器与包目录，互不干扰；依赖清单锁定版本，换机器能原样还原。这一章讲 venv 创建激活、导出与还原清单、版本约束写法、冲突排查，以及 `python -m` 与 PATH 的常见坑。Python 语法与类型在对应章节，测试在测试章节。
-
-### 为什么需要独立环境
-
-全局环境所有项目共用包目录，升级一个包可能打破另一个项目。虚拟环境在项目目录下建独立副本，包装进这个目录，删除环境不影响全局。多项目并行时，每个项目一套环境是默认做法。
-
-### venv 创建与激活
-
-```
-python -m venv .venv：在项目下创建虚拟环境
-激活：Windows 用 .venv\Scripts\activate，Linux 用 source .venv/bin/activate
-退出：deactivate
-```
-
-激活后命令行前缀出现环境名，`pip` 与 `python` 都指向环境内；没激活时装包可能落到全局，要先用解释器路径确认当前环境。
-
-### 导出与还原清单
-
-```
-pip freeze > requirements.txt：把当前环境包与版本导出清单
-pip install -r requirements.txt：按清单在新环境还原
-```
-
-清单是环境快照；换机器先建环境、激活、再按清单安装。提交代码时忽略环境目录本身，只保留清单文件。
-
-### 版本约束写法
-
-```
-== 精确版本：锁定完全相同版本
->= 最低版本：允许新版但不低于下限
-~= 兼容版本：限制大版本内升级
-无版本：不锁版本，还原时可能装到新版行为变化
-```
-
-可复现优先用精确或兼容约束；过宽的下限约束在新机器上可能拉到不兼容新版。开发与运行依赖可以分两份清单，测试、lint 等工具不混进运行环境；换环境时按用途安装对应清单，避免线上多出不必要的包。
-
-### 依赖冲突排查
-
-多个包要求同一库的不同版本时，安装解析报冲突。`pip check` 检查已装环境的依赖是否满足。排查顺序：先看冲突双方各自要求的版本范围，协调可共存的版本，必要时升级或降级其中一方；不要装完跑不起来才发现缺依赖。
-
-### python -m 与 PATH 的坑
-
-用 `python -m pip` 而不是直接 `pip`，能确保装到当前 `python` 对应的环境；直接调用 `pip` 可能命中 PATH 里另一个解释器的 pip。命令前确认 `which python` 与 `which pip` 指向同一环境；PATH 里残留旧路径会导致激活后仍用错解释器。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 虚拟环境 | 项目独立的解释器与包目录 |
-| venv | Python 自带创建环境的模块 |
-| 激活 | 把环境解释器与包目录加入当前会话 |
-| requirements.txt | 依赖包与版本清单 |
-| 版本约束 | 限定可安装的版本范围 |
-| 依赖冲突 | 同库不同版本要求互斥 |
-| pip check | 检查已装依赖是否满足 |
-| PATH | 命令查找的目录顺序 |
-
-合格环境管理与全局乱装的差别在每项目独立、清单锁定、约束明确、冲突先查、解释器对得上：
-
-- 合格：项目下建 venv 激活后装包，导出清单锁版本，约束写清范围，冲突用 pip check 核对，python -m 确认解释器。
-- 不合格：全局装包，清单不锁版本，冲突强装，pip 与 python 指向不同解释器。
-
-**底线：每项目一套 venv；激活后再装包；清单锁版本可还原；约束按可复现选择；冲突先看版本范围；用 python -m 保证装到当前解释器。**
-
-## 二、动手：建环境、装包、导出清单再还原
-
-1. 创建并激活环境：
+- **Python 3.10+**：`python3 -V`
+- **`venv` 模块**：Ubuntu 的 `python3-venv` 是单独包，不装会报 `ensurepip is not available`
+- **网络**：能访问 PyPI（慢的话配国内镜像）
+- **工作目录**：`mkdir -p ~/py-lab && cd ~/py-lab`
 
 ```bash
-python -m venv .venv
-# Windows
-.venv\Scripts\activate
-# Linux
+cd ~/py-lab
+python3 -V
+python3 -c "import venv; print('venv ok')"
+# 预期：Python 3.10+ 与 venv ok
+```
+
+**装 Python 与 venv：**
+
+```bash
+# Ubuntu / Debian（python3-venv 必须单独装）
+sudo apt update && sudo apt install -y python3 python3-venv python3-pip
+
+# Rocky / Alma 9
+sudo dnf install -y python3.12 python3.12-pip
+
+# CentOS 7 自带 3.6，太旧
+sudo yum install -y centos-release-scl && sudo yum install -y rh-python38
+scl enable rh-python38 bash && python3 -V
+```
+
+## 一、先弄懂：为什么必须用虚拟环境
+
+系统 Python 是**操作系统的**：`dnf`、`apt`、云厂商 agent 都依赖它。你 `sudo pip install` 装一个包，可能把系统工具依赖的版本覆盖掉，最惨的结果是包管理器本身坏掉。
+
+虚拟环境解决三件事：
+
+1. **隔离**：每个项目一个 `site-packages`，互不污染；
+2. **可复现**：`requirements.txt` 锁版本，换机器照样装；
+3. **可丢弃**：项目删了直接 `rm -rf .venv`，不留垃圾。
+
+### venv 里到底有什么
+
+```text
+.venv/
+├── bin/
+│   ├── python -> /usr/bin/python3    # 软链到基础解释器
+│   ├── pip
+│   └── activate                      # 激活脚本
+└── lib/python3.x/site-packages/      # 装的包都在这
+```
+
+**`.venv` 不进 git**：它包含绝对路径与平台相关二进制，提交了别人也用不了。
+
+### 依赖锁定的三种粒度
+
+| 方式 | 文件 | 特点 |
+| --- | --- | --- |
+| 手写 | `requirements.txt` | 简单，容易漏间接依赖 |
+| 冻结 | `pip freeze` | 精确到间接依赖，但难读 |
+| 分层 | `requirements.in` + `pip-compile` | 人写直接依赖，工具算全量 |
+
+**生产推荐分层**：`requirements.in` 只写 `flask`、`requests`，`pip-compile` 生成带全部版本的 `requirements.txt`。
+
+## 二、动手 A：建环境、装包、锁版本
+
+### 第 1 步：创建并激活
+
+```bash
+cd ~/py-lab
+python3 -m venv .venv
 source .venv/bin/activate
-# 预期：前缀出现 (.venv)；python 与 pip 指向环境内
-```
 
-2. 安装包并确认来源：
-
-```bash
-python -m pip install requests
-python -m pip show requests
-# 预期：包装进当前环境；show 查看版本与安装位置
-```
-
-用 `python -m pip` 避免调用到其他解释器的 pip。
-
-3. 导出依赖清单：
-
-```bash
-python -m pip freeze > requirements.txt
-# 预期：生成包名加版本的清单；提交该文件，忽略 .venv 目录
-```
-
-4. 新环境还原：
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-# 预期：按清单装回相同版本；换机器可复现环境
-```
-
-5. 检查依赖一致性：
-
-```bash
-python -m pip check
-# 预期：无输出表示已装依赖满足；报错列出缺失或版本不符的包
-```
-
-```bash
 which python
-which pip
-# 预期：两者都指向当前激活环境；不一致说明 PATH 残留或未激活
+# 预期：/home/你的用户/py-lab/.venv/bin/python
+
+python -V
+pip -V
+# 预期：pip 指向 .venv 里的路径
 ```
 
-## 三、判据表
+**Windows**：`py -3 -m venv .venv`，激活 `.venv\Scripts\activate`，命令里 `python3` 换成 `python`。
+
+**激活失败的常见原因**：
+
+| 现象 | 原因 | 处置 |
+| --- | --- | --- |
+| `ensurepip is not available` | Ubuntu 没装 `python3-venv` | `apt install python3-venv` |
+| `Permission denied` | 在系统目录建 venv | 换到家目录 |
+| 激活后 `which python` 还是系统路径 | 用了 `sh` 不是 `bash`/`zsh` | 换 shell 或 `. .venv/bin/activate` |
+| Windows PowerShell 禁止脚本 | 执行策略限制 | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` |
+
+### 第 2 步：装几个包
+
+```bash
+pip install requests==2.31.0
+pip install "flask>=3.0,<4"
+
+pip list
+# 预期：Flask、requests 及其依赖（click、jinja2、urllib3…）都在
+```
+
+**版本约束写法**：
+
+| 写法 | 含义 |
+| --- | --- |
+| `==2.31.0` | 精确 |
+| `>=2.31,<3` | 范围 |
+| `~=2.31` | 兼容（≥2.31, <3.0） |
+| 不写 | 最新，最危险 |
+
+### 第 3 步：冻结依赖
+
+```bash
+pip freeze > requirements.txt
+cat requirements.txt
+# 预期：每行 包名==版本，包含间接依赖（如 blinker、itsdangerous）
+```
+
+```bash
+# 换台机器复原（模拟）
+python3 -m venv /tmp/test-venv
+source /tmp/test-venv/bin/activate
+pip install -r requirements.txt
+python -c "import flask, requests; print('deps ok')"
+deactivate
+# 预期：deps ok
+```
+
+**`pip freeze` 的坑**：它会把当前环境里所有包都写进去，包括你随手装的调试工具。干净做法是先 `pip list --not-required` 看顶层依赖，或者用 pip-tools。
+
+### 第 4 步：分层依赖（pip-tools）
+
+```bash
+pip install pip-tools
+
+cat > requirements.in <<'EOF'
+flask>=3.0,<4
+requests==2.31.0
+EOF
+
+pip-compile requirements.in
+# 预期：生成 requirements.txt，带 "# via" 注释说明每个包被谁依赖
+head -20 requirements.txt
+```
+
+```bash
+pip-sync requirements.txt
+# 预期：环境被同步成与文件完全一致（多删少补）
+```
+
+**`pip-sync` 会删掉不在文件里的包**，别在有手工安装的环境里随便跑。
+
+### 第 5 步：国内镜像加速
+
+```bash
+pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
+pip config list
+# 预期：global.index-url='https://pypi.tuna.tsinghua.edu.cn/simple'
+
+pip install --dry-run requests
+# 预期：能快速解析，不超时
+```
+
+配置写在 `~/.config/pip/pip.conf`（Linux）或 `%APPDATA%\pip\pip.ini`（Windows），**不要写进项目**，除非团队统一。
+
+## 三、动手 B：三个真实故障与处置
+
+### 第 1 步：`externally-managed-environment`
+
+Ubuntu 23.04+ / Debian 12 直接 `pip install` 会报：
+
+```text
+error: externally-managed-environment
+× This environment is externally managed
+```
+
+**正确处置**：用 venv（本章做法）。**错误处置**：`--break-system-packages`，会把系统 Python 搞乱。
+
+```bash
+# 验证：在 venv 里装就不报错
+source ~/py-lab/.venv/bin/activate
+pip install requests
+# 预期：成功
+```
+
+### 第 2 步：版本冲突
+
+```bash
+pip install "urllib3<2"
+pip install requests==2.31.0
+# 预期：可能报 ResolutionImpossible 或把 urllib3 升级/降级
+
+pip check
+# 预期：列出不兼容的依赖关系，如 "requests 2.31.0 requires urllib3<3,>=1.21.1, but you have urllib3 1.26.18"
+```
+
+处置顺序：
+
+1. `pip check` 看谁和谁冲突；
+2. 优先放宽间接依赖的约束，而不是硬压版本；
+3. 实在解不开，用 `pip-compile` 让它算一个可行组合。
+
+### 第 3 步：包名与 import 名不一致
+
+```bash
+pip install python-dateutil
+python -c "import dateutil; print(dateutil.__version__)"
+# 预期：能导入，但包名是 python-dateutil，import 名是 dateutil
+```
+
+**排查**：`pip show 包名` 看 `Name`，或 `python -c "import 模块; print(模块.__file__)"` 确认来源。
+
+## 四、动手 C：把项目做成"换机即跑"
+
+### 第 1 步：标准项目结构
+
+```bash
+mkdir -p ~/py-lab/demo-app && cd ~/py-lab/demo-app
+cat > app.py <<'EOF'
+import requests
+from flask import Flask
+
+app = Flask(__name__)
+
+@app.get("/")
+def index():
+    return {"status": "ok", "requests": requests.__version__}
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8000)
+EOF
+
+cat > requirements.in <<'EOF'
+flask>=3.0,<4
+requests==2.31.0
+EOF
+
+cat > .gitignore <<'EOF'
+.venv/
+__pycache__/
+*.pyc
+.env
+EOF
+```
+
+### 第 2 步：从零复原并运行
+
+```bash
+cd ~/py-lab/demo-app
+python3 -m venv .venv && source .venv/bin/activate
+pip install pip-tools
+pip-compile requirements.in
+pip-sync requirements.txt
+python app.py
+# 预期：Running on http://0.0.0.0:8000
+```
+
+另开终端：
+
+```bash
+curl -sS http://127.0.0.1:8000/
+# 预期：{"requests":"2.31.0","status":"ok"}
+```
+
+### 第 3 步：锁定 Python 版本
+
+`requirements.txt` 锁不住解释器版本。在 `README.md` 或 `.python-version` 里写清：
+
+```text
+Python 3.11（3.10 也可，3.8 不支持 flask 3）
+```
+
+多人协作可以用 `uv`（更快）或 `pyenv` 管版本，但原则不变：**解释器版本 + 依赖版本都要写死**。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 装包落到全局环境 | 环境未激活或 pip 指向别处 | 确认激活前缀，用 python -m pip 安装 |
-| 换机器跑不起来 | 依赖未导出清单或版本未锁 | 核对 requirements.txt 是否提交并还原 |
-| 新机器装到不兼容新版 | 版本约束过宽无锁定 | 检查约束写法，用精确或兼容版本 |
-| 安装报依赖冲突 | 同库不同版本要求互斥 | 看双方版本范围，协调可共存版本 |
-| pip check 报缺失依赖 | 已装环境未满足要求 | 按提示补装或调整版本 |
-| 激活后仍用旧解释器 | PATH 残留旧路径 | 核对 which python 与 pip 指向环境内 |
-| 环境目录被提交进仓库 | 未忽略 venv 目录 | 忽略 .venv，只保留清单文件 |
-| 删除环境后全局缺包 | 包装在了环境内而非全局 | 理解环境隔离，全局与环境分开 |
+| `ModuleNotFoundError` | 没激活 venv / 装到别的环境 | `which python`、`pip -V` |
+| `externally-managed-environment` | 系统 Python 被保护 | 用 venv，别加 `--break-system-packages` |
+| `ensurepip is not available` | 缺 `python3-venv` | `apt install python3-venv` |
+| `pip install` 很慢/超时 | 没配镜像 | `pip config set global.index-url ...` |
+| `ResolutionImpossible` | 版本约束互斥 | `pip check`，放宽约束或用 pip-compile |
+| 换机器装完跑不起来 | 没锁版本 / Python 版本不同 | 对比 `pip freeze` 与 `python -V` |
+| `pip-sync` 删了包 | 文件里没有它 | 先补进 `requirements.in` 再 sync |
+| 提交了 `.venv` | `.gitignore` 没写 | 加 `.venv/` 并从 git 移除 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **不建环境全局装包**
-   现象：项目间包版本互相牵制，升一个坏一个。
-   原因：共用全局包目录。
-   怎么避免：每个项目建独立 venv，激活后再装。
+1. **`sudo pip install`**
+   现象：某天 `apt` 或 `dnf` 报 Python 依赖错误。
+   原因：覆盖了系统 site-packages。
+   怎么避免：永远在 venv 里装；系统级只用发行版包管理器。
 
-2. **清单不锁版本**
-   现象：新机器还原时装到新版，行为变化报错。
-   原因：requirements 未写版本或约束过宽。
-   怎么避免：用精确或兼容约束锁定，保证可复现。
+2. **不锁版本**
+   现象：今天能跑，下周重装就报 API 变了。
+   原因：`pip install flask` 装到了新大版本。
+   怎么避免：`requirements.txt` 精确到版本，提交进 git。
 
-3. **直接用 pip 而非 python -m pip**
-   现象：包装到了另一个解释器环境。
-   原因：PATH 里 pip 与当前 python 不对应。
-   怎么避免：统一 `python -m pip`，装前核对解释器路径。
+3. **提交 `.venv`**
+   现象：仓库巨大，别人 clone 下来路径全错。
+   原因：venv 不可移植。
+   怎么避免：`.gitignore` 加 `.venv/`，只提交依赖文件。
 
-4. **依赖冲突强行装过**
-   现象：装完运行报模块版本不符。
-   原因：未协调版本就忽略冲突安装。
-   怎么避免：pip check 核对，协调双方可共存版本后再装。
+4. **`pip freeze` 当唯一依赖源**
+   现象：混进了调试工具，生产装一堆没用的包。
+   原因：freeze 导出整个环境。
+   怎么避免：`requirements.in` 写直接依赖，`pip-compile` 生成锁定文件。
 
-5. **把环境目录提交仓库**
-   现象：仓库臃肿，跨平台路径出错。
-   原因：未忽略 venv 目录。
-   怎么避免：忽略环境目录，只提交依赖清单。
+5. **`--break-system-packages` 硬上**
+   现象：系统工具链坏掉，重装系统才恢复。
+   原因：绕过 PEP 668 保护。
+   怎么避免：用 venv；容器里也建 venv 或直接用镜像的包管理。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 理解多项目共用全局环境会版本冲突
-[ ] 会用 python -m venv 创建项目虚拟环境
-[ ] 会在 Windows 与 Linux 分别激活并退出环境
-[ ] 理解激活后 python 与 pip 指向环境内
-[ ] 会用 pip freeze 导出依赖清单
-[ ] 会用 pip install -r 按清单还原环境
-[ ] 认得 ==、>=、~= 版本约束的差别
-[ ] 会用 pip check 排查依赖缺失与版本不符
-[ ] 知道用 python -m pip 并核对 PATH 指向
-[ ] 有练习目录，敢建环境、装包、导出清单并在新环境还原
-```
+**要点**
+
+- 每个项目一个 `.venv`，不进 git；
+- `pip freeze` 能锁但会混入无关包，生产用 `pip-compile` 分层；
+- Ubuntu 的 `python3-venv` 要单独装；
+- `externally-managed-environment` 的正确解法是 venv，不是 `--break-system-packages`；
+- 可复现 = 解释器版本 + 依赖版本都写死。
+
+**练习**
+
+1. 建两个 venv，分别装 `requests==2.31.0` 与 `requests==2.28.0`，验证互不影响。
+2. 用 `pip-compile` 生成锁定文件，删掉 venv 后从零复原并跑通 `demo-app`。
+3. 故意 `pip install "urllib3<2"` 制造冲突，用 `pip check` 定位并解决。
+4. 在 `.gitignore` 里加 `.venv/`，`git status` 确认它不再出现。
+5. 把 pip 镜像配好，记录安装 10 个包前后的耗时差异。
