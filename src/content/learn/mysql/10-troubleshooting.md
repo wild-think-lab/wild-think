@@ -1,8 +1,8 @@
 ---
-title: 第 10 章 · 常见故障排查：从“连不上”到“越来越慢”
+title: 第 10 章 · 常见故障排查：从"连不上"到"越来越慢"（手把手）
 module: 进阶篇
-summary: 分清连不上与变慢两类故障的判断路径，按错误码、State、锁等待、磁盘与连接逐项定位。
-minutes: 50
+summary: 把 MySQL 故障分成"连不上、变慢、写入被拒、数据异常"四类，每类给一条从外到内的排查路径，配可达的最小复现命令与处置动作，最后整理成值班手册。
+minutes: 110
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,164 +10,382 @@ minutes: 50
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
-- **库表**：已建 `shop` 库（第 1、2 章）
-- **权限**：能建库建表（root 或有 DDL 权限的账号）
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| MySQL | 8.0+（第 5–9 章同一实例） | 不重启即可做大部分实验 |
+| 慢日志 | 能开 | `slow_query_log=ON` |
+| 权限 | root | 要看 `performance_schema` |
+| 系统工具 | `top / ss / df / iostat` | 装 `sysstat` 才有 iostat |
 
-**还没装？两条路**：
+```bash
+mysql -uroot -p -e "SELECT @@slow_query_log, @@long_query_time;"
+# 预期：1 | 1.000000 或 10.000000
 
-- **路线 A（裸机）**：`sudo dnf install -y mysql-server` 或 `sudo apt install -y mysql-server`，然后 `systemctl enable --now mysqld`。
-- **路线 B（Docker）**：`docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD=*** -p 3306:3306 mysql:8.0`，再用 `docker exec -it mysql8 mysql -uroot -p` 进入。
+mysql -uroot -p -e "SET GLOBAL slow_query_log=ON; SET GLOBAL long_query_time=1;"
+```
 
-> 两种方式 SQL 完全一样，只是"怎么进到客户端"不同。
+**装 sysstat：** `sudo dnf install -y sysstat`（Rocky）或 `sudo apt install -y sysstat`（Ubuntu）。
 
-## 一、先弄懂它是什么
+## 一、先弄懂：四类故障，四条路径
 
-医生问诊，连不上是急症，先查门有没有开、人认不认得；越来越慢是慢病，先看是哪个器官在拖。数据库排障也是先分大类：连接层问题是服务没起、网络不通还是认证失败；性能层问题是锁等待、慢 SQL、磁盘满、连接耗尽还是临时表落盘。大类分清之后，每一层都有能直接敲的检查命令。故障排查是按错误现象分层定位，先用错误码和 State 判断卡在哪一层，再顺着那一层往下查。具体业务 SQL 优化与事务锁细节在对应章节，本章给每类现象一条可走的判断路径。
+| 类型 | 典型现象 | 第一个动作 |
+| --- | --- | --- |
+| **连不上** | `Can't connect`、`Too many connections` | 查进程、端口、认证 |
+| **变慢** | 查询超时、CPU 高 | 抓正在跑的 SQL |
+| **写入被拒** | `Disk full`、`Read-only` | 查磁盘与只读状态 |
+| **数据异常** | 主从不一致、行数不对 | 查复制状态与 binlog |
 
-### 先分大类再逐层查
+**核心原则**：**先看正在发生什么，再看历史**。`SHOW PROCESSLIST` 是 MySQL 的 `top`，任何时候第一眼看它。
 
-报错先归成两类：连不上属于连接层，越来越慢属于性能层。连接层沿服务、端口、网络、授权一条线查；性能层沿会话状态、锁、SQL、资源一条线查。大类判断错了，后面的命令全都敲不到点上。错误码是分层的入口，先按数字编号定位是哪一层的问题，再进对应层细看。
+### 排查顺序（从外到内）
 
-### 连接层判断路径
+```
+网络/端口 → 服务进程 → 认证与权限 → 连接数 → SQL 执行 → 锁 → 磁盘 → 复制
+```
 
-`bind-address` 是实例监听的网卡地址，只绑 127.0.0.1 时外部来源连不进来。socket 路径是本机连接走的套接字文件位置，连接参数里路径写错会找不到实例。认证插件是账号校验使用的插件，客户端不兼容会认证失败。判断顺序是服务是否起来、端口监听与 bind-address、防火墙与网络、socket 路径、账号主机授权与认证插件。
+**别跳步**：直接上去看慢日志，很可能漏掉"服务根本没起来"这种最简单的原因。
 
-### 两类报错的分界
+## 二、动手 A：连不上
 
-Access denied（1045）是链路通了但账号密码或主机授权不对；Can't connect（2003/2013）是链路没通到认证这一步，两者排查方向完全不同。1129 是被连接错误次数封禁。root 本地能连、远程不能，多半是账号只建了 root@localhost，没有对应网段的账号记录。
+### 第 1 步：确认服务在不在
 
-### 性能层：会话与 State
+```bash
+sudo systemctl status mysql 2>/dev/null || sudo systemctl status mysqld
+# 预期：active (running)
 
-慢的时候先拉一份完整会话列表，按 State 把正在跑和在等待的分开。PROCESSLIST 是当前实例会话列表，能看到谁在跑、State 是什么、挂了多久。State 显示 Waiting for lock 一类是在等锁；Sending data、Sorting result 是正在跑；长时间 Sleep 且事务未提交，回到长事务排查。再按语句模板取耗时排行，定位最耗时的 SQL。
+sudo ss -lntp | grep 3306
+# 预期：0.0.0.0:3306 或 127.0.0.1:3306 有进程监听
+```
 
-### 锁等待与死锁
+**只有 `127.0.0.1:3306`**：`bind-address` 限制为本机，外部连不上是设计如此。
 
-锁等待是会话等别人释放行锁或表锁，State 里出现 Waiting for lock 一类字样。死锁是两个会话循环等待对方持有的锁，InnoDB 主动回滚其中一个事务。处理方向是固定访问顺序、缩短事务，不在事务里夹远程调用；把隔离级别降到读未提交只是掩盖现象，没有消除循环等待。
+```bash
+mysql -uroot -p -e "SHOW VARIABLES LIKE 'bind_address';"
+# 预期：127.0.0.1 或 *
+```
 
-### 资源类：磁盘、连接、临时表
+改成 `0.0.0.0`（或具体网卡 IP）并重启，同时确认防火墙放行：
 
-剩下三类慢都和资源有关。临时表落盘是排序分组用的临时表超出内存上限写到磁盘，IO 随之上升，对比落盘临时表与总临时表计数的比值判断。连接数接近上限、新会话被拒，先看连接泄漏与连接池。磁盘满会导致写入报错或极慢，先定位数据目录挂载点剩余空间。
+```bash
+# Rocky
+sudo firewall-cmd --add-port=3306/tcp --permanent && sudo firewall-cmd --reload
+# Ubuntu
+sudo ufw allow 3306/tcp
+```
 
-这张表是本节字典：
+### 第 2 步：区分四类认证错误
 
-| 词 | 一句话解释 |
+```bash
+mysql -h 127.0.0.1 -u app -p'wrong' -e "SELECT 1"
+# 预期：ERROR 1045 (28000): Access denied for user 'app'@'localhost'
+```
+
+| 错误码 | 含义 | 处置 |
+| --- | --- | --- |
+| 1045 | 用户名/密码错 | 核对账号与密码，注意 `@host` 部分 |
+| 1130 | 该 host 不允许连接 | `CREATE USER 'u'@'%'` 或补对应 host |
+| 2003 | 连不上（端口/网络） | 查端口、防火墙、bind-address |
+| 1129 | 因多次失败被锁 | `FLUSH HOSTS` 或等 `max_connect_errors` 重置 |
+
+**`@localhost` 与 `@%` 是两个不同账号**：`app@localhost` 存在不代表 `app@192.168.1.%` 能用。
+
+```bash
+mysql -uroot -p -e "SELECT user, host, plugin FROM mysql.user WHERE user='app';"
+# 预期：看清到底有哪些 host 的 app 账号
+```
+
+**MySQL 8 默认 `caching_sha2_password`**，老客户端会报 `Authentication plugin cannot be loaded`。处置：升级客户端，或对该账号改用 `mysql_native_password`（仅在必须兼容旧客户端时）。
+
+### 第 3 步：`Too many connections`
+
+```bash
+mysql -uroot -p -e "SHOW STATUS LIKE 'Threads_connected'; SHOW VARIABLES LIKE 'max_connections';"
+# 预期：比如 151 | 151
+```
+
+```bash
+mysql -uroot -p -e "SHOW PROCESSLIST;" | head -30
+# 看 Command 列：大量 Sleep 说明连接没释放；大量 Query 说明 SQL 卡住
+```
+
+```bash
+# 统计各状态连接数
+mysql -uroot -p -e "
+SELECT command, COUNT(*) c FROM information_schema.processlist GROUP BY command ORDER BY c DESC;"
+# 预期：Sleep 占大头 → 应用连接池没复用或泄漏
+```
+
+**临时救急**（能进得去的前提下）：
+
+```bash
+mysql -uroot -p -e "SET GLOBAL max_connections=500;"
+```
+
+**根治**：查应用连接池配置（最大连接数 × 实例数 ≤ max_connections × 0.8），并确认没有连接泄漏。
+
+### 第 4 步：连接被莫名断开
+
+```bash
+mysql -uroot -p -e "SHOW VARIABLES LIKE 'wait_timeout'; SHOW VARIABLES LIKE 'interactive_timeout';"
+# 预期：28800（8 小时）
+```
+
+应用连接池如果有闲置 8 小时以上的连接，会被服务端断开，客户端拿到 `MySQL server has gone away`。
+
+**处置**：连接池设置 `maxLifetime` 小于 `wait_timeout`（例如 25 分钟），并开启连接有效性检测。
+
+## 三、动手 B：越来越慢
+
+### 第 1 步：先抓正在跑的 SQL
+
+```bash
+mysql -uroot -p -e "
+SELECT id, user, time, state, LEFT(info, 80) AS sql_text
+FROM information_schema.processlist
+WHERE command='Query' AND time > 2
+ORDER BY time DESC LIMIT 10;"
+# 预期：列出执行超过 2 秒的 SQL
+```
+
+**`state` 列是判断关键**：
+
+| state | 含义 |
 | --- | --- |
-| bind-address | 实例监听的网卡地址，只绑本地则外部连不进 |
-| socket 路径 | 本机连接走的套接字文件位置 |
-| 认证插件 | 账号校验使用的插件，不兼容会认证失败 |
-| PROCESSLIST | 当前会话列表，看谁在跑、State 与耗时 |
-| 锁等待 | 会话等别人释放行锁或表锁 |
-| 死锁 | 两会话循环等待，InnoDB 回滚其一 |
-| 临时表落盘 | 超内存上限写到磁盘的临时表 |
-| 错误码 | 按数字编号定位故障层 |
+| `Sending data` | 正在读数据/排序（多为缺索引、全表扫） |
+| `Locked` | 等表锁 |
+| `Waiting for ... lock` | 等行锁/元数据锁 |
+| `Copying to tmp table` | 临时表太大 |
+| `Sorting result` | 排序耗内存/磁盘 |
+| `Opening tables` | 频繁开关表（少见） |
 
-合格排障与乱翻的差别在大类先分清、错误码对层、State 分状态、锁与资源分开查：
-
-- 合格：2003 查链路、1045 查认证，PROCESSLIST 分在跑与等锁，锁等待看等待链，资源问题看磁盘连接临时表计数。
-- 不合格：Access denied 去 ping 端口，一慢就加索引，跳过死锁报错，满盘只清 binlog 不查成因，连接耗尽盲目调上限。
-
-**底线：先分连不上与变慢两类；2003/2013 查链路，1045 查认证授权；慢先看 State 再定位锁、SQL 或资源；锁等待缩短事务对齐顺序；连接耗尽先修池与释放路径；磁盘满要查持续增长成因。**
-
-## 二、动手：先分报错层级，再逐层定位
-
-1. 用报错码分清问题层：
+### 第 2 步：EXPLAIN 看执行计划
 
 ```bash
-mysql -h 127.0.0.1 -u app -p
-# 预期：2003 服务没起或端口不通；1045 认证失败；1129 被错误次数封禁
+mysql -uroot -p -e "USE shop; EXPLAIN SELECT * FROM account WHERE name='A'\G"
+# 预期：type=ALL（全表扫）、rows≈表行数、key=NULL
 ```
 
-2. 连不上：查监听与绑定地址：
+**三个字段定生死**：
+
+| 字段 | 好 | 坏 |
+| --- | --- | --- |
+| `type` | `const/ref/range` | `ALL`（全表扫）、`index`（全索引扫） |
+| `rows` | 小 | 接近总行数 |
+| `Extra` | `Using index` | `Using filesort`、`Using temporary` |
 
 ```bash
-ss -lntp | grep 3306
+# 加索引再对比
+mysql -uroot -p -e "USE shop; ALTER TABLE account ADD INDEX idx_name(name);"
+mysql -uroot -p -e "USE shop; EXPLAIN SELECT * FROM account WHERE name='A'\G"
+# 预期：type=ref，key=idx_name，rows 很小
 ```
 
-```sql
-SHOW VARIABLES LIKE 'bind_address';
-SHOW VARIABLES LIKE 'port';
--- 预期：看到监听端口与网卡地址；只绑 127.0.0.1 外部无法连入
+**索引不是越多越好**：每个索引都拖慢写入并占空间。用 `sys.schema_unused_indexes` 找没人用的索引。
+
+```bash
+mysql -uroot -p -e "SELECT * FROM sys.schema_unused_indexes LIMIT 10;"
+# 预期：列出未被使用的索引（需要有查询历史）
 ```
 
-3. 慢：拉会话列表分 State：
+### 第 3 步：锁等待
 
-```sql
-SHOW FULL PROCESSLIST;
-SELECT * FROM performance_schema.events_statements_summary_by_digest
-ORDER BY SUM_TIMER_WAIT DESC LIMIT 10;
--- 预期：各会话 State 与耗时最高的语句模板
+```bash
+mysql -uroot -p -e "
+SELECT * FROM sys.innodb_lock_waits\G"
+# 预期：blocking_pid / waiting_pid / waiting_query 一目了然
 ```
 
-4. 查锁等待与死锁：
-
-```sql
-SELECT * FROM performance_schema.data_lock_waits;
-SHOW ENGINE INNODB STATUS\G
--- 预期：等待链与会话；LATEST DETECTED DEADLOCK 记录最近死锁双方
+```bash
+# 看谁在等、谁在挡
+mysql -uroot -p -e "
+SELECT r.trx_id waiting_trx, r.trx_mysql_thread_id waiting_thread,
+       b.trx_id blocking_trx, b.trx_mysql_thread_id blocking_thread,
+       r.trx_query waiting_query, b.trx_query blocking_query
+FROM performance_schema.data_lock_waits w
+JOIN information_schema.innodb_trx b ON b.trx_id = w.blocking_engine_transaction_id
+JOIN information_schema.innodb_trx r ON r.trx_id = w.requesting_engine_transaction_id;"
 ```
 
-5. 查磁盘、连接与临时表落盘：
+**处置顺序**：
 
-```sql
-SHOW VARIABLES LIKE 'datadir';
-SHOW STATUS LIKE 'Threads_connected';
-SHOW STATUS LIKE 'Aborted_connects';
--- 预期：数据目录路径、当前连接数与异常连接计数
+1. 找出长事务（`trx_started` 很早的）；
+2. 优先 kill **阻塞方**（`blocking_thread`），不是等待方；
+3. 事后优化：把大事务拆小，确保更新走索引（否则会锁全表）。
+
+```bash
+mysql -uroot -p -e "KILL <blocking_thread>;"
 ```
 
-## 三、判据表
+**`KILL` 前确认它不是在跑重要批处理**，否则可能造成更大的回滚开销。
+
+### 第 4 步：慢日志定位历史问题
+
+```bash
+mysql -uroot -p -e "SHOW VARIABLES LIKE 'slow_query_log_file';"
+# 预期：/var/lib/mysql/xxx-slow.log
+
+sudo tail -50 /var/lib/mysql/*-slow.log
+# 预期：能看到 # Query_time / # Rows_examined / 具体 SQL
+```
+
+**`Rows_examined` 远大于 `Rows_sent`** 是最典型的"扫了很多只返回几条"，几乎一定是缺索引。
+
+```bash
+# 用 mysqldumpslow 汇总
+sudo mysqldumpslow -s t -t 10 /var/lib/mysql/*-slow.log
+# 预期：按总耗时排前 10 的 SQL
+```
+
+**MySQL 8 也可以用 `sys.statement_analysis`**：
+
+```bash
+mysql -uroot -p -e "SELECT query, exec_count, total_latency, rows_examined_avg FROM sys.statement_analysis ORDER BY total_latency DESC LIMIT 10;"
+```
+
+## 四、动手 C：写入被拒与数据异常
+
+### 第 1 步：磁盘满
+
+```bash
+mysql -uroot -p -e "SHOW VARIABLES LIKE 'datadir';"
+df -h /var/lib/mysql
+# 预期：Use% 接近 100%
+```
+
+```bash
+sudo du -sh /var/lib/mysql/* | sort -h | tail -10
+# 预期：找出最大的库/表/日志
+```
+
+**先别删文件**，按顺序处置：
+
+1. 清理 binlog：`PURGE BINARY LOGS BEFORE DATE_SUB(NOW(), INTERVAL 7 DAY);`
+2. 清理慢日志/错误日志（可 truncate）；
+3. 清理大表历史数据（`DELETE` 分批 + 后续 `OPTIMIZE`）；
+4. 扩容磁盘。
+
+```bash
+mysql -uroot -p -e "PURGE BINARY LOGS BEFORE DATE_SUB(NOW(), INTERVAL 7 DAY);"
+# 预期：Query OK
+```
+
+**删 binlog 前确认没有从库还在用**：`SHOW REPLICA STATUS` 看 `Relay_Master_Log_File`。
+
+### 第 2 步：误入只读
+
+```bash
+mysql -uroot -p -e "SELECT @@read_only, @@super_read_only;"
+# 预期：1 | 1 说明被设为只读
+```
+
+```bash
+mysql -uroot -p -e "SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF;"
+# 顺序不能反：super_read_only=ON 时会忽略 read_only=OFF
+```
+
+**为什么会被设成只读**：主从切换后旧主被降级、运维手工保护、云数据库主备切换中。
+
+### 第 3 步：主从不一致
+
+```bash
+mysql -uroot -p -e "SHOW REPLICA STATUS\G" | grep -E "Running|Behind|Last_Error|SQL_Delay"
+# 预期：Replica_IO_Running: Yes，Replica_SQL_Running: Yes，Seconds_Behind_Source 接近 0
+```
+
+| 现象 | 原因 | 处置 |
+| --- | --- | --- |
+| `IO_Running: Connecting` | 网络/账号/权限 | 看 `Last_IO_Error` |
+| `SQL_Running: No` | 主从数据冲突 | 看 `Last_SQL_Error`，`SET GLOBAL sql_replica_skip_counter` 或重建 |
+| `Seconds_Behind_Source` 持续增大 | 从库跟不上 | 看从库 IO/CPU，考虑并行复制 |
+| 1062 主键冲突 | 主库写了从库也有的数据 | 定位差异行，修复后跳过 |
+
+```bash
+mysql -uroot -p -e "SHOW REPLICA STATUS\G" | grep -A2 "Last_SQL_Error"
+```
+
+**根治主从不一致**：用 `pt-table-checksum` 校验 + `pt-table-sync` 修复，或直接重做从库（最稳）。
+
+### 第 4 步：把排查写成值班手册
+
+```text
+【连不上】
+1. systemctl status mysql
+2. ss -lntp | grep 3306
+3. 错误码 1045/1130/2003/1129 对表处置
+4. Threads_connected vs max_connections
+5. wait_timeout 与连接池 maxLifetime
+
+【变慢】
+1. processlist 抓 time>2 的 SQL，看 state
+2. EXPLAIN 看 type/rows/Extra
+3. sys.innodb_lock_waits 找阻塞方
+4. 慢日志 + mysqldumpslow 排 TOP10
+
+【写入被拒】
+1. df -h datadir
+2. read_only / super_read_only
+3. PURGE BINARY LOGS（确认从库已消费）
+
+【数据异常】
+1. SHOW REPLICA STATUS 四个关键字段
+2. Last_IO_Error / Last_SQL_Error
+3. 校验工具或重建
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| ERROR 2003 连不上 MySQL | 服务没起、端口不通或只绑本地 | ss 看 3306 监听，再查防火墙与网络 |
-| ERROR 1045 Access denied | 密码错、主机授权不匹配或插件不兼容 | 查 mysql.user 的账号、host 与 plugin |
-| ERROR 1129 Host is blocked | 失败次数超 max_connect_errors 被封 | 查该阈值，修复后 FLUSH HOSTS 解封 |
-| State 等行锁或元数据锁 | 别会话持锁未释放，多长事务 | data_lock_waits 看等待链，定位长事务 |
-| 磁盘报错或写入极慢 | 数据目录磁盘满，临时表无处可写 | 查 datadir 挂载点剩余空间，清 binlog 临时文件 |
-| 连接数打满新会话报 1040 | 连接泄漏或池没限并发 | 看 Threads_connected 与 Sleep 连接，收紧连接池 |
-| 排序分组后 IO 飙高 | 临时表超内存上限落盘 | 对比落盘与总临时表计数，精简结果列与分组 |
-| 主从数据长期不一致 | 跳过了复制错误或冲突 | 读 Last_Error 与冲突记录，确认影响范围 |
+| `ERROR 2003` | 服务没起/端口不通 | `ss -lntp`、防火墙 |
+| `ERROR 1045` | 密码或 host 不匹配 | `mysql.user` 的 user/host |
+| `ERROR 1130` | 该来源 IP 无账号 | 建对应 `'u'@'ip'` |
+| `Too many connections` | 连接泄漏/池太小 | `processlist` 的 Sleep 数量 |
+| `server has gone away` | 连接被 `wait_timeout` 断 | 池 `maxLifetime` 调小 |
+| 查询偶发慢 | 缺索引/统计信息旧 | `EXPLAIN`、`ANALYZE TABLE` |
+| 大批 `Locked` | 长事务阻塞 | `sys.innodb_lock_waits` |
+| `Disk full` | binlog/数据增长 | `du -sh` 定位 |
+| `Read-only` | 被降级或手工设 | `read_only` 变量 |
+| 从库延迟增大 | 大事务/单线程回放 | `SHOW REPLICA STATUS` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把 Access denied 当网络问题查**
-   现象：1045 之后反复 ping 端口重启服务。
-   原因：误以为链路没通，实际已到认证层。
-   怎么避免：先核对密码、host 授权范围与认证插件，客户端太旧换兼容插件或升级。
+1. **一上来就重启**
+   现象：重启后问题消失，几天后又来，且丢掉了现场。
+   怎么避免：先抓 `processlist` 与慢日志，再决定是否重启。
 
-2. **看到慢就加索引，不先看 State**
-   现象：会话在等锁等磁盘，索引治不好。
-   原因：未先按 State 分类。
-   怎么避免：先 PROCESSLIST 分状态，等锁靠缩短事务对齐顺序，找行速度才轮到索引。
+2. **只看慢日志不看实时**
+   现象：当前卡死的 SQL 还没写进慢日志（没执行完）。
+   怎么避免：先 `processlist` 看 `time` 列。
 
-3. **跳过复制错误或死锁报错**
-   现象：数据冲突被跳过，主从永久不一致。
-   原因：图省事不读报错段落。
-   怎么避免：先读 Last_Error 与死锁段落，确认影响范围再处理，不直接跳过。
+3. **KILL 等待方**
+   现象：杀了没用，业务还是超时。
+   怎么避免：kill 阻塞方（`blocking_thread`），或先提交/回滚长事务。
 
-4. **磁盘满了只清 binlog 不查成因**
-   现象：几天后再次满盘。
-   原因：备份、慢日志、临时表在持续增长未定位。
-   怎么避免：清完查增长来源，定期看各目录趋势与日志 binlog 保留策略。
+4. **`max_connections` 一路加大**
+   现象：内存吃紧，问题依旧。
+   怎么避免：先看是不是慢 SQL 占着连接，治根不治表。
 
-5. **连接耗尽时盲目调大 max_connections**
-   现象：调高上限后内存压力放大。
-   原因：根因是应用泄漏连接未复用。
-   怎么避免：先修连接池与代码释放路径，再按实测并发设兜底上限。
+5. **直接删 binlog 救磁盘**
+   现象：从库断了，要重建。
+   怎么避免：先看从库消费位点，再 `PURGE ... BEFORE`。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 能区分 2003/2013 链路不通与 1045 认证失败两类报错
-[ ] 连不上按服务、监听地址、防火墙、socket、授权插件顺序排查
-[ ] 会读 PROCESSLIST 的 State，分清在跑、等锁、长 Sleep
-[ ] 能从 digest 排行找到最耗时的语句模板
-[ ] 会查 data_lock_waits 与死锁段落，说清处理方向
-[ ] 知道查磁盘空间、连接计数、临时表落盘计数的命令
-[ ] 能把 1040/1045/1129/2003 等错误码对应到故障层
-[ ] 理解锁等待要缩短事务对齐加锁顺序，不靠降隔离级别掩盖
-[ ] 知道磁盘满要查持续增长来源而非只清日志
-[ ] 有练习实例，敢人为停服务、改错密码对照报错与路径
-```
+**要点**
+
+- 四类故障四条路径，第一条命令永远是"看进程 + 看 `processlist`"；
+- `state` 列告诉你 SQL 卡在哪一步；
+- `EXPLAIN` 看 `type/rows/Extra`，`Using filesort` 与 `ALL` 是红灯；
+- 锁等待找**阻塞方**，不是等待方；
+- 磁盘满先清 binlog（确认从库已消费），再谈删数据；
+- 从库异常先看 `Last_IO_Error` / `Last_SQL_Error`。
+
+**练习**
+
+1. 故意用错密码连库，记录 1045 错误，再建一个 `'app'@'%'` 账号验证 1130。
+2. 写一个不带索引的 `WHERE`，用 `EXPLAIN` 看到 `ALL`，加索引后再看 `ref`。
+3. 开两个会话制造行锁等待，用 `sys.innodb_lock_waits` 找出阻塞方并 kill。
+4. 把 `long_query_time=0` 打开跑几条 SQL，用 `mysqldumpslow` 汇总。
+5. 把 `read_only` 设为 ON 后尝试写入，记录报错并恢复。

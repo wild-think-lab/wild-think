@@ -1,8 +1,8 @@
 ---
-title: 第 10 章 · 常用标准库：别再手写轮子
+title: 第 10 章 · 常用标准库：别再手写轮子（手把手）
 module: 熟练篇
-summary: 掌握常用标准库的正确写法：路径、JSON、时间处理，不再为常规需求重复造轮子。
-minutes: 35
+summary: 按"运维脚本最常遇到的六件事"组织：路径与文件、JSON、时间、命令行参数、日志、并发，每个库都给一段能直接跑的代码与预期输出，最后拼成一个小工具。
+minutes: 100
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,203 +10,429 @@ minutes: 35
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
-- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
-- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
+- **Python 3.10+**（本章用到 `match`、`|` 类型语法）
+- 虚拟环境已建好（[第 8 章](/wild-think/learn/python/08-venv-and-deps/)）
+- 工作目录：`mkdir -p ~/py-lab/stdlib && cd ~/py-lab/stdlib`
 
-**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
+```bash
+cd ~/py-lab/stdlib
+python -V
+# 预期：Python 3.10+
+```
 
-> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
+**本章全部只用标准库，不需要 pip 安装任何东西。**
 
-## 一、先弄懂它是什么
+## 一、先弄懂：标准库的分层
 
-常规需求——拼路径、计数分组、循环取序列、读写 JSON、解析命令行参数——Python 标准库大多已经提供成熟实现。自己手写容易在跨平台边界、空值、编码上出错。这一章讲几类高频标准库的正确姿势，以及什么时候该用标准库、什么时候引第三方。语言基础在前面章节。
+| 层次 | 典型模块 | 用途 |
+| --- | --- | --- |
+| 动手脚 | `pathlib`、`os`、`shutil`、`subprocess` | 路径、文件、调外部命令 |
+| 处理数据 | `json`、`csv`、`re`、`textwrap` | 解析与格式化 |
+| 处理时间 | `datetime`、`zoneinfo`、`time` | 时区与耗时 |
+| 做工具 | `argparse`、`logging`、`sys` | 参数、日志、退出码 |
+| 提效率 | `concurrent.futures`、`itertools`、`functools` | 并发与函数工具 |
 
-### pathlib 处理路径
+**原则**：能标准库解决就别引第三方依赖——依赖越少，部署越稳。
 
-`pathlib.Path` 用对象表示路径，斜杠拼接自动适配系统，不用手写字符串拼接。支持 `/` 连接、`name`、`suffix`、`parent` 取组成部分，读写文件可直接调对象方法。相比手写字符串拼路径，pathlib 不会漏处理分隔符与相对目录。
+### 一个容易踩的前提
 
-### collections 计数与分组
-
-`Counter` 统计可迭代对象中元素出现次数，一行完成词频与 Top 统计；`defaultdict` 给缺失键自动建默认容器，适合分组累加；`namedtuple` 给元组字段命名。需要计数、分组、默认值时先查 collections，不要手写字典判空累加。
-
-### itertools 序列处理
-
-`itertools` 提供惰性迭代工具：`chain` 串联多序列、`groupby` 相邻分组、`islice` 切片、`product` 笛卡尔积。迭代器惰性求值，不一次性展开全量，适合大序列。需要组合、切片、分组序列时优先用标准工具。
-
-### json 读写
-
-`json.dumps` 序列化对象为字符串，`json.loads` 解析字符串；读写文件用 `dump`/`load`。注意中文默认转义，要保留中文传 `ensure_ascii=False`；解析失败抛 `JSONDecodeError`。数字、布尔、空值与 Python 类型对应要清楚。
-
-### argparse 命令行参数
-
-`argparse` 定义位置参数、选项与帮助信息，自动生成用法说明。脚本需要带参运行时用它解析，不必手写 `sys.argv` 拆分。支持类型转换、默认值、必填校验与帮助文本。
-
-### dataclasses 替代手写类
-
-`@dataclass` 自动生成构造、比较与表示方法，存放纯数据的类不必手写 `__init__` 与 `__repr__`。行为复杂的类仍用普通类；只装字段数据时 dataclass 更简洁。
-
-### 标准库与第三方库的分界
-
-标准库覆盖通用、稳定的基础能力；专项需求（数据表格、Web 框架、科学计算）用成熟第三方库。分界原则：先查标准库有没有，有就不自己造；标准库不覆盖的领域，选维护活跃的第三方包。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| Path | pathlib 的路径对象，跨平台拼接与取部件 |
-| Counter | 元素计数的字典子类 |
-| defaultdict | 缺失键自动生成默认值的字典 |
-| itertools | 惰性序列组合与切片工具集 |
-| json | JSON 序列化与解析模块 |
-| argparse | 命令行参数解析与帮助生成 |
-| dataclass | 自动生成数据类样板方法 |
-| 惰性求值 | 迭代器按需产出元素，不一次展开全量 |
-
-合格用法与手写轮子的差别在先查标准库、用对象接口、注意编码与异常：
-
-- 合格：路径用 Path，计数分组用 collections，序列用 itertools，JSON 注意中文与异常，参数用 argparse，数据类用 dataclass。
-- 不合格：手写拼路径字符串，字典判空累加，自己解析命令行，手写数据类构造，重复造标准库已有工具。
-
-**底线：路径用 pathlib，计数分组用 collections，序列组合用 itertools，JSON 注意 ensure_ascii 与异常，参数用 argparse，纯数据类用 dataclass；标准库没有再引第三方。**
-
-## 二、动手：路径、JSON、时间各跑一遍
-
-1. 用 pathlib 拼路径取部件：
+`subprocess` 调外部命令时，**不要 `shell=True` 拼字符串**。用列表参数，避免空格与注入问题：
 
 ```python
+# 好
+subprocess.run(["df", "-h"], check=True, capture_output=True, text=True)
+# 坏
+subprocess.run("df -h " + user_input, shell=True)
+```
+
+## 二、动手 A：路径、文件与命令
+
+### 第 1 步：`pathlib` 取代 `os.path`
+
+```python
+# p1_paths.py
 from pathlib import Path
 
-p = Path("data") / "report.csv"
-print(p.name, p.suffix, p.parent)
-# 预期：report.csv、.csv、data；斜杠拼接自动适配系统分隔符
+base = Path.home() / "py-lab" / "stdlib" / "data"
+base.mkdir(parents=True, exist_ok=True)
+
+log = base / "app.log"
+log.write_text("line1\nline2\n", encoding="utf-8")
+
+print(log)
+print(log.exists(), log.suffix, log.stem)
+print(log.stat().st_size)
+for p in base.iterdir():
+    print("entry:", p.name)
 ```
 
-路径拼接不再手写 `/` 与 `os.path.join`；取文件名、后缀、父目录用对象属性。
-
-2. 用 Counter 与 defaultdict 统计分组：
-
-```python
-from collections import Counter, defaultdict
-
-words = ["a", "b", "a", "c", "b", "a"]
-print(Counter(words))
-# 预期：Counter({'a': 3, 'b': 2, 'c': 1})
-
-groups = defaultdict(list)
-for w in words:
-    groups[w].append(w)
-# 预期：缺失键自动建空列表，不用先判空
+```bash
+python p1_paths.py
+# 预期：
+# /home/你的用户/py-lab/stdlib/data/app.log
+# True .log app
+# 12
+# entry: app.log
 ```
 
-词频与分组累加先查 collections，避免手写字典初始化判断。
+**`/` 运算符拼路径**是 `pathlib` 最好用的地方，跨平台自动处理分隔符。
 
-3. 用 itertools 串联与切片：
+### 第 2 步：读大文件用流式
 
 ```python
-from itertools import chain, islice
+# p2_read.py
+from pathlib import Path
 
-combined = chain([1, 2], [3, 4])
-print(list(islice(combined, 2)))
-# 预期：[1, 2]；迭代器惰性取值，不一次展开全部
+log = Path.home() / "py-lab" / "stdlib" / "data" / "app.log"
+
+# 小文件
+print(log.read_text(encoding="utf-8").splitlines())
+
+# 大文件：逐行，不占内存
+with log.open(encoding="utf-8") as f:
+    for i, line in enumerate(f, 1):
+        if i > 3:
+            break
+        print(i, line.rstrip())
 ```
 
-大序列组合用迭代器工具，减少中间列表占用。
+```bash
+python p2_read.py
+# 预期：['line1', 'line2'] 与 1 line1 / 2 line2
+```
 
-4. 读写 JSON 保留中文：
+### 第 3 步：`shutil` 做复制与磁盘检查
 
 ```python
+# p3_shutil.py
+import shutil
+from pathlib import Path
+
+base = Path.home() / "py-lab" / "stdlib" / "data"
+src = base / "app.log"
+dst = base / "app.bak"
+
+shutil.copy2(src, dst)              # 保留元数据
+print("copied:", dst.exists())
+
+total, used, free = shutil.disk_usage("/")
+print(f"disk free: {free/1024**3:.1f} GiB of {total/1024**3:.1f} GiB")
+
+shutil.rmtree(base / "tmpdir", ignore_errors=True)
+```
+
+```bash
+python p3_shutil.py
+# 预期：copied: True 与 disk free: xx.x GiB of xx.x GiB
+```
+
+### 第 4 步：`subprocess` 调外部命令并处理失败
+
+```python
+# p4_subprocess.py
+import subprocess
+
+def run(cmd: list[str]) -> tuple[int, str]:
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    return r.returncode, (r.stdout or r.stderr).strip()
+
+code, out = run(["df", "-h", "/"])
+print("rc:", code)
+print(out.splitlines()[0])
+
+code, out = run(["ls", "/definitely-not-exist"])
+print("rc:", code, "err:", out.splitlines()[0] if out else "")
+```
+
+```bash
+python p4_subprocess.py
+# 预期：
+# rc: 0
+# Filesystem      Size  Used Avail Use% Mounted on
+# rc: 2 err: ls: cannot access '/definitely-not-exist': No such file or directory
+```
+
+**`check=True` 会抛 `CalledProcessError`**，适合"失败就该终止"的场景；想自己判断就用返回码。
+
+**Windows 上 `df` 不存在**，可换成 `["cmd", "/c", "dir"]` 测试。
+
+## 三、动手 B：JSON、时间、正则
+
+### 第 1 步：JSON 读写与两个坑
+
+```python
+# p5_json.py
 import json
+from pathlib import Path
 
-data = {"name": "野生思考", "tags": ["blog", "linux"]}
-text = json.dumps(data, ensure_ascii=False)
-print(text)
-# 预期：中文不转义；解析用 json.loads，失败捕获 JSONDecodeError
+p = Path.home() / "py-lab" / "stdlib" / "data" / "hosts.json"
+
+data = {"hosts": [{"name": "srv-1", "cpu": 4}, {"name": "srv-2", "cpu": 8}]}
+p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+print(p.read_text(encoding="utf-8"))
+
+loaded = json.loads(p.read_text(encoding="utf-8"))
+print(loaded["hosts"][1]["name"])
+
+# 坑：中文被转义
+print(json.dumps({"名字": "水手月亮"}))
+print(json.dumps({"名字": "水手月亮"}, ensure_ascii=False))
 ```
 
-需要写文件用 `json.dump`，读用 `json.load`；解析坏 JSON 要处理异常。
+```bash
+python p5_json.py
+# 预期：格式化后的 JSON、srv-2，以及两行对比（第一行是 \uXXXX，第二行是中文）
+```
 
-5. 用 argparse 解析参数：
+**两个坑**：`ensure_ascii=False` 才不转义中文；`json.load` 遇到非法 JSON 抛 `JSONDecodeError`，要 `try/except` 包住。
+
+### 第 2 步：时间——带时区才算对
 
 ```python
+# p6_time.py
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
+
+now_utc = datetime.now(timezone.utc)
+now_sh = datetime.now(ZoneInfo("Asia/Shanghai"))
+print(now_utc.isoformat())
+print(now_sh.isoformat())
+print(now_sh.strftime("%Y-%m-%d %H:%M:%S %Z"))
+
+# 解析与计算
+start = datetime(2026, 12, 11, 9, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+end = start + timedelta(hours=3, minutes=30)
+print("end:", end.strftime("%H:%M"))
+print("diff:", (end - start).total_seconds() / 3600, "h")
+
+# 时间戳互转
+ts = int(now_utc.timestamp())
+print("ts:", ts, "->", datetime.fromtimestamp(ts, tz=timezone.utc).isoformat())
+```
+
+```bash
+python p6_time.py
+# 预期：两行 ISO 时间（差 8 小时）、2026-12-11 .. CST、end: 12:30、diff: 3.5 h、ts 往返一致
+```
+
+**别用 `datetime.now()` 裸调**：无时区对象在跨机器比较时会错。要么全程 UTC，要么显式带 `ZoneInfo`。
+
+| 需求 | 正确写法 |
+| --- | --- |
+| 当前时间 | `datetime.now(timezone.utc)` |
+| 北京时间 | `datetime.now(ZoneInfo("Asia/Shanghai"))` |
+| 解析字符串 | `datetime.fromisoformat("2026-12-11T09:00:00+08:00")` |
+| 格式化 | `dt.strftime("%Y-%m-%d %H:%M")` |
+| 计时 | `time.perf_counter()` |
+
+### 第 3 步：正则提取日志字段
+
+```python
+# p7_regex.py
+import re
+
+line = '192.168.1.10 - - [11/Dec/2026:23:10:01 +0800] "GET /api/v1/orders HTTP/1.1" 502 1234'
+
+pat = re.compile(
+    r'(?P<ip>\d+\.\d+\.\d+\.\d+).*?"(?P<method>[A-Z]+) (?P<path>\S+) .*?" (?P<status>\d{3}) (?P<size>\d+)'
+)
+m = pat.search(line)
+print(m.groupdict() if m else "no match")
+
+# 批量统计状态码
+lines = [line, line.replace("502", "200"), line.replace("/api/v1/orders", "/health")]
+from collections import Counter
+c = Counter(pat.search(l)["status"] for l in lines if pat.search(l))
+print(c)
+```
+
+```bash
+python p7_regex.py
+# 预期：{'ip': '192.168.1.10', 'method': 'GET', ...} 与 Counter({'502': 2, '200': 1})
+```
+
+**命名分组 `(?P<name>...)`** 让取值靠名字而不是下标，日志格式改字段顺序也不容易错。
+
+## 四、动手 C：做成一个能用的命令行工具
+
+### 第 1 步：需求
+
+写 `apache-status`：读一个日志文件，统计状态码分布、TOP N 路径，支持 `--top` 与 `--json`。
+
+### 第 2 步：实现
+
+```python
+# apache_status.py
 import argparse
+import json
+import logging
+import re
+import sys
+from collections import Counter
+from pathlib import Path
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--input", required=True)
-parser.add_argument("--count", type=int, default=1)
-args = parser.parse_args()
-print(args.input, args.count)
-# 预期：自动校验必填与类型，缺参打印帮助信息
+PAT = re.compile(r'"(?P<method>[A-Z]+) (?P<path>\S+) [^"]*" (?P<status>\d{3})')
+
+log = logging.getLogger("apache-status")
+
+
+def parse(path: Path) -> tuple[Counter, Counter, int]:
+    codes, paths, total = Counter(), Counter(), 0
+    with path.open(encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = PAT.search(line)
+            if not m:
+                continue
+            total += 1
+            codes[m["status"]] += 1
+            paths[m["path"]] += 1
+    return codes, paths, total
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="统计 Apache/Nginx 访问日志")
+    ap.add_argument("logfile", type=Path, help="日志文件路径")
+    ap.add_argument("--top", type=int, default=5, help="输出 TOP N 路径，默认 5")
+    ap.add_argument("--json", action="store_true", help="以 JSON 输出")
+    ap.add_argument("-v", "--verbose", action="store_true", help="打印调试信息")
+    args = ap.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.WARNING,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+
+    if not args.logfile.is_file():
+        log.error("文件不存在: %s", args.logfile)
+        return 2
+
+    codes, paths, total = parse(args.logfile)
+    top = paths.most_common(args.top)
+
+    if args.json:
+        print(json.dumps({"total": total, "codes": dict(codes), "top_paths": top},
+                         ensure_ascii=False, indent=2))
+    else:
+        print(f"总请求: {total}")
+        for c, n in codes.most_common():
+            print(f"  {c}: {n}")
+        print(f"TOP {args.top} 路径:")
+        for p, n in top:
+            print(f"  {p}: {n}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 ```
 
-脚本带参运行走 argparse，帮助文本与类型转换自动生成。
+### 第 3 步：造测试数据并运行
 
-6. 用 dataclass 装纯数据：
+```bash
+cat > access.log <<'EOF'
+192.168.1.10 - - [11/Dec/2026:23:10:01 +0800] "GET /api/orders HTTP/1.1" 200 1234
+192.168.1.11 - - [11/Dec/2026:23:10:02 +0800] "GET /api/orders HTTP/1.1" 502 12
+192.168.1.12 - - [11/Dec/2026:23:10:03 +0800] "POST /api/login HTTP/1.1" 401 8
+192.168.1.13 - - [11/Dec/2026:23:10:04 +0800] "GET /health HTTP/1.1" 200 3
+EOF
+
+python apache_status.py access.log
+# 预期：
+# 总请求: 4
+#   200: 2
+#   502: 1
+#   401: 1
+# TOP 5 路径:
+#   /api/orders: 2
+#   /api/login: 1
+#   /health: 1
+```
+
+```bash
+python apache_status.py access.log --top 2 --json
+# 预期：JSON，top_paths 只有 2 项
+
+python apache_status.py nope.log; echo "exit=$?"
+# 预期：ERROR apache-status: 文件不存在: nope.log 与 exit=2
+```
+
+**`return 2` + `sys.exit()`** 让脚本能被 shell 判断成功失败，这是"工具"和"玩具"的区别。
+
+### 第 4 步：并发批量处理（`concurrent.futures`）
 
 ```python
-from dataclasses import dataclass
+# p8_concurrent.py
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
 
-@dataclass
-class Point:
-    x: int
-    y: int
-# 预期：自动生成构造、比较与字符串表示，不必手写 __init__
+def probe(name: str) -> str:
+    time.sleep(0.5)          # 模拟网络耗时
+    return f"{name} ok"
+
+names = [f"srv-{i}" for i in range(1, 6)]
+
+t0 = time.perf_counter()
+with ThreadPoolExecutor(max_workers=5) as ex:
+    for fut in as_completed([ex.submit(probe, n) for n in names]):
+        print(fut.result())
+print(f"耗时 {time.perf_counter()-t0:.2f}s")
+# 预期：5 行 ok，耗时约 0.5s（串行会是 2.5s）
 ```
 
-只装字段的数据用 dataclass；带复杂行为与方法的类仍写普通类。
+**IO 密集用 `ThreadPoolExecutor`，CPU 密集用 `ProcessPoolExecutor`**。GIL 让线程无法真正并行跑 CPU 计算。
 
-## 三、判据表
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 路径在别的系统分隔符出错 | 手写字符串拼路径 | 改用 pathlib.Path 斜杠拼接 |
-| 计数字典反复判空初始化 | 没用 Counter 或 defaultdict | 计数用 Counter，分组累加用 defaultdict |
-| 大序列拼出多个中间列表 | 没用惰性迭代工具 | 用 itertools chain、islice 按需取值 |
-| JSON 中文变成转义码 | dumps 未设 ensure_ascii=False | 序列化时保留中文，核对编码 |
-| 解析坏 JSON 直接崩溃 | 未捕获解析异常 | 捕获 JSONDecodeError 并给错误提示 |
-| 命令行参数手写 sys.argv 拆分 | 没用 argparse | 改用 argparse 定义选项、类型与必填 |
-| 数据类手写一堆样板方法 | 没用 dataclass | 纯数据字段用 @dataclass 自动生成 |
-| 标准库已有能力却自写实现 | 没先查标准库 | 按需求对照标准模块，优先复用 |
+| `FileNotFoundError` | 相对路径按 CWD 解析 | 打印 `Path.cwd()`，用绝对路径 |
+| 中文变 `\uXXXX` | `ensure_ascii` 默认 True | 加 `ensure_ascii=False` |
+| `JSONDecodeError` | 文件空/截断/非 JSON | 先打印前 200 字符 |
+| 时间差 8 小时 | 一方无时区 | 全程带 `tzinfo` |
+| `ZoneInfoNotFoundError` | 系统缺 tzdata | `pip install tzdata`（Windows） |
+| `IndexError` on group | 正则没匹配上 | 先 `if m:` 再取值 |
+| `CalledProcessError` | 命令返回非 0 且 `check=True` | 看 `e.stderr` |
+| 脚本无法被 shell 判断 | 没 `sys.exit(码)` | 显式返回退出码 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **手写字符串拼路径**
-   现象：换系统后分隔符不一致，路径拼接出错。
-   原因：没用跨平台路径对象。
-   怎么避免：用 Path 斜杠拼接，取部件用属性方法。
+1. **用字符串拼路径**
+   现象：Windows 上反斜杠转义出错。
+   怎么避免：全程 `Path` + `/` 运算符。
 
-2. **字典计数反复判空**
-   现象：累加前写 if 键不存在再初始化，代码冗长易错。
-   原因：没用 collections 现成结构。
-   怎么避免：计数用 Counter，分组累加用 defaultdict。
+2. **`datetime.now()` 裸用**
+   现象：两台机器日志时间对比差 8 小时。
+   怎么避免：UTC 或显式 `ZoneInfo`。
 
-3. **JSON 中文被转义**
-   现象：输出里中文变成一串 u 开头转义。
-   原因：dumps 默认 ensure_ascii 为 True。
-   怎么避免：传 ensure_ascii=False 保留中文，注意文件编码。
+3. **`subprocess` 拼 shell 字符串**
+   现象：路径带空格就崩，且有注入风险。
+   怎么避免：列表参数，`shell=False`。
 
-4. **自己解析命令行参数**
-   现象：必填校验、类型转换、帮助文本都要手写。
-   原因：没用 argparse。
-   怎么避免：参数定义交给 argparse，复用类型转换与帮助生成。
+4. **正则不加 `re.compile` 复用**
+   现象：循环里重复编译，慢几倍。
+   怎么避免：模块级 `PAT = re.compile(...)`。
 
-5. **纯数据类手写构造与比较**
-   现象：类里一大段样板 __init__ 与 __repr__。
-   原因：没用 dataclass。
-   怎么避免：只装字段的数据用 @dataclass，复杂行为再写普通类。
+5. **IO 密集用多进程**
+   现象：进程数一多，内存爆、启动慢。
+   怎么避免：IO 用线程，CPU 才用进程。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 会用 pathlib.Path 拼接路径并取 name、suffix、parent
-[ ] 会用 Counter 做元素计数与 Top 统计
-[ ] 会用 defaultdict 自动建默认容器做分组累加
-[ ] 认得 chain、islice、groupby、product 等 itertools 工具
-[ ] 会用 json dumps/loads 与 dump/load，注意 ensure_ascii=False
-[ ] 知道 JSON 解析失败抛 JSONDecodeError 需处理
-[ ] 会用 argparse 定义位置参数、选项、类型与必填
-[ ] 会用 @dataclass 简化纯数据类的样板方法
-[ ] 理解标准库优先，专项需求再选成熟第三方库
-[ ] 有练习目录，敢把一段手写的路径、计数或参数解析换成标准库写法
-```
+**要点**
+
+- `pathlib` 取代 `os.path`，`/` 拼路径跨平台；
+- `json.dumps(..., ensure_ascii=False)` 才保留中文；
+- 时间必须带时区，跨机器比较统一 UTC；
+- 正则用命名分组 + 预编译；
+- 工具脚本三件套：`argparse`、`logging`、`sys.exit(码)`；
+- IO 密集线程、CPU 密集进程。
+
+**练习**
+
+1. 用 `pathlib` 递归找出某目录下大于 100MB 的文件并按大小排序。
+2. 写一个把 CSV 转成 JSON 的脚本，支持 `--indent` 参数。
+3. 给 `apache_status.py` 加 `--since` 参数，只统计某时间之后的请求。
+4. 用 `ThreadPoolExecutor` 并发检查 20 个主机的 22 端口，输出在线列表。
+5. 用 `logging` 把日志同时写到文件和终端，并区分 INFO/WARNING 级别。

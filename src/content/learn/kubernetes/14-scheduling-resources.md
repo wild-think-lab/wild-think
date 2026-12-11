@@ -1,8 +1,8 @@
 ---
-title: 第 14 章 · 调度与资源治理：让 Pod 落在该在的节点
+title: 第 14 章 · 调度与资源治理：让 Pod 落在该在的节点（手把手）
 module: 熟练篇
-summary: 分清 requests 与实际用量，掌握调度亲和、污点容忍、HPA 前提与装箱率成本视角。
-minutes: 50
+summary: 从"Pod 一直 Pending"讲起，弄懂 requests/limits 与调度器的关系，再用 nodeSelector、亲和反亲和、污点容忍把 Pod 放到该去的地方，最后配上 HPA 与装箱率视角。
+minutes: 120
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,206 +10,466 @@ minutes: 50
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
-- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
-- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
-
-**还没有集群？** 两种方式：
-
-- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
-- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
-
-> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
-
-## 一、先弄懂它是什么
-
-把调度想成仓库排工位：任务按资源需求、节点约束与分布规则落到合适机器，治理则限定每个团队最多占多少、默认留多少，防止单机被挤爆。本章从治理视角讲配额、QoS 驱逐、分布约束与扩展资源，调度器过滤打分的基础机制另有章节。
-
-一句话定义：本章讲 `ResourceQuota` 与 `LimitRange` 的分工、三档 QoS 与驱逐顺序、节点压力驱逐阈值、`topologySpreadConstraints` 与反亲和组合、大页/GPU 等扩展资源声明、`kubectl describe node` 看已分配与超卖。边界：不重复过滤/打分流程与探针基础。
-
-### 资源治理要解决什么
-
-没有治理时，单个业务可在命名空间占满 CPU 内存，节点超卖后整机压力陡增；小容器不设默认限额，调度预留也无从估算。治理分两层：配额限总量，限额规范单容器默认值。配合 QoS 驱逐顺序与节点压力阈值，资源紧张时按优先级牺牲低保障负载，保住关键服务。治理规则要按团队与环境落地，而不是全集群一刀切。
-
-### ResourceQuota 与 LimitRange 分工
-
-`ResourceQuota` 在命名空间层面限定总量：可申请的 CPU/内存总量、Pod 数量、服务与镜像拉取秘钥数量等；超出配额新 Pod 无法调度。`LimitRange` 给命名空间内容器设默认 requests/limits 与取值范围：未写资源的容器补默认值，或限制单容器最大最小额度。配额管"团队最多占多少"，限额管"单个容器默认留多少"；两者配合，既防整体挤占，又避免小容器无预留。
-
-### QoS 三档与驱逐顺序
-
-按 requests/limits 关系分三档 QoS：Guaranteed（requests=limits 且 CPU/内存都设）保障最高；Burstable（有 requests 但小于 limits）居中；BestEffort（不设 requests/limits）保障最低。节点内存压力下，kubelet 按 QoS 从低到高驱逐：先 BestEffort，再 Burstable 按超用程度，最后才动 Guaranteed。CPU 压力一般不直接驱逐，更多表现为限流。关键服务应争取 Guaranteed，避免资源紧张时先被牺牲。
-
-### 节点压力驱逐阈值
-
-节点内存、磁盘、PID 等达到阈值触发压力驱逐，阈值在 kubelet 配置：`memory.available`、`nodefs.available`、`imagefs.available` 等。驱逐分软阈值（宽限观察）与硬阈值（立即驱逐）。节点磁盘写满会让 Pod 无法写日志、运行时异常；PID 耗尽影响新进程启动。`describe node` 的 Conditions 与事件标出压力类型；驱逐后 Pod 被重调度，要看是否在其他节点落地。
-
-### 亲和/反亲和与拓扑分布
-
-反亲和把同服务副本分散到不同节点，避免单节点故障整组失联；`topologySpreadConstraints` 按节点、可用区等拓扑维度控制副本均衡，避免扎堆。反亲和约束副本不与同类副本同处一个拓扑域；拓扑分布约束定义最大不均衡度（maxSkew）与拓扑键。两者组合：反亲和防同点，分布约束保均衡。约束过严会导致小集群 Pod Pending，要结合节点规模调阈值。
-
-### 扩展资源与装箱率超卖
-
-GPU、大页（hugepages）、特殊网卡属于扩展资源，在 Pod 资源段显式声明，节点可分配量由 kubelet 上报。大页要在节点预留并按大小声明；GPU 按卡数申请，不与普通 CPU 混算。装箱率看已分配 requests 占节点可分配的比例，超卖指 requests 之和超过实际容量——CPU 可一定程度超卖（突发），内存超卖在压力时直接 OOM。`describe node` 的 Allocated resources 列 requests 与 limits 占比，据此评估装箱与超卖风险。
-
-## 二、动手：看清用量、约束位置并算清成本
-
-1. 看节点已分配与超卖：
-
-describe node 读 Allocated resources，核对 requests 占比与扩展资源。
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| 集群 | **≥ 2 个可调度节点** | 单节点看不出亲和效果 |
+| metrics-server | 已装（HPA 需要） | 后面单独装 |
+| kubectl | 可用 | `kubectl top nodes` 能用更好 |
+| 权限 | cluster-admin | 要给节点打标签/污点 |
 
 ```bash
-kubectl describe node <node>
-# 预期：Allocated resources 列 CPU/内存 requests、limits 与百分比
-kubectl describe node <node> | grep -A6 "Allocated resources"
-# 预期：GPU/大页等扩展资源单独列在可分配与已分配行
+kubectl get nodes -o wide
+# 预期：至少 2 个 Ready 节点
+
+kubectl describe node <任一节点> | grep -A6 "Allocatable"
+# 预期：能看到 cpu / memory / pods 的可用量
 ```
+
+**只有一个节点**：`kind` 起 3 节点集群（`kind create cluster --config kind-3.yaml`），或用第 11 章 kubeadm 加一台 worker。
+
+## 一、先弄懂：调度器在看什么
+
+调度分两步：**过滤（能不能放）→ 打分（放哪更好）**。
+
+```
+Pending
+  │ 1. 资源够吗（requests ≤ Allocatable - 已分配）
+  │ 2. 标签/亲和满足吗
+  │ 3. 污点能容忍吗
+  ▼
+过滤后剩下的节点 → 打分 → 选最高分 → 绑定
+```
+
+### requests 与 limits 是两件不同的事
+
+| 字段 | 谁在用 | 作用 |
+| --- | --- | --- |
+| `requests.cpu/memory` | **调度器** | 决定 Pod 能不能落到这个节点 |
+| `limits.cpu` | kubelet/cgroup | 超了被 **throttle**（限流，不杀） |
+| `limits.memory` | kubelet/cgroup | 超了被 **OOMKilled**（杀进程） |
+
+**最关键的一句**：调度器只按 `requests` 算，不看实际用量。所以 `requests` 写太小会导致节点超卖、实际跑起来互相挤；写太大则明明有空闲也调度不进去。
+
+### QoS 三类
+
+| QoS | 条件 | 被驱逐优先级 |
+| --- | --- | --- |
+| Guaranteed | 所有容器 requests == limits | 最低（最后被杀） |
+| Burstable | 有 requests 但不等 limits | 中 |
+| BestEffort | 完全没写 requests/limits | 最高（最先被杀） |
+
+生产核心服务用 Guaranteed，批处理可以 BestEffort。
+
+### Pending 的六大原因（先记住这张表）
+
+| 原因 | `describe pod` 里的 Events |
+| --- | --- |
+| 资源不足 | `Insufficient cpu` / `Insufficient memory` |
+| 节点选择器无匹配 | `node(s) didn't match Pod's node affinity/selector` |
+| 污点不容忍 | `node(s) had untolerated taint` |
+| 反亲和冲突 | `node(s) didn't match pod anti-affinity rules` |
+| 端口占用（hostPort） | `node(s) didn't have free ports` |
+| 卷无法挂载 | `node(s) had volume node affinity conflict` |
+
+## 二、动手 A：亲眼看到 requests 怎么影响调度
+
+### 第 1 步：看节点可分配量
 
 ```bash
-kubectl get nodes -o custom-columns=NAME:.metadata.name,CPU:.status.allocatable.cpu,MEM:.status.allocatable.memory
+kubectl get nodes
+kubectl describe node $(kubectl get nodes -o jsonpath='{.items[0].metadata.name}') \
+  | sed -n '/Allocatable/,/System Info/p'
+# 预期：cpu: 例如 4，memory: 例如 8Gi
 ```
 
-2. 配命名空间配额与默认限额：
+### 第 2 步：写一个明确 requests 的 Pod
 
-配额限总量，LimitRange 补默认 requests/limits 与范围。
-
-```yaml
-# resourcequota.yaml
+```bash
+cat > big-pod.yaml <<'EOF'
 apiVersion: v1
-kind: ResourceQuota
-metadata: { name: app-quota, namespace: app }
+kind: Pod
+metadata:
+  name: big
 spec:
-  hard:
-    requests.cpu: "8"
-    requests.memory: 16Gi
-    pods: "20"
+  containers:
+    - name: app
+      image: nginx:1.27-alpine
+      resources:
+        requests:
+          cpu: "3"
+          memory: "6Gi"
+        limits:
+          cpu: "3"
+          memory: "6Gi"
+EOF
+
+kubectl apply -f big-pod.yaml
+kubectl get pod big
+# 预期：Pending（大多数测试集群单节点不够 3C6G）
 ```
 
-```yaml
-# limitrange.yaml
+```bash
+kubectl describe pod big | sed -n '/Events/,$p'
+# 预期：0/2 nodes are available: 2 Insufficient cpu, 2 Insufficient memory
+```
+
+**这条 Events 就是调度的全部真相**：不是"没资源"，而是"没有节点能同时满足 cpu 和 memory 的 requests"。
+
+### 第 3 步：调小 requests 立刻调度成功
+
+```bash
+kubectl delete pod big --force --grace-period=0
+sed -i 's/cpu: "3"/cpu: "100m"/; s/memory: "6Gi"/memory: "128Mi"/g' big-pod.yaml
+kubectl apply -f big-pod.yaml
+kubectl get pod big -o wide
+# 预期：Running，NODE 列有节点名
+
+kubectl delete pod big
+```
+
+### 第 4 步：验证 limits 超限的两种死法
+
+**内存超限 → OOMKilled：**
+
+```bash
+cat > oom.yaml <<'EOF'
 apiVersion: v1
-kind: LimitRange
-metadata: { name: app-limit, namespace: app }
+kind: Pod
+metadata:
+  name: oom
 spec:
-  limits:
-  - type: Container
-    defaultRequest: { cpu: "100m", memory: "128Mi" }
-    default: { cpu: "200m", memory: "256Mi" }
-    max: { cpu: "2", memory: "2Gi" }
+  containers:
+    - name: hog
+      image: polinux/stress
+      command: ["stress"]
+      args: ["--vm", "1", "--vm-bytes", "200M", "--vm-hang", "1"]
+      resources:
+        limits:
+          memory: "64Mi"
+EOF
+
+kubectl apply -f oom.yaml
+sleep 30
+kubectl get pod oom
+# 预期：OOMKilled / CrashLoopBackOff
+kubectl describe pod oom | grep -i -A2 "Last State"
+# 预期：Reason: OOMKilled
 ```
+
+**CPU 超限 → 被限流（不杀）：**
 
 ```bash
-kubectl apply -f resourcequota.yaml -f limitrange.yaml
-kubectl get quota,limitrange -n app
-# 预期：配额与限额在命名空间生效
+kubectl run cpu-hog --image=busybox --restart=Never -- \
+  sh -c 'while true; do :; done' --overrides='
+{"spec":{"containers":[{"name":"cpu-hog","image":"busybox","command":["sh","-c","while true; do :; done"],
+"resources":{"limits":{"cpu":"100m"}}}]}}'
+sleep 20
+kubectl top pod cpu-hog 2>/dev/null
+# 预期：CPU 大约 100m，不会更高（被 throttle）
+kubectl delete pod cpu-hog --force --grace-period=0
 ```
 
-3. 核对 Pod QoS 档位：
+**记忆点**：CPU 是"压缩型资源"（限流），内存是"不可压缩型"（杀）。
 
-按 requests/limits 关系判断 Guaranteed/Burstable/BestEffort。
+## 三、动手 B：把 Pod 放到指定节点
+
+### 第 1 步：给节点打标签
 
 ```bash
-kubectl get pod <pod> -n app -o jsonpath='{.status.qosClass}'
-# 预期：Guaranteed / Burstable / BestEffort
+NODES=($(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'))
+kubectl label node ${NODES[0]} disk=ssd tier=frontend
+kubectl label node ${NODES[1]} disk=hdd tier=backend
+kubectl get nodes -L disk,tier
+# 预期：两列标签都出现
 ```
 
-关键服务配成 Guaranteed；BestEffort 容器在内存压力下最先被驱逐。
+### 第 2 步：nodeSelector（最简单）
 
-4. 配反亲和与拓扑分布：
+```bash
+cat > ssd-pod.yaml <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: on-ssd
+spec:
+  nodeSelector:
+    disk: ssd
+  containers:
+    - name: app
+      image: nginx:1.27-alpine
+EOF
 
-副本分散节点，按拓扑域均衡，约束匹配集群规模。
+kubectl apply -f ssd-pod.yaml
+kubectl get pod on-ssd -o wide
+# 预期：NODE 是打了 disk=ssd 的那台
+```
 
-```yaml
+**改标签后 Pod 不会自动迁移**：nodeSelector 只在调度时判断一次。
+
+### 第 3 步：nodeAffinity（更灵活，支持运算符）
+
+```bash
+cat > affinity-pod.yaml <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: affinity
 spec:
   affinity:
-    podAntiAffinity:
+    nodeAffinity:
       requiredDuringSchedulingIgnoredDuringExecution:
-      - labelSelector:
-          matchLabels: { app: order-api }
-        topologyKey: kubernetes.io/hostname
-  topologySpreadConstraints:
-  - maxSkew: 1
-    topologyKey: topology.kubernetes.io/zone
-    whenUnsatisfiable: ScheduleAnyway
-    labelSelector:
-      matchLabels: { app: order-api }
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: tier
+                operator: In
+                values: ["frontend", "backend"]
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 80
+          preference:
+            matchExpressions:
+              - key: disk
+                operator: In
+                values: ["ssd"]
+  containers:
+    - name: app
+      image: nginx:1.27-alpine
+EOF
+
+kubectl apply -f affinity-pod.yaml
+kubectl get pod affinity -o wide
+# 预期：优先落在同时满足 tier 与 disk=ssd 的节点
+```
+
+| 类型 | 不满足时 |
+| --- | --- |
+| `requiredDuring...` | 不调度（Pending） |
+| `preferredDuring...` | 仍调度，只是打分低 |
+
+### 第 4 步：podAntiAffinity 做高可用打散
+
+```bash
+cat > spread.yaml <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-spread
+spec:
+  replicas: 4
+  selector:
+    matchLabels: {app: web-spread}
+  template:
+    metadata:
+      labels: {app: web-spread}
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels: {app: web-spread}
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: app
+          image: nginx:1.27-alpine
+          resources:
+            requests: {cpu: "50m", memory: "64Mi"}
+EOF
+
+kubectl apply -f spread.yaml
+sleep 10
+kubectl get pod -l app=web-spread -o wide
+# 预期：4 个 Pod 尽量分散在不同节点
+```
+
+**把 `preferred` 改成 `required`**：节点数少于副本数时会出现 Pending，这是"强制打散"的代价。
+
+### 第 5 步：污点与容忍（节点主动拒绝）
+
+```bash
+# 给一台节点打污点：只接受能容忍的 Pod
+kubectl taint node ${NODES[1]} dedicated=backend:NoSchedule
+kubectl describe node ${NODES[1]} | grep -A2 Taints
+# 预期：dedicated=backend:NoSchedule
 ```
 
 ```bash
-kubectl get pods -n app -o wide
-# 预期：副本分散在不同节点/可用区，无扎堆
-```
-
-5. 声明扩展资源并评估装箱：
-
-GPU/大页按需申请，结合 requests 占比判断超卖。
-
-```yaml
-# 扩展资源声明片段
-resources:
-  requests:
-    cpu: "1"
-    memory: 2Gi
-    nvidia.com/gpu: "1"
-  limits:
-    nvidia.com/gpu: "1"
+# 普通 Pod 不会再落到这台
+kubectl run plain --image=nginx:1.27-alpine
+kubectl get pod plain -o wide
+# 预期：落在没有污点的那台
+kubectl delete pod plain
 ```
 
 ```bash
-# 节点压力 Conditions 与驱逐事件
-kubectl describe node <node> | grep -A4 Conditions
+cat > tolerating.yaml <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: backend-only
+spec:
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: backend
+      effect: NoSchedule
+  nodeSelector:
+    tier: backend
+  containers:
+    - name: app
+      image: nginx:1.27-alpine
+EOF
+
+kubectl apply -f tolerating.yaml
+kubectl get pod backend-only -o wide
+# 预期：落在打了污点的那台
 ```
 
-## 三、判据表
+**容忍 ≠ 指定**：tolerations 只是"允许"，要真落上去还得配 nodeSelector/affinity。
+
+| effect | 含义 |
+| --- | --- |
+| `NoSchedule` | 新 Pod 不调度，已有的不动 |
+| `PreferNoSchedule` | 尽量不调度 |
+| `NoExecute` | 新 Pod 不调度，已有 Pod 被驱逐 |
+
+**取消污点**：`kubectl taint node <name> dedicated=backend:NoSchedule-`
+
+## 四、动手 C：HPA 与装箱率
+
+### 第 1 步：装 metrics-server
+
+```bash
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+# kind/自签证书集群需要加 --kubelet-insecure-tls
+kubectl -n kube-system patch deploy metrics-server --type=json \
+  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+
+kubectl -n kube-system rollout status deploy/metrics-server --timeout=120s
+kubectl top nodes
+# 预期：打印 CPU/MEM 用量
+```
+
+**`error: Metrics API not available`**：metrics-server Pod 没 Running，或证书校验失败（加 `--kubelet-insecure-tls`）。
+
+### 第 2 步：给 Deployment 加 requests 并配 HPA
+
+```bash
+cat > hpa-demo.yaml <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: php-apache
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {run: php-apache}
+  template:
+    metadata:
+      labels: {run: php-apache}
+    spec:
+      containers:
+        - name: php-apache
+          image: registry.k8s.io/hpa-example
+          ports: [{containerPort: 80}]
+          resources:
+            requests: {cpu: "200m"}
+            limits: {cpu: "500m"}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: php-apache
+spec:
+  selector: {run: php-apache}
+  ports: [{port: 80}]
+EOF
+
+kubectl apply -f hpa-demo.yaml
+kubectl autoscale deployment php-apache --cpu-percent=50 --min=1 --max=6
+kubectl get hpa
+# 预期：TARGETS 显示 <unknown>/50% 一会儿后变成具体百分比
+```
+
+### 第 3 步：压一下看扩容
+
+```bash
+kubectl run load --rm -it --image=busybox --restart=Never -- \
+  sh -c "while true; do wget -q -O- http://php-apache; done"
+# 另开终端
+kubectl get hpa -w
+# 预期：TARGETS 超过 50%，REPLICAS 从 1 涨到 2、4…
+```
+
+**HPA 不动**：Deployment 没写 `requests.cpu`（HPA 算不出百分比），或 metrics-server 没数据。
+
+### 第 4 步：看装箱率
+
+```bash
+kubectl describe node ${NODES[0]} | sed -n '/Allocated resources/,/Events/p'
+# 预期：CPU Requests 与 Memory Requests 的百分比
+```
+
+| 装箱率 | 含义 | 建议 |
+| --- | --- | --- |
+| < 40% | 浪费严重 | 合并节点或调大 requests |
+| 60%–80% | 健康 | 保持 |
+| > 90% | 随时 Pending | 扩容或降 requests |
+
+**Requests 是"预订"，不是"实际用"**：装箱率按 requests 算，与 `kubectl top` 的实际用量是两个数，两个都要看。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 新 Pod 一直 Pending | 配额打满、约束过严或节点余量不足 | describe pod Events，查 Quota、亲和约束与节点 Allocated resources |
-| 内存紧张先丢关键服务 | 关键 Pod 是 BestEffort/Burstable | 查 qosClass，关键服务提为 Guaranteed |
-| 同服务副本挤在一个节点 | 缺反亲和或分布约束 | get pods -o wide 看节点分布，补 antiAffinity/spread |
-| 节点磁盘/内存压力驱逐 | 达 kubelet 驱逐阈值 | describe node Conditions，查可用资源与驱逐事件 |
-| GPU Pod 调度不上 | 扩展资源未上报或声明不匹配 | 节点可分配 GPU 量与 Pod 申请卡数核对 |
-| 小容器无预留估算不准 | 命名空间缺 LimitRange 默认值 | 补默认 requests/limits 与取值范围 |
-| 装箱率虚高实际超卖 | requests 之和超容量，内存被高估 | 对照 Allocated resources，区分 CPU 超卖与内存 OOM 风险 |
+| Pending + `Insufficient cpu` | requests 超过节点剩余 | `describe node` 的 Allocated |
+| Pending + `didn't match node selector` | 标签写错或没打 | `get nodes --show-labels` |
+| Pending + `untolerated taint` | 节点有污点 | `describe node` Taints |
+| 两个副本在同一节点 | 只用了 `preferred` 反亲和 | 改 `required` 或加 topologySpread |
+| Pod 被反复杀 | 内存 limit 太小 | `Last State: OOMKilled` |
+| CPU 打不满 | 被 limit throttle | `kubectl top` 与 limit 对比 |
+| HPA 一直 unknown | 没 requests 或没 metrics | `kubectl top pods` |
+| 节点 NotReady 后 Pod 不动 | 没有驱逐容忍时间 | 看 taint `node.kubernetes.io/unreachable` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **命名空间不配配额放任占资源**
-   现象：单个业务占满节点资源，连累同命名空间其他负载。
-   原因：缺 ResourceQuota 总量约束。
-   怎么避免：按团队配 CPU/内存/Pod 数量上限，超限阻止新调度。
+1. **不写 requests**
+   现象：节点超卖，一堆 Pod 挤在一起互相抢 CPU。
+   怎么避免：所有生产工作负载都写 requests，核心服务用 Guaranteed。
 
-2. **关键服务留成 BestEffort**
-   现象：节点内存压力时关键 Pod 最先被驱逐。
-   原因：没设 requests/limits，QoS 保障最低。
-   怎么避免：关键服务 requests=limits 提为 Guaranteed。
+2. **requests 拍脑袋写很大**
+   现象：节点明明空闲却 Pending。
+   怎么避免：按实测 P95 用量 × 1.2 定 requests，定期复核。
 
-3. **反亲和/分布约束配得过严**
-   现象：小集群副本无处可放，Pod 持续 Pending。
-   原因：拓扑域数量少于副本数，约束不可满足。
-   怎么避免：结合节点与可用区规模调 maxSkew 与规则类型。
+3. **把 tolerations 当成 nodeSelector**
+   现象：以为加了容忍就会落到那台节点。
+   怎么避免：容忍只解除限制，落点还要靠 nodeSelector/affinity。
 
-4. **把 CPU 超卖经验套到内存**
-   现象：内存 requests 之和超容量，压力下批量 OOM。
-   原因：混淆两类资源的超卖性质。
-   怎么避免：CPU 可适度超卖，内存按实际预留，describe node 评估占比。
+4. **反亲和全用 required**
+   现象：副本数 > 节点数时永远 Pending。
+   怎么避免：用 `preferred`，或 `topologySpreadConstraints` 配 `whenUnsatisfiable: ScheduleAnyway`。
 
-5. **扩展资源按普通资源申请**
-   现象：GPU/大页 Pod 调度不上或资源对不上。
-   原因：未在资源段显式声明扩展资源。
-   怎么避免：按节点上报的扩展资源键名声明，核对可分配量。
+5. **HPA 配了但没 requests**
+   现象：`TARGETS` 一直 `<unknown>`。
+   怎么避免：HPA 依赖 requests.cpu 算百分比，先写 requests。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] ResourceQuota 限定命名空间 CPU/内存/Pod 总量
-[ ] LimitRange 给容器默认 requests/limits 并设最大最小范围
-[ ] 关键服务 qosClass 为 Guaranteed，BestEffort 容器有评估
-[ ] 理解三档 QoS 驱逐顺序：BestEffort 先于 Burstable 先于 Guaranteed
-[ ] 节点内存/磁盘/PID 驱逐阈值清楚，Conditions 可定位压力类型
-[ ] 副本配反亲和分散节点，topologySpreadConstraints 保拓扑均衡
-[ ] 约束阈值匹配集群节点与可用区规模，不导致 Pending
-[ ] GPU、大页等扩展资源显式声明，与节点上报量一致
-[ ] describe node 能读懂 Allocated resources 的 requests/limits 占比
-[ ] 装箱率与超卖风险分开评估，内存预留不照搬 CPU 超卖
-```
+**要点**
+
+- 调度只看 `requests`，`limits` 管运行时限流/杀进程；
+- CPU 超限被 throttle，内存超限被 OOMKilled；
+- nodeSelector 最简单，nodeAffinity 支持运算符与软硬约束；
+- 污点由节点主动拒绝，容忍只是解除限制，不指定落点；
+- 打散优先用 `preferred` 或 topologySpread，`required` 易 Pending；
+- HPA 的前提是 requests + metrics-server。
+
+**练习**
+
+1. 造一个 requests 超大的 Pod，从 Events 读出 Insufficient，再调小跑起来。
+2. 给两个节点打不同标签，用 nodeAffinity 让 Pod 优先落在 SSD 节点。
+3. 4 副本用 `required` 反亲和放到 2 节点集群，观察 Pending 并解释。
+4. 给节点打 `NoExecute` 污点，观察已有 Pod 被驱逐的时间。
+5. 配 HPA 从 1 扩到 6，记录触发到就绪的总耗时。

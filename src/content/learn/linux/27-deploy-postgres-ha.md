@@ -1,8 +1,8 @@
 ---
-title: 第 27 章 · 部署 PostgreSQL 高可用集群
+title: 第 27 章 · 部署 PostgreSQL 高可用集群（Patroni + etcd）（手把手）
 module: 进阶篇
-summary: Patroni 加 etcd 搭一主两从库，HAProxy 读写分离，演练切换并备份。
-minutes: 50
+summary: 从"数据库单点会怎样"讲起，三台机器装 PG16 与 etcd、写 Patroni 配置、接 HAProxy 读写分离，最后演练主库宕机自动切换、原主回归降级，并把备份接上。
+minutes: 140
 ---
 
 ## 前置条件（先确认，再动手）
@@ -10,163 +10,511 @@ minutes: 50
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **系统**：Rocky Linux 9 / Ubuntu 22.04 及以上，能 `sudo`
-- **网络**：能访问软件源（内网源也行）
-- **前置章节**：第 2 章（弄一台能随便折腾的机器）、第 6 章（软件包管理）
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| 机器 | **3 台**（2C4G、40G 盘） | `pg1/pg2/pg3`，角色可互换 |
+| PostgreSQL | 16 | 三台版本必须一致 |
+| etcd | 3.5 | 三台各一个，组成集群 |
+| Patroni | 3.2+ | 负责选主与切换 |
+| HAProxy | 任意 2.x | **可放第 4 台或其中一台** |
 
-**两条路线，任选一条**：
+### 三台统一准备（每台都做）
 
-- **路线 A（推荐，本章按这条写）**：裸机或虚拟机，用 `dnf`/`apt` 直接装服务，`systemctl` 管理。
-- **路线 B（用容器练）**：先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker，用 `docker run` 起同样的服务。**注意：容器里没有 systemd**，凡是 `systemctl` 的步骤要改成 `docker run`/`docker restart`，本章会逐处标注。
+```bash
+sudo hostnamectl set-hostname pg1     # pg2/pg3 各自改
+sudo tee -a /etc/hosts <<'EOF'
+192.168.56.21 pg1
+192.168.56.22 pg2
+192.168.56.23 pg3
+EOF
 
-> 不会 Docker 不影响学习：路线 A 是主线，路线 B 只是给已有 Docker 的人省事。
+sudo systemctl disable --now firewalld 2>/dev/null
+sudo systemctl disable --now ufw 2>/dev/null
+sudo setenforce 0 2>/dev/null || true
+```
 
-## 一、先弄懂它是什么
+**生产环境请改成放行端口**：5432（PG）、2379/2380（etcd）、8008（Patroni API）、5000/5001（HAProxy 读写）。
 
-把 PostgreSQL 高可用想成一支值班团队：主库接写，备库按流水账（WAL）同步跟抄，选主机制在主库倒下时推一名备库顶上，浮动地址把应用引到新主，备份与归档保证翻车后能重建。本章讲三节点流复制拓扑（一主、同步备、异步备）、同步复制参数对可用性的代价、Patroni 加 etcd 或 repmgr 的选主与 pg_rewind 回退、VIP 与连接串、切换演练与脑裂防护，以及 pgBackRest 备份和 WAL 归档。单机安装与基础调优另有章节，这里聚焦高可用的复制、切换与可恢复性。
+### 装 PostgreSQL 16（每台）
 
-### 高可用拓扑与流复制
+```bash
+# Rocky / Alma 9：先把 PGDG 源加进来，系统自带的 13 太旧
+sudo dnf install -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-x86_64/pgdg-redhat-repo-latest.noarch.rpm
+sudo dnf -qy module disable postgresql
+sudo dnf install -y postgresql16-server postgresql16-contrib
 
-流复制里主库产生 WAL 日志，通过网络把日志流发给备库重放，备库保持与主库接近一致。典型三节点为一个主库、一个同步备、一个异步备：同步备确认收到日志后再应答主库，异步备只尽力追赶。备库默认只读，承接读分流或故障接管。复制连接靠主库上的复制用户与备库的 primary 连接配置；拓扑上节点要时间同步、网络互通，复制槽与延迟纳入监控。主库故障后由选主组件决定谁提升为主，而不是备库自行抢主。备库落后过多时要先追平日志再参与接管，延迟与回放状态持续纳入监控面板，避免提升一个数据陈旧的节点。
+# Ubuntu 22.04：系统源自带 14，要 16 需加 PGDG
+sudo apt install -y curl ca-certificates
+sudo install -d /usr/share/postgresql-common/pgdg
+sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc -fL https://www.postgresql.org/media/keys/ACCC4CF8.asc
+echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+sudo apt update && sudo apt install -y postgresql-16
+```
 
-### 同步复制与可用性代价
+**系统自带的 PG 不要用**：Debian/Ubuntu 自带 14/15，与 Patroni 3.2 的兼容性和插件版本容易对不上。**CentOS 7 不建议**：glibc 太旧，PG16 官方已不提供 EL7 包，请换 Rocky 9 或 Ubuntu 22.04。
 
-`synchronous_standby_names` 指定参与同步应答的备库名单，`synchronous_commit` 控制提交等待的强度。设为同步提交时，主库提交要等同步备确认落盘，数据更不易丢，但同步备或网络抖动会拖慢主库提交，甚至让主库在多数备不可用时无法写入。异步提交延迟低、可用性好，但主库故障时可能丢失尚未送达的事务。取舍看数据安全与可用性优先级：核心账务偏同步，可容忍少量丢失的业务可放宽。同步备数量与名单要按拓扑配置，避免把异步备误列入同步名单。
+```bash
+psql --version
+# 预期：psql (PostgreSQL) 16.x
+```
 
-### 选主组件与 pg_rewind
+**先别启动 PG 服务**：Patroni 要接管数据目录，手工初始化的库会和它冲突。
 
-人工记主库状态不可靠，生产用高可用组件自动选主：Patroni 配合 etcd 或 Consul 存集群状态与 leader 锁，repmgr 提供监视与故障切换脚本。组件定时探活主库，判定失效后把合格备库提升为新主，并刷新配置与入口。旧主库恢复重新加入时，可能已与新主分叉，`pg_rewind` 把旧主回退到分叉点再从新主追日志，避免直接以旧身份回切造成数据错乱。选主要配健康检查间隔、故障判定阈值与 fencing，防止误判切换。
+```bash
+sudo systemctl stop postgresql-16 2>/dev/null
+sudo systemctl disable postgresql-16 2>/dev/null
+sudo systemctl stop postgresql 2>/dev/null
+sudo systemctl disable postgresql 2>/dev/null
 
-### VIP 与连接入口
+# 清掉自动创建的数据目录，交给 Patroni 初始化
+sudo rm -rf /var/lib/pgsql/16/data 2>/dev/null
+sudo rm -rf /var/lib/postgresql/16/main 2>/dev/null
+```
 
-应用不应直连固定主库 IP，否则切换后要改连接串。浮动 VIP（虚拟 IP）挂在当前主库上，组件选主成功后把 VIP 漂移到新主；应用始终连 VIP 或由代理（HAProxy、连接池）按健康状态路由到主库。连接串区分读写入口与只读入口：写走主库 VIP，读可分流到备库。VIP 漂移依赖节点间可达与抢主防护；代理侧要健康检查主库可写，不把流量指向只读备库。切换时应用连接短暂中断，靠连接池重试与入口刷新承接。
+## 一、先弄懂：高可用到底在解决什么
 
-### 切换演练与脑裂防护
+单机 PostgreSQL 的三个致命点：**机器挂了库就没了、磁盘坏了数据没了、主库写满没法扩**。
 
-脑裂指两个节点都自认主库，同时接受写入，造成分叉。防护手段包括：选主锁由外部共识存储持有，只有拿到锁的节点能当主；fencing 在旧主失锁后阻断其写入（隔离、停库或拒连接）；多数派投票避免网络分区时少数侧自立为主。切换要定期演练：计划内切换主备，验证提升、VIP 漂移、应用回连与数据一致，再把旧主回退为备库。演练记录切换耗时、丢失点与失败回退步骤，不能只在故障时第一次操作。
+高可用要解决的是"**主库不可用时，多久能恢复写入**"，指标是两个：
 
-### 备份与 WAL 归档
+| 指标 | 含义 | 目标 |
+| --- | --- | --- |
+| RTO | 恢复服务所需时间 | 分钟级（自动切换 < 60s） |
+| RPO | 可能丢多少数据 | 0（同步复制）或秒级（异步） |
 
-高可用不等于备份：复制防节点故障，不防误删、误更新与逻辑损坏。pgBackRest 做全量与增量备份，配合 WAL 归档持续收齐日志，可按时间点恢复（PITR）。归档要把 WAL 及时送到独立存储，备份副本与数据库分开存放并定期校验可恢复。备份策略含全量周期、增量节奏、保留份数与归档时长；只留最近备份而不归档 WAL，无法恢复到任意时间点。定期做还原演练，确认备份与归档真能重建库。
+### 三个组件各干什么
 
-## 二、动手：搭一主两从并演练一次切换
+```
+        ┌──────── HAProxy ────────┐
+        │ 5000 写 → 主库          │
+        │ 5001 读 → 所有库        │
+        └───────────┬─────────────┘
+                    │
+     ┌──────────────┼──────────────┐
+     ▼              ▼              ▼
+   pg1            pg2            pg3       ← PostgreSQL + Patroni（每台一个）
+     │              │              │
+     └──── etcd 集群（3 节点选主仲裁）────┘
+```
 
-1. 搭三节点流复制拓扑，先打通复制连接：
+| 组件 | 职责 | 挂了会怎样 |
+| --- | --- | --- |
+| etcd | 存集群状态、做分布式锁 | 无仲裁，Patroni 拒绝切换（**保护数据，不是故障**） |
+| Patroni | 监控 PG、选主、promote/demote | 单台挂不影响集群，全靠 etcd 仲裁 |
+| HAProxy | 把流量导向主库/从库 | 应用连不上，但数据安全 |
 
-主库建复制用户，备库从基础备份拉起并指向主库追 WAL。
+**关键认知**：切换不是"最快的赢"，而是"拿到 etcd 锁的赢"。etcd 挂了 Patroni 会进入只读保护，这是设计如此。
 
-```sql
--- 主库：创建复制用户
-CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD 'Repl-2026';
+### 同步复制 vs 异步复制
+
+| 模式 | RPO | 风险 |
+| --- | --- | --- |
+| 异步 | 可能丢最后若干事务 | 主库挂了从库可能缺数据 |
+| 同步（`synchronous_mode: true`） | 0 | 从库慢会拖慢主库写入 |
+
+本章用**同步模式**，`synchronous_node_count: 1`（至少 1 个从库确认）。
+
+## 二、动手 A：装 etcd 三节点（每台）
+
+### 第 1 步：装 etcd
+
+```bash
+# Rocky / Alma
+sudo dnf install -y epel-release && sudo dnf install -y etcd
+# Ubuntu / Debian
+sudo apt update && sudo apt install -y etcd-server etcd-client
+
+etcd --version | head -2
+# 预期：etcd Version: 3.5.x
+```
+
+**Ubuntu 装的是 `etcd` 不是 `etcd-server`** 时以 `apt search etcd` 结果为准；如果源里没有，用官方二进制包解压到 `/usr/local/bin`。
+
+### 第 2 步：配置（以 pg1 为例）
+
+```bash
+sudo mkdir -p /var/lib/etcd
+sudo tee /etc/etcd/etcd.conf >/dev/null <<'EOF'
+ETCD_NAME="pg1"
+ETCD_DATA_DIR="/var/lib/etcd"
+ETCD_LISTEN_PEER_URLS="http://192.168.56.21:2380"
+ETCD_LISTEN_CLIENT_URLS="http://192.168.56.21:2379,http://127.0.0.1:2379"
+ETCD_INITIAL_ADVERTISE_PEER_URLS="http://192.168.56.21:2380"
+ETCD_ADVERTISE_CLIENT_URLS="http://192.168.56.21:2379"
+ETCD_INITIAL_CLUSTER="pg1=http://192.168.56.21:2380,pg2=http://192.168.56.22:2380,pg3=http://192.168.56.23:2380"
+ETCD_INITIAL_CLUSTER_STATE="new"
+ETCD_INITIAL_CLUSTER_TOKEN="patroni-cluster"
+EOF
+```
+
+pg2/pg3 把 `ETCD_NAME` 与四处 IP 换成自己的。
+
+### 第 3 步：启动并验证
+
+```bash
+sudo systemctl enable --now etcd
+sudo systemctl status etcd --no-pager | head -3
+# 预期：active (running)
+```
+
+三台都起来后：
+
+```bash
+ETCDCTL_API=3 etcdctl --endpoints=http://192.168.56.21:2379,http://192.168.56.22:2379,http://192.168.56.23:2379 member list
+# 预期：3 行，started true
 ```
 
 ```bash
-# 备库：从基础备份初始化数据目录，配置 primary_conninfo 指向主库
-# 预期：启动后进入 standby，pg_stat_replication 看到发送与接收连接
+ETCDCTL_API=3 etcdctl --endpoints=http://192.168.56.21:2379 endpoint health --cluster
+# 预期：三个 endpoint 都 healthy: true
 ```
 
-```sql
-SELECT application_name, state, sync_state FROM pg_stat_replication;
--- 预期：同步备 sync，异步备 async；延迟纳入监控
-```
+**只有 1 个 member 或 cluster state 一直不健康**：各台 `ETCD_INITIAL_CLUSTER` 不一致，或端口没通。
 
-节点时间同步、网络互通；复制延迟持续拉大先查网络与备库回放能力。
+## 三、动手 B：装 Patroni 并拉起一主两从
 
-2. 配同步复制参数，评估提交等待代价：
-
-按数据安全优先级定同步名单与提交级别。
-
-```ini
-# postgresql.conf
-synchronous_standby_names = 'FIRST 1 (sync-standby)'
-synchronous_commit = on
-```
-
-```sql
-SHOW synchronous_commit;
--- 预期：on 时提交等同步备确认；放宽为 local 或 off 会降低保障、提升可用
-```
-
-同步备不可用时主库写入会受阻；同步名单与节点角色对应，别把异步备列入同步。
-
-3. 接入选主组件，用 pg_rewind 处理回退旧主：
-
-Patroni 加 etcd 存 leader 锁，故障切换由组件判定；旧主回库先用 pg_rewind 回退分叉。
+### 第 1 步：装 Patroni
 
 ```bash
-# Patroni 成员配置指向 etcd 集群，leader 锁由共识存储持有
-# 预期：组件探活并维护 leader；failover 后新主提升，VIP 随之漂移
-pg_rewind --target-data=/var/lib/pgsql --source-server='host=new-primary'
-# 预期：旧主回退到分叉点，再作为备库追新主日志
+# Rocky / Alma
+sudo dnf install -y python3-pip
+sudo pip3 install --upgrade pip
+sudo pip3 install patroni[etcd3] psycopg2-binary
+# Ubuntu
+sudo apt install -y python3-pip
+sudo pip3 install --break-system-packages patroni[etcd3] psycopg2-binary
+
+patroni --version
+# 预期：3.2.x 或更高
 ```
 
-选主阈值、探活间隔与 fencing 按集群规模设定；避免网络分区时双侧自立为主。
+**Ubuntu 23+ 的 `--break-system-packages`**：这里装的是系统级服务（不是项目依赖），可接受；更规范的做法是建独立 venv 并用 systemd 指向它。
 
-4. 配 VIP 与连接入口，做一次计划内切换并验备份：
-
-应用连 VIP 或代理入口；演练切换、验证回连与一致，再核备份归档。
+### 第 2 步：写 Patroni 配置（每台相同，只有 `name` 不同）
 
 ```bash
-# 选主成功后把 VIP 漂移到新主；应用连接串指向 VIP，不写死单库 IP
-# 代理健康检查区分可写主库与只读备库
+sudo mkdir -p /etc/patroni /var/lib/patroni
+sudo tee /etc/patroni/patroni.yml >/dev/null <<'EOF'
+scope: pg-cluster
+namespace: /service/
+name: pg1
+
+restapi:
+  listen: 192.168.56.21:8008
+  connect_address: 192.168.56.21:8008
+
+etcd3:
+  hosts: 192.168.56.21:2379,192.168.56.22:2379,192.168.56.23:2379
+
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576
+    synchronous_mode: true
+    synchronous_node_count: 1
+    postgresql:
+      use_pg_rewind: true
+      parameters:
+        max_connections: 200
+        shared_buffers: 512MB
+        wal_level: replica
+        max_wal_senders: 10
+        max_replication_slots: 10
+        hot_standby: "on"
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+  pg_hba:
+    - host replication replicator 192.168.56.0/24 md5
+    - host all all 192.168.56.0/24 md5
+
+postgresql:
+  listen: 192.168.56.21:5432
+  connect_address: 192.168.56.21:5432
+  data_dir: /var/lib/patroni/data
+  bin_dir: /usr/pgsql-16/bin
+  authentication:
+    replication:
+      username: replicator
+      password: ChangeMe-2026
+    superuser:
+      username: postgres
+      password: ChangeMe-2026
+  parameters:
+    unix_socket_directories: /var/run/postgresql
+
+tags:
+  nofailover: false
+  noloadbalance: false
+  clonefrom: false
+EOF
+```
+
+pg2/pg3 改三处：`name:`、`restapi` 的两个地址、`postgresql` 的两个地址。
+
+**`bin_dir` 路径因发行版而异**，这个必须改对，不然 Patroni 找不到 `postgres`：
+
+| 发行版 | `bin_dir` |
+| --- | --- |
+| Rocky/Alma PGDG | `/usr/pgsql-16/bin` |
+| Ubuntu/Debian | `/usr/lib/postgresql/16/bin` |
+| 源码编译 | `/usr/local/pgsql/bin` |
+
+```bash
+# 确认路径对不对
+ls /usr/pgsql-16/bin/postgres 2>/dev/null || ls /usr/lib/postgresql/16/bin/postgres
+# 预期：打印存在的那个路径
+```
+
+### 第 3 步：权限与 systemd
+
+```bash
+sudo chown -R postgres:postgres /var/lib/patroni /etc/patroni
+
+sudo tee /etc/systemd/system/patroni.service >/dev/null <<'EOF'
+[Unit]
+Description=Patroni PostgreSQL HA
+After=network.target etcd.service
+Wants=etcd.service
+
+[Service]
+Type=simple
+User=postgres
+Group=postgres
+ExecStart=/usr/local/bin/patroni /etc/patroni/patroni.yml
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+```
+
+**`ExecStart` 路径**：`which patroni` 确认，`pip3 install` 通常装在 `/usr/local/bin/patroni`。
+
+```bash
+sudo mkdir -p /var/run/postgresql && sudo chown postgres:postgres /var/run/postgresql
+```
+
+### 第 4 步：先起一台（它会初始化主库）
+
+```bash
+sudo systemctl enable --now patroni
+sleep 30
+sudo journalctl -u patroni -n 40 --no-pager | grep -Ei "leader|promoted|initialized"
+# 预期：出现 "I am the leader" 或 "promoted"
 ```
 
 ```bash
-# pgBackRest 全量加增量备份，WAL 归档到独立存储
-# 预期：备份清单可查；定期做还原与 PITR 演练
+patronictl -c /etc/patroni/patroni.yml list
+# 预期：pg1 | Leader | running
 ```
 
-切换演练记录耗时、回连结果与数据一致性；旧主确认降为备库后再继续写入，备份与归档单独校验可恢复。
+**卡在 `starting` 不 promoted**：看日志里 etcd 连接是否失败、`data_dir` 权限是否对、`bin_dir` 是否错。
 
-## 三、判据表
+### 第 5 步：再起另外两台（自动 clone 主库）
+
+```bash
+# pg2、pg3 各自执行
+sudo systemctl enable --now patroni
+sleep 60
+
+patronictl -c /etc/patroni/patroni.yml list
+# 预期：
+# +-----+----------+------------+--------+---------+
+# | pg1 | Leader   | running    | 192...  |         |
+# | pg2 | Replica  | streaming  | 192...  |         |
+# | pg3 | Replica  | streaming  | 192...  |         |
+```
+
+**从库一直 `creating replica`**：复制用户密码不一致，或 `pg_hba` 没放行网段。
+
+## 四、动手 C：HAProxy 读写分离 + 切换演练
+
+### 第 1 步：HAProxy 配置
+
+```bash
+sudo dnf install -y haproxy 2>/dev/null || sudo apt install -y haproxy
+
+sudo tee /etc/haproxy/haproxy.cfg >/dev/null <<'EOF'
+global
+    maxconn 1000
+
+defaults
+    mode tcp
+    timeout connect 5s
+    timeout client  300s
+    timeout server  300s
+
+listen stats
+    bind *:7000
+    mode http
+    stats enable
+    stats uri /
+
+# 写：只指向主库（Patroni 会给从库打上 noloadbalance/role 标签）
+listen pg_write
+    bind *:5000
+    option httpchk OPTIONS /primary
+    http-check expect status 200
+    default-server inter 3s fall 3 rise 2
+    server pg1 192.168.56.21:5432 check port 8008
+    server pg2 192.168.56.22:5432 check port 8008
+    server pg3 192.168.56.23:5432 check port 8008
+
+# 读：主从都指
+listen pg_read
+    bind *:5001
+    option httpchk OPTIONS /replica
+    http-check expect status 200
+    default-server inter 3s fall 3 rise 2
+    server pg1 192.168.56.21:5432 check port 8008
+    server pg2 192.168.56.22:5432 check port 8008
+    server pg3 192.168.56.23:5432 check port 8008
+EOF
+
+sudo systemctl enable --now haproxy
+```
+
+**核心是 `/primary` 与 `/replica` 两个健康检查路径**：Patroni 的 REST API 会按当前角色返回 200，HAProxy 据此只把写流量打到主库。
+
+```bash
+curl -s http://192.168.56.21:8008/primary -o /dev/null -w '%{http_code}\n'
+# 预期：200（在主库上）；在从库上访问应返回 503
+```
+
+### 第 2 步：通过 HAProxy 验证读写
+
+```bash
+psql -h 192.168.56.21 -p 5000 -U postgres -c "CREATE TABLE IF NOT EXISTS demo(id int primary key, v text);"
+# 预期：CREATE TABLE
+
+psql -h 192.168.56.21 -p 5000 -U postgres -c "INSERT INTO demo VALUES (1,'a') RETURNING id;"
+# 预期：1
+
+psql -h 192.168.56.21 -p 5001 -U postgres -c "SELECT count(*) FROM demo;"
+# 预期：1（从库能读到）
+```
+
+**5000 连不上 / 一直重连**：所有节点的 8008 都没返回 200，检查 Patroni 是否 running。
+
+### 第 3 步：演练自动切换
+
+```bash
+patronictl -c /etc/patroni/patroni.yml list
+# 记下当前 Leader 是谁
+```
+
+**方式一：模拟主库宕机**
+
+```bash
+# 在主库那台执行
+sudo systemctl stop patroni
+```
+
+```bash
+# 在任意一台观察，30–60 秒内应看到新 Leader
+watch -n 3 'patronictl -c /etc/patroni/patroni.yml list'
+# 预期：原 Replica 变成 Leader，状态 running
+```
+
+```bash
+# 验证写还能进
+psql -h 192.168.56.21 -p 5000 -U postgres -c "INSERT INTO demo VALUES (2,'b') RETURNING id;"
+# 预期：2
+```
+
+**方式二：手动计划内切换（更常用）**
+
+```bash
+patronictl -c /etc/patroni/patroni.yml switchover --candidate pg2 --force
+# 预期：交互确认后，pg2 变 Leader，pg1 变 Replica
+```
+
+### 第 4 步：原主回归
+
+```bash
+# 在原主库那台重新启动
+sudo systemctl start patroni
+sleep 40
+patronictl -c /etc/patroni/patroni.yml list
+# 预期：原主以 Replica 身份回归，state 是 streaming
+```
+
+**原主启动后想抢回 Leader**：Patroni 会用 `pg_rewind` 把原主回滚到分叉点再跟随，这正是 `use_pg_rewind: true` 的作用。看到 `rewind` 字样属正常。
+
+### 第 5 步：接上备份
+
+```bash
+# 在主库执行一次逻辑备份
+PGPASSWORD='ChangeMe-2026' pg_dump -h 192.168.56.21 -p 5000 -U postgres -Fc -d postgres -f /tmp/pg-$(date +%F).dump
+ls -lh /tmp/pg-*.dump
+# 预期：文件存在，几 MB
+
+# 恢复验证（建个新库导进去）
+PGPASSWORD='ChangeMe-2026' createdb -h 192.168.56.21 -p 5000 -U postgres restore_test
+PGPASSWORD='ChangeMe-2026' pg_restore -h 192.168.56.21 -p 5000 -U postgres -d restore_test /tmp/pg-*.dump
+PGPASSWORD='ChangeMe-2026' psql -h 192.168.56.21 -p 5000 -U postgres -d restore_test -c "SELECT count(*) FROM demo;"
+# 预期：2
+```
+
+**高可用不等于备份**：切换能救"机器挂了"，但救不了"误删表"。两条线都要有。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 备库查不到复制连接 | 复制用户、连接配置或网络不通 | pg_stat_replication，核对 primary_conninfo 与网络 |
-| 主库提交变慢卡住 | 同步备不可用或同步提交等待 | 看同步备状态与延迟，核对同步名单 |
-| 故障后未自动切换 | 选主组件未取得锁或探活阈值不当 | 查 Patroni/repmgr 日志与 etcd leader 状态 |
-| 旧主回库后数据分叉 | 未 pg_rewind 直接重新加入 | 用 pg_rewind 回退分叉点再追日志 |
-| 切换后应用连不上库 | VIP 未漂移或代理仍指旧主 | 查 VIP 归属与代理健康检查、连接串 |
-| 出现两个可写主库 | 缺 fencing 或共识锁失效 | 核对 leader 锁与隔离策略，防止脑裂 |
-| 误删后无法恢复到当时 | 缺 WAL 归档或备份过期 | 查归档连续性、备份保留与 PITR 演练记录 |
+| `patronictl list` 报连不上 | etcd 不通或 `namespace` 不一致 | `etcdctl endpoint health` |
+| 一直 `starting` | `bin_dir` 错 / `data_dir` 权限 | `journalctl -u patroni` |
+| 从库 `creating replica` 卡住 | 复制密码或 `pg_hba` 不对 | 主库 `pg_stat_replication` |
+| 切换后应用连不上 | HAProxy 健康检查未生效 | `curl :8008/primary` 状态码 |
+| 两边都能写（脑裂） | etcd 分区后各自认为自己是主 | 检查 etcd 集群是否健康 |
+| 写入变慢 | 同步复制等待从库 | `pg_stat_replication` 的 `sync_state` |
+| 原主回归失败 | `pg_rewind` 缺权限或未开 | 日志里搜 `rewind` |
+| `pg_basebackup` 失败 | 复制槽满 / 磁盘不足 | `max_replication_slots`、`df -h` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把流复制当成备份**
-   现象：误删数据后备库同步删掉，无法找回。
-   原因：复制只跟随主库变更，不保留历史版本。
-   怎么避免：独立做 pgBackRest 备份与 WAL 归档，定期还原演练。
+1. **让系统自带 PG 先跑起来**
+   现象：Patroni 启动报数据目录已存在/版本不符。
+   怎么避免：装完先 stop + disable，并清空默认 data 目录。
 
-2. **同步复制配得过满拖垮可用性**
-   现象：一个同步备抖动，主库提交排队甚至写不进。
-   原因：同步提交等待所有指定备库，多数备不可用时写入受阻。
-   怎么避免：按安全优先级定同步名单与提交级别，监控备库延迟与可用性。
+2. **`bin_dir` 用默认值**
+   现象：日志报 `postgres binary not found`。
+   怎么避免：按发行版填对路径，先 `ls` 确认存在。
 
-3. **旧主不回退直接回切**
-   现象：分叉后旧主重新加入，数据错乱或复制中断。
-   原因：旧主在离线期间已产生不同事务，未对齐分叉点。
-   怎么避免：重新加入前用 pg_rewind 回退，确认作为备库追上再恢复服务。
+3. **etcd 只起一台**
+   现象：Patroni 起来了但永远无法选主/切换。
+   怎么避免：三台 etcd 都起，`member list` 确认 3 个 started。
 
-4. **应用写死主库 IP**
-   现象：切换后应用仍连旧主，连接失败或写到降级节点。
-   原因：连接入口未走 VIP 或代理健康路由。
-   怎么避免：入口统一到 VIP 或代理，按可写健康状态路由，连接串不绑单库。
+4. **以为切换就万事大吉**
+   现象：误删表后照样无法恢复。
+   怎么避免：高可用 + 定期备份 + 恢复演练，三件套缺一不可。
 
-5. **只选主不做脑裂防护**
-   现象：网络分区后两侧都接受写入，数据分叉难收敛。
-   原因：缺外部共识锁、fencing 与多数派判定。
-   怎么避免：选主锁放共识存储，失锁旧主被隔离阻断写入，配多数派投票。
+5. **同步复制没设超时**
+   现象：一个从库卡住，主库写入全堵。
+   怎么避免：`synchronous_node_count: 1`，并监控 `pg_stat_replication` 的延迟。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-1. [ ] 能描述一主、同步备、异步备的三节点流复制拓扑
-2. [ ] 会查 pg_stat_replication 的状态与同步模式，监控复制延迟
-3. [ ] 理解 synchronous_standby_names 与 synchronous_commit 的安全/可用权衡
-4. [ ] 认识 Patroni+etcd 或 repmgr 的选主职责与 leader 锁位置
-5. [ ] 知道旧主回库前用 pg_rewind 回退分叉再追新主日志
-6. [ ] 应用入口走 VIP 或代理，不写死主库 IP，读写入口分开
-7. [ ] 配好探活间隔、故障阈值与 fencing，具备脑裂防护
-8. [ ] 做过计划内切换演练，记录提升、漂移、回连与一致性结果
-9. [ ] 用 pgBackRest 做全量增量备份，WAL 归档到独立存储
-10. [ ] 定期做还原与时间点恢复演练，确认备份归档可用
+**要点**
+
+- etcd 是仲裁者，Patroni 是执行者，HAProxy 是流量入口，三者职责不同；
+- 切换靠 etcd 锁，不是靠"谁快"；etcd 挂了 Patroni 进入保护态；
+- `/primary`、`/replica` 两个健康检查端点是读写分离的关键；
+- 原主回归靠 `pg_rewind` 回滚分叉；
+- 高可用 ≠ 备份，必须两条线都有。
+
+**练习**
+
+1. 完成三节点部署，`patronictl list` 看到一主两从。
+2. 用 `switchover` 做主从切换，记录耗时并验证写入不中断。
+3. 直接 `systemctl stop patroni` 模拟宕机，观察自动切换与 HAProxy 流量迁移。
+4. 停掉一台 etcd，观察集群是否仍能工作；再停第二台，观察 Patroni 行为。
+5. 写一个 cron 每天 `pg_dump` 并保留 7 天，实际演练一次恢复。
