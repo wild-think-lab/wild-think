@@ -1,161 +1,201 @@
 ---
-title: 第 10 章 · 网络基础与配置：这台机器通不通
+title: 第 10 章 · 网络基础与配置：这台机器到底通不通（手把手四层排查）
 module: 入门篇
-summary: 用 ip、ss、ping、dig 查地址、路由、监听与解析，定位连不上的原因。
-minutes: 45
+summary: 从 IP、掩码、网关、DNS 四个概念讲起，用 ip/ss/ping/dig 一层层验证，最后动手改成静态 IP 并定位"能 ping 通 IP 但打不开网页"。
+minutes: 75
 ---
 
-## 一、先弄懂它是什么
+## 一、先弄懂：一台机器上网需要四样东西
 
-把联网想成寄快递：IP 地址是你的收件地址，端口是同一栋楼里的房间号，网关是小区门口的转运站，路由表是往哪条路交件的规则，DNS 是把收件人名翻译成地址簿的服务，防火墙是门卫，没有被放行的包裹一律不收。网络配置就是让这台机器知道自己是谁、信件该交给谁、哪个服务在哪个端口等着接信。本章只站在本机视角判断通不通，不展开 TCP 握手、分片这些协议细节。
+| 要素 | 作用 | 缺了会怎样 |
+| --- | --- | --- |
+| IP 地址 | 我是谁 | 没地址，谁都找不你 |
+| 子网掩码 | 哪些地址在"同一个局域网"内，能直接通 | 判断错，同网段也走网关绕路 |
+| 默认网关 | 出本网段找谁 | 只能同网段通信，出不去 |
+| DNS | 域名换成 IP | 能 ping IP，打不开网页 |
 
-### IP 地址与网卡
+**"能 ping 通 8.8.8.8 但打不开 www.baidu.com"** 就是 DNS 问题，这一条经验能省半小时。
 
-IP 地址是网卡上的网络身份标识；本机回环写 127.0.0.1，示例网段用保留段 192.0.2.x。网卡是收发网络数据的设备，名字形如 eth0、ens33、lo。判断不通之前，先确认这台机器到底有没有拿到 IP、网卡是不是 up 状态，否则后面全是白查。看不到 inet 地址或状态只有 DOWN，说明网卡没配地址或没启用。
+另外两个常用概念：**监听地址**（服务只听 `127.0.0.1` 还是 `0.0.0.0`）和**防火墙**（包到了门口让不让进）。
 
-### 网关与默认路由
+## 二、动手 A：五条命令看清现状
 
-网关是把本机送到其它网段的出口地址，通常是路由器在本网段的那个地址。默认路由是目的地不在本网段时就交给网关的那条路由条目。跨网段能不能到，取决于本机知不知道出口在哪；只看 IP 看不出信该交给谁。没有 default 行时，跨网段一律到不了；同一网段内通信不经过网关。
-
-### 端口与监听
-
-端口是同一台机器上区分不同服务的编号，范围 1–65535。监听是一个服务在某个端口上等着接连接，用 ss 查看。网络通不通分两层：网络层能到机器，不代表应用层有人接电话。0.0.0.0 表示监听所有网卡，外部可以连进来；127.0.0.1 表示只对本机开放。
-
-### DNS 解析链路
-
-DNS 是把域名翻译成 IP 的目录服务；先查 /etc/hosts，再查 nameserver。解析顺序先查本机 /etc/hosts，再按 /etc/resolv.conf 里的 nameserver 查询；getent 走系统完整链路，dig 直接问 DNS，两者结果不一致时，先怀疑本机 hosts 或 nsswitch 配置。
-
-### ICMP 与端口探测的区别
-
-ICMP 是 ping 使用的探测协议，只证明网络层可达，不证明端口可达。ping 只走 ICMP，业务走 TCP 端口，两者必须分开测；域名能不能解析又是另一条链路。Connection refused 是本机明确回没人接，先查监听；timeout 是包被丢在半路，先查防火墙与安全组。
-
-### 防火墙与上层拦截
-
-服务在听、网络也通，但防火墙没放行，外部连接照样到不了本机。除了本机防火墙，云上环境还要看控制台里的安全组或网络 ACL，那一层本机命令看不到。改防火墙顺序永远是先放行管理端口，再收紧默认策略，避免把自己锁在门外。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| IP 地址 | 网卡上的网络身份标识，回环 127.0.0.1 |
-| 网卡 | 收发网络数据的设备，如 eth0、ens33、lo |
-| 网关 | 本机送到其它网段的出口地址 |
-| 默认路由 | 目的地不在本网段时交给网关的条目 |
-| 端口 | 同机区分不同服务的编号，1–65535 |
-| 监听 | 服务在某端口等接连接，用 ss 查看 |
-| DNS | 域名翻译成 IP，先 hosts 再 nameserver |
-| ICMP | ping 探测协议，只证明网络层可达 |
-
-合格本机排障与把 ping 通当服务通的差别在分层判断、监听地址、路由网关、解析链路、拦截层位：
-
-- 合格：先看网卡地址与状态，再查默认路由出口，ss 看监听端口与地址，ping 与端口探测分开测，解析走 getent 与 dig 对照，防火墙安全组逐层放行。
-- 不合格：ping 通就当服务通，只看端口在听不看监听地址，改防火墙先收紧没放行 SSH，死敲老命令，改 resolv.conf 不持久化。
-
-**底线：先确认网卡拿到 IP 且 UP；跨网段看默认路由与出口；ss 分清 0.0.0.0 与 127.0.0.1；ping 只证网络层可达，端口要 nc 或 curl 再测；解析先 hosts 再 nameserver；refused 查监听、timeout 查防火墙安全组；改防火墙先放行管理端口再收紧。**
-
-## 二、动手：确认这台机器通不通
-
-1. 看本机地址和网卡：
+### 第 1 步：地址与网卡
 
 ```bash
-ip addr
-ip addr show lo
-# 预期：逐块网卡列出，真实网卡有 inet 地址且状态 UP；lo 为 127.0.0.1
+ip -br a
+# 预期：每行 网卡名 状态 IP/掩码，如 eth0 UP 10.0.0.10/24
 ```
 
-2. 看路由和网关：
+`ip -br a` 比 `ifconfig` 更清晰，且现代系统默认有。
+
+### 第 2 步：路由与网关
 
 ```bash
 ip route
-ip route get 203.0.113.10
-# 预期：出现 default via 网关 dev 网卡；route get 打印出口网卡、源 IP 与网关
+# 预期：default via 10.0.0.1 dev eth0 ...
 ```
 
-3. 看服务在哪个端口监听：
+有 `default via` 才有默认网关。
+
+### 第 3 步：DNS
 
 ```bash
-ss -lntp
-ss -lntp | grep 80
-# 预期：LISTEN 端口与 Local Address:Port；无输出说明该端口无服务在听
+cat /etc/resolv.conf
+# 预期：nameserver 223.5.5.5 之类
+resolvectl status 2>/dev/null | head -15
 ```
 
-4. 测网络可达性与域名解析：
+**注意**：装了 NetworkManager 或 systemd-resolved 时，`/etc/resolv.conf` 可能是个软链或会被覆盖，改完重启就没了 —— 要改上游配置而不是改这个文件。
+
+### 第 4 步：谁在监听
 
 ```bash
-ping -c 4 192.0.2.1
-getent hosts example.com
-dig +short example.com
-# 预期：ping 回包稳定；getent 走系统链路返回 IP；dig 只打印解析 IP
+ss -ltnp
+# 预期：Local Address:Port 与进程名
+ss -lunp | head
+# 预期：UDP 监听（DNS 53 等）
 ```
 
-5. 查看并放行防火墙端口：
+`0.0.0.0:80` 表示所有网卡都听；`127.0.0.1:80` 只有本机能连。
+
+### 第 5 步：连通性三段测
 
 ```bash
-firewall-cmd --list-all
-firewall-cmd --permanent --add-service=http
-firewall-cmd --reload
-# 预期：列出已放行规则；reload 后规则生效，先 permanent 再 reload
+ping -c2 10.0.0.1        # 网关通不通
+ping -c2 223.5.5.5       # 出网通不通
+dig +short www.baidu.com # 解析是否正常
+curl -sS -o /dev/null -w '%{http_code}\n' https://www.baidu.com
 ```
 
-6. 体验一次连不上：
+四步从近到远，**哪一步断，问题就在那一层**。
+
+## 三、动手 B：改成静态 IP（两种方式）
+
+### 方式 1：NetworkManager（RHEL / 新版 Ubuntu 常见）
 
 ```bash
-nc -zv -w3 127.0.0.1 8080
-curl -v http://127.0.0.1:8080
-# 预期：refused 是本机没人听；超时更可能是中间防火墙丢包
+sudo nmcli con show
+# 预期：列出连接名，如 "Wired connection 1"
+sudo nmcli con mod "Wired connection 1" \
+  ipv4.method manual \
+  ipv4.addresses 10.0.0.10/24 \
+  ipv4.gateway 10.0.0.1 \
+  ipv4.dns "223.5.5.5 119.29.29.29"
+sudo nmcli con up "Wired connection 1"
+ip -br a show eth0
+# 预期：10.0.0.10/24
 ```
 
-## 三、判据表
+### 方式 2：netplan（Ubuntu Server 17.10+）
 
-| 现象 | 最可能原因 | 先看什么 |
+```bash
+ls /etc/netplan/
+sudo tee /etc/netplan/01-static.yaml >/dev/null <<'EOF'
+network:
+  version: 2
+  ethernets:
+    eth0:
+      dhcp4: false
+      addresses: [10.0.0.10/24]
+      routes:
+        - to: default
+          via: 10.0.0.1
+      nameservers:
+        addresses: [223.5.5.5, 119.29.29.29]
+EOF
+sudo netplan try        # 有 120 秒确认窗口，敲回车保留，不操作自动回滚
+sudo netplan apply
+```
+
+**`netplan try` 是保命功能**：配错会自动回滚，比 `apply` 直接断网安全。
+
+**红线**：远程改网络前，先确认有带外控制台（云控制台 VNC），否则改错就失联。
+
+## 四、动手 C：定位"能 ping 通但打不开网页"
+
+```bash
+# 1 IP 通不通
+ping -c2 223.5.5.5
+# 2 解析通不通
+dig +short www.baidu.com
+# 3 端口通不通（443）
+timeout 5 bash -c 'cat < /dev/null > /dev/tcp/www.baidu.com/443' && echo open || echo closed
+# 4 应用层能不能拿数据
+curl -sS -o /dev/null -w '%{http_code} %{time_total}\n' https://www.baidu.com
+# 5 代理是否干扰
+env | grep -i proxy
+```
+
+判据：第 1 步通、第 2 步空 → DNS；第 2 步有 IP、第 3 步 closed → 防火墙/中间设备拦截；前三步都通、第 4 步超时 → TLS/MTU/代理。
+
+```bash
+# MTU 排查（VPN、容器网络常见）
+ping -c2 -M do -s 1472 223.5.5.5
+# 失败则尝试 1400，能通说明链路 MTU 小于 1500
+```
+
+## 五、动手 D：防火墙最小放行
+
+```bash
+# firewalld
+sudo firewall-cmd --list-all
+sudo firewall-cmd --permanent --add-service=http
+sudo firewall-cmd --reload
+
+# ufw
+sudo ufw status verbose
+sudo ufw allow 80/tcp
+```
+
+**原则**：只开业务端口，管理端口（22）限制来源 IP，不要 `firewall-cmd --panic-off` 或直接 `systemctl stop firewalld` 图省事。
+
+## 六、判据表
+
+| 现象 | 层 | 一条命令 |
 | --- | --- | --- |
-| ping 返回 Host Unreachable 全丢包 | 本机没默认路由，或网关地址配错 | ip route 看 default 行，route get 看出口 |
-| ping 能通，nc 报 Connection refused | 端口没服务听，或只监听回环 | ss -lntp 加 grep 端口，看监听地址是 0.0.0.0 还是回环 |
-| nc 一直 timeout 不回 refused | 本机防火墙或上层安全组 ACL 拦截 | firewall-cmd 列表或 ufw status，再查云控制台安全组 |
-| getent hosts 无输出解析失败 | hosts 没写、nameserver 不可用或域名写错 | 看 resolv.conf，dig 对比两种解析路径 |
-| 域名能解析端口能连业务无响应 | 应用层卡住，不是网络问题 | ss -antp 看连接状态，journalctl 看应用日志 |
-| 小包能通大包被丢，大包 ping 失败 | 链路 MTU 偏小，大包被分片或丢弃 | ping 逐步减小包长定位临界点 |
-| 敲 ifconfig 提示 command not found | 新系统未装 net-tools，已被 iproute2 替代 | 直接用 ip addr，不再找老命令安装包 |
-| 服务监听正常但本机访问被拒 | SELinux 拦截了该服务访问 | ausearch 看 avc 拒绝记录 |
+| 无 IP | 链路/DHCP | `ip -br a`、`journalctl -u NetworkManager` |
+| 同网段不通 | 掩码/交换机 | `ip route get <对端IP>` |
+| 出网不通 | 网关/路由 | `ip route`、`traceroute 223.5.5.5` |
+| 域名解析失败 | DNS | `dig @223.5.5.5 www.baidu.com` |
+| 端口连不上 | 监听/防火墙 | `ss -ltnp`、`firewall-cmd --list-all` |
+| 小包通大包不通 | MTU | `ping -M do -s 1472` |
 
-## 四、五个坑
+## 七、五个坑
 
-1. **把 ping 通当成服务通**
-   现象：误判成网络坏了，实际端口没人监听。
-   原因：ping 走 ICMP 只证明网络层到机器，业务走 TCP 端口。
-   怎么避免：nc -zv 或 curl 再测一次端口和应用。
+1. **改 `/etc/resolv.conf` 当永久配置**
+   现象：重启后 DNS 又变回去。
+   怎么避免：改 NetworkManager/netplan/systemd-resolved 的上游配置。
 
-2. **只看端口在听，不看监听地址**
-   现象：服务绑 127.0.0.1，外部一律到不了。
-   原因：只看端口存在，没看最左边监听地址。
-   怎么避免：排查时看 ss 输出地址列，对外服务监听 0.0.0.0 或具体内网地址。
+2. **`0.0.0.0` 与 `127.0.0.1` 混为一谈**
+   现象：本机能访问，外部 502/拒绝。
+   怎么避免：`ss -ltnp` 看监听地址，服务配置里明确 `bind 0.0.0.0`。
 
-3. **改防火墙先设默认拒绝、没先放行 SSH**
-   现象：远程会话立刻断开，只能靠控制台或本地登录回来。
-   原因：策略切 drop 前未放行 22 端口。
-   怎么避免：先放行管理端口，再收紧默认策略。
+3. **远程直接 `netplan apply`**
+   现象：配错即失联。
+   怎么避免：`netplan try`，并确保有控制台。
 
-4. **抱着老教程死敲 ifconfig、route、netstat**
-   现象：老命令不存在或信息滞后。
-   原因：新发行版默认只装 iproute2。
-   怎么避免：养成 ip addr、ip route、ss 习惯，老命令只读旧文档时对照。
+4. **ping 通就认为服务正常**
+   现象：ICMP 通但 TCP 端口被防火墙拦。
+   怎么避免：测端口用 `/dev/tcp` 或 `nc -zv`。
 
-5. **改了 resolv.conf 却不生效**
-   现象：手动写的 nameserver 重启后被覆盖。
-   原因：网络管理器或 systemd-resolved 自动生成该文件。
-   怎么避免：持久化改对应网络配置或 resolved 配置，改完 resolvectl status 核对。
+5. **忽略 MTU**
+   现象：网页打不开、SSH 卡在认证、上传大文件失败。
+   怎么避免：小包通大包不通时立刻测 MTU。
 
-## 五、检查清单
+## 八、本章要点与练习
 
-```
-[ ] 会用 ip addr 看清每块网卡地址、状态和回环 lo
-[ ] 会用 ip route 和 route get 判断默认网关与数据包出口
-[ ] 会用 ss -lntp 读出监听端口与地址，分清 0.0.0.0 与 127.0.0.1
-[ ] 会用 ping、getent hosts、dig 分别测网络可达性与域名解析
-[ ] 知道解析顺序先 hosts 再 nameserver，dig 与 getent 不一致时会对照
-[ ] 会用 firewall-cmd 或 ufw 查看规则，按先 permanent 再 reload 放行端口
-[ ] 能区分 refused（没人听）与 timeout（被拦截），给出对应排查命令
-[ ] 知道 ping 通不等于端口通，对外服务必须再测一次 TCP 连接
-[ ] 知道云上还要看控制台安全组与网络 ACL，本机命令看不到那一层
-[ ] 有练习机器，敢故意停服务制造 refused 对照监听状态
-```
+**要点**
+
+- 上网四要素：IP、掩码、网关、DNS，缺一不可。
+- 排查顺序：本机地址 → 网关 → 出网 → 解析 → 端口 → 应用。
+- `ip -br a`、`ip route`、`ss -ltnp` 是现代三件套。
+- 静态 IP 用 nmcli 或 netplan，远程改网要留后路。
+- "ping 通打不开网页"先想 DNS 与 MTU。
+
+**练习**
+
+1. 用五条命令给自己的机器出一份网络体检报告。
+2. 用 nmcli 或 netplan 改成静态 IP，再用 `netplan try` 体验回滚。
+3. 造一个"只监听 127.0.0.1"的服务，验证外部访问失败并修复。
+4. 用 `ping -M do -s` 测出你所在链路的真实 MTU。
