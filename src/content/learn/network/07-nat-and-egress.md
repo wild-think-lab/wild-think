@@ -1,177 +1,313 @@
 ---
-title: 第 7 章 · 出口与 NAT：私网怎么上网
+title: 第 7 章 · 出口与 NAT：私网怎么上网（手把手）
 module: 熟练篇
-summary: 讲清默认路由与网关、SNAT/DNAT 差别，看懂 MASQUERADE 规则与端口映射。
-minutes: 40
+summary: 从"内网机器 ping 不通外网"讲起，把路由、默认网关、SNAT/MASQUERADE、DNAT 端口映射逐个亲手配一遍，再用 conntrack 看清会话，最后定位四类出口故障。
+minutes: 105
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum` + `iptables`（`firewalld` 可选），CentOS 8+/Rocky/Alma 用 `dnf` + `nftables`（`firewall-cmd` 默认后端为 nftables），Ubuntu/Debian 用 `apt` + `ufw`（底层 `iptables-nft`）。**本章用 iptables 语法演示，因为三种发行版都兼容；用 firewalld/ufw 的等价命令会单独给出。** 完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **主机**：一台 Linux（虚拟机即可），能 `sudo`
-- **网络**：至少一块网卡、一个网关；想练双机互通可再开一台虚拟机
-- **工具**：`iproute2`（`ip`/`ss` 自带）、`tcpdump`、`dig`（`bind-utils`/`dnsutils`）、`ipcalc`
-- **前置章节**：[第 1 章](/wild-think/learn/network/01-layers-and-encapsulation/) 已跑过 ping 与抓包
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| 机器 | **2 台**（网关机 + 内网机） | 网关机双网卡最佳 |
+| 网卡 | 网关机有内网 + 外网 | 内网机只有内网 |
+| 工具 | `iptables`、`ip`、`sysctl` | 都在系统自带或包管理器 |
+| 权限 | root | 改路由与 NAT |
 
-**装工具**：`sudo dnf install -y tcpdump bind-utils ipcalc` 或 `sudo apt install -y tcpdump dnsutils ipcalc`。
+```bash
+# 网关机
+ip -br a
+# 预期：两块网卡，如 ens33 192.168.56.1/24、ens34 10.0.0.2/24
 
-> 抓包需要 root；在容器里抓包要加 `--cap-add=NET_ADMIN --net=host`，否则看不到宿主流量。
+sysctl net.ipv4.ip_forward
+# 预期：net.ipv4.ip_forward = 0（默认关闭，本章要打开）
+```
 
-## 一、先弄懂它是什么
+```bash
+# 装 iptables（Rocky 9 默认用 nft，但 iptables 命令通过 iptables-nft 兼容）
+sudo dnf install -y iptables iptables-services 2>/dev/null || sudo apt install -y iptables
+iptables -V
+# 预期：iptables v1.8.x (nf_tables) 或 (legacy)
+```
 
-内网机器用私网地址，不能直接在公网路由；出口设备把私网地址换成公网地址再发出去，这就是 NAT。理解出口方向（SNAT）与入站方向（DNAT）的差别，才能判断"内网机器上不了网"卡在哪一段。这一章讲默认路由与网关、两类 NAT、转换表与端口耗尽、端口映射，以及 NAT 侧取证与 hairpin 坑。TCP 握手在端口与 TCP 那一章。
+## 一、先弄懂：三条链路各管什么
 
-### 默认路由与网关
+```
+内网机 192.168.56.10
+   │ 1. 路由：目标不在本网段 → 交给默认网关
+   ▼
+网关机 192.168.56.1 / 10.0.0.2
+   │ 2. SNAT：把源 IP 换成 10.0.0.2（出去）
+   │ 3. conntrack 记住映射，回来时反向还原
+   ▼
+外网
+```
 
-内网机器把非本网段的流量发给默认网关，由网关转发出去。`ip route` 里默认路由指向网关地址；网关不可达或没配默认路由，私网地址出不了内网。出口 NAT 在网关或防火墙设备上做，不在终端上。
+| 概念 | 作用 | 典型命令 |
+| --- | --- | --- |
+| 路由 | 决定"往哪发" | `ip route` |
+| SNAT / MASQUERADE | 改源地址，让回包能找到路 | `iptables -t nat -A POSTROUTING` |
+| DNAT | 改目的地址，把外部请求转进内网 | `iptables -t nat -A PREROUTING` |
+| ip_forward | 允许本机转发（不开就只是端点不是路由器） | `sysctl -w net.ipv4.ip_forward=1` |
 
-### SNAT：出口地址转换
+### MASQUERADE 与 SNAT 的区别
 
-SNAT（源地址转换）在数据包离开内网时，把源私网地址换成出口公网地址；回程报文再按转换记录换回去。多个内网主机共享一个公网地址时，靠不同端口区分各自主机的连接。`MASQUERADE` 是 SNAT 的一种，出口地址动态获取时自动取当前出口地址。
-
-### 转换表 conntrack
-
-NAT 转换记录保存在连接跟踪表中，`conntrack -L` 可查看每条连接的原地址、转换后地址与端口、状态。排查出口问题时，看连接有没有建立转换记录：有记录说明转换已生效，没记录说明包还没到 NAT 环节。
-
-### 端口耗尽
-
-共享公网地址出口时，每条连接占用一对（公网地址、临时端口）。短连接高并发下临时端口用完，新连接无法建立，表现为本地端口受限。缓解方式包括连接复用、调整端口范围、增加出口公网地址。
-
-### DNAT 与端口映射
-
-DNAT（目的地址转换）在入站方向把公网地址端口映射到内网某台机器的服务。外部访问公网地址端口，设备改目的地址转给内网后端。SNAT 改源地址负责出网，DNAT 改目的地址负责发布服务，方向相反。
-
-### curl 不通时的 NAT 侧取证
-
-先确认内网机器默认路由与网关可达，再看 conntrack 有没有转换记录：本机出去了但无转换记录，查网关转发规则；有记录但回程不通，查回程路由与防火墙。发布服务不通则查 DNAT 规则、后端监听与回程 SNAT。
-
-### hairpin 的坑
-
-内网机器用公网域名访问映射到内网的服务，回程若直接走内网，源目的都是内网，设备要支持 hairpin（发夹 NAT）才能正确转换。不支持时内网访问公网域名失败，外部却正常；这类问题不要误判成服务故障。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 写法 | 适用 |
 | --- | --- |
-| 默认网关 | 非本网段流量交给的出口设备 |
-| SNAT | 出口方向把源私网地址换成公网地址 |
-| DNAT | 入站方向把目的地址转到内网后端 |
-| MASQUERADE | 出口地址动态获取的 SNAT 写法 |
-| conntrack | 连接跟踪表，记录地址端口转换 |
-| 端口耗尽 | 共享地址下临时端口被占满 |
-| 端口映射 | 公网地址端口到内网服务的 DNAT |
-| hairpin | 内网经公网地址回内网的发夹转换 |
+| `-j MASQUERADE` | 出口 IP 动态（DHCP/PPPoE），自动取网卡地址 |
+| `-j SNAT --to-source 10.0.0.2` | 出口 IP 固定，性能更好 |
 
-合格排查与乱猜的差别在方向分清、转换表核对、耗尽有概念、hairpin 单独识别：
+**家宽/动态 IP 用 MASQUERADE，机房固定 IP 用 SNAT。**
 
-- 合格：先查默认路由网关，SNAT 看出站转换记录，DNAT 查映射与后端，端口耗尽看并发连接，内网回环不通查 hairpin。
-- 不合格：出网问题直接怪运营商，分不清 SNAT/DNAT 方向，不看 conntrack，把 hairpin 问题当服务故障。
+### 为什么"能 ping 通网关，但上不了网"
 
-**底线：私网出网靠默认网关加 SNAT；发布服务用 DNAT 映射；转换记录看 conntrack；短连接高并发防端口耗尽；内网访问公网域名不通先查 hairpin。**
+三个必要条件缺一不可：
 
-## 二、动手：看清网关、读懂两条 NAT 规则
+1. 内网机有**默认路由**指向网关；
+2. 网关开了 **ip_forward**；
+3. 网关做了 **SNAT**。
 
-1. 查看默认路由与网关：
+缺第 1 条 → 包根本不发；缺第 2 条 → 网关收到就丢；缺第 3 条 → 包到了外网但回不来（私网地址不可路由）。
+
+## 二、动手 A：把内网机送上网
+
+### 第 1 步：内网机配 IP 与默认路由
 
 ```bash
+# 内网机
+sudo ip addr add 192.168.56.10/24 dev ens33
+sudo ip link set ens33 up
+sudo ip route add default via 192.168.56.1
 ip route
-# 预期：默认路由 0.0.0.0/0 指向网关；缺默认路由则内网地址出不去
+# 预期：default via 192.168.56.1 dev ens33
 ```
 
-网关地址要与本机同网段；网关不可达先查二层与路由。
+**永久生效**按发行版：Rocky 用 `nmcli con mod ... ipv4.gateway`，Ubuntu 用 netplan。
 
-2. 查看连接跟踪表：
+### 第 2 步：网关机开转发
 
 ```bash
-conntrack -L
-# 预期：列出每条连接的原地址、转换后地址端口与状态；核对 SNAT 是否生效
+# 网关机
+sudo sysctl -w net.ipv4.ip_forward=1
+sysctl net.ipv4.ip_forward
+# 预期：= 1
 ```
 
-出去的包没有对应记录，说明没走到 NAT 转换；有记录再看回程方向。
-
-3. 读懂 SNAT 出口规则：
-
-```text
-SNAT/MASQUERADE：出接口上把源私网段换成出口公网地址
-适用：内网多主机共享公网地址出网
-# 预期：规则匹配出接口与私网段，回程按转换记录还原
-```
-
-出口地址固定用 SNAT，动态获取用 MASQUERADE；规则方向在出站链。
-
-4. 读懂 DNAT 端口映射：
-
-```text
-DNAT：入站公网地址端口转到内网后端 192.0.2.20:8080
-适用：把内网服务发布给外部访问
-# 预期：外部访问公网端口，目的地址被改写到后端
-```
-
-映射不通依次查 DNAT 规则、后端监听、回程 SNAT 与防火墙。
-
-5. 分侧定位 curl 不通：
+永久：
 
 ```bash
-curl -v http://example.com
-# 预期：先看本机路由网关，再查 conntrack 记录，区分本机、网关 NAT、后端哪一段
+echo 'net.ipv4.ip_forward = 1' | sudo tee /etc/sysctl.d/99-forward.conf
+sudo sysctl --system
 ```
 
-本机不通查路由，网关无转换记录查转发规则，有记录回程不通查回程路由。
+### 第 3 步：加 SNAT
 
-## 三、判据表
+```bash
+# 网关机（出口网卡 ens34）
+sudo iptables -t nat -A POSTROUTING -o ens34 -j MASQUERADE
+sudo iptables -t nat -L POSTROUTING -n -v
+# 预期：MASQUERADE all -- 0.0.0.0/0 0.0.0.0/0
+```
+
+### 第 4 步：验证
+
+```bash
+# 内网机
+ping -c2 192.168.56.1
+# 预期：通（网关可达）
+
+ping -c2 223.5.5.5
+# 预期：通（NAT 生效）
+
+curl -sS -o /dev/null -w '%{http_code}\n' --max-time 5 http://example.com
+# 预期：200（域名能解析 + 能出网）
+```
+
+**`ping 223.5.5.5` 通但域名不通** → 是 DNS 问题（第 4 章），不是 NAT。
+
+### 第 5 步：看清会话
+
+```bash
+# 网关机
+sudo conntrack -L 2>/dev/null | head -5 || sudo cat /proc/net/nf_conntrack | head -5
+# 预期：能看到 192.168.56.10 → 10.0.0.2 的映射条目
+```
+
+**conntrack 是 NAT 的记忆**：没有它，回包不知道还原给谁。表满了（`nf_conntrack: table full`）会导致新连接失败。
+
+```bash
+sysctl net.netfilter.nf_conntrack_count net.netfilter.nf_conntrack_max
+# 预期：count 远小于 max
+```
+
+## 三、动手 B：把外部请求转进内网（DNAT）
+
+### 第 1 步：内网起个 Web
+
+```bash
+# 内网机
+sudo dnf install -y nginx 2>/dev/null || sudo apt install -y nginx
+sudo systemctl enable --now nginx
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1/
+# 预期：200
+```
+
+### 第 2 步：网关做端口映射
+
+```bash
+# 网关机：访问网关 8080 → 内网机 80
+sudo iptables -t nat -A PREROUTING -i ens33 -p tcp --dport 8080 -j DNAT --to-destination 192.168.56.10:80
+sudo iptables -A FORWARD -p tcp -d 192.168.56.10 --dport 80 -j ACCEPT
+
+sudo iptables -t nat -L PREROUTING -n -v | head -5
+# 预期：DNAT tcp dpt:8080 to:192.168.56.10:80
+```
+
+### 第 3 步：从外网侧验证
+
+```bash
+# 在另一台外网机器（或网关的另一网段）
+curl -sS -o /dev/null -w '%{http_code}\n' http://10.0.0.2:8080/
+# 预期：200
+```
+
+**从网关本机访问 10.0.0.2:8080 常常不通**：本机流量走 OUTPUT 链，不经过 PREROUTING。要测就从第三方机器测，或额外加 OUTPUT 规则。
+
+### 第 4 步：只允许特定来源
+
+```bash
+sudo iptables -t nat -I PREROUTING 1 -i ens34 -p tcp --dport 8080 \
+  -s 10.0.0.0/24 -j DNAT --to-destination 192.168.56.10:80
+# 预期：只有 10.0.0.0/24 能访问
+```
+
+### 第 5 步：看 NAT 表的具体命中次数
+
+```bash
+sudo iptables -t nat -L -n -v
+# 预期：每条规则的 pkts/bytes 计数随访问增长 —— 用来确认"规则到底有没有被匹配"
+```
+
+**计数为 0 是最有价值的信号**：说明规则没命中（网卡、端口、方向写错）。
+
+## 四、动手 C：保存规则与四类故障定位
+
+### 第 1 步：规则持久化
+
+```bash
+# Rocky/Alma
+sudo iptables-save | sudo tee /etc/sysconfig/iptables >/dev/null
+sudo systemctl enable --now iptables
+
+# Ubuntu/Debian
+sudo apt install -y iptables-persistent
+sudo netfilter-persistent save
+```
+
+**不保存，重启后全丢**——这是"昨天还能上网，今天不行"的常见原因。
+
+### 第 2 步：用 firewalld / ufw 的等价写法
+
+```bash
+# Rocky/Alma（firewalld）
+sudo firewall-cmd --permanent --add-masquerade
+sudo firewall-cmd --permanent --add-forward-port=port=8080:proto=tcp:toport=80:toaddr=192.168.56.10
+sudo firewall-cmd --reload
+
+# Ubuntu（ufw，只做转发与 NAT 需改 /etc/default/ufw 的 DEFAULT_FORWARD_POLICY="ACCEPT"）
+sudo ufw default allow routed
+sudo ufw route allow proto tcp from any to 192.168.56.10 port 80
+```
+
+### 第 3 步：四类出口故障按顺序排
+
+**① 内网机没有默认路由**
+
+```bash
+ip route get 223.5.5.5
+# 预期：via 192.168.56.1 dev ens33（有 via 才对）
+```
+
+**② 网关没开转发**
+
+```bash
+sysctl net.ipv4.ip_forward
+# 预期：1；为 0 时包到网关就被丢
+```
+
+**③ 网关没做 SNAT**
+
+```bash
+sudo iptables -t nat -L POSTROUTING -n -v
+# 没有 MASQUERADE/SNAT 规则，或计数一直是 0
+```
+
+**④ FORWARD 链被默认拒绝**
+
+```bash
+sudo iptables -L FORWARD -n -v --line-numbers | head -5
+# 预期：policy 为 DROP 时必须显式放行转发
+sudo iptables -P FORWARD DROP
+sudo iptables -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+sudo iptables -A FORWARD -i ens33 -o ens34 -j ACCEPT
+```
+
+**最后两条是"只放行内网出、回包自动允许"的标准写法**，少了 `RELATED,ESTABLISHED` 会导致"能出去、回不来"。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 内网机器完全上不了网 | 缺默认路由或网关不可达 | ip route 查默认网关，ping 网关验证 |
-| 包出了内网却无转换记录 | 网关 SNAT 规则未匹配 | 查出口规则匹配私网段与出接口 |
-| 有转换记录但回程不通 | 回程路由或防火墙丢弃 | 核对回程路由与防火墙放行 |
-| 高并发下新建连接失败 | 共享出口临时端口耗尽 | 查 conntrack 连接数与端口占用，评估复用 |
-| 外部访问映射服务不通 | DNAT 规则或后端监听问题 | 查映射规则、后端端口监听与回程 SNAT |
-| 内网访问公网域名失败外部正常 | 不支持 hairpin 发夹转换 | 核对内网经公网地址回内网的转换路径 |
-| 多个内网主机共用一个公网地址 | SNAT 按端口区分连接 | 看连接跟踪表端口映射是否正常 |
-| 出口地址变化后规则失效 | 用了固定 SNAT 而非 MASQUERADE | 动态出口改用 MASQUERADE 自动取地址 |
+| ping 网关不通 | 同网段/网卡/防火墙 | `ip route`、`ip -br a` |
+| ping 网关通、外网不通 | 没开 ip_forward 或没 SNAT | `sysctl`、`iptables -t nat -L` |
+| IP 能通、域名不通 | DNS | `/etc/resolv.conf` |
+| 出去能通、回包不来 | FORWARD 缺 ESTABLISHED | `iptables -L FORWARD -v` |
+| 端口映射不生效 | 从网关本机测 / 网卡写错 | 换第三方机器测、看计数 |
+| 重启后失效 | 规则没持久化 | `iptables-save` |
+| `nf_conntrack: table full` | 会话表满 | `nf_conntrack_count/max` |
+| 映射后访问慢 | 非对称路由 | `ip route get`、看回程 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **分不清 SNAT 与 DNAT 方向**
-   现象：出网问题去查入站映射，发布问题查出口规则。
-   原因：两类转换方向与目的不同。
-   怎么避免：出网改源地址是 SNAT，发布服务改目的地址是 DNAT，按方向定位规则。
+1. **只开转发不做 NAT**
+   现象：包出去了，回包找不到私网地址。
+   怎么避免：`MASQUERADE` 与 `ip_forward` 成对出现。
 
-2. **不看转换记录就下结论**
-   现象：出网不通，直接怀疑上游线路。
-   原因：没核对 conntrack 是否有转换记录。
-   怎么避免：先看本机路由，再查连接跟踪记录，按记录断卡在哪一段。
+2. **FORWARD 只写一条出向规则**
+   现象：能出去不能回来。
+   怎么避免：加 `-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT`。
 
-3. **忽略端口耗尽**
-   现象：短连接高并发时偶发新建连接失败。
-   原因：共享公网地址临时端口被占满。
-   怎么避免：监控连接数与端口占用，推连接复用，必要时增加出口地址。
+3. **在网关本机测端口映射**
+   现象：明明配了却访问不通。
+   怎么避免：本机流量不走 PREROUTING，换机器测。
 
-4. **后端服务不通却在 NAT 上打转**
-   现象：映射配置看似正确，外部仍访问不了。
-   原因：后端未监听或防火墙拦截回程。
-   怎么避免：DNAT 规则、后端监听、回程 SNAT 逐层核对。
+4. **规则不持久化**
+   现象：重启即失效。
+   怎么避免：`iptables-save` / `netfilter-persistent save`。
 
-5. **hairpin 问题误判成服务故障**
-   现象：内网通过公网域名访问失败，外部访问正常。
-   原因：设备不支持发夹 NAT。
-   怎么避免：识别内网回环场景，核对 hairpin 转换，必要时内网直连内部地址。
+5. **忽略 conntrack 上限**
+   现象：高并发时新连接随机失败。
+   怎么避免：调 `nf_conntrack_max`，并监控用量。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 说得出默认路由与网关在出网中的作用
-[ ] 分得清 SNAT 改源地址、DNAT 改目的地址的方向
-[ ] 理解 MASQUERADE 用于动态出口地址
-[ ] 会用 conntrack -L 查看地址端口转换记录
-[ ] 知道共享出口高并发可能临时端口耗尽
-[ ] 会核对 DNAT 端口映射规则与后端监听
-[ ] 掌握 curl 不通按本机、网关 NAT、后端分侧取证
-[ ] 理解 hairpin 发夹转换的场景与不支持时的表现
-[ ] 能区分出网故障与发布服务故障的排查路径
-[ ] 有练习目录，敢在实验环境对照两条 NAT 规则看转换记录
-```
+**要点**
+
+- 上网三件事：默认路由、ip_forward、SNAT，缺一不可；
+- MASQUERADE 用于动态出口，SNAT 用于固定出口；
+- DNAT 做端口映射，注意本机测试的陷阱；
+- FORWARD 必须放行 ESTABLISHED/RELATED 才能双向通；
+- 规则必须持久化，conntrack 表要监控。
+
+**练习**
+
+1. 搭两机环境，让内网机通过网关访问外网，逐条验证三个条件。
+2. 关掉 ip_forward，观察内网机 ping 外网的现象并解释。
+3. 用 `iptables -L -v` 的计数确认 MASQUERADE 确实命中。
+4. 做一次 8080→80 的端口映射，从第三方机器验证，并限制来源网段。
+5. 用 `conntrack -L` 观察一条 HTTP 会话的映射项，解释它何时消失。

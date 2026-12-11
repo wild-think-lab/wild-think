@@ -1,188 +1,294 @@
 ---
-title: 第 6 章 · 抓包：用 tcpdump 证明包到没到
+title: 第 6 章 · 抓包：用 tcpdump 证明包到没到（手把手）
 module: 熟练篇
-summary: 逐字段读懂抓包输出，掌握主机、端口、协议过滤与落盘，理解 MTU、DF 位与分片现象。
-minutes: 35
+summary: 从"到底是没发出还是没收到"讲起，装 tcpdump、选对网卡、用过滤表达式只看目标流量，再逐段读懂 SYN/ACK/RST 与重传，最后把抓包结果存成文件交给别人分析。
+minutes: 100
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；**包名也不同**：`tcpdump` 在各发行版同名，但 Ubuntu 的 `wireshark` 是图形化，`tshark` 才是命令行。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **主机**：一台 Linux（虚拟机即可），能 `sudo`
-- **网络**：至少一块网卡、一个网关；想练双机互通可再开一台虚拟机
-- **工具**：`iproute2`（`ip`/`ss` 自带）、`tcpdump`、`dig`（`bind-utils`/`dnsutils`）、`ipcalc`
-- **前置章节**：[第 1 章](/wild-think/learn/network/01-layers-and-encapsulation/) 已跑过 ping 与抓包
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| 权限 | root 或 `CAP_NET_RAW` | 抓包要原始套接字 |
+| 工具 | `tcpdump`、`ss`、`curl` | 前者抓，后两者造流量 |
+| 网卡 | 知道名字（`ens160`/`eth0`） | 选错网卡什么都抓不到 |
+| 磁盘 | 少量空间 | `-w` 写文件会变大 |
 
-**装工具**：`sudo dnf install -y tcpdump bind-utils ipcalc` 或 `sudo apt install -y tcpdump dnsutils ipcalc`。
-
-> 抓包需要 root；在容器里抓包要加 `--cap-add=NET_ADMIN --net=host`，否则看不到宿主流量。
-
-## 一、先弄懂它是什么
-
-抓包是网络取证的硬证据：包到底到没到、从哪来、有没有响应，比口头猜测可靠。这一章聚焦 tcpdump 命令与过滤器实操：常用选项、主机端口网段与标志位过滤、看应用内容、落盘复盘，以及权限与内核丢包问题。分层取证顺序在诊断章节，抓包分析方法在高级网络章节，这里只讲命令怎么用。
-
-### 常用选项
-
-```
--i 指定网卡；-n 不解析主机名；-nn 连端口名也不解析
--s0 抓完整包不截断；-w 保存为抓包文件
--A 以文本显示载荷内容；-r 读取抓包文件复盘
+```bash
+sudo dnf install -y tcpdump 2>/dev/null || sudo apt install -y tcpdump
+tcpdump --version 2>&1 | head -1
+# 预期：tcpdump version 4.99.x
 ```
 
-`-n` 避免 DNS 反解拖慢抓包；`-s0` 保证内容完整；`-w` 落盘后再分析，不在线上直接翻大量输出。
-
-### 主机、端口、网段过滤
-
-```
-host 主机：按源或目的地址过滤
-port 端口：按端口过滤
-net 网段：按网络地址过滤
-and、or、not 组合条件
+```bash
+ip -br a
+# 预期：列出网卡与 IP，例如 ens160 UP 192.168.56.10/24
 ```
 
-过滤器先缩小到相关主机端口，避免抓到无关流量。条件越具体，输出越可读。主机地址可用 IP，端口可指定方向。
+**记下对外通信的网卡名**，下面用 `ens160` 举例，你的可能是 `eth0`。
 
-### TCP 标志位过滤
+## 一、先弄懂：抓包解决的是"证据"问题
 
-`tcp[tcpflags]` 按标志位匹配握手与断开报文：SYN、ACK、FIN、RST 等。例如只看 SYN 判断连接有没有发起，看 RST 判断是否被拒绝。标志位表达式用于定位特定阶段报文，而不是把所有 TCP 包都列出来。
+日常排查靠猜：是不是防火墙挡了？是不是服务没起？是不是路由不通？
 
-### 看内容与落盘复盘
+抓包把问题变成**可判定的证据**：
 
-`-A` 把应用载荷以文本打印，用于确认 HTTP 等明文内容；敏感环境注意载荷含账号口令。`-w` 存成 pcap 文件，带回离线用 `tcpdump -r` 或 Wireshark 复盘。线上先落盘再分析，避免实时输出淹没判断。
-
-### 权限与丢包
-
-抓包需要特权权限，普通用户执行会报权限不足。抓包量大时内核缓冲区可能溢出，输出出现 `dropped by kernel`；加大缓冲区（`-B`）、收窄过滤器、或先落盘再分析。丢包会让结论不完整，要先确认捕获完整再下判断。
-
-### 输出字段怎么读
-
-每行报文含时间、源地址端口、目的地址端口、标志位与长度。先看方向与标志判断请求响应，再看序号确认连接状态。抓包证明帧到达网卡，不代表应用已正确处理，两者分开结论。
-
-### 方向与协议组合过滤
-
-过滤器可限定方向与协议：源地址、目的地址、TCP、UDP、ICMP 分别匹配。例如只看从某主机发出的包、只看某端口的 TCP 报文。组合条件用逻辑符连接，括号调整优先级。先确定要看请求还是响应，再选方向条件，避免正反两个方向都抓进来干扰判断。表达式写错时 tcpdump 会报语法解析错误，先核对字段名与括号配对，再重新抓包。
-
-### 什么时候抓包
-
-复现问题前后开始抓包，覆盖完整交互过程；长事务先落盘再筛。需要对比正常与异常时，同一过滤器各抓一份对照。抓包前确认网卡与流量方向，选错网卡会漏掉要观察的报文。远端机器抓包要先确认登录到对应节点，而不是在本地网卡上找远程流量。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 抓到的现象 | 结论 |
 | --- | --- |
-| -i | 指定监听网卡 |
-| -n/-nn | 不解析主机名、端口名 |
-| -s0 | 抓完整报文不截断 |
-| -w | 保存 pcap 抓包文件 |
-| host/port/net | 主机、端口、网段过滤器 |
-| tcpflags | TCP 标志位匹配表达式 |
-| -A | 文本方式显示载荷 |
-| dropped by kernel | 内核缓冲区溢出丢包提示 |
+| 只有 SYN，没有 SYN-ACK | 请求出去了，回不来（防火墙/路由/服务没监听） |
+| SYN 收到后回 RST | 对端没有进程在监听该端口 |
+| 有请求有响应但应用仍超时 | 应用层问题（不是网络） |
+| 大量重传（retransmission） | 丢包/链路质量差 |
+| 三次握手正常但立刻 FIN | 对端主动关闭（可能是健康检查） |
 
-合格抓包与乱抓一通的差别在选项用对、过滤收窄、标志位定位阶段、落盘复盘、先确认捕获完整：
+**核心判断法**：在**客户端和服务端同时抓**，对比"发出的"和"收到的"。
 
-- 合格：-n 加速、-s0 完整、过滤器限定主机端口、标志位看握手断开、落盘离线分析、核对丢包后再下结论。
-- 不合格：不解析选项缺失导致慢，不过滤抓全量，不看标志位，在线硬翻输出，有内核丢包仍按样本判断。
+### 过滤器是 tcpdump 的灵魂
 
-**底线：-i 选网卡、-n 不反解、-s0 完整、-w 落盘；host/port/net 组合收窄；tcpflags 定位握手断开；-A 看明文载荷；特权运行，先确认无内核丢包再下结论。**
+不写过滤 = 抓到一堆无关流量，几百兆里找一条。
 
-## 二、动手：抓几个包并逐行读懂
+| 表达式 | 含义 |
+| --- | --- |
+| `host 1.2.3.4` | 与该 IP 双向通信 |
+| `port 80` | 端口 80（TCP 或 UDP） |
+| `tcp port 443` | 明确 TCP |
+| `src host 1.2.3.4 and dst port 80` | 精确到方向 |
+| `net 192.168.56.0/24` | 整个网段 |
+| `not port 22` | 排除 SSH（避免抓到自己） |
+| `tcp[tcpflags] & tcp-syn != 0` | 只要 SYN 包 |
 
-1. 指定网卡并关闭名称解析：
+**`-n` 不解析域名**（否则每行都要等 DNS，卡顿明显）；**`-nn`** 连端口也不解析。
 
-```bash
-tcpdump -i eth0 -n
-# 预期：列出经过 eth0 的报文，地址端口以数字显示；不做 DNS 反解
-```
+## 二、动手 A：抓一次 HTTP 请求
 
-2. 按主机与端口过滤：
-
-```bash
-tcpdump -i eth0 -n host 192.0.2.10 and port 8080
-# 预期：只看与该主机 8080 端口相关的报文
-```
-
-3. 只看握手 SYN 与拒绝 RST：
+### 第 1 步：起一个测试服务
 
 ```bash
-tcpdump -i eth0 -n 'tcp[tcpflags] & tcp-syn != 0'
-tcpdump -i eth0 -n 'tcp[tcpflags] & tcp-rst != 0'
-# 预期：分别列出 SYN 报文与 RST 报文，判断连接发起与被拒
+docker run -d --name web -p 8080:80 nginx:1.27-alpine 2>/dev/null || true
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
+# 预期：200
 ```
 
-4. 看明文载荷并落盘：
+### 第 2 步：最小可用命令
 
 ```bash
-tcpdump -i eth0 -n -A port 80
-tcpdump -i eth0 -n -w capture.pcap host 192.0.2.10
-# 预期：-A 打印文本载荷；-w 保存文件供离线复盘
+sudo tcpdump -i lo -nn 'tcp port 8080' -c 10
+# 另一个终端执行：curl -sS -o /dev/null http://127.0.0.1:8080/
+# 预期：10 行，能看到 127.0.0.1.xxxxx > 127.0.0.1.8080 ... Flags [S]
 ```
 
-5. 离线复盘与核对丢包：
+参数含义：
+
+| 参数 | 作用 |
+| --- | --- |
+| `-i lo` | 指定网卡（本机回环用 `lo`） |
+| `-nn` | 不解析域名和端口名 |
+| `-c 10` | 抓 10 个包就停 |
+| `-A` | 以 ASCII 显示内容（看 HTTP 明文） |
+| `-X` | 十六进制 + ASCII |
+| `-w f.pcap` | 写文件 |
+| `-r f.pcap` | 读文件 |
+| `-s 0` | 抓完整包（默认已足够大） |
+
+### 第 3 步：看清三次握手
 
 ```bash
-tcpdump -r capture.pcap -n
-# 预期：读取 pcap 逐条分析；Wireshark 可打开同一文件
-tcpdump -i eth0 -B 10240 -n host 192.0.2.10
-# 预期：加大缓冲区；输出出现 dropped by kernel 说明有丢包，样本不完整
+sudo tcpdump -i lo -nn -S 'tcp port 8080' -c 30 > /tmp/hs.txt &
+sleep 1
+curl -sS -o /dev/null http://127.0.0.1:8080/
+sleep 1
+cat /tmp/hs.txt
+# 预期顺序：
+# Flags [S]       客户端 → 服务端（SYN，seq 随机）
+# Flags [S.]      服务端 → 客户端（SYN-ACK，ack=seq+1）
+# Flags [.]       客户端 → 服务端（ACK）
+# Flags [P.]      请求数据
+# Flags [P.]      响应数据
+# Flags [F.]      关闭
 ```
 
-离线复盘时先看报文方向与标志，再核对序号与长度；样本存在内核丢包时，结论要注明覆盖不完整。
+**`[S]` 是 SYN，`[.]` 是 ACK，`[P.]` 是 PSH+ACK，`[F.]` 是 FIN，`[R]` 是 RST。**
 
-## 三、判据表
+### 第 4 步：看到 RST 长什么样
+
+```bash
+sudo tcpdump -i lo -nn 'tcp port 9999' -c 5 &
+sleep 1
+curl -sS --max-time 2 http://127.0.0.1:9999/ || true
+sleep 1
+# 预期：SYN 之后立刻 Flags [R.] —— 端口没进程监听
+```
+
+**RST 的含义是"这个端口没人接"**，与"防火墙丢弃（DROP）"完全不同的表现：DROP 是**没有响应**，只有 SYN 重传。
+
+## 三、动手 B：跨机抓包定位"到底通不通"
+
+### 第 1 步：两端同时抓
+
+服务端（假设 192.168.56.20）：
+
+```bash
+sudo tcpdump -i ens160 -nn 'tcp port 8080' -c 20
+```
+
+客户端（192.168.56.10）：
+
+```bash
+sudo tcpdump -i ens160 -nn 'tcp port 8080' -c 20
+# 同时执行
+curl -sS --max-time 5 http://192.168.56.20:8080/ -o /dev/null -w '%{http_code}\n'
+```
+
+### 第 2 步：按现象判定
+
+| 客户端看到 | 服务端看到 | 结论 |
+| --- | --- | --- |
+| SYN 发出 | 什么都没收到 | 包没到（路由/防火墙 DROP/中间设备） |
+| SYN 发出 | SYN 收到并回 SYN-ACK | 服务端正常，问题在回程 |
+| SYN 发、收到 RST | 无（或 RST 由中间设备伪造） | 端口没监听 / 被拦截 |
+| 握手正常、请求超时 | 无请求 | 应用层没收（如 backlog 满） |
+
+### 第 3 步：看丢包与重传
+
+```bash
+sudo tcpdump -i ens160 -nn 'host 192.168.56.20 and tcp port 8080' -c 100 > /tmp/retrans.txt &
+ping -c 20 -s 1400 192.168.56.20 > /dev/null 2>&1 || true
+sleep 2
+grep -c "retransmission" /tmp/retrans.txt || echo "无重传记录"
+# 预期：重传数为 0 或很少；持续出现说明链路丢包
+```
+
+```bash
+# 看 TCP 重传统计（更可靠）
+nstat -az TcpRetransSegs
+# 预期：一个累计值；过一段时间再看是否快速增长
+```
+
+### 第 4 步：静默丢弃 vs 拒绝
+
+```bash
+# 服务端临时 DROP 掉 8080
+sudo iptables -I INPUT -p tcp --dport 8080 -j DROP
+curl -sS --max-time 3 http://192.168.56.20:8080/ -o /dev/null; echo "rc=$?"
+# 预期：rc=28（超时），没有任何响应
+
+sudo iptables -D INPUT -p tcp --dport 8080 -j DROP
+
+# 改成 REJECT
+sudo iptables -I INPUT -p tcp --dport 8080 -j REJECT
+curl -sS --max-time 3 http://192.168.56.20:8080/ -o /dev/null; echo "rc=$?"
+# 预期：rc=7（连接被拒），立即返回
+sudo iptables -D INPUT -p tcp --dport 8080 -j REJECT
+```
+
+**这就是"卡住"和"秒失败"的差别**：DROP 导致超时重试，REJECT 立即 RST。
+
+## 四、动手 C：存文件与后续分析
+
+### 第 1 步：写 pcap 再离线分析
+
+```bash
+sudo tcpdump -i lo -nn -w /tmp/http.pcap 'tcp port 8080' -c 50 &
+sleep 1
+curl -sS -o /dev/null http://127.0.0.1:8080/
+sleep 1
+
+sudo tcpdump -r /tmp/http.pcap -nn | head -5
+# 预期：能回放抓到的包
+
+ls -lh /tmp/http.pcap
+# 预期：文件存在，几十 KB
+```
+
+**pcap 是标准格式**，可以拷走用 Wireshark/tshark 分析，这是"交给网络组"的正确方式。
+
+### 第 2 步：用 tshark 看内容（可选）
+
+```bash
+sudo dnf install -y wireshark-cli 2>/dev/null || sudo apt install -y tshark
+tshark -r /tmp/http.pcap -Y "http" -T fields -e http.request.method -e http.request.uri -e http.response.code 2>/dev/null | head -5
+# 预期：GET  /  200
+```
+
+### 第 3 步：限制文件大小（长时间抓包必备）
+
+```bash
+sudo timeout 10 tcpdump -i lo -nn -w /tmp/rot.pcap -C 10 -W 3 'tcp port 8080'
+ls -lh /tmp/rot.pcap*
+# 预期：rot.pcap0/1/2，每个不超过 10MB，循环覆盖
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `-C 10` | 每个文件 10MB 就切 |
+| `-W 3` | 最多 3 个文件（循环） |
+| `-G 60` | 每 60 秒切一个 |
+
+**生产上长时间抓包必须限制**，否则磁盘几小时打满。
+
+### 第 4 步：抓 UDP 与 DNS
+
+```bash
+sudo tcpdump -i ens160 -nn 'udp port 53' -c 10 &
+sleep 1
+dig example.com > /dev/null
+sleep 1
+# 预期：能看到 client > dns 的查询与响应
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 抓包提示权限不足 | 未用特权身份运行 | 用有权限的身份执行，核对抓包权限 |
-| 输出大量无关报文 | 过滤器过宽 | 用 host/port/net 收窄到相关流量 |
-| 解析很慢 | 未加 -n 触发反解 | 加 -n 或 -nn 关闭主机端口名解析 |
-| 载荷被截断看不全 | 未用 -s0 | 加 -s0 抓完整报文 |
-| 看不到握手阶段 | 未按标志位过滤 | 用 tcpflags 匹配 SYN/ACK/FIN/RST |
-| 提示 dropped by kernel | 缓冲区溢出丢包 | 加大 -B 缓冲区，收窄过滤器或先落盘 |
-| 离线打不开文件 | 保存参数或文件损坏 | 用 -r 重读，核对 pcap 是否完整落盘 |
-| 抓到包应用仍报错 | 网卡收到但应用未处理 | 上移到传输与应用层继续核对 |
+| 抓不到任何包 | 网卡选错 / 无权限 | `ip -br a`、`sudo` |
+| 只有 SYN 无响应 | 防火墙 DROP / 路由不通 | 服务端同步抓包 |
+| SYN 后立刻 RST | 端口没监听 | `ss -lntp` |
+| 大量 retransmission | 丢包 / 链路拥塞 | `nstat -az TcpRetransSegs` |
+| 抓到流量但应用超时 | 应用层 / TLS / 证书 | `-A` 看明文、查应用日志 |
+| pcap 巨大 | 没过滤、没限制 | `-c`/`-C`/`-W` |
+| `tcpdump: permission denied` | 非 root 且无 capability | `sudo` 或 `setcap` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **不加过滤抓全量**
-   现象：输出刷屏，找不到相关报文。
-   原因：过滤器未限定主机端口。
-   怎么避免：先用 host/port/net 组合收窄，再细看报文。
+1. **不加过滤就抓**
+   现象：文件几百兆，找一条包十分钟。
+   怎么避免：`host`/`port` 精确到目标。
 
-2. **忘记 -s0 导致载荷截断**
-   现象：应用内容只看到半截。
-   原因：默认截断报文长度。
-   怎么避免：加 -s0 抓完整包，再用 -A 看明文。
+2. **只在一端抓**
+   现象：看到发出没看到收到，却无法判断丢在哪。
+   怎么避免：两端同时抓对比。
 
-3. **有内核丢包仍下结论**
-   现象：分析样本不完整，判断缺包。
-   原因：缓冲区溢出，dropped by kernel。
-   怎么避免：核对丢包计数，加大缓冲区或落盘离线分析，确认捕获完整。
+3. **以为"抓不到"就等于"没发"**
+   现象：网卡错、容器网络命名空间不同。
+   怎么避免：先 `ip -br a` 确认网卡，容器里进 netns 抓。
 
-4. **在线上实时硬翻输出**
-   现象：大量报文淹没关键证据。
-   原因：未落盘直接实时分析。
-   怎么避免：先 -w 存 pcap，再 -r 或 Wireshark 离线复盘。
+4. **长时间抓包不限大小**
+   现象：磁盘满，服务挂。
+   怎么避免：`-C` + `-W` + `timeout`。
 
-5. **把抓到包当应用正常**
-   现象：链路有帧，应用仍报错。
-   原因：混淆网卡接收与应用处理。
-   怎么避免：抓包结论只到链路网络层，应用层单独验证。
+5. **忘了 `-n` 导致卡顿**
+   现象：每行都等反向解析，抓包像卡死。
+   怎么避免：`-nn` 常开。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 会用 -i 指定网卡、-n/-nn 关闭名称解析
-[ ] 会用 -s0 抓完整报文、-w 保存 pcap 文件
-[ ] 会用 host、port、net 与逻辑组合过滤
-[ ] 理解 and/or/not 组合过滤器的写法
-[ ] 会用 tcp[tcpflags] 匹配 SYN/RST 等标志位
-[ ] 会用 -A 查看明文载荷并注意敏感信息
-[ ] 会用 -r 读取 pcap 交 Wireshark 复盘
-[ ] 知道抓包需要特权权限
-[ ] 认得 dropped by kernel 并会加大缓冲区
-[ ] 有练习目录，敢在本机抓一组握手报文并逐行读懂方向与标志
-```
+**要点**
+
+- 抓包给的是"证据"，不是猜测；
+- 过滤器决定可用性，`host`/`port`/`net` 三件套；
+- SYN 无响应=丢；SYN 后 RST=没人听；有请求无响应=应用层；
+- 两端同时抓才能定位丢在哪一段；
+- 长抓必须限大小，pcap 可离线分析。
+
+**练习**
+
+1. 抓一次本机 HTTP 请求，标出三次握手的三个包。
+2. 对未监听端口发请求，抓出 RST 并解释与 DROP 的区别。
+3. 用 iptables DROP/REJECT 各造一次，比较 curl 退出码与耗时。
+4. 用 `-C 10 -W 3` 抓 10 秒，观察文件轮转。
+5. 把 pcap 拷到另一台机器用 tshark 统计 HTTP 状态码分布。

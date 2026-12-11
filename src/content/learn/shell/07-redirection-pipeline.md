@@ -1,217 +1,323 @@
 ---
-title: 第 7 章 · 重定向与管道：让命令能组合起来
+title: 第 7 章 · 重定向与管道：让命令能组合起来（手把手）
 module: 熟练篇
-summary: 认识文件描述符与重定向，分清管道与重定向，读懂退出码、pipefail 与 tee 用法。
-minutes: 35
+summary: 从"日志没写进文件""管道后面的命令读不到数据"讲起，把三个文件描述符、重定向顺序、管道与进程替换逐个跑一遍，最后拼出日志归档与实时监控两条真实流水线。
+minutes: 95
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`。本章只用 shell 内建与常见工具（`tee`、`stdbuf`、`mkfifo`），各发行版行为一致。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **Shell**：bash 4.0+（`bash --version`），Linux / macOS / WSL 均可
-- **权限**：普通用户即可，涉及系统目录时才用 `sudo`
-- **编辑器**：任意文本编辑器，注意保存为 LF 换行
-- **前置章节**：[第 1 章](/wild-think/learn/shell/01-what-is-a-script/) 已跑通第一个脚本
-
-> Windows 用户请用 WSL 或 Git Bash，PowerShell 语法不同，本章命令不适用。
-
-## 一、先弄懂它是什么
-
-想象外卖店有三条通道：点单从后门进，递餐走前门，喊故障走报修通道。命令默认也盯着三条通道：输入从标准输入进来，正常结果从标准输出出去，报错从标准错误出去。重定向就是把某条通道改接到文件或设备；管道是把前一条命令的标准输出直接接到后一条的标准输入。这一章只讲流的方向与退出码；变量参数在变量那一章，函数日志在函数那一章，脚本性能在性能那一章，这里不展开。
-
-### 文件描述符
-
-```
-0 标准输入 stdin：命令从这里读
-1 标准输出 stdout：正常结果从这里出
-2 标准错误 stderr：报错与诊断信息从这里出
-```
-
-### 重定向符号与顺序
-
-```
-> file：覆盖写入 stdout
->> file：追加写入 stdout
-2> file：只接 stderr
-&> file：stdout 与 stderr 一起写（bash 简写）
-2>&1：把 stderr 接到当前 stdout 指向的地方
-< file：把文件接到 stdin
-```
-
-顺序有语义：`2>&1` 接的是此刻 stdout 指向的地方，所以必须先定 stdout 去向，再写 `2>&1`。反过来写 `cmd 2>&1 > file`，错误先接到屏幕，之后 stdout 才去文件，结果错误留在屏幕、文件为空。
-
-### 管道与 `|&`
-
-```
-cmd1 | cmd2：cmd1 的 stdout 接到 cmd2 的 stdin，两侧并行
-cmd1 |& cmd2：stdout 与 stderr 一起接到 cmd2 的 stdin（bash 简写，等价 2>&1 |）
-```
-
-判据：管道只传 stdout；想把报错也交给后续命令处理，用 `|&`。
-
-### here-doc 与 here-string
-
-```
-here-doc：<<'EOF' ... EOF，把多行文本交给命令 stdin；引号包住 EOF 不展开变量
-here-string：<<< "文本"，把单行字符串作为 stdin 传入
-```
-
-判据：写多行脚本或配置用 here-doc；喂一小段字符串用 here-string，不必先建临时文件。
-
-### tee 分流
-
-`tee` 一边写文件、一边原样继续往下传：既看屏幕进度，又留档到文件。
-
-```
-cmd | tee run.log        # 覆盖写
-cmd | tee -a run.log     # 追加写
-cmd 2>&1 | tee -a run.log # 错误与正常输出一起留档
-```
-
-### 退出码与 pipefail
-
-```
-退出码：0 成功、非 0 失败，存在 $? 里
-默认管道：退出码只取最后一段，中间段失败被吞掉
-pipefail：管道退出码取最后一个失败段的非 0 值
-```
-
-判据：脚本里管道链路要 `set -o pipefail`，否则中间段报错脚本照常判定成功。管道右段在子 shell 里跑，里面改的变量回不到外层。
-
-一套合格的重定向管道用法与一套不合格的，差别在流方向清楚、顺序正确、退出码不被吞：
-
-- 合格：分清 0/1/2，重定向顺序先 stdout 后 `2>&1`，报错用 `|&` 或 `2>&1` 一起接，`tee` 留档，开 pipefail 取真实退出码。
-- 不合格：管道当重定向用，`2>&1` 顺序写反，只接 stdout 丢 stderr，默认管道吞掉中间段失败，管道右段改外层变量。
-
-**底线：0/1/2 分清；`>` 覆盖 `>>` 追加；先定 stdout 再 `2>&1`；报错一起走用 `|&`；多行用 here-doc、短串用 here-string；`tee` 分流留档；管道开 pipefail。**
-
-## 二、动手：把输出接住，把命令接起来
-
-1. 建练习目录，避免误写系统文件：
+- Linux（Rocky 9 / Ubuntu 22.04），bash 4.4+
+- 工作目录：`mkdir -p ~/sh-lab/io && cd ~/sh-lab/io`
 
 ```bash
-mkdir -p ~/lab/redirect && cd ~/lab/redirect
-# 预期：静默返回，pwd 指向 ~/lab/redirect
+cd ~/sh-lab/io
+bash --version | head -1
+# 预期：GNU bash，version 5.x 或 4.4+
 ```
 
-2. 覆盖、追加与错误分流：
+## 一、先弄懂：三个文件描述符
+
+| fd | 名称 | 默认指向 |
+| --- | --- | --- |
+| 0 | stdin 标准输入 | 键盘/终端 |
+| 1 | stdout 标准输出 | 终端 |
+| 2 | stderr 标准错误 | 终端 |
+
+**绝大多数"日志丢了"的问题，都是只重定向了 1，没管 2。**
+
+### 重定向符号一览
+
+| 写法 | 含义 |
+| --- | --- |
+| `> f` | stdout 覆盖写 f |
+| `>> f` | stdout 追加 f |
+| `2> f` | stderr 写 f |
+| `&> f` / `> f 2>&1` | 两者都写 f |
+| `< f` | 从 f 读 stdin |
+| `2>&1` | 把 stderr 指到"当前 stdout 所在处" |
+| `\|` | 前一个的 stdout → 后一个的 stdin |
+| `\|&` | stdout 和 stderr 都给管道 |
+
+### 顺序为什么重要
 
 ```bash
-echo "first line" > a.txt
-echo "second line" >> a.txt
-cat a.txt
-# 预期：两行 first line / second line
-ls /nonexistent 2> err.txt
-cat err.txt
-# 预期：err.txt 是 No such file or directory 一类报错
+cmd > f 2>&1      # 正确：先把 stdout 指向 f，再把 stderr 指到"stdout 现在的位置"=f
+cmd 2>&1 > f      # 错误：先把 stderr 指到"当前 stdout"=终端，然后 stdout 才改到 f
 ```
 
-err.txt 为空说明命令本身成功；正常输出也进了 err.txt，检查是不是把 stdout 也写进了 `2>`。
+**`2>&1` 复制的是"此刻"的指向**，所以顺序决定结果。这是重定向最容易错的一条。
 
-3. 合并流、简写与输入重定向：
+### 管道的本质
 
-```bash
-ls /nonexistent > all.log 2>&1
-# 预期：报错进 all.log，屏幕看不到
-ls /nonexistent &> all2.log
-grep "line" < a.txt
-# 预期：从 a.txt 读入，筛出两行
+```
+cmd1 | cmd2
+      └─ 内核创建管道，cmd1 的 stdout 接写端，cmd2 的 stdin 接读端
 ```
 
-顺序必须先 `> file` 再 `2>&1`；反过来错误仍打屏幕。
+两个命令**并行**运行，不是先跑完一个再跑下一个。所以：
 
-4. here-doc 与 here-string：
+- `cmd1` 输出很快、`cmd2` 很慢时，管道缓冲区会写满，`cmd1` 被阻塞（这是正常背压）；
+- `cmd1` 报错崩溃时，`cmd2` 可能读到空输入而"静默成功"——**这是最坑的**，必须配 `set -o pipefail`。
+
+## 二、动手 A：把输出正确地落到文件
+
+### 第 1 步：区分 1 和 2
 
 ```bash
-cat <<'EOF' > note.txt
-line one
-line two
-EOF
-grep line <<< "feed a single string"
-# 预期：here-doc 写入两行；here-string 把单行交 grep
+ls /etc/hostname > out.txt
+# 预期：无输出
+
+ls /etc/hostname /nope > out2.txt
+# 预期：终端打印 ls: cannot access '/nope'...
+
+cat out2.txt
+# 预期：只有 /etc/hostname 那一行 —— 错误信息没进文件
 ```
 
-`'EOF'` 带引号时正文不展开变量；需要展开就去掉引号。
-
-5. 管道、pipefail 与 tee：
+### 第 2 步：两种正确写法
 
 ```bash
+ls /etc/hostname /nope > all.txt 2>&1
+cat all.txt
+# 预期：两行都在（一行正常、一行错误）
+
+ls /etc/hostname /nope &> all2.txt
+cat all2.txt
+# 预期：同上，&> 是 bash 简写
+```
+
+### 第 3 步：验证顺序错误的后果
+
+```bash
+ls /etc/hostname /nope 2>&1 > wrong.txt
+# 预期：错误信息打在终端，wrong.txt 里只有正常行
+```
+
+**这就是写脚本时"日志里没有报错"的根因**：写成了 `2>&1 > log`。
+
+### 第 4 步：同时看屏幕又存文件
+
+```bash
+ls /etc/hostname /nope 2>&1 | tee -a run.log
+# 预期：屏幕两行，run.log 也两行
+
+wc -l run.log
+# 预期：2 run.log
+```
+
+**`tee -a` 是"既输出又追加"**，运维脚本记录执行过程的标准做法。
+
+### 第 5 步：丢弃与静音
+
+```bash
+cmd_not_exist 2>/dev/null; echo "退出码 $?"
+# 预期：退出码 127（命令不存在），但没有报错刷屏
+
+echo "只保留错误" > /dev/null
+```
+
+| 目的 | 写法 |
+| --- | --- |
+| 全丢弃 | `> /dev/null 2>&1` |
+| 只丢错误 | `2>/dev/null` |
+| 只丢正常输出 | `> /dev/null` |
+
+## 三、动手 B：管道与常见陷阱
+
+### 第 1 步：管道是并行的
+
+```bash
+time (printf 'a\nb\nc\n' | while read -r line; do echo "$line"; sleep 1; done)
+# 预期：real ≈ 3s（while 是串行处理，但读端在流式消费）
+```
+
+### 第 2 步：管道里变量的"丢失"
+
+```bash
+echo "a" | while read -r x; do cnt=$((cnt+1)); done
+echo "cnt=$cnt"
+# 预期：cnt=（空）—— 因为 while 在子 shell 里跑
+```
+
+三种修正：
+
+```bash
+# 1. 进程替换（推荐）
+while read -r x; do cnt=$((cnt+1)); done < <(echo "a")
+echo "cnt=$cnt"
+# 预期：cnt=1
+
+# 2. here-string
+while read -r x; do cnt2=$((cnt2+1)); done <<< "a"
+echo "cnt2=$cnt2"
+# 预期：cnt2=1
+
+# 3. shopt -s lastpipe（bash 4.2+，需关闭 job control）
+```
+
+**这是 shell 脚本第二大坑**（第一是空格），务必记住 `< <(...)` 写法。
+
+### 第 3 步：pipefail 让失败不静默
+
+```bash
+set +o pipefail
+false | echo "ok"; echo "code=$?"
+# 预期：ok 与 code=0 —— 前面的失败被吞了
+
 set -o pipefail
-ls /nonexistent | cat > /dev/null
-echo "退出码=$?"
-# 预期：退出码=2；没开 pipefail 时这里是 0
-
-ls /nonexistent 2>&1 | tee -a run.log
-# 预期：错误和正常输出一起进 run.log，屏幕也看得到进度
+false | echo "ok"; echo "code=$?"
+# 预期：ok 与 code=1 —— 失败被传播
 ```
 
-退出码是 0 但明明有命令失败，先查是否执行过 `set -o pipefail`。
+**脚本开头永远写 `set -euo pipefail`**，三者缺一不可：`-e` 出错即停、`-u` 未定义变量报错、`pipefail` 管道任一环失败即失败。
 
-6. 故意弄坏顺序再修：
+### 第 4 步：`stdbuf` 解决"日志不实时"
 
 ```bash
-ls /nonexistent 2>&1 > bad.log
-# 预期：报错仍打屏幕，bad.log 为空
+# 现象：程序输出被全缓冲，日志文件迟迟不更新
+python3 -c 'import time,sys
+for i in range(3): print(i); sys.stdout.flush() if False else None; time.sleep(1)' | cat
+# 预期：3 秒后才一次性出现
+
+stdbuf -oL python3 -c 'import time
+for i in range(3): print(i); time.sleep(1)' | cat
+# 预期：每秒一行（行缓冲）
 ```
 
-`2>&1` 接的是此刻 stdout 指向的地方，所以必须先把 stdout 指向文件。
+**`grep` 写日志文件不实时**同样道理，加 `--line-buffered`。
 
-**演练要求**：说得出 0/1/2；区分 `>` 与 `>>`；写出合并流正确顺序；用 `$?` 读退出码；开 pipefail；用 `|&`/`2>&1 | tee` 接报错留档；here-doc 与 here-string 分得清。
+### 第 5 步：进程替换当"临时文件"用
 
-## 三、判据表
+```bash
+diff <(printf '1\n2\n') <(printf '1\n3\n')
+# 预期：显示 2c2 与 3
+
+# 比较两台机器同一文件
+diff <(ssh host1 cat /etc/hosts) <(ssh host2 cat /etc/hosts) 2>/dev/null || echo "（需两台机器）"
+```
+
+## 四、动手 C：两条真实流水线
+
+### 第 1 步：日志归档（压缩 + 保留）
+
+```bash
+cat > rotate.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+LOG=/var/log/app.log
+[[ -f $LOG ]] || { echo "无日志文件 $LOG"; exit 0; }
+
+STAMP=$(date +%F-%H%M)
+cp "$LOG" "/var/log/app-$STAMP.log"
+: > "$LOG"                       # 清空但不删 inode，进程继续写
+
+gzip -f "/var/log/app-$STAMP.log"
+find /var/log -name 'app-*.log.gz' -mtime +7 -delete
+
+echo "归档完成 app-$STAMP.log.gz"
+EOF
+
+chmod +x rotate.sh
+echo "test" | sudo tee -a /var/log/app.log >/dev/null 2>&1 || true
+sudo ./rotate.sh
+# 预期：归档完成 app-日期.log.gz
+```
+
+**`: > file` 而不是 `rm`**：正在被进程打开的文件删了会继续占空间，清空才安全。
+
+### 第 2 步：实时监控 + 落盘 + 告警关键词
+
+```bash
+cat > watch_err.sh <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+
+SRC=${1:-/var/log/app.log}
+
+tail -F "$SRC" 2>/dev/null \
+  | grep --line-buffered -E 'ERROR|FATAL|panic' \
+  | tee -a /var/log/app-errors.log \
+  | while IFS= read -r line; do
+      printf '%s %s\n' "$(date '+%F %T')" "$line"
+    done
+EOF
+
+chmod +x watch_err.sh
+# 测试（另开终端往里写）
+# echo "ERROR db timeout" >> /var/log/app.log
+```
+
+**`tail -F` 而不是 `-f`**：`-F` 在日志轮转后能重新打开文件，`-f` 会一直读旧 inode。
+
+### 第 3 步：命名管道做多路复用
+
+```bash
+mkfifo /tmp/pipe1 2>/dev/null || true
+# 两个消费者同时读同一个流
+cat /tmp/pipe1 | grep ERROR > /tmp/err.txt &
+cat /tmp/pipe1 | wc -l > /tmp/cnt.txt &
+echo -e "ERROR x\nINFO y" > /tmp/pipe1
+sleep 1
+cat /tmp/err.txt /tmp/cnt.txt
+# 预期：ERROR x 与 2
+```
+
+**注意**：同一 fifo 的多个读者是**竞争**关系（每条数据只被一个读者拿到），要广播得用 `tee` 分流。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 重定向后报错仍打屏幕 | `2>&1` 写在 `>` 前面，错误接到原屏幕 | 改成 `cmd > file 2>&1` 再试 |
-| 管道某段失败 `echo $?` 却是 0 | 没开 pipefail，只取最后一段退出码 | 先 `set -o pipefail` 再重跑管道 |
-| `>>` 之后文件被清空 | 误用 `>` 覆盖而非 `>>` 追加 | 检查命令里是 `>` 还是 `>>` |
-| 重定向到文件 Permission denied | 目标目录当前用户无写权限 | `ls -ld 目录`，换到 ~/lab 或 /tmp |
-| 管道 while 累计变量最后是 0 | 右段在子 shell 改的变量带不回外层 | 改进程替换 `done < <(cmd)` |
-| 日志报错在文件里找不到 | 程序把日志写到 stderr，只接了 stdout | 加 `2>&1` 一起接进去 |
-| 后续命令收不到报错 | 管道只传 stdout，报错走了 stderr | 把 stderr 也接进管道再交给后续命令 |
-| 重定向后长时间看不到内容 | 输出被块缓冲留在内存 | 用 tee 观察或给程序加行缓冲参数 |
+| 日志里没有报错 | `2>&1` 顺序写反 | 改成 `cmd > f 2>&1` |
+| 管道后面的命令拿不到数据 | 前面命令失败但被吞 | `set -o pipefail` |
+| while 里赋值的变量外面没了 | 子 shell | `< <(...)` |
+| 日志不实时 | 全缓冲 | `stdbuf -oL` 或 `--line-buffered` |
+| 磁盘被日志打满 | 直接 `rm` 了正在写的文件 | 用 `: > file` |
+| `tee` 后管道断开 | 下游先退出触发 SIGPIPE | 下游 `head` 之类要注意 |
+| 轮转后 `tail -f` 不跟新文件 | 用了 `-f` | 改 `-F` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把管道当重定向用**
-   现象：文件里什么都没有。
-   原因：管道是两段命令首尾相接，重定向是写进文件，机制不同。
-   怎么避免：需要落盘用重定向，需要接力处理用管道。
+1. **`2>&1 > log` 顺序颠倒**
+   怎么避免：记住先 `> log` 再 `2>&1`。
 
-2. **以为管道能保留左侧退出码**
-   现象：链路里报错了但脚本判定成功。
-   原因：默认管道退出码只取最后一段，中间段失败被吞。
-   怎么避免：脚本头部 `set -o pipefail`，让失败段非 0 退出码传出。
+2. **用 `rm` 清日志**
+   现象：空间没释放。
+   怎么避免：`: > file`。
 
-3. **重定向顺序写反**
-   现象：错误留在屏幕、文件里空。
-   原因：`2>&1 > file` 里错误先接到屏幕，stdout 才去文件。
-   怎么避免：先定 stdout 去向，再写 `2>&1`。
+3. **管道里做统计**
+   现象：变量、数组在管道后面全是空。
+   怎么避免：`while read ... done < <(cmd)`。
 
-4. **在管道右段改外层变量**
-   现象：`ls | while read` 计数归零。
-   原因：管道每段是独立子进程，右段累加带不回外层。
-   怎么避免：需要保留结果时改用进程替换。
+4. **忘了 pipefail**
+   现象：前段失败、后段"成功"，监控看不出问题。
+   怎么避免：`set -euo pipefail` 写死在模板里。
 
-5. **只接 stdout 丢掉 stderr**
-   现象：事后文件里无线索，错误全程上了屏幕。
-   原因：数据走 stdout、日志报错走 stderr，只 `> file` 漏掉错误。
-   怎么避免：排障时 `2>&1 | tee` 一起留档。
+5. **`tail -f` 配 cut/grep 后日志不动**
+   现象：轮转后跟丢。
+   怎么避免：`tail -F` + `grep --line-buffered`。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 能说出 0/1/2 分别对应 stdin、stdout、stderr
-[ ] 能区分 > 覆盖与 >> 追加，写出 2> 只接错误流
-[ ] 能写出合并流正确顺序 cmd > file 2>&1，知道 &> 是简写
-[ ] 会用 |& 把 stdout 与 stderr 一起接给后续命令
-[ ] 会用 here-doc 写多行、here-string 喂短串
-[ ] 能用 $? 读出上一条退出码，知道 0 为成功
-[ ] 能解释管道与重定向差别及管道默认吞中间段退出码
-[ ] 脚本头部 set -o pipefail 并说明作用
-[ ] 能用 2>&1 | tee -a run.log 既看屏幕又存文件
-[ ] 知道管道右段是子 shell，改外层变量要用进程替换
-```
+**要点**
+
+- 三个 fd，`2>&1` 复制"此刻"的指向，顺序决定结果；
+- 管道并行、背压真实存在，`pipefail` 才能让失败可见；
+- 管道会开子 shell，用进程替换保住变量；
+- 缓冲会让日志"迟到"，`stdbuf`/`--line-buffered` 解决；
+- 清日志用 `: >`，跟日志用 `tail -F`。
+
+**练习**
+
+1. 分别写出"只丢错误""只丢正常输出""全丢"三种重定向。
+2. 复现 `cnt` 丢失问题，用三种方法各修一次。
+3. 用 `stdbuf -oL` 让一个 Python 脚本的输出实时进管道。
+4. 把 `rotate.sh` 改成按大小轮转（超过 100M 就切）。
+5. 用 `tee` 把一路日志同时送到文件、grep 过滤器和 wc 统计。
