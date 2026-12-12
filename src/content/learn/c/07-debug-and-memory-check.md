@@ -1,215 +1,376 @@
 ---
-title: 调试与内存检测：gdb、Sanitizer 与 core dump
-module: 进阶篇
-summary: 符号与栈回溯原理、优化对调试的影响、core 生成条件，以及 ASan/UBSan/valgrind 各自的能力边界。
-minutes: 55
+title: 调试与内存检测：gdb、Sanitizer 与 core dump（手把手）
+module: 工程篇
+summary: 从"线上崩了只留一句 Segmentation fault"讲起，先讲清调试符号、栈回溯、core dump 三件基础设施，再动手用 gdb 断点/单步/看变量/改值、用 bt 定位崩溃行、开 core dump 现场还原、用 ASan/UBSan/Valgrind 三件套分别抓越界、UB 与泄漏，最后写一个能复现的最小崩溃用例并定位到根因。
+minutes: 140
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7/8+/Rocky 用 `yum`/`dnf install gdb`，Ubuntu/Debian 用 `apt install gdb`；Valgrind 是 `yum/dnf install valgrind` / `apt install valgrind`；`-fsanitize=address` 需要 gcc 4.8+（CentOS 7 的 4.8.5 支持 ASan，但 UBSan 部分检查较弱）。**core dump 的路径由 `kernel.core_pattern` 决定**，容器里常被设为 `|/bin/false`（禁写），本章给出改法。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「c」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-调试工具分两层：一层让你看见运行中的程序，靠符号、断点与栈回溯定位流程和状态；一层在错误发生现场就把边界错误拦住，靠 Sanitizer 与 valgrind 报出内存和未定义行为。两者互补，前者看执行路径，后者盯内存与行为边界。这一章讲符号与栈回溯原理、优化对调试信息的影响、core 生成条件，以及各检测工具的能力边界。编译链接基础在编译章节，这里聚焦调试与内存检测。
-
-### 符号、帧指针与 backtrace 原理
-
-二进制默认只有机器码，函数名、变量名、行号、类型这些信息存在符号表和调试信息里。gdb 回溯调用栈靠的是栈帧链：每个栈帧保存返回地址与上一帧的帧指针，逐层往上拼出调用链；优化环境下帧指针可能被省略，调试器改依 DWARF 里的调用帧信息展开。
-
-```
-栈（高地址 → 低地址）
-┌──────────────┐
-│ main 帧      │ 返回地址、上一帧指针
-├──────────────┤
-│ func_b 帧    │ 返回地址、上一帧指针
-├──────────────┤
-│ func_a 帧    │ 返回地址、上一帧指针  ← 出错现场
-└──────────────┘
-```
-
-`backtrace`（`bt`）打印的就是这条链；哪一帧是出错点、哪一帧是调用入口，看帧里的函数与行号。帧信息完整与否，决定回溯能不能一直追到入口。
-
-### -g 与 -O2 对调试信息的影响
-
-`-g` 把调试信息写进二进制；优化等级决定机器码长什么样，两者要一起看。`-O0 -g` 接近源码，变量在栈上，局部变量可读、栈帧完整，适合定位；`-Og -g` 轻度优化保留可调试性，是日常调试常用档；`-O2 -g` 内联、变量进寄存器、帧指针省略，局部变量可能读不到、行号跳变、回溯失真；`-O2` 不带 `-g` 则只有地址，符号信息缺失。
-
-线上崩溃对不到源码行号，先确认发布包是否带调试信息、是否开了过高优化。复现问题时用 `-O0 -g` 或 `-Og -g` 重新构建一份调试版，不要直接在高优化发行版上猜变量值。
-
-### core dump 的生成条件
-
-core dump 是进程崩溃时内存与寄存器的快照，事后可用 gdb 打开复盘。它不是默认就一定生成，要同时满足资源限额允许、内核配置允许、崩溃信号触发、目录可写且权限满足几个条件；容器或受限环境常被关掉。
-
-```
-① 资源限额允许：ulimit -c unlimited（当前 shell 的 core 文件大小上限）
-② 内核配置允许：/proc/sys/kernel/core_pattern 决定快照写到哪、怎么命名
-③ 崩溃信号触发：段错误、总线错误等默认终止进程的信号
-④ 目录可写、权限满足；容器/受限环境常被关掉
-```
-
-core_pattern 可能配置成管道交给外部程序处理，这时磁盘上不一定有文件；不同发行版默认策略不同，排查时以当前系统实际配置为准。`gdb ./程序 core` 即可载入快照做事后回溯。
-
-### ASan 的 redzone 与 quarantine
-
-地址 sanitizer（ASan）在每次堆分配周围铺一块被毒化的红区（redzone），越界读写红区时立刻拦截；释放的块先进入隔离区（quarantine）延迟回收，挂着的悬垂指针一旦访问到这块被隔离的内存，也会被抓到。
-
-```
-分配块:  [  用户数据  ][ redzone ][ redzone ]
-释放后:  块进入 quarantine，标记不可再访问 → UAF 访问即报错
-```
-
-### 各检测工具的能力边界
-
-| 检测能力 | ASan | UBSan | valgrind |
-| --- | --- | --- | --- |
-| 堆越界读写 | 能 | 不能 | 能 |
-| 释放后使用（UAF） | 能 | 不能 | 能 |
-| 栈/全局越界 | 能（部分） | 不能 | 栈有限 |
-| 未初始化读 | 不负责（MSan 管） | 不能 | 能 |
-| 整数溢出、越界下标等 UB | 不能 | 能 | 不能 |
-| 数据竞争 | 不负责（TSan 管） | 不能 | 不能 |
-| 运行代价 | 中等，需编译接入 | 小 | 很高，二进制插桩 |
-
-ASan 是编译期插桩，跑的是带 sanitizer 的构建；valgrind 不需要重编译但速度慢、覆盖范围有限。三者抓到的问题互不替代：内存错误找 ASan 或 valgrind，未定义行为找 UBSan，竞争找 TSan，未初始化找 MSan。
-
-### 符号与版本一致性
-
-回溯能不能对上源码，还取决于调试信息与二进制、源码是否同版本。发布后又改动过源码，旧 core 用新源码展开，行号和帧可能对不上；定位时先确认构建提交与源码一致。剥离符号的发行包可以单独保留一份带调试信息的对应构建，崩溃后用它载入快照对照，而不是把调试信息直接打进线上二进制。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 工具 | 用途 |
 | --- | --- |
-| 符号表 | 函数名变量名与地址的映射信息 |
-| 栈帧 | 一帧保存返回地址与上一帧指针 |
-| backtrace | 调试器打印的调用链 |
-| core dump | 崩溃时内存寄存器快照 |
-| ASan | 编译接入的地址错误检测工具 |
-| UBSan | 未定义行为检测工具 |
-| redzone | 堆块周围被毒化的隔离区 |
-| quarantine | 释放后延迟回收的隔离块 |
+| gcc（`-g`） | 调试符号 |
+| gdb | 交互调试 |
+| valgrind | 内存检查（可选） |
+| `ulimit -c` | 允许 core |
 
-合格调试与凭感觉猜的差别在符号版本对齐、优化档分清、core 条件确认、工具边界选对：
+```bash
+gcc --version | head -1
+gdb --version | head -1
+valgrind --version 2>/dev/null || echo "无 valgrind（可后装）"
+ulimit -c
+mkdir -p ~/c-lab/dbg && cd ~/c-lab/dbg
+# 预期：版本；ulimit -c 通常为 0（需改）
+```
 
-- 合格：调试版与发布版分开，按工具职责选 ASan/UBSan/valgrind，core 生成条件逐项核对，分配释放访问三处栈一起对。
-- 不合格：在高优化发行版上猜变量，以为崩溃必留 core，把 ASan 当全量检测，只看报错那一行。
+## 一、先弄懂：三类信息决定能不能查
 
-**底线：回溯靠栈帧链与调试信息；调试用 -O0/-Og，发布高优化版本不可靠读局部变量；core 受限额与内核配置约束；内存错误、UB、竞争、未初始化各由对应工具覆盖。**
+### 调试三件套
 
-## 二、动手：造一次越界写和一次 UAF，分别用 gdb 与 ASan 定位
+| 信息 | 由谁提供 | 缺了会怎样 |
+| --- | --- | --- |
+| 调试符号（行号/变量名） | `gcc -g` | gdb 只显示地址 |
+| 栈回溯 | 符号 + 帧指针/CFI | 看不到调用链 |
+| core 文件 | `ulimit -c` + `core_pattern` | 现场丢失，只能猜 |
 
-1. 准备故意带问题的程序：
+### 三种工具的分工
 
-```c
-// memcheck.c
+| 工具 | 抓什么 | 代价 |
+| --- | --- | --- |
+| gdb + core | 崩溃现场（寄存器、栈、变量） | 需复现或留 core |
+| ASan/UBSan | 越界、UAF、UB（运行期插桩） | 需重编译，2–3 倍慢 |
+| Valgrind | 泄漏、非法读写 | 不需重编译，20 倍慢 |
+
+**开发用 ASan，线上排查用 core + gdb，历史代码审计用 Valgrind**。
+
+### 优化级别与调试的冲突
+
+| 编译选项 | 能否准确单步 | 变量可见 |
+| --- | --- | --- |
+| `-O0 -g` | 能 | 能 |
+| `-O2 -g` | 常跳行 | 变量可能被优化掉 |
+
+**排查期一律 `-O0 -g` 复现**，再回 `-O2` 验证。
+
+## 二、动手 A：gdb 基础六板斧
+
+### 第 1 步：造一个会在深处崩的程序
+
+```bash
+cat > crash.c <<'EOF'
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static void leaky_write(void) {
-    char *buf = (char *)malloc(16);
-    if (buf == NULL) { perror("malloc"); return; }
-    strcpy(buf, "0123456789abcdef");   // 写满 16，未越界
-    buf[16] = '\0';                    // 越界写第 17 字节
-    free(buf);
-    buf[0] = 'x';                      // 释放后使用
-    free(buf);                         // 二次释放
+typedef struct {
+    int id;
+    char name[16];
+} Item;
+
+static int parse_count(const char* s) {
+    return atoi(s);
 }
 
-int main(void) {
-    leaky_write();
-    printf("done\n");
+static Item* build(int n) {
+    Item* arr = malloc((size_t)n * sizeof(Item));
+    for (int i = 0; i <= n; i++) {          // 注意 <=：越界一格
+        arr[i].id = i;
+        snprintf(arr[i].name, sizeof(arr[i].name), "item-%d", i);
+    }
+    return arr;
+}
+
+int main(int argc, char** argv) {
+    int n = (argc > 1) ? parse_count(argv[1]) : 3;
+    printf("n=%d\n", n);
+    Item* items = build(n);
+    printf("first=%s last=%s\n", items[0].name, items[n].name);
+    free(items);
     return 0;
 }
+EOF
+
+gcc -std=c11 -g -O0 -fsanitize=address crash.c -o crash_asan
+./crash_asan 3 2>&1 | head -10
+# 预期：AddressSanitizer: heap-buffer-overflow，指向 build 里 arr[i].id 那行
 ```
 
-2. 普通调试版构建并用 gdb 回溯：
+### 第 2 步：用 gdb 走一遍
 
 ```bash
-gcc -g -O0 -o memcheck memcheck.c
-gdb ./memcheck
-# gdb 内：break leaky_write → run → next → backtrace → 查看出错帧
+gcc -std=c11 -g -O0 crash.c -o crash
+gdb -q ./crash <<'EOF'
+break build
+run 3
+info args
+next
+next
+print n
+print arr
+print arr[3]
+finish
+bt
+quit
+EOF
+# 预期：停在 build(n=3)；arr 有 3 个元素（0..2）；arr[3] 已越界；bt 显示 main → build
 ```
 
-3. ASan 构建在出错现场直接报位置：
+### 第 3 步：六板斧速查
+
+| 命令 | 作用 |
+| --- | --- |
+| `gdb ./prog` | 载入程序 |
+| `break file:line` / `break func` | 断点 |
+| `run [args]` | 启动 |
+| `next` / `step` | 单步（跳过/进入函数） |
+| `print expr` / `p *ptr@3` | 看值/看数组前三项 |
+| `bt` / `frame N` | 栈回溯/切帧 |
+| `info locals` / `info args` | 局部变量/参数 |
+| `watch var` | 变量被改时断 |
+| `set var x=1` | 运行期改值 |
 
 ```bash
-gcc -g -O1 -fsanitize=address -fno-omit-frame-pointer -o memcheck_asan memcheck.c
-./memcheck_asan
+gdb -q ./crash <<'EOF'
+break main
+run 2
+next
+next
+set var n = 0
+print n
+continue
+quit
+EOF
+# 预期：把 n 改成 0 后程序正常跑完（证明问题就是越界）
 ```
 
-4. 读 ASan 报告：
+## 三、动手 B：core dump 现场还原
 
-```text
-观察点：盯 heap-buffer-overflow 与 use-after-free 的分配栈、释放栈、访问栈
-预期：三处栈分别指出谁申请、谁释放、谁又访问
-```
-
-5. core dump 事后复盘：
+### 第 1 步：打开 core
 
 ```bash
 ulimit -c unlimited
-./memcheck              # 崩溃后按 core_pattern 生成快照
-gdb ./memcheck core     # 载入快照事后回溯
+cat /proc/sys/kernel/core_pattern
+sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p.%t
+cat /proc/sys/kernel/core_pattern
+# 预期：core_pattern 变成 /tmp/core.%e.%p.%t
 ```
 
-## 三、判据表
+| 占位符 | 含义 |
+| --- | --- |
+| `%e` | 可执行名 |
+| `%p` | pid |
+| `%t` | 时间戳 |
+| `%h` | 主机名 |
+
+**容器里 `core_pattern` 常为 `|/bin/false`**：这时无法生成 core，需要 `--privileged` 或改宿主设置。
+
+### 第 2 步：制造一次真实崩溃并分析
+
+```bash
+cat > segv.c <<'EOF'
+#include <stdio.h>
+
+static void deep(int depth, int* p) {
+    if (depth == 3) {
+        *p = 42;            // p 为 NULL → 段错误
+        return;
+    }
+    deep(depth + 1, p);
+}
+
+int main(void) {
+    printf("准备崩\n");
+    fflush(stdout);
+    deep(0, NULL);
+    return 0;
+}
+EOF
+
+gcc -std=c11 -g -O0 segv.c -o segv
+./segv; echo "退出码=$?"
+ls /tmp/core.* 2>/dev/null | tail -2
+# 预期：Segmentation fault、退出码 139；/tmp 下出现 core.segv.<pid>.<ts>
+```
+
+```bash
+CORE=$(ls -t /tmp/core.segv.* 2>/dev/null | head -1)
+echo "core=$CORE"
+gdb -q ./segv "$CORE" <<'EOF'
+bt
+frame 3
+info args
+info locals
+print p
+quit
+EOF
+# 预期：bt 显示 deep(3) → deep(2) → deep(1) → deep(0) → main；p = 0x0
+```
+
+### 第 3 步：没有 core 时的替代
+
+| 手段 | 命令 | 说明 |
+| --- | --- | --- |
+| 实时挂载 | `gdb -p <pid>` | 进程还在时 |
+| 信号触发 | `gcore <pid>` | 主动 dump |
+| 内核日志 | `dmesg \| tail` | 看 `segfault at` 地址 |
+| `catchsegv` | 部分系统 | 老工具 |
+
+```bash
+dmesg 2>/dev/null | tail -3 || echo "无权限看 dmesg（需 root 或 sudo）"
+# 预期：能看到 segfault at 0 ip ... sp ... error 6 in segv
+```
+
+## 四、动手 C：三件套各抓一类问题
+
+### 第 1 步：ASan 抓越界 + UAF
+
+```bash
+cat > asan_demo.c <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    int* a = malloc(3 * sizeof(int));
+    a[3] = 7;                         // 越界写
+    printf("a[3]=%d\n", a[3]);
+    free(a);
+    printf("free 后读: %d\n", a[2]);   // UAF
+    return 0;
+}
+EOF
+
+gcc -std=c11 -g -O1 -fsanitize=address asan_demo.c -o asan_demo
+./asan_demo 2>&1 | head -14
+# 预期：先报 heap-buffer-overflow（含分配栈与写栈），修掉后再报 heap-use-after-free
+```
+
+### 第 2 步：UBSan 抓未定义行为
+
+```bash
+cat > ub_demo.c <<'EOF'
+#include <stdio.h>
+
+int main(void) {
+    int x = 2147483647;
+    x = x + 1;                        // 有符号溢出：UB
+    printf("x=%d\n", x);
+
+    int a[2] = {1, 2};
+    int i = 5;
+    printf("a[%d]=%d\n", i, a[i]);    // 越界读
+    return 0;
+}
+EOF
+
+gcc -std=c11 -g -O0 -fsanitize=undefined,address ub_demo.c -o ub_demo
+./ub_demo 2>&1 | head -12
+# 预期：runtime error: signed integer overflow；随后 stack-buffer-overflow
+```
+
+### 第 3 步：Valgrind 抓泄漏（不用重编译）
+
+```bash
+cat > leak_demo.c <<'EOF'
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+    char* p = malloc(64);
+    strcpy(p, "水冰月");
+    char* q = malloc(32);              // 未释放
+    (void)q;
+    free(p);
+    return 0;
+}
+EOF
+
+gcc -std=c11 -g -O0 leak_demo.c -o leak_demo
+valgrind --leak-check=full --show-leak-kinds=all ./leak_demo 2>&1 | grep -E "definitely lost|indirectly lost|ERROR SUMMARY|by 0x" | head -6
+# 预期：definitely lost: 32 bytes；ERROR SUMMARY: 1 errors
+```
+
+| 工具 | 典型输出 | 处置 |
+| --- | --- | --- |
+| ASan | `heap-buffer-overflow` | 看分配栈的 size |
+| ASan | `heap-use-after-free` | 查释放点 |
+| UBSan | `signed integer overflow` | 换无符号或用更大类型 |
+| Valgrind | `definitely lost` | 补 `free` |
+| Valgrind | `Invalid read of size 4` | 查下标/生命周期 |
+
+### 第 4 步：把"最小可复现"写成脚本
+
+```bash
+cat > repro.sh <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+SRC="${1:-crash.c}"
+gcc -std=c11 -g -O0 -Wall -Wextra "$SRC" -o /tmp/repro_plain || exit 1
+gcc -std=c11 -g -O1 -fsanitize=address,undefined "$SRC" -o /tmp/repro_asan || exit 1
+echo "== plain =="
+/tmp/repro_plain 3; echo "exit=$?"
+echo "== asan =="
+/tmp/repro_asan 3 2>&1 | head -8
+EOF
+chmod +x repro.sh
+./repro.sh crash.c
+# 预期：plain 可能崩；asan 明确报 heap-buffer-overflow
+```
+
+**排障标准动作**：先缩小到最小输入 → 用 ASan 复现 → 读分配栈与写栈 → 改 → 再跑一遍确认干净。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| gdb 局部变量读不到或被优化掉 | -O2 把变量折叠进寄存器、省略帧指针 | 用 -O0 -g 或 -Og -g 重建调试版 |
-| 崩溃对不上源码行号 | 发布包缺调试信息或行号被重排 | 二进制是否带 -g，源码与构建是否同版本 |
-| 崩溃后磁盘找不到 core | ulimit -c 为 0 或 core_pattern 指向管道 | 查 ulimit -c 与 /proc/sys/kernel/core_pattern |
-| ASan 报 heap-buffer-overflow | 堆块旁红区被越界写入 | 报告里的分配栈与越界访问栈 |
-| ASan 报 use-after-free | 悬垂指针写到已隔离块 | 释放栈与再次访问栈，找指针复制缓存 |
-| 整数溢出没被 ASan 报 | ASan 不负责 UB | 换 -fsanitize=undefined 构建 |
-| valgrind 跑得极慢 | 二进制插桩逐条跟踪 | 日常用 ASan 回归，valgrind 定点排查 |
-| 旧 core 行号对不上 | 源码改动后调试信息不一致 | 核对构建提交与源码版本是否一致 |
+| gdb 只显示地址无行号 | 没 `-g` 或 strip 过 | 重编 `-O0 -g` |
+| `No symbol table` | 二进制被 strip | `file`/`readelf -S` |
+| 不生成 core | `ulimit -c 0` 或 pattern 为 false | `ulimit -c`、`core_pattern` |
+| `-O2` 下变量显示 optimized out | 被优化 | 改 `-O0` 复现 |
+| ASan 报错但定位到库 | 越界写发生在别处 | 看"allocated by"栈 |
+| Valgrind 极慢 | 正常（20 倍） | 缩小输入 |
+| `SIGBUS` 而非 SEGV | 非对齐访问/文件被截断 | 查 `mmap` 与 `pack` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **在 -O2 发行版上直接猜变量值**
-   现象：调试器里局部变量读出来是陈旧值或根本不存在。
-   原因：变量已进寄存器或被折叠，帧指针省略，回溯失真。
-   怎么避免：复现问题先建 -O0 或 -Og 调试版，发布二进制不依赖读局部变量。
+1. **生产二进制 strip 掉符号**
+   现象：core 拿回来也看不懂。
+   怎么避免：留一份带符号的二进制（同 build id）。
 
-2. **以为崩溃一定留下 core**
-   现象：崩溃后目录下找不到快照文件。
-   原因：限额、内核配置、容器权限任一不满足就不生成。
-   怎么避免：排查前先确认 ulimit -c、core_pattern 与目录可写权限。
+2. **只在 `-O2` 下调**
+   现象：单步乱跳、变量看不到。
+   怎么避免：`-O0 -g` 复现。
 
-3. **把 ASan 当全量检测**
-   现象：内存问题抓到了，竞争或整数溢出却没报。
-   原因：未初始化读、数据竞争、整数溢出不在 ASan 职责内。
-   怎么避免：竞争接 TSan、UB 接 UBSan、未初始化接 MSan，按职责分工。
+3. **`ulimit -c 0` 还指望有 core**
+   现象：崩溃后什么都没有。
+   怎么避免：部署脚本里显式打开。
 
-4. **只看报错的那一行**
-   现象：UAF 定位到访问点，根因却没找到。
-   原因：释放栈或指针被缓存的地方才是根因。
-   怎么避免：分配、释放、访问三处栈一起对照，顺着指针来源查。
+4. **ASan 与 Valgrind 一起用**
+   现象：互相冲突、结果错乱。
+   怎么避免：分开跑。
 
-5. **线上全程开 valgrind**
-   现象：程序被插桩拖得极慢。
-   原因：valgrind 逐条二进制跟踪，运行代价很高。
-   怎么避免：只在复现阶段定点跑 valgrind，日常回归用编译接入的 sanitizer。
+5. **以为"没崩就是没问题"**
+   现象：越界静默改坏别的变量。
+   怎么避免：CI 里常态跑 ASan/UBSan。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 调试构建带 -g，复现问题优先用 -O0 或 -Og
-[ ] 发布与调试两套构建分开，不在发行版二进制上回溯局部变量
-[ ] 排查 core 前确认 ulimit -c 与 core_pattern 配置
-[ ] 知道 core_pattern 指向管道时磁盘上不一定有文件
-[ ] 内存越界与 UAF 用 ASan 复现，记录三处栈
-[ ] 整数溢出等未定义行为接入 UBSan，未初始化读由 MSan 覆盖
-[ ] 知道 valgrind 不需重编译但代价高，仅定点慢查
-[ ] 理解调试信息要与二进制、源码版本一致
-[ ] 清理测试代码里的二次 free 与悬垂指针写操作
-[ ] 有练习目录，敢造一处越界并用 gdb 与 ASan 分别定位
-```
+**要点**
+
+- 调试三件套：`-g` 符号、栈回溯、core；
+- gdb 六板斧：break/run/next/print/bt/info；
+- 有 core 就能还原现场，无 core 靠 `dmesg` 与 `gcore`；
+- ASan 抓越界/UAF，UBSan 抓 UB，Valgrind 抓泄漏；
+- 排查统一 `-O0 -g`，上线保留带符号二进制。
+
+**练习**
+
+1. 用 gdb 在 `build` 下断点，`p arr[3]` 证明越界。
+2. 打开 core dump，崩一次后用 `gdb ./segv core` 打出 `bt`。
+3. 用 ASan 跑 `asan_demo`，分别抄下 overflow 与 UAF 的首行报告。
+4. 用 UBSan 抓有符号溢出，改成 `int64_t` 后确认消失。
+5. 用 `repro.sh` 跑一个你手上的崩溃，缩到最小可复现。

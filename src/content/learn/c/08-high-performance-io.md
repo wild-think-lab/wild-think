@@ -1,244 +1,477 @@
 ---
-title: 高性能 IO 模型：select、poll、epoll 与 reactor
+title: 高性能 IO 模型：select、poll、epoll 与 reactor（手把手）
 module: 进阶篇
-summary: 讲透 select/poll/epoll 结构差异与 LT/ET 触发，给出 reactor 事件循环骨架。
-minutes: 55
+summary: 从"一万个连接用多线程就崩了"讲起，先讲清阻塞/非阻塞/IO 多路复用的差别与 epoll 的两种触发模式，再动手写 select、poll、epoll 三个能同时处理多连接的 echo 服务、用 nc 并发验证、对比三者开销，最后把 epoll 封装成单线程 reactor 并把信号与定时器接进去。
+minutes: 145
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7/8+/Rocky 用 `yum`/`dnf groupinstall "Development Tools"` + `dnf install nc`（netcat，CentOS 7 是 `yum install nc`，也可用 `nmap-ncat`），Ubuntu/Debian 用 `apt install build-essential netcat-openbsd`。**epoll 是 Linux 专有**，macOS/BSD 用 kqueue，本章代码只能在 Linux 跑（含 WSL2）。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「c」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-epoll 不是更快的 select，而是换了一种通知模型：把每次把关注集合拷进内核，换成内核记住关注集合、只回报就绪项。理解这一层，才看得懂为什么连接数上来后 select/poll 会退化，而 epoll 能扛住更大并发量。这一章讲四层 IO 语义、select/poll/epoll 结构差异、LT/ET 触发方式与 reactor 事件循环骨架。系统调用与文件描述符基础在对应章节，这里聚焦多路复用模型。
-
-### 四层 IO 语义先分清
-
-| 语义 | 行为 | 适用场景 |
-| --- | --- | --- |
-| 阻塞 IO | fd 没数据就睡死在调用上 | 单连接、简单程序 |
-| 非阻塞 IO | 没数据立刻返回 -1/EAGAIN | 配合多路复用轮询 |
-| 多路复用 | 先问内核哪些 fd 就绪，再碰对应 fd | 一个线程管多个连接 |
-| 异步 IO | 提交请求后内核完成 IO，再通知结果 | 高吞吐任务式读写 |
-
-多路复用本身不是异步：`epoll_wait` 返回就绪后，读写仍可能阻塞；要彻底不阻塞，fd 必须设非阻塞，并在循环里读到 `EAGAIN` 为止。
-
-### select 的上限与 O(n) 复制
-
-```
-select 流程:
-  用户态构造 fd_set 位图（受 FD_SETSIZE 限制，常见 1024）
-  每次调用把整套位图拷进内核
-  内核遍历所有关注 fd，标出就绪项
-  返回后用户逐个 FD_ISSET 检查，找出谁就绪
-```
-
-两个代价：位图容量有上限；每次调用都要拷贝并遍历整个关注集合，连接数越多，单次调用的线性开销越大。
-
-### poll 的改进与仍要遍历
-
-`poll` 用 `pollfd` 数组代替位图，去掉了固定的 fd 上限；但每次调用仍要把数组拷进内核，返回后依然逐个遍历找就绪项，复杂度仍是关注集合规模的线性函数。
-
-### epoll：红黑树加 ready list
-
-```
-epoll 实例（内核）
-  ├─ 关注集合：红黑树按 fd 挂载，epoll_ctl 增删改
-  └─ 就绪链表：有数据的 fd 挂进来，epoll_wait 只返回这部分
-```
-
-`epoll_wait` 不再遍历全部关注 fd，只取出就绪链上的项；关注集合常驻内核，不需要每次重复拷贝。这是它在大并发下与 select/poll 的本质差别。
-
-### LT 与 ET：两种触发方式
-
-| 对比 | LT（水平触发） | ET（边缘触发） |
-| --- | --- | --- |
-| 何时上报 | fd 上还有数据就一直报 | 状态变化瞬间报一次 |
-| 未读完的后果 | 下次 wait 仍会再报 | 剩余数据不再通知，可能卡住 |
-| fd 阻塞属性 | 可配合阻塞 | 必须配非阻塞 |
-| 读法 | 读一次即可 | 必须循环读到 EAGAIN |
-
-ET 下如果没把缓冲区读空，事件只在状态翻转时报一次，剩下的数据躺在内核缓冲里不再触发通知，程序就像卡死；所以 ET 必须非阻塞加读到 `EAGAIN` 为止。LT 写法容错高，是默认选择；ET 减少事件重复唤醒，适合追求低唤醒次数的网络框架。
-
-### reactor 事件循环骨架
-
-reactor 把等待就绪和处理就绪放在一个循环里：注册 fd 与对应回调，阻塞等待就绪，按 fd 分发到读或写回调，处理完回到等待。
-
-```
-┌──────────────────────────────────────┐
-│ 事件循环 reactor loop                  │
-│  ① 注册 fd → 回调映射表                │
-│  ② epoll_wait 等待就绪                │
-│  ③ 按就绪 fd 分发到 read/write 回调    │
-│  ④ 回到 ②                            │
-└──────────────────────────────────────┘
-```
-
-reactor 回调只做非阻塞处理，耗时操作如磁盘写、远程调用要移出事件循环，避免拖慢整体等待。注册与注销写事件要按队列积压动态调整，避免可写条件持续成立导致空转。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 工具 | 说明 |
 | --- | --- |
-| 阻塞 IO | 无数据时睡在调用上等待 |
-| 非阻塞 IO | 无数据立刻返回 EAGAIN |
-| 多路复用 | 先问内核哪些 fd 就绪再处理 |
-| select | 位图集合，有上限且每次遍历拷贝 |
-| poll | 数组集合，去上限但仍线性遍历 |
-| epoll | 红黑树关注集加就绪链表，只返就绪项 |
-| LT | 水平触发，有数据就一直报 |
-| ET | 边缘触发，状态变化时报一次 |
+| gcc | 编译 |
+| nc | 并发客户端 |
+| `ulimit -n` | fd 上限（测万连接要调） |
+| strace | 看 epoll_wait |
 
-合格 IO 设计与误用多路复用的差别在语义分层、fd 非阻塞、触发方式配对、写事件动态注册、回调不阻塞：
+```bash
+gcc --version | head -1
+nc -h 2>&1 | head -1 || echo "无 nc（需安装）"
+ulimit -n
+mkdir -p ~/c-lab/io2 && cd ~/c-lab/io2
+# 预期：gcc 版本；nc 版本；fd 上限（常为 1024）
+```
 
-- 合格：模型分层清楚，多路复用 fd 全非阻塞读至 EAGAIN，ET 配非阻塞读空缓冲，写事件按积压注册，回调耗时移出循环。
-- 不合格：把 epoll 当异步，ET 只读一次，ET 配阻塞 fd，大并发仍用 select，EPOLLOUT 一直挂着空转。
+## 一、先弄懂：五种 IO 模型与两种触发
 
-**底线：多路复用不是异步，就绪后读写仍可能阻塞；select/poll 每次拷贝遍历集合，epoll 关注集常驻内核只返就绪；LT 容错高，ET 必须非阻塞且读空缓冲；写事件按队列积压动态注册；reactor 回调不阻塞事件循环。**
+### 五种模型
 
-## 二、动手：写一个 epoll LT 与 ET 对比的最小服务端
+| 模型 | 阻塞点 | 并发能力 | 代表 |
+| --- | --- | --- | --- |
+| 阻塞 IO | `read` 等数据 | 每连接一线程 | 教科书示例 |
+| 非阻塞 IO | 轮询 `read` | 空转烧 CPU | 不单独使用 |
+| IO 多路复用 | `select/poll/epoll` | 单线程管万连接 | nginx/redis |
+| 信号驱动 | `SIGIO` | 少用 | — |
+| 异步 IO（io_uring/AIO） | 完成时通知 | 最高 | 新项目 |
 
-1. 准备对比程序：
+### select / poll / epoll 的差别
 
-```c
-// epoll_demo.c
+| 维度 | select | poll | epoll |
+| --- | --- | --- | --- |
+| fd 上限 | `FD_SETSIZE`（默认 1024） | 无硬限 | 无硬限 |
+| 每次调用开销 | O(n) 复制 + 遍历 | O(n) 遍历 | O(1) 就绪列表 |
+| 数据结构 | 位图 | 数组 | 红黑树 + 就绪链表 |
+| 触发模式 | 仅水平 | 仅水平 | 水平 + 边缘 |
+| 跨平台 | 都有 | 都有 | Linux 专有 |
+
+### 水平触发 vs 边缘触发
+
+| 模式 | 行为 | 风险 |
+| --- | --- | --- |
+| 水平（LT，默认） | 只要还有数据就一直通知 | 简单，稍低效 |
+| 边缘（ET，`EPOLLET`） | 只在状态变化时通知一次 | **必须循环读到 `EAGAIN`**，否则丢数据 |
+
+**ET 的硬要求**：fd 必须设为非阻塞，且一次事件里读干净。
+
+## 二、动手 A：select 版 echo（看清上限）
+
+### 第 1 步：代码
+
+```bash
+cat > sel.c <<'EOF'
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#define PORT 9001
+#define MAXC 64
+
+int main(void) {
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    int on = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    a.sin_port = htons(PORT);
+    if (bind(srv, (struct sockaddr*)&a, sizeof(a)) != 0) { perror("bind"); return 1; }
+    listen(srv, 16);
+
+    int cli[MAXC];
+    for (int i = 0; i < MAXC; i++) cli[i] = -1;
+    printf("select echo on %d\n", PORT);
+
+    for (;;) {
+        fd_set rd;
+        FD_ZERO(&rd);
+        FD_SET(srv, &rd);
+        int maxfd = srv;
+        for (int i = 0; i < MAXC; i++) {
+            if (cli[i] >= 0) { FD_SET(cli[i], &rd); if (cli[i] > maxfd) maxfd = cli[i]; }
+        }
+
+        if (select(maxfd + 1, &rd, NULL, NULL, NULL) < 0) { perror("select"); break; }
+
+        if (FD_ISSET(srv, &rd)) {
+            int c = accept(srv, NULL, NULL);
+            if (c >= 0) {
+                for (int i = 0; i < MAXC; i++) if (cli[i] < 0) { cli[i] = c; break; }
+                printf("accept fd=%d\n", c);
+            }
+        }
+
+        for (int i = 0; i < MAXC; i++) {
+            if (cli[i] < 0 || !FD_ISSET(cli[i], &rd)) continue;
+            char buf[1024];
+            ssize_t n = read(cli[i], buf, sizeof(buf));
+            if (n <= 0) { close(cli[i]); cli[i] = -1; continue; }
+            write(cli[i], buf, (size_t)n);        // echo
+        }
+    }
+    return 0;
+}
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O2 sel.c -o sel && ./sel &
+sleep 1
+printf 'hello\n' | nc -q1 127.0.0.1 9001
+# 预期：服务端打印 "select echo on 9001" 与 accept fd；客户端收到 hello
+```
+
+**`FD_SETSIZE` 是 1024**：要超必须改宏 + 重编 libc 视角的位图，非常麻烦——这就是 select 的硬伤。
+
+## 三、动手 B：poll 版（去掉 1024 限制）
+
+### 第 1 步：代码
+
+```bash
+cat > pol.c <<'EOF'
+#include <arpa/inet.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/epoll.h>
+#include <unistd.h>
 
-static void set_nonblocking(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+#define PORT 9002
+#define MAXC 1024
+
+int main(void) {
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    int on = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    a.sin_port = htons(PORT);
+    if (bind(srv, (struct sockaddr*)&a, sizeof(a)) != 0) { perror("bind"); return 1; }
+    listen(srv, 128);
+
+    struct pollfd* pf = calloc(MAXC + 1, sizeof(*pf));
+    int nf = 1;
+    pf[0].fd = srv;
+    pf[0].events = POLLIN;
+    printf("poll echo on %d\n", PORT);
+
+    for (;;) {
+        int r = poll(pf, (nfds_t)nf, -1);
+        if (r < 0) { perror("poll"); break; }
+
+        if (pf[0].revents & POLLIN) {
+            int c = accept(srv, NULL, NULL);
+            if (c >= 0 && nf <= MAXC) {
+                pf[nf].fd = c;
+                pf[nf].events = POLLIN;
+                nf++;
+                printf("accept fd=%d nf=%d\n", c, nf);
+            }
+        }
+
+        for (int i = 1; i < nf; i++) {
+            if (!(pf[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            char buf[1024];
+            ssize_t n = read(pf[i].fd, buf, sizeof(buf));
+            if (n <= 0) {
+                close(pf[i].fd);
+                pf[i] = pf[nf - 1];               // 尾部覆盖，快速删除
+                nf--;
+                i--;
+                continue;
+            }
+            write(pf[i].fd, buf, (size_t)n);
+        }
+    }
+    free(pf);
+    return 0;
+}
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O2 pol.c -o pol && ./pol &
+sleep 1
+printf 'world\n' | nc -q1 127.0.0.1 9002
+# 预期：服务端 accept；客户端收到 world
+```
+
+**poll 每次都要遍历全部 fd**：10000 连接时每次 `poll` 扫 10000 项，空转成本很高。
+
+## 四、动手 C：epoll 与 reactor
+
+### 第 1 步：epoll 边缘触发版 echo
+
+```bash
+cat > ep.c <<'EOF'
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#define PORT 9003
+#define MAXEV 1024
+
+static void set_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
-static void run_mode(int edge) {
-    int pair[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) {
-        perror("socketpair"); exit(1);
-    }
-    set_nonblocking(pair[0]);
-
-    int epfd = epoll_create1(0);
-    if (epfd < 0) { perror("epoll_create1"); exit(1); }
-
-    struct epoll_event ev;
-    ev.events = EPOLLIN | (edge ? EPOLLET : 0);
-    ev.data.fd = pair[0];
-    epoll_ctl(epfd, EPOLL_CTL_ADD, pair[0], &ev);
-
-    const char *msg = "abcd";
-    write(pair[1], msg, 4);
-
-    char ch;
-    int got = 0;
-    for (int round = 0; round < 3; round++) {
-        struct epoll_event out;
-        int n = epoll_wait(epfd, &out, 1, 500);
-        if (n <= 0) {
-            printf("%s: round %d 无就绪事件（超时）\n",
-                   edge ? "ET" : "LT", round);
-            continue;
-        }
-        ssize_t r = read(pair[0], &ch, 1);
-        if (r > 0) {
-            got++;
-            printf("%s: round %d 读到 '%c'\n", edge ? "ET" : "LT", round, ch);
-        }
-    }
-    printf("%s: 共读到 %d 字节（对方写了 4 字节）\n\n", edge ? "ET" : "LT", got);
-    close(pair[0]); close(pair[1]); close(epfd);
+static void add_fd(int ep, int fd) {
+    struct epoll_event ev = {0};
+    ev.events = EPOLLIN | EPOLLET;      // 边缘触发
+    ev.data.fd = fd;
+    epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
 }
 
 int main(void) {
-    run_mode(1);   // ET：不读空，后续事件不再来
-    run_mode(0);   // LT：只要还有数据就一直报
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    int on = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    a.sin_port = htons(PORT);
+    if (bind(srv, (struct sockaddr*)&a, sizeof(a)) != 0) { perror("bind"); return 1; }
+    listen(srv, 512);
+    set_nonblock(srv);
+
+    int ep = epoll_create1(0);
+    if (ep < 0) { perror("epoll_create1"); return 1; }
+    add_fd(ep, srv);
+
+    struct epoll_event evs[MAXEV];
+    printf("epoll(ET) echo on %d, epfd=%d\n", PORT, ep);
+
+    for (;;) {
+        int n = epoll_wait(ep, evs, MAXEV, -1);
+        if (n < 0) { if (errno == EINTR) continue; perror("epoll_wait"); break; }
+
+        for (int i = 0; i < n; i++) {
+            int fd = evs[i].data.fd;
+
+            if (fd == srv) {
+                for (;;) {
+                    int c = accept(srv, NULL, NULL);
+                    if (c < 0) {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                        perror("accept"); break;
+                    }
+                    set_nonblock(c);
+                    add_fd(ep, c);
+                }
+                continue;
+            }
+
+            // 客户端：ET 模式必须一次读到 EAGAIN
+            for (;;) {
+                char buf[4096];
+                ssize_t r = read(fd, buf, sizeof(buf));
+                if (r > 0) {
+                    ssize_t off = 0;
+                    while (off < r) {
+                        ssize_t w = write(fd, buf + off, (size_t)(r - off));
+                        if (w <= 0) break;
+                        off += w;
+                    }
+                    continue;
+                }
+                if (r == 0) {                    // 对端关闭
+                    epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL);
+                    close(fd);
+                    break;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                if (errno == EINTR) continue;
+                epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL);
+                close(fd);
+                break;
+            }
+        }
+    }
     return 0;
 }
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O2 ep.c -o ep && ./ep &
+sleep 1
+printf 'epoll\n' | nc -q1 127.0.0.1 9003
+# 预期：服务端打印 epfd；客户端收到 epoll
 ```
 
-2. 编译运行：
+### 第 2 步：并发验证 200 个连接
 
 ```bash
-gcc -Wall -Wextra -g -o epoll_demo epoll_demo.c
-./epoll_demo
+ulimit -n 4096 2>/dev/null
+for i in $(seq 1 200); do (printf "c$i\n" | nc -q1 127.0.0.1 9003 > /dev/null) & done; wait
+echo "200 个连接完成"
+ss -tn state established '( sport = :9003 )' | wc -l
+# 预期：200 个连接全部完成；服务端无错误输出
 ```
 
-3. 观察两种触发差异：
+### 第 3 步：对比三者的系统调用开销
 
-```text
-预期：ET 段只读回开头 1 字节，后两轮超时，剩余 3 字节躺缓冲里
-LT 段缓冲还有字节，每轮 epoll_wait 都返回就绪
+```bash
+strace -c -f -p $(pgrep -f "./ep" | head -1) 2>&1 &
+SPID=$!
+sleep 1
+for i in $(seq 1 50); do (printf "x\n" | nc -q1 127.0.0.1 9003 > /dev/null) & done; wait
+sleep 1
+kill -INT $SPID 2>/dev/null
+sleep 1
+# 预期：epoll_wait 调用次数远少于连接数（不像 select/poll 每次都扫全表）
 ```
 
-4. ET 读法改成循环读空：
+| 模型 | 万连接每次调用成本 | 实践中 |
+| --- | --- | --- |
+| select | 复制 1024 位图 + 扫 1024 | 上限硬 |
+| poll | 扫 n 项 | 1 万连接时 CPU 明显 |
+| epoll | 只处理就绪项 | 生产标配 |
 
-```text
-把单次 read 改成循环读到 EAGAIN，即可一次取完缓冲
-预期：ET 模式下剩余字节也被取走，不再遗留
+### 第 4 步：把定时器与信号接进 reactor
+
+```bash
+cat > reactor.c <<'EOF'
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/signalfd.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
+
+static void set_nonblock(int fd) {
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+}
+
+int main(void) {
+    // 1) 信号 → fd
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    sigprocmask(SIG_BLOCK, &mask, NULL);
+    int sfd = signalfd(-1, &mask, SFD_NONBLOCK);
+    if (sfd < 0) { perror("signalfd"); return 1; }
+
+    // 2) 定时器 → fd
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+    struct itimerspec its = {0};
+    its.it_value.tv_sec = 1;
+    its.it_interval.tv_sec = 1;
+    timerfd_settime(tfd, 0, &its, NULL);
+
+    int ep = epoll_create1(0);
+    struct epoll_event ev = {0};
+    ev.events = EPOLLIN;
+    ev.data.fd = sfd; epoll_ctl(ep, EPOLL_CTL_ADD, sfd, &ev);
+    ev.data.fd = tfd; epoll_ctl(ep, EPOLL_CTL_ADD, tfd, &ev);
+
+    set_nonblock(sfd); set_nonblock(tfd);
+    printf("reactor 启动，pid=%d（Ctrl+C 退出，每秒一次 tick）\n", getpid());
+
+    int ticks = 0, running = 1;
+    while (running) {
+        struct epoll_event evs[8];
+        int n = epoll_wait(ep, evs, 8, -1);
+        if (n < 0) { if (errno == EINTR) continue; perror("epoll_wait"); break; }
+        for (int i = 0; i < n; i++) {
+            int fd = evs[i].data.fd;
+            if (fd == tfd) {
+                uint64_t exp;
+                if (read(tfd, &exp, sizeof(exp)) == (ssize_t)sizeof(exp)) {
+                    printf("tick %d\n", ++ticks);
+                }
+                continue;
+            }
+            if (fd == sfd) {
+                struct signalfd_siginfo si;
+                if (read(sfd, &si, sizeof(si)) == (ssize_t)sizeof(si)) {
+                    printf("收到信号 %u，准备退出\n", si.ssi_signo);
+                    running = 0;
+                }
+            }
+        }
+    }
+    close(sfd); close(tfd); close(ep);
+    printf("退出，tick 共 %d 次\n", ticks);
+    return 0;
+}
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O2 reactor.c -o reactor
+./reactor &
+sleep 3.2
+kill -INT %1
+sleep 1
+# 预期：打印 tick 1/2/3；收到信号 2；退出并汇总 tick 次数
 ```
 
-## 三、判据表
+**这是现代事件循环的骨架**：网络 fd、定时器 fd、信号 fd 统一进 `epoll`，一个循环处理全部事件。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| ET 下有数据却不再被唤醒 | 没读空缓冲，边缘事件只报一次 | 是否循环读到 EAGAIN，fd 是否非阻塞 |
-| 连接数一上来 select 就慢 | 集合每次拷贝并线性遍历 | 规模是否超 select 适用区间，评估 epoll |
-| epoll_wait 返回后 read 卡住 | fd 仍是阻塞模式等待剩余数据 | 关注 fd 是否设了 O_NONBLOCK |
-| ET 下读到一半阻塞住 | 对端还在写，阻塞 fd 卡在剩余数据 | 改非阻塞并循环读至 EAGAIN |
-| epoll_ctl 返回 EEXIST/ENOENT | 重复添加或删除不存在项 | 检查 ADD/MOD/DEL 状态与 fd 生命周期 |
-| 大量空闲连接被反复唤醒 | 用 LT 且未及时清空读写缓冲 | 评估切 ET，或核对缓冲是否读空 |
-| 写事件一直就绪导致空转 | 可写条件持续满足，没关注高水位 | 写回调按队列状态注册注销 EPOLLOUT |
+| `select` 超 1024 fd 崩 | `FD_SETSIZE` 限制 | 换 poll/epoll |
+| ET 模式丢数据 | 没读到 `EAGAIN` | 循环读 |
+| ET 模式 CPU 100% | fd 没设非阻塞 | `fcntl O_NONBLOCK` |
+| `accept` 返回 `EMFILE` | fd 用尽 | 调 `ulimit -n` + 连接上限 |
+| `epoll_wait` 一直返回 | 事件没被消费（LT） | 读到 EAGAIN 或改 ET |
+| `bind: Address already in use` | 没 `SO_REUSEADDR` | 加选项 |
+| 关闭连接后仍通知 | 没 `EPOLL_CTL_DEL` | 关闭前删除 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **以为 epoll 是异步 IO**
-   现象：就绪后读写仍然阻塞。
-   原因：把多路复用当成异步，省掉了非阻塞与读空循环。
-   怎么避免：fd 设非阻塞，读写循环到 EAGAIN 为止。
+1. **ET 模式不循环读**
+   现象：数据只收到一部分。
+   怎么避免：循环到 `EAGAIN`。
 
-2. **ET 下只读一次**
-   现象：没读空的数据再也不通知，程序像卡住。
-   原因：边缘触发只在状态变化时报一次。
-   怎么避免：ET 读路径循环 drain 到缓冲为空。
+2. **忘了 `O_NONBLOCK`**
+   现象：ET 下一个 `read` 就阻塞住整个循环。
+   怎么避免：注册前设非阻塞。
 
-3. **ET 配阻塞 fd**
-   现象：剩余数据让 read 睡死。
-   原因：ET 要求非阻塞，阻塞模式会卡在剩余数据上。
-   怎么避免：ET 必须搭配非阻塞 fd。
+3. **`accept` 只接一个**
+   现象：高并发下连接堆积。
+   怎么避免：循环 `accept` 到 `EAGAIN`。
 
-4. **连接数增长后仍用 select**
-   现象：位图上限与线性遍历成为瓶颈。
-   原因：大并发场景仍用 select。
-   怎么避免：连接规模上来后换 epoll，关注集合常驻内核。
+4. **fd 关闭后没从 epoll 删**
+   现象：通知已关闭 fd，读到错误。
+   怎么避免：`EPOLL_CTL_DEL` + `close`。
 
-5. **EPOLLOUT 一直挂着**
-   现象：可写几乎总是成立，事件循环被空转唤醒。
-   原因：写事件未按队列积压动态注销。
-   怎么避免：只在写队列有积压时注册写事件，写完注销。
+5. **多线程共享一个 epoll**
+   现象：惊群/顺序错乱。
+   怎么避免：一个线程一个 epoll，或明确 accept 分发。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 明确当前模型属于阻塞、非阻塞、多路复用、异步中的哪一层
-[ ] 多路复用关注的 fd 都设非阻塞，读写循环到 EAGAIN 为止
-[ ] 使用 ET 前确认读路径能一次 drain 到缓冲为空
-[ ] epoll_ctl 的 ADD/MOD/DEL 与 fd 生命周期一一对应，无重复添加
-[ ] 写事件按队列积压动态注册注销，避免 EPOLLOUT 空转
-[ ] reactor 回调只做非阻塞处理，耗时操作移出事件循环
-[ ] 对比 LT/ET 时在同一 socketpair 条件下观察就绪次数差异
-[ ] 知道 select 有 FD_SETSIZE 上限且每次线性遍历
-[ ] 理解 poll 去了上限但仍要遍历整个数组
-[ ] 有练习目录，敢写最小 epoll 服务端并对照两种触发
-```
+**要点**
+
+- 阻塞 IO 靠线程堆并发，多路复用靠事件；
+- select 有 1024 硬限，poll 无硬限但仍 O(n)；
+- epoll 只处理就绪 fd，是 Linux 生产标配；
+- ET 必须非阻塞 + 读到 `EAGAIN`；
+- 定时器与信号都能变成 fd 进同一个循环。
+
+**练习**
+
+1. 分别跑 `sel`/`pol`/`ep`，用 `nc` 各发一条消息验证 echo。
+2. 把 `sel` 的连接上限从 64 改成 2000，观察是否还能正常工作并解释原因。
+3. 把 `ep.c` 的 `EPOLLET` 去掉（改 LT），观察行为差异。
+4. 用 200 个并发连接压 `ep`，再用 `strace -c` 比较 `epoll_wait` 与 `poll` 的调用成本。
+5. 给 `reactor.c` 加一个"每 5 秒打印连接数"的定时任务（用第二个 timerfd）。
