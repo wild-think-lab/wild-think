@@ -1,225 +1,368 @@
 ---
 title: 第 6 章 · 排障五步法：Pod 起不来怎么查（手把手十个故障）
-module: 入门篇
-summary: 固定"状态→事件→日志→进容器→查下层"五步，配十个可真实现场的故障单，每个给命令、预期输出与修复动作。
-minutes: 80
+module: 核心篇
+summary: 从"kubectl get pod 一堆不是 Running"讲起，固定五步：看状态 → describe 看 Events → 看日志 → exec 进容器 → 查节点与网络，然后按 Pending / ImagePull / CrashLoop / Running 不 Ready 四大类逐类练，每个都亲手造故障、亲手读出证据、亲手修好。
+minutes: 120
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky 用 `dnf`，Ubuntu 用 `apt`；**`crictl` 的安装包名不同**，且 CentOS 7 老源里常没有。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
-- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
-- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
-
-**还没有集群？** 两种方式：
-
-- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
-- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
-
-> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
-
-## 一、先弄懂：Pod 的状态就是线索
-
-| 状态 | 含义 | 下一步 |
+| 项目 | 要求 | 说明 |
 | --- | --- | --- |
-| `Pending` | 没被调度或卷没准备好 | `describe` 看 Events |
-| `ContainerCreating` | 正在拉镜像/挂卷/建网络 | 等，超过 2 分钟就查 |
-| `Running` 但 `READY 0/1` | 进程在但探针没过 | `describe` 看探针失败 |
-| `CrashLoopBackOff` | 反复崩溃，k8s 在退避重试 | `logs --previous` |
-| `ImagePullBackOff` / `ErrImagePull` | 镜像拉不到 | 核对地址/认证/网络 |
-| `Terminating` 卡住 | finalizer 或卷卸载卡住 | `describe`、`get pod -o yaml` |
-| `Evicted` | 节点资源不足被驱逐 | `describe` 看 reason |
-
-**看懂 RESTARTS 和 AGE** 同样重要：`RESTARTS 12 (3m ago)` 说明它一直在崩，`AGE 2d` 说明不是刚发布引起。
-
-## 二、五步法（顺序固定）
+| 集群 | kind / minikube / kubeadm 单节点 | 第 2 章产物 |
+| 命名空间 | 本章统一 `ts` | 便于清理 |
+| 权限 | 能 create/delete/exec | |
+| 可选 | `crictl` | 节点层排障 |
 
 ```bash
-# 1 状态
-kubectl get pod <pod> -o wide
-# 2 事件
-kubectl describe pod <pod> | sed -n '/Events/,$p'
-# 3 日志（当前 + 上一次崩溃）
-kubectl logs <pod> --tail=50
-kubectl logs <pod> --previous --tail=50
-# 4 进容器（如果还能进）
-kubectl exec -it <pod> -- sh
-# 5 查下层：节点、卷、网络、配额
-kubectl get node <node>
-kubectl get events --sort-by=.lastTimestamp | tail -20
+kubectl get nodes
+kubectl create ns ts --dry-run=client -o yaml | kubectl apply -f -
+kubectl get ns ts
+# 预期：节点 Ready，命名空间 ts Active
 ```
 
-**第 5 步经常被跳过**，但很多"Pod 问题"其实是节点 NotReady、PVC 没绑、配额满了。
+## 一、先弄懂：五步法与四类状态
 
-## 三、十个故障现场
+### 五步法（固定顺序，别跳）
 
-### 现场 1：镜像名写错
+| 步 | 命令 | 要回答的问题 |
+| --- | --- | --- |
+| ① | `kubectl -n ts get pod -o wide` | 状态是什么？在哪台节点？ |
+| ② | `kubectl -n ts describe pod <p>` | Events 说了什么？ |
+| ③ | `kubectl -n ts logs <p>`（加 `--previous`） | 应用说了什么？ |
+| ④ | `kubectl -n ts exec -it <p> -- sh` | 容器里到底什么样？ |
+| ⑤ | `kubectl describe node`、`kubectl -n kube-system get pod` | 节点/系统组件有问题吗？ |
+
+### 四类状态，对应四条不同查法
+
+| 状态 | 卡在哪 | 主要证据 |
+| --- | --- | --- |
+| `Pending` | 调度 | describe 里的 Events（Insufficient/taint/affinity/PVC） |
+| `ImagePullBackOff`/`ErrImagePull` | 拉镜像 | Events 里的 pull 报错 |
+| `CrashLoopBackOff` | 容器启动后退出 | `logs --previous` + 退出码 |
+| `Running` 但 `0/1` | 就绪探针失败 | describe 里的 probe failed |
+
+**先分类再查**，比"逐个试"快十倍。
+
+### 三个"看起来一样其实不同"
+
+| 现象 | 实质 |
+| --- | --- |
+| `ContainerCreating` 长时间不动 | 挂卷/网络插件慢 |
+| `Terminating` 卡住 | finalizer 或节点失联 |
+| `Evicted` | 节点资源压力被动驱逐 |
+
+## 二、动手 A：Pending 类（调度不上去）
+
+### 故障 1：资源请求过大
 
 ```bash
-kubectl run t1 --image=nginx:ngix-typo
-kubectl get pod t1
-# 预期：ImagePullBackOff
-kubectl describe pod t1 | grep -A3 Events
-# 预期：Failed to pull image ... not found
-```
-
-修：改回正确 tag，`kubectl delete pod t1` 重建。
-
-### 现场 2：私有仓库要认证
-
-```bash
-kubectl create secret docker-registry regcred \
-  --docker-server=10.0.0.10:5000 \
-  --docker-username=admin --docker-password='***'
-```
-
-```yaml
+kubectl -n ts apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: { name: p-big, namespace: ts }
 spec:
-  imagePullSecrets:
-    - name: regcred
+  containers:
+    - name: c
+      image: nginx:1.25-alpine
+      resources:
+        requests: { cpu: "64", memory: "128Gi" }
+EOF
+sleep 10
+kubectl -n ts get pod p-big
+# 预期：Pending
 ```
 
-`describe` 里会显示 `401 Unauthorized` 或 `no basic auth credentials`。
-
-### 现场 3：资源不足调度不上
-
 ```bash
-kubectl describe pod big | grep -A5 Events
-# 预期：0/1 nodes are available: Insufficient cpu
+kubectl -n ts describe pod p-big | sed -n '/Events/,$p' | head -8
+# 预期：0/N nodes are available: 1 Insufficient cpu, 1 Insufficient memory
 kubectl describe node | grep -A6 "Allocated resources"
+# 预期：看到已分配与剩余
 ```
 
-修：降 requests、加节点、或腾出资源。
+**修好**：把 requests 降到合理值，Pod 会自动被调度。
 
-### 现场 4：节点有污点
+### 故障 2：节点污点
 
 ```bash
-kubectl describe node <node> | grep Taints
-# 预期：node-role.kubernetes.io/control-plane:NoSchedule
+NODE=$(kubectl get nodes -o name | head -1 | cut -d/ -f2)
+kubectl taint node "$NODE" demo=dirty:NoSchedule
+kubectl -n ts run p-taint --image=nginx:1.25-alpine
+sleep 8
+kubectl -n ts get pod p-taint
+# 预期：Pending
+kubectl -n ts describe pod p-taint | grep -i taint | head -2
+# 预期：node(s) had untolerated taint {demo: dirty}
+kubectl taint node "$NODE" demo=dirty:NoSchedule-
 ```
 
-修：加 toleration，或调度到工作节点。
+**容忍写法**：`tolerations: [{key: demo, operator: Equal, value: dirty, effect: NoSchedule}]`。
 
-### 现场 5：探针把健康 Pod 判死
+### 故障 3：PVC 不存在
 
 ```bash
-kubectl describe pod web | grep -A5 Liveness
-# 预期：Liveness probe failed: Get http://...: connection refused
-kubectl logs web --previous | tail
+kubectl -n ts apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: { name: p-pvc, namespace: ts }
+spec:
+  containers: [{ name: c, image: nginx:1.25-alpine }]
+  volumes:
+    - name: data
+      persistentVolumeClaim: { claimName: no-such-pvc }
+EOF
+sleep 8
+kubectl -n ts describe pod p-pvc | grep -iE "persistentvolumeclaim|FailedScheduling" | head -3
+# 预期：persistentvolumeclaim "no-such-pvc" not found
+kubectl -n ts get pvc
 ```
 
-修：`initialDelaySeconds` 太短、探针路径不存在、探针端口写错。
+## 三、动手 B：镜像类
 
-### 现场 6：容器启动即退出
+### 故障 4：tag 不存在
 
 ```bash
-kubectl logs web --previous
-# 预期：应用自己的报错，如 missing env、permission denied
+kubectl -n ts run p-img --image=nginx:no-such-tag
+sleep 15
+kubectl -n ts get pod p-img
+# 预期：ErrImagePull → ImagePullBackOff
+kubectl -n ts describe pod p-img | grep -A2 "Failed to pull" | head -4
+# 预期：manifest unknown
 ```
 
-`Exit Code 1` 应用错；`137` 被 kill（OOM）；`143` 收到 SIGTERM。
-
-### 现场 7：OOMKilled
+### 故障 5：私仓无凭据
 
 ```bash
-kubectl describe pod web | grep -i -A2 "Last State"
-# 预期：Reason: OOMKilled, Exit Code: 137
-kubectl top pod web
+kubectl -n ts create secret docker-registry demo-reg \
+  --docker-server=registry.demo.local \
+  --docker-username=demo --docker-password=demo123 >/dev/null
+
+kubectl -n ts apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: p-priv
+  namespace: ts
+spec:
+  imagePullSecrets: [{ name: demo-reg }]
+  containers: [{ name: c, image: registry.demo.local/demo/app:v1 }]
+EOF
+sleep 15
+kubectl -n ts describe pod p-priv | grep -A3 "Failed to pull" | head -5
+# 预期：unauthorized 或 no such host（仓库不存在时的表现）
 ```
 
-修：调高 limits（注意 limits 与 requests 的差距）、排查内存泄漏。
+| Event 关键词 | 根因 |
+| --- | --- |
+| `manifest unknown` | tag 错 |
+| `unauthorized` / `authentication required` | 凭据错/未挂 secret |
+| `no such host` | 仓库域名不解析 |
+| `i/o timeout` | 网络不通/被墙 |
 
-### 现场 8：挂载失败
+**别急着删 Pod**：改完配置后 `kubectl delete pod` 让它重建即可（Deployment 管理的会自动重建）。
+
+## 四、动手 C：CrashLoop 与 NotReady
+
+### 故障 6：应用自身退出
 
 ```bash
-kubectl describe pod db-0 | grep -A5 FailedMount
-# 预期：Unable to attach or mount volumes ... timeout
-kubectl get pvc
-# 预期：Pending 或 Bound 到不可用节点
+kubectl -n ts apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: { name: p-crash, namespace: ts }
+spec:
+  restartPolicy: Always
+  containers:
+    - name: c
+      image: busybox:1.36
+      command: ["sh","-c","echo starting; sleep 1; echo failing; exit 3"]
+EOF
+sleep 25
+kubectl -n ts get pod p-crash
+# 预期：CrashLoopBackOff，RESTARTS 递增
+kubectl -n ts logs p-crash --previous
+# 预期：starting / failing
+kubectl -n ts get pod p-crash -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}{"\n"}'
+# 预期：3
 ```
 
-### 现场 9：配置引用不存在
+**`--previous` 是关键**：容器重启后 `logs` 是新的，上一次的死因只能从 `--previous` 拿。
+
+### 故障 7：命令不存在（127）
 
 ```bash
-kubectl describe pod app | grep -A3 Events
-# 预期：CreateContainerConfigError / secret "db-secret" not found
-kubectl get secret
+kubectl -n ts apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: { name: p-127, namespace: ts }
+spec:
+  containers:
+    - name: c
+      image: alpine:3.20
+      command: ["/app/start.sh"]
+EOF
+sleep 15
+kubectl -n ts describe pod p-127 | grep -E "Error|no such file" | head -3
+# 预期：exec: "/app/start.sh": stat /app/start.sh: no such file or directory
 ```
 
-### 现场 10：Service 通但 Pod 没响应
+### 故障 8：OOM（137）
 
 ```bash
-kubectl get endpoints <svc>
-# 预期：空 → selector 不匹配或 Pod 未 Ready
-kubectl run t --rm -it --image=busybox:1.36 --restart=Never -- wget -qO- http://<svc>
+kubectl -n ts apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: { name: p-oom, namespace: ts }
+spec:
+  containers:
+    - name: c
+      image: alpine:3.20
+      command: ["sh","-c","head -c 200M /dev/zero | tail -c 1"]
+      resources:
+        limits: { memory: "32Mi" }
+EOF
+sleep 20
+kubectl -n ts describe pod p-oom | grep -iE "OOMKilled|Last State" -A2 | head -6
+# 预期：Reason: OOMKilled，Exit Code: 137
 ```
 
-## 四、动手：一次性拿到"全景"
+### 故障 9：就绪探针失败（Running 但 0/1）
 
 ```bash
-# 该命名空间所有资源与事件
-kubectl get all
-kubectl get events --sort-by=.lastTimestamp | tail -30
-# Pod 详情里的关键段
-kubectl get pod <pod> -o jsonpath='{.status.phase}{"\n"}{.status.containerStatuses[*].state}{"\n"}'
-# 节点状况
+kubectl -n ts apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: { name: p-probe, namespace: ts }
+spec:
+  containers:
+    - name: c
+      image: nginx:1.25-alpine
+      readinessProbe:
+        httpGet: { path: /health, port: 80 }
+        periodSeconds: 3
+EOF
+sleep 15
+kubectl -n ts get pod p-probe
+# 预期：Running 但 READY 0/1
+kubectl -n ts describe pod p-probe | grep -A2 "Readiness probe failed" | head -4
+# 预期：HTTP probe failed with statuscode: 404
+```
+
+**修法**：改探针路径到真实存在的端点（如 `/`），或给应用加健康端点。
+
+### 故障 10：Service 选不中 Pod
+
+```bash
+kubectl -n ts apply -f - <<'EOF'
+apiVersion: v1
+kind: Service
+metadata: { name: svc-probe, namespace: ts }
+spec:
+  selector: { app: nope }
+  ports: [{ port: 80, targetPort: 80 }]
+EOF
+kubectl -n ts get endpoints svc-probe
+# 预期：ENDPOINTS 为 <none>
+kubectl -n ts patch svc svc-probe -p '{"spec":{"selector":{"app":"none"}}}' >/dev/null
+kubectl -n ts get pod -l app=nope
+# 预期：No resources found —— 确认标签不存在
+```
+
+**判据**：Endpoints 为空永远是第一怀疑对象，而不是网络。
+
+## 五、动手 D：把五步法写成脚本
+
+```bash
+cat > podcheck.sh <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+NS=${1:?用法: $0 <ns> [pod]}
+POD=${2:-$(kubectl -n "$NS" get pod --field-selector=status.phase!=Running -o name 2>/dev/null | head -1 | cut -d/ -f2)}
+[[ -z "${POD:-}" ]] && { echo "没有异常 Pod"; exit 0; }
+
+echo "===== ① 状态 ====="
+kubectl -n "$NS" get pod "$POD" -o wide
+echo "===== ② Events ====="
+kubectl -n "$NS" describe pod "$POD" | sed -n '/Events/,$p' | tail -12
+echo "===== ③ 日志（当前） ====="
+kubectl -n "$NS" logs "$POD" --tail=15 2>/dev/null || echo "(无日志)"
+echo "===== ③ 日志（上次） ====="
+kubectl -n "$NS" logs "$POD" --previous --tail=15 2>/dev/null || echo "(无上次日志)"
+echo "===== ③ 退出码 ====="
+kubectl -n "$NS" get pod "$POD" -o jsonpath='{range .status.containerStatuses[*]}{.name}: restarts={.restartCount} lastExit={.lastState.terminated.exitCode} reason={.lastState.terminated.reason}{"\n"}{end}' 2>/dev/null
+echo "===== ⑤ 节点 ====="
 kubectl get nodes -o wide
-kubectl describe node <node> | sed -n '/Conditions/,$p' | head -20
+EOF
+chmod +x podcheck.sh
+./podcheck.sh ts p-crash
+# 预期：五段输出，第二段能看到 Back-off restarting
 ```
 
-## 五、判据表
+```bash
+# 清理现场
+kubectl -n ts delete pod --all --ignore-not-found
+kubectl -n ts delete svc svc-probe --ignore-not-found
+kubectl -n ts get pod
+# 预期：No resources found
+```
 
-| 报错关键词 | 原因 | 修复 |
+## 六、判据表
+
+| 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| `ErrImagePull` / `ImagePullBackOff` | 镜像地址/认证/网络 | 改 tag、加 imagePullSecret |
-| `Insufficient cpu/memory` | 资源不足 | 降 requests、扩节点 |
-| `had taint ... that the pod didn't tolerate` | 污点 | 加 toleration |
-| `CreateContainerConfigError` | ConfigMap/Secret 缺 | 补对象或改引用 |
-| `FailedMount` | 卷挂不上 | 查 PVC/PV 与节点 |
-| `OOMKilled` | 超内存限制 | 调 limits、查泄漏 |
-| `Liveness probe failed` | 探针配置错 | 调延迟/路径/端口 |
-| `CrashLoopBackOff` | 应用启动失败 | `logs --previous` |
-| `Evicted` | 节点压力 | 查磁盘/内存、调 requests |
-| `Terminating` 卡住 | finalizer | 查 `metadata.finalizers` |
+| Pending + Insufficient | 请求超节点容量 | `describe pod` Events |
+| Pending + untolerated taint | 污点 | `describe node` taints |
+| Pending + pvc not found | PVC 缺失 | `get pvc` |
+| ContainerCreating 很久 | 挂卷慢/CNI 未就绪 | `describe`、`-n kube-system get pod` |
+| ImagePullBackOff | tag/凭据/DNS | `Failed to pull` 行 |
+| CrashLoopBackOff | 应用退出 | `logs --previous` + exitCode |
+| 127 / 126 | 命令不存在/不可执行 | `describe` 的 Error 行 |
+| 137 / OOMKilled | 内存超限 | `describe` Last State |
+| Running 0/1 | 探针失败 | `probe failed` 行 |
+| Endpoints 空 | selector 不匹配 | `get endpoints` |
+| Evicted | 节点资源压力 | `describe pod` 的 Reason |
 
-## 六、五个坑
+## 七、五个坑
 
-1. **只看 `get pod` 不看 `describe`**
-   现象：不知道为什么 Pending。
-   怎么避免：Events 段是排障的第一手证据。
+1. **不看 Events 就猜**
+   现象：猜两小时，Events 一行就说清了。
+   怎么避免：describe 的 Events 永远第二步。
 
-2. **忘记 `--previous`**
-   现象：崩溃循环中 `logs` 是空的。
-   怎么避免：崩溃过的容器一定要看上一次。
+2. **只看 `logs` 不看 `--previous`**
+   现象：CrashLoop 里日志是空的。
+   怎么避免：重启过的容器必看 `--previous`。
 
-3. **把 `CrashLoopBackOff` 当网络问题**
-   现象：改了一堆网络配置没用。
-   怎么避免：先看退出码与日志。
+3. **把 readiness 失败当崩溃**
+   现象：以为要重启，其实只是没流量。
+   怎么避免：readiness 不杀容器，liveness 才杀。
 
-4. **探针当"健康装饰"**
-   现象：探针配错导致不停重启。
-   怎么避免：`start_period`/`initialDelaySeconds` 给足，路径用真实业务接口。
+4. **Endpoints 空着去查 CNI**
+   现象：白折腾网络。
+   怎么避免：先对 selector 与 targetPort。
 
-5. **不看 events 时间线**
-   现象：多次变更后不知道哪次引起的。
-   怎么避免：`get events --sort-by=.lastTimestamp` 对着发布时间看。
+5. **修完不删 Pod 就等它自己变**
+   现象：改了镜像但它还是旧的。
+   怎么避免：裸 Pod 要删了重建，Deployment 会自动滚动。
 
-## 七、本章要点与练习
+## 八、本章要点与练习
 
 **要点**
 
-- 状态即线索：Pending/ContainerCreating/CrashLoop/ImagePull 各有对应原因。
-- 五步：状态 → 事件 → 日志（含 `--previous`）→ 进容器 → 查节点/卷/配额。
-- 退出码 1 应用错、137 被杀、143 SIGTERM。
-- Service 不通先看 Endpoints 是否为空。
-- events 带时间排序，能对上变更时间线。
+- 五步法固定顺序：状态 → Events → 日志 → exec → 节点；
+- 四类状态四条查法，先分类再查；
+- `logs --previous` 与 `lastState` 是 CrashLoop 的唯一真相；
+- Endpoints 为空先怀疑 selector；
+- 排障要沉淀成脚本，减少重复动作。
 
 **练习**
 
-1. 复现"镜像名写错"和"Secret 缺失"两个故障，各用五步法写一份排障记录。
-2. 造一个 OOMKilled：给容器设 `limits.memory=32Mi` 并跑内存分配程序，确认退出码 137。
-3. 用 `kubectl get events --sort-by=.lastTimestamp` 复盘一次滚动发布的全过程。
+1. 复现 Pending 的三种原因（资源、污点、PVC），各写出对应 Event 原文。
+2. 复现 ImagePull 的两种原因（tag 错、无凭据）。
+3. 造 exit 3 与 exit 127 各一次，用 `--previous` 与 `describe` 分别证明。
+4. 造一次 OOMKilled，读出 Exit Code 与 Reason。
+5. 让 Service 的 Endpoints 为空再修好，记录两步命令。
