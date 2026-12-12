@@ -1,188 +1,376 @@
 ---
-title: 搜索引擎是什么：倒排索引、近实时与分片
+title: 搜索引擎是什么：倒排索引、近实时与分片（手把手）
 module: 进阶篇
-summary: 为什么全文检索不能靠 LIKE、segment 不可变意味着什么、refresh 与 translog 各自的作用，再动手装 OpenSearch 验证"写完了却搜不到"。
-minutes: 60
+summary: 从"用 LIKE '%关键词%' 查商品，10 万条就超时"讲起，先讲清倒排索引为什么能秒查、segment 不可变意味着什么、refresh 与 translog 各管什么，再动手装 OpenSearch、建索引与 mapping、演示"写完立刻搜不到"并用 refresh 解释，最后验证分片与 from/size 的深分页上限。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**，搜索引擎对系统参数有硬要求（`vm.max_map_count`），装法差异也大：
 
+| 系统 | 推荐装法 | 版本 | 备注 |
+| --- | --- | --- | --- |
+| Ubuntu 22.04 / 24.04 / Debian 12 | 官方 apt 源装 OpenSearch | 2.x | 需先导入 GPG key |
+| Rocky 9 / Alma 9 | 官方 yum 源装 OpenSearch | 2.x | 需先加 repo 文件 |
+| CentOS 7 | **不建议原生装**（glibc 旧、systemd 旧） | — | 用 Docker |
+| 任意系统 + Docker | `docker run -d -p 9200:9200 -e discovery.type=single-node -e OPENSEARCH_INITIAL_ADMIN_PASSWORD=... opensearchproject/opensearch:2` | 2.x | **最省事** |
+| 想用 Elasticsearch | Docker `elasticsearch:8.13.0` + `xpack.security.enabled=false` | 8.x | 命令与本文 95% 通用 |
 
-- 本章属于「middleware」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+**没有 Docker 也能做**：下面给原生 apt/yum 的完整步骤；Docker 只是绕开系统依赖。
 
-## 一、先弄懂它是什么
+### 需要什么
 
-搜索引擎是把文本切词、建倒排表、按词反查文档的索引系统。数据库 LIKE 前后通配全表扫描，十万行秒级；搜索引擎关键词到倒排表到文档 ID 再取回正文。正排（doc 到词）用来取回与打分，倒排（词到 doc）用来快速定位。代价：索引占空间与原文同量级甚至更大，写入要分词建表，写慢读快。
-
-### 倒排索引与 LIKE 的本质差别
-
-LIKE 加前后通配符无法走普通 B 树索引，只能逐字扫描全表，数据量一大就是秒级甚至更久。倒排索引预先把文档切成词，每个词挂着出现它的文档列表，查询时按词直接定位候选文档，再取回正文打分。关键词必须命中用倒排；要意思相近也能搜到走向量；两者都要做混合检索，先向量召回再倒排重排。
-
-### 方案定位：倒排、向量与数据库全文
-
-LIKE 逐字包含，适合小表精确匹配，不适合大数据量模糊检索。数据库全文索引（如 PG tsvector）分词加倒排，适合数据就在库里、量不大，不适合海量复杂打分与聚合。Elasticsearch/OpenSearch 分词加倒排加打分加聚合，适合站内搜索、日志检索，不适合强事务与频繁更新。向量库按语义相似 embedding 召回，适合语义召回、RAG，不适合精确关键词与排序可控。
-
-### segment 不可变与后台合并
-
-文档写入先进内存 buffer；refresh（默认 1 秒）把 buffer 内容生成一个新的可被搜索的 segment；segment 一旦生成就不可变，所以更新等于标记旧文档删除加写新文档；删除只是 .del 标记，空间不会立刻释放；后台 merge 把小 segment 合并成大 segment，同时真正清理已删文档。四个推论：写完立刻搜不到，最多等一个 refresh_interval；大量更新会让索引膨胀；refresh 越频繁写入越慢；删了但磁盘没降是正常的，要等 merge 或 force merge。
-
-### refresh 与 translog 各自的作用
-
-refresh 决定新写入何时可被搜索，把内存 buffer 刷成 segment，默认每秒一次；refresh 不等于落盘，机器崩溃时内存 segment 会丢。translog 记录每次写入，用于崩溃恢复，主分片先写 translog，节点重启后靠它重放未落盘的操作。两者分工：refresh 管可见性，translog 管持久性。把 refresh_interval 设成 -1 关闭自动刷新后，必须手动 POST 索引/_refresh 才能搜到。
-
-### 分片与副本的硬约束
-
-索引由若干主分片加每个主分片的副本组成；文档落在哪个分片由 hash(_id) mod 主分片数决定。两个硬约束：主分片数在创建索引时确定，之后不能改，只能 reindex；分片不是越多越好，每个分片都是一个 Lucene 实例，有固定开销（堆内存、文件句柄）。经验值：单分片 10–50GB 比较健康，节点数乘每节点分片数控制在每 GB 堆 20–25 个分片以内；按天滚动的日志索引每天 1 个主分片加 1 副本即可。
-
-### 文本分析与 mapping 避坑
-
-standard 按字符切分，中文会变成单字；ik_max_word 或 smartcn 中文分词按词典切成词；keyword 不分词整体作为一个词，适合 ID、状态、标签；text 分词加小写加去停用词。mapping 里最容易犯的错：把需要精确匹配的字段建成 text，结果 status=已完成被切成两个词，聚合与精确查询全乱。深分页限制：from=10000&size=10 每个分片都要取 10010 条再排序合并，内存与 CPU 爆炸，默认 max_result_window=10000，超过改用 search_after 加排序字段。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 说明 |
 | --- | --- |
-| 倒排索引 | 词到文档列表的映射，按词直接定位候选文档 |
-| segment | 不可变的基础索引单元，refresh 时生成，merge 时合并 |
-| refresh | 把内存 buffer 生成可搜索 segment，决定近实时可见性 |
-| translog | 记录每次写入用于崩溃恢复，refresh 不等于落盘 |
-| 主分片 | 数据分片单元，创建时确定数量，之后不能改 |
-| 副本 | 主分片的拷贝，提供高可用与读扩展 |
-| analyzer | 文本分词与归一化规则，中文需单独分词插件 |
-| 深分页 | from+size 跨多分片取深页，开销大，走 search_after |
+| 2GB 内存（建议 4GB） | JVM 堆默认吃 1G |
+| 端口 9200 | HTTP API |
+| root/sudo | 改内核参数 |
 
-合格搜索建模与随手建索引的差别在分词、字段类型、分片规划与生命周期：
-
-- 合格：精确匹配用 keyword、全文用 text、中文配分词插件，分片按数据量估，深分页走 search_after，配快照与生命周期策略。
-- 不合格：ID 建成 text，一上来设十几个分片，用搜索当主存储，索引不做生命周期管理，高峰期 force merge。
-
-**底线：关键词命中走倒排；segment 不可变，更新靠标记删除加合并；refresh 管可见性、translog 管持久性；主分片数一次定对；精确字段用 keyword；深分页走 search_after；快照到对象存储并演练恢复。**
-
-## 二、动手：单节点 OpenSearch 验证三件事
-
-1. 起单节点并检查健康：
-
-单节点必须 0 副本，否则副本分片无法分配集群 yellow。
+### 第 0 步：先把内核参数改对（所有系统都要做）
 
 ```bash
-docker run -d --name os -p 9200:9200 -p 9600:9600 \
-  -e "discovery.type=single-node" \
-  -e "OPENSEARCH_INITIAL_ADMIN_PASSWORD=Admin123!@#" \
+sudo sysctl -w vm.max_map_count=262144
+echo 'vm.max_map_count=262144' | sudo tee /etc/sysctl.d/99-opensearch.conf
+sysctl vm.max_map_count
+# 预期：vm.max_map_count = 262144
+```
+
+**不改的后果**：启动报 `max virtual memory areas vm.max_map_count [65530] is too low`，服务直接退出。
+
+```bash
+free -h | head -2
+df -h /var | tail -1
+# 预期：内存 ≥ 2G，磁盘留 ≥ 5G（搜索引擎吃磁盘）
+```
+
+## 一、先弄懂：为什么 LIKE 不行，倒排为什么行
+
+### LIKE 的代价
+
+```text
+SELECT * FROM goods WHERE title LIKE '%保温杯%';
+```
+
+| 问题 | 说明 |
+| --- | --- |
+| 无法用索引 | 前置 `%` 让 B+ 树失效，只能全表扫 |
+| 不能分词 | "不锈钢保温杯" 与 "保温杯 不锈钢" 匹配不上 |
+| 没有相关性 | 命中的排不出"谁更相关" |
+
+### 倒排索引
+
+```text
+文档1：不锈钢保温杯 → 词：不锈钢、保温杯
+文档2：保温杯 500ml  → 词：保温杯、500ml
+
+倒排表：
+  不锈钢 → [1]
+  保温杯 → [1, 2]
+  500ml  → [2]
+```
+
+查询"保温杯"直接拿到 `[1,2]`，与文档总数无关。
+
+### 近实时的真相
+
+| 概念 | 作用 |
+| --- | --- |
+| segment | 不可变的索引片段，写入先落内存 buffer |
+| refresh（默认 1s） | buffer → 新 segment 并打开搜索，**这之后才能搜到** |
+| translog | 每次写先落盘，用于崩溃恢复（保证不丢） |
+| flush | segment 落盘 + 清 translog |
+| merge | 合并小 segment，删除的文档此时才真正消失 |
+
+**两句话记住**：`refresh` 决定"能不能搜到"，`translog` 决定"会不会丢"。
+
+## 二、动手 A：装起来并确认健康
+
+### 第 1 步：按发行版安装
+
+**Ubuntu / Debian（官方源）**
+
+```bash
+sudo apt install -y curl gnupg lsb-release
+curl -fsSL https://artifacts.opensearch.org/publickeys/opensearch.pgp | sudo gpg --dearmor -o /usr/share/keyrings/opensearch-keyring
+echo "deb [signed-by=/usr/share/keyrings/opensearch-keyring] https://artifacts.opensearch.org/releases/bundle/opensearch/2.x/apt stable main" | sudo tee /etc/apt/sources.list.d/opensearch-2.x.list
+sudo apt update
+sudo apt install -y opensearch
+sudo systemctl enable --now opensearch
+systemctl is-active opensearch
+# 预期：active
+```
+
+**Rocky / Alma**
+
+```bash
+sudo tee /etc/yum.repos.d/opensearch-2.x.repo > /dev/null <<'EOF'
+[opensearch-2.x]
+name=OpenSearch 2.x
+baseurl=https://artifacts.opensearch.org/releases/bundle/opensearch/2.x/yum
+enabled=1
+gpgcheck=1
+gpgkey=https://artifacts.opensearch.org/publickeys/opensearch.pgp
+EOF
+sudo dnf install -y opensearch
+sudo systemctl enable --now opensearch
+systemctl is-active opensearch
+# 预期：active
+```
+
+**Docker 路线**
+
+```bash
+docker run -d --name os01 -p 9200:9200 -p 9600:9600 \
+  -e discovery.type=single-node \
+  -e OPENSEARCH_INITIAL_ADMIN_PASSWORD='Lab-Pass-2026!' \
   opensearchproject/opensearch:2
-
-curl -k -u admin:'Admin123!@#' https://127.0.0.1:9200/_cluster/health?pretty
+sleep 40
+docker logs --tail 5 os01
+# 预期：出现 "Node 'os01' initialized"
 ```
 
-健康状态 green 表示单节点 0 副本下分片齐全；yellow 先查 _cat/shards 找 unassigned。
-
-2. 验证一：写完立刻搜不到：
-
-建索引 1 主 0 副本，写一条文档后立刻 count，观察 refresh 前后的差别。
+### 第 2 步：连通性验证
 
 ```bash
-curl -k -u admin:'Admin123!@#' -X PUT "https://127.0.0.1:9200/blog" \
- -H 'Content-Type: application/json' -d '{
-   "settings": {"number_of_shards": 1, "number_of_replicas": 0},
-   "mappings": {"properties": {
-     "title": {"type": "text"},
-     "status": {"type": "keyword"},
-     "created_at": {"type": "date"}
-   }}
- }'
-
-curl -k -u admin:'Admin123!@#' -X POST "https://127.0.0.1:9200/blog/_doc/1" \
- -H 'Content-Type: application/json' -d '{"title":"Redis 缓存穿透","status":"draft"}'
-
-curl -k -u admin:'Admin123!@#' "https://127.0.0.1:9200/blog/_count?pretty"
+curl -k -s https://127.0.0.1:9200 | head -12
+# 预期：JSON 里含 cluster_name、version.number（2.x）、tagline
 ```
-
-立刻查是 0 条或 1 条不定，等 1 秒再查就是 1 条，这就是 refresh_interval；设成 -1 后必须手动 POST /blog/_refresh 才能搜到。
-
-3. 验证二：更新是新增加标记删除：
-
-重复写同一文档，看 docs.deleted 增长，旧版本只是被标记。
 
 ```bash
-curl -k -u admin:'Admin123!@#' -X POST "https://127.0.0.1:9200/blog/_doc/1" \
- -H 'Content-Type: application/json' -d '{"title":"Redis 缓存击穿","status":"published"}'
-curl -k -u admin:'Admin123!@#' "https://127.0.0.1:9200/blog/_stats?pretty" | grep -E "docs|deleted|segments"
+curl -k -s -u admin:'Lab-Pass-2026!' https://127.0.0.1:9200/_cluster/health?pretty
+# 预期：status 为 green 或 yellow（单节点单副本时 yellow 属正常）
 ```
 
-跑一次 POST /blog/_forcemerge?max_num_segments=1 才真正回收，生产别在高峰期做。
+| 报错 | 原因 | 处置 |
+| --- | --- | --- |
+| `Connection refused` | 服务未起 | `journalctl -u opensearch -n 50` |
+| 证书错误 | 自签证书 | 加 `-k`（实验环境） |
+| 401 | 开了安全插件 | 用 `-u admin:密码` |
+| 启动即退 | `max_map_count` 太低 | 回到第 0 步 |
 
-4. 验证三：深分页报错与 search_after：
-
-from 超过 max_result_window 返回保护报错，正确做法用排序字段加 search_after。
+### 第 3 步：测试中文分词（默认分词器切单字）
 
 ```bash
-curl -k -u admin:'Admin123!@#' "https://127.0.0.1:9200/blog/_search?from=10001&size=10"
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X POST https://127.0.0.1:9200/_analyze -d '
+{"analyzer":"standard","text":"不锈钢保温杯"}' | head -30
+# 预期：token 被切成单个汉字（不、锈、钢、保、温、杯）——说明默认分词不适合中文
 ```
 
-返回 Result window is too large，这不是 bug 是保护；第一次带排序取 10 条，后续用最后一条 sort 值做 search_after。
-
-5. 观察分片与索引：
-
-查看分片分配与索引文档数、体积。
+**要中文分词得装 IK 插件**（独立步骤，版本必须与引擎严格对应）：
 
 ```bash
-curl -k -u admin:'Admin123!@#' "https://127.0.0.1:9200/_cat/shards?v"
-curl -k -u admin:'Admin123!@#' "https://127.0.0.1:9200/_cat/indices?v&h=index,health,docs.count,store.size"
+# 示例（OpenSearch 2.x，在插件目录解压）
+# /usr/share/opensearch/bin/opensearch-plugin install https://github.com/.../analysis-ik-2.x.zip
+echo "IK 插件需与 2.x 主版本匹配，装完重启并建索引时指定 analyzer: ik_max_word"
+# 预期：打印说明（本章后续用 standard 分词，不影响原理实验）
 ```
 
-## 三、判据表
+## 三、动手 B：建索引、写文档、验证"近实时"
+
+### 第 1 步：建一个显式 mapping 的索引
+
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X PUT https://127.0.0.1:9200/goods -d '
+{
+  "settings": { "number_of_shards": 2, "number_of_replicas": 1 },
+  "mappings": {
+    "properties": {
+      "title":   { "type": "text" },
+      "brand":   { "type": "keyword" },
+      "price":   { "type": "double" },
+      "created": { "type": "date" }
+    }
+  }
+}'
+# 预期：{"acknowledged":true,"shards_acknowledged":true,"index":"goods"}
+```
+
+| 类型 | 用途 | 例子 |
+| --- | --- | --- |
+| `text` | 要分词的全文 | 标题、描述 |
+| `keyword` | 精确匹配/聚合/排序 | 品牌、状态、ID |
+| `double/long` | 数值范围 | 价格、库存 |
+| `date` | 时间范围 | 创建时间 |
+
+### 第 2 步：写入后立刻搜（会搜不到）
+
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X POST 'https://127.0.0.1:9200/goods/_doc/1?refresh=false' -d '
+{"title":"不锈钢保温杯 500ml","brand":"水冰月","price":89.5,"created":"2026-12-12T10:00:00Z"}'
+# 预期：result 为 created
+
+curl -k -s -u admin:'Lab-Pass-2026!' 'https://127.0.0.1:9200/goods/_count' 
+# 预期：count 可能为 0 —— 这就是"写完却搜不到"
+```
+
+### 第 3 步：等 1 秒（refresh 周期）或强制 refresh
+
+```bash
+sleep 1.2
+curl -k -s -u admin:'Lab-Pass-2026!' 'https://127.0.0.1:9200/goods/_count'
+# 预期：count 为 1（refresh 之后可见）
+
+curl -k -s -u admin:'Lab-Pass-2026!' -X POST 'https://127.0.0.1:9200/goods/_refresh'
+curl -k -s -u admin:'Lab-Pass-2026!' 'https://127.0.0.1:9200/goods/_count?refresh=true'
+# 预期：refresh 成功；带 refresh=true 的查询强制立即可见
+```
+
+| 写法 | 语义 |
+| --- | --- |
+| 默认 | 1 秒内可见 |
+| `?refresh=true` | 写完立即刷新（**性能差，慎用**） |
+| `?refresh=wait_for` | 等到下次刷新再返回 |
+
+### 第 4 步：检索与相关性排序
+
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X POST 'https://127.0.0.1:9200/goods/_search?refresh=true' -d '
+{"query":{"match":{"title":"保温杯"}},"size":3}' | head -30
+# 预期：hits.total.value 为 1，_score 大于 0
+
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X POST 'https://127.0.0.1:9200/goods/_search' -d '
+{"query":{"bool":{"must":[{"match":{"title":"保温杯"}}],"filter":[{"range":{"price":{"lte":100}}}]}}}' | head -20
+# 预期：filter 不参与打分（_score 为 0），但能过滤
+```
+
+**must 与 filter 的区别**：`must` 参与打分（慢），`filter` 只判断是/否（可缓存，快）。能用 filter 就别用 must。
+
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X POST 'https://127.0.0.1:9200/goods/_search' -d '
+{"query":{"term":{"brand":"水冰月"}}}' | head -12
+# 预期：term 精确匹配 keyword 字段能命中；用 term 查 text 字段常查不到（分词后对不上）
+```
+
+## 四、动手 C：分片、深分页与写入调优
+
+### 第 1 步：看分片怎么分布
+
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' 'https://127.0.0.1:9200/_cat/shards/goods?v'
+# 预期：2 个主分片 + 2 个副本（单节点时副本 unassigned → 集群 yellow）
+```
+
+| 概念 | 说明 |
+| --- | --- |
+| 主分片 | 数据真正切几份，**建索引时定死，不能改** |
+| 副本 | 每份的拷贝，可随时调整 |
+| 分片过多 | 元数据开销大、查询变慢 |
+| 经验值 | 单分片 10–50GB，节点数 × 每节点分片数 ≤ 千级 |
+
+### 第 2 步：验证深分页上限
+
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X POST 'https://127.0.0.1:9200/goods/_search' -d '{"from":10000,"size":10}' | head -12
+# 预期：报错 Result window is too large（from+size 默认上限 10000）
+```
+
+| 需求 | 做法 |
+| --- | --- |
+| 前 100 页 | `from/size` |
+| 深翻页/导出 | `search_after` + 排序字段 |
+| 全量遍历 | `scroll`（适合离线） |
+| 跳页到第 5000 页 | 换设计（不要真给用户这个入口） |
+
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X POST 'https://127.0.0.1:9200/goods/_search' -d '
+{"size":2,"sort":[{"created":"asc"},{"_id":"asc"}],"search_after":["2026-12-12T10:00:00Z","1"]}' | head -16
+# 预期：正常返回（search_after 不受 10000 限制）
+```
+
+### 第 3 步：批量写入与刷新策略
+
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/x-ndjson' \
+  -X POST 'https://127.0.0.1:9200/goods/_bulk?refresh=false' --data-binary '
+{"index":{"_id":"2"}}
+{"title":"保温杯 750ml 大容量","brand":"水野亚美","price":129,"created":"2026-12-11T09:00:00Z"}
+{"index":{"_id":"3"}}
+{"title":"玻璃水杯 300ml","brand":"火野丽","price":29,"created":"2026-12-10T09:00:00Z"}
+' | head -8
+# 预期：items 里两条 status 为 201
+
+sleep 1.2
+curl -k -s -u admin:'Lab-Pass-2026!' 'https://127.0.0.1:9200/goods/_count'
+# 预期：count 为 3
+```
+
+| 调优项 | 建议 |
+| --- | --- |
+| 批量大小 | 每批 500–5000 条 或 5–15MB |
+| 刷盘间隔 | 大批导入时 `refresh_interval: -1`，导完再改回 `1s` |
+| 副本 | 导入期间设 0，完成后再设回 1 |
+| 字段 | 不需要检索的别设 `text`，用 `keyword` 或 `enabled:false` |
+
+### 第 4 步：删除与"删除为什么不立刻释放空间"
+
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -X DELETE 'https://127.0.0.1:9200/goods/_doc/3'
+curl -k -s -u admin:'Lab-Pass-2026!' 'https://127.0.0.1:9200/goods/_count'
+# 预期：deleted；count 变 2（逻辑删除）
+
+curl -k -s -u admin:'Lab-Pass-2026!' -X POST 'https://127.0.0.1:9200/goods/_forcemerge?only_expunge_deletes=true'
+# 预期：merge 后磁盘空间才真正回收
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 写完查不到 | refresh 未到，或查了别的索引 | _cat/indices 与 refresh_interval 配置 |
-| 精确查询不准 | 字段建成 text 被分词 | _mapping 里对应字段是否 keyword |
-| 集群 yellow | 副本数大于数据节点数 | _cat/shards 找 unassigned 分片 |
-| 写入变慢 | refresh 太频繁或 merge 压力大 | _stats 的 refresh 与 merge 次数 |
-| 磁盘只涨不降 | 删除只打标记未合并 | docs.deleted 与 force merge 状态 |
-| 查询超时 | 分片过多、深分页或大聚合 | _nodes/stats 的 search 队列与耗时 |
+| 写完立刻搜不到 | 还没 refresh | 加 `refresh=true` 验证 |
+| 重启后数据没了 | translog 目录被清/盘满 | 检查 `path.data` 与磁盘 |
+| 中文搜不到 | 默认分词切单字 | 装 IK / 换分词器 |
+| `term` 查 text 查不到 | text 被分词 | 对 keyword 用 term |
+| 集群 yellow | 副本未分配（单节点） | 正常；多节点查副本 |
+| 集群 red | 有主分片未分配 | `_cat/shards` 看 UNASSIGNED |
+| 深分页报错 | from+size > 10000 | `search_after` |
+| 磁盘不降 | 逻辑删除未 merge | `_forcemerge` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **一上来就设 10 个分片**
-   现象：单机跑 10 个分片，每个都在抢堆内存，反而更慢。
-   原因：分片数超过单机承载，每个 Lucene 实例都有固定开销。
-   怎么避免：按数据量与单分片 10–50GB 估分片数，小集群从 1 主分片起步。
+1. **用 `text` 存 ID/品牌又用 `term` 查**
+   现象：明明有数据查不到。
+   怎么避免：精确字段用 `keyword`。
 
-2. **把 ID 建成 text**
-   现象：order-2026-001 被切成三段，精确查询与聚合全废。
-   原因：ID、状态、标签这类需精确匹配字段误用 text 类型。
-   怎么避免：mapping 里这类字段用 keyword，全文字段才用 text。
+2. **把 refresh 设成 `true` 图"实时"**
+   现象：写入吞吐掉一个量级。
+   怎么避免：接受 1 秒延迟，或写后 `wait_for`。
 
-3. **用 ES 当主存储**
-   现象：没有事务、更新代价高、恢复慢，删库就真没了。
-   原因：把搜索引擎当成唯一数据源。
-   怎么避免：主数据留在数据库，ES 只做检索副本，配快照恢复演练。
+3. **分片数拍脑袋设 32**
+   现象：小数据量索引一堆分片，查询更慢。
+   怎么避免：按数据量估，10–50GB/分片。
 
-4. **每天一个索引但不做生命周期管理**
-   现象：半年后几千个分片，集群元数据都扛不住。
-   原因：日志索引只建不删，没有滚动缩容与过期清理。
-   怎么避免：配 ILM/ISM 策略做滚动、缩容、删除。
+4. **用搜索引擎当主库**
+   现象：数据丢了找不回、事务不支持。
+   怎么避免：DB 为主，搜索引擎是从库。
 
-5. **业务高峰跑 force merge 或 reindex**
-   现象：磁盘与 CPU 双爆，线上查询变慢。
-   原因：重 IO 重 CPU 操作放在高峰期。
-   怎么避免：合并与重建放低峰期，控制并发与批大小。
+5. **不设 mapping 靠动态推断**
+   现象：`price` 变成 text，范围查询失效。
+   怎么避免：建索引时就写显式 mapping。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 字段类型逐个确认：精确匹配用 keyword，全文用 text，时间用 date
-[ ] 中文内容装了分词插件，并验证过切词结果（_analyze）
-[ ] 主分片数一次定对（预估 1–3 年数据量 / 单分片 30GB）
-[ ] refresh_interval 与业务实时性匹配（日志类可放到 30s）
-[ ] 深分页走 search_after，不用 from+size 跨深页
-[ ] 有 ILM/ISM 策略：滚动、缩容、删除
-[ ] 快照到对象存储，且做过恢复演练
-[ ] 知道更新是标记删除加新写，docs.deleted 等 merge 回收
-[ ] 副本数不超过数据节点数，单节点练习设 0 副本
-[ ] 理解倒排与向量分工，语义召回与关键词命中不混用一套方案
-```
+**要点**
+
+- 倒排索引让检索与文档总量解耦，LIKE 做不到；
+- segment 不可变：refresh 管可见性，translog 管不丢；
+- `text` 分词、`keyword` 精确，选错类型就查不到；
+- `filter` 比 `must` 快，能过滤就别打分；
+- 主分片建索引时定死，深分页用 `search_after`。
+
+**练习**
+
+1. 用 `_analyze` 对比 `standard` 与 `ik_max_word`（装了插件的话）对"不锈钢保温杯"的分词结果。
+2. 把 `refresh_interval` 改成 `-1`，批量写入 100 条，再手动 `_refresh`，比较耗时。
+3. 对同一查询分别用 `term` 与 `match` 查 `title`，解释结果差异。
+4. 建一个 1 主 0 副的索引，观察 `_cluster/health` 从 yellow 变 green。
+5. 用 `search_after` 翻到第 3 页，写出完整请求体与排序条件。

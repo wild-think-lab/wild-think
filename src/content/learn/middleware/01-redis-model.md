@@ -1,197 +1,341 @@
 ---
-title: Redis 是什么：内存模型、数据结构与持久化
+title: Redis 是什么：内存模型、数据结构与持久化（手把手）
 module: 入门篇
-summary: 先讲清 Redis 凭什么快、五种类型底层是什么、RDB 与 AOF 各自保住什么，再动手装、压、验证淘汰策略。
-minutes: 55
+summary: 从"缓存一加，接口从 800ms 掉到 20ms，但重启后数据全没了"讲起，先讲清 Redis 凭什么快、五种类型的底层编码、RDB 与 AOF 各自保住什么，再动手按你的发行版装起来、用 redis-cli 实测五种类型、亲手制造一次"重启丢数据"并用 AOF 救回来、最后验证淘汰策略。
+minutes: 140
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**，先看这张表决定你走哪条路：
 
-
-- 本章属于「middleware」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-Redis 是一个把数据放在内存里的键值数据库，支持字符串、列表、哈希、集合、有序集合等多种结构，并且能把内存里的数据落盘、复制到别的机器。它解决的问题只有一个：把“读一次要走磁盘或走网络”的数据，挪到“读一次只走内存”的位置。没有缓存时应用到数据库走磁盘，每次约 1–10ms；有缓存时应用到 Redis 走内存，每次 0.1ms 以内。所以它不是数据库替代品，而是热数据的加速层，能接受机器重启丢一部分的数据才适合放进来。
-
-### 与 Memcached、MySQL 的对照
-
-| 对比 | Redis | Memcached | MySQL |
+| 系统 | 推荐装法 | 装完版本 | 备注 |
 | --- | --- | --- | --- |
-| 数据位置 | 内存（可落盘） | 纯内存 | 磁盘加缓冲池 |
-| 数据结构 | 五基础加扩展 | 只有 KV | 表、索引、事务 |
-| 执行模型 | 单线程执行命令，6.0 起网络 IO 多线程 | 多线程 | 多线程加连接池 |
-| 持久化 | RDB / AOF | 无 | redo/undo |
-| 典型角色 | 缓存、计数、排行榜、锁、队列 | 纯缓存 | 唯一数据源 |
+| Rocky 9 / Alma 9 | `dnf install redis` | 6.2 | 开箱可用 |
+| Rocky 8 / Alma 8 | `dnf module enable redis:6` → `dnf install redis` | 6.x | 必须先 enable 模块 |
+| CentOS 7 | `yum install epel-release` → `yum install redis` | **3.2（太老）** | 缺 `ACL`、部分命令；建议改用二进制或 Docker |
+| Ubuntu 22.04 | `apt install redis-server` | 6.0 | 开机自启由 systemd 管 |
+| Ubuntu 24.04 | `apt install redis-server` | 7.x | 推荐 |
+| Debian 12 | `apt install redis-server` | 7.x | 推荐 |
+| 任意系统 + 有 Docker | `docker run -d --name redis -p 6379:6379 redis:7-alpine` | 7.x | **最省事，版本统一** |
 
-对照看清定位：Memcached 只做纯缓存 KV，MySQL 是唯一数据源，Redis 介于两者之间，既有丰富结构又能落盘复制。
+**没有 Docker 也能做完全部实验**——本页每条命令都给原生装法。Docker 只是"省掉版本差异"的可选项。
 
-### 为什么快：四个真实原因
+### 需要什么
 
-全内存：命令执行不碰磁盘，没有寻道与页读。单线程执行：无锁竞争、无上下文切换。IO 多路复用 epoll：一个线程同时盯上千个连接，谁有数据读谁。数据结构专为场景设计：ZSet 用跳表做范围查询，Hash 用渐进式 rehash 摊平滑扩容。
+| 项目 | 说明 |
+| --- | --- |
+| 2GB 内存以上 | Redis 本身 10MB 级别，实验够用 |
+| root 或 sudo | 安装与改配置 |
+| `redis-cli` | 随包安装 |
 
-关键代价是单线程的另一面：一条慢命令会阻塞所有请求。KEYS 全库扫描、HGETALL 大哈希、DEL 大对象，都在单线程里做，几十万键就是秒级阻塞。SLOWLOG GET 里出现超过阈值的命令，就是线上卡顿的直接来源。6.0 的多线程只负责读 socket、解析协议、写回结果，命令执行仍然是单线程，阻塞问题没有消失。
-
-### 五种类型的底层实现
-
-| 类型 | 常用命令 | 小数据量编码 | 大数据量编码 | 典型场景 |
-| --- | --- | --- | --- | --- |
-| String | SET INCR GETSET | int / embstr | raw（SDS） | 缓存对象、计数器、锁 |
-| List | LPUSH RPOP LRANGE | listpack | quicklist | 简单队列、最新 N 条 |
-| Hash | HSET HGETALL | listpack | hashtable | 对象字段、购物车 |
-| Set | SADD SINTER | intset / listpack | hashtable | 去重、共同好友、标签 |
-| ZSet | ZADD ZRANGE ZRANK | listpack | skiplist + dict | 排行榜、延迟队列 |
-
-ZSet 用跳表而不用红黑树：跳表实现简单、范围查询天然有序、并发与内存更友好，Redis 要的是按 score 范围取一段，跳表正好。扩展类型了解即可：Bitmap 按位存布尔做签到标记，HyperLogLog 基数估算做 UV，GEO 基于 ZSet 做地理位置，Stream 带消费组与 ack 做轻量 MQ，没场景不要硬用。
-
-### 内存上限与淘汰策略
-
-maxmemory 是内存上限，超过后按策略处理；maxmemory-policy 是达到上限时做什么。
-
-| 策略 | 淘汰范围 | 淘汰依据 | 适用 |
-| --- | --- | --- | --- |
-| noeviction | 不淘汰 | 写入直接报错 | 不允许丢数据 |
-| allkeys-lru | 所有键 | 最近最少使用 | 纯缓存最常用 |
-| volatile-lru | 设过期时间的键 | 最近最少使用 | 缓存与持久数据混放 |
-| allkeys-lfu | 所有键 | 访问频率最低 | 有明显热点差异 |
-| allkeys-random | 所有键 | 随机 | 访问均匀 |
-| volatile-ttl | 设过期的键 | 剩余寿命最短 | 过期时间有业务含义 |
-
-两个真相：LRU 是近似 LRU，随机采样若干键挑最久未用的，不是全局链表；过期不是到期就删，惰性删除加定期采样，所以键过期了但内存没降是正常现象。
-
-### 持久化：RDB 与 AOF 各自保住什么
-
-| 方式 | 机制 | 能丢多少 | 代价 |
-| --- | --- | --- | --- |
-| RDB | fork 子进程加写时复制生成快照 | 两次快照之间全部写入 | fork 瞬间内存翻倍风险、快照期写放大 |
-| AOF | 追加命令日志，可 everysec 刷盘 | 最多 1 秒 | 文件更大、重启重放慢 |
-| 混合 | AOF 重写时 RDB 打底加增量命令 | 最多 1 秒 | 兼顾恢复速度与体积 |
-
-appendfsync always 每条命令都 fsync，最强但性能掉一个量级；everysec 每秒 fsync，生产默认；no 交给操作系统，可能丢几十秒。fork 的隐藏成本：大内存实例 fork 时页表复制就可能停顿几百毫秒，开了透明大页会更糟，这就是大内存 Redis 定时卡一下的来源。
-
-### 边界：哪些事它不该干
-
-不适合做唯一数据源，除非业务接受丢数据；不适合单 key 存几百 MB，阻塞且迁移失败；不适合需要强事务与回滚，MULTI 只是命令排队，运行期出错不回滚；不适合复杂多表关联查询，那是 SQL 的活。认清边界，才不会把 Redis 用成被勉强的主库。
-
-合格 Redis 使用与滥用的差别在定位、慢命令、淘汰策略与持久化：
-
-- 合格：当热数据加速层，慢命令用 SCAN 分批，设 maxmemory 与匹配业务的淘汰策略，AOF 每秒刷盘，定期查大 key。
-- 不合格：当主库用，KEYS 上生产，单 key 存大 JSON，不设内存上限，RDB 与 AOF 都关。
-
-**底线：Redis 是加速层不是唯一数据源；单线程怕慢命令；淘汰策略匹配能否丢数据；持久化选 AOF 或混合，fork 成本计入评估；大 key 例行排查；敏感与强一致需求交给数据库。**
-
-## 二、动手：装一个能看懂的 Redis
-
-1. 安装并启动：
-
-按发行版装服务，enable 自启后用 ping 验证连通。
+### 第 0 步：先确认系统与包管理器
 
 ```bash
-# Rocky/Alma：dnf；Ubuntu：apt
+cat /etc/os-release | head -3
+command -v dnf yum apt 2>/dev/null
+# 预期：打印发行版名称；并列出你机器上真实存在的包管理器（通常只有一个）
+```
+
+## 一、先弄懂：为什么快，以及"快"的代价
+
+### 三个原因
+
+| 原因 | 说明 |
+| --- | --- |
+| 数据在内存 | 内存随机读比磁盘快几个数量级 |
+| 单线程处理命令 | 没有锁竞争，命令原子执行 |
+| IO 多路复用 | 一个线程处理成千连接（6.0 起网络 IO 可多线程） |
+
+**代价**：内存贵、容量受机器限制、单线程下"一条慢命令拖死全库"。
+
+### 五种类型与底层编码
+
+| 类型 | 常用命令 | 小数据编码 | 大数据编码 |
+| --- | --- | --- | --- |
+| string | `SET/GET/INCR` | int / embstr | raw |
+| hash | `HSET/HGETALL` | listpack | hashtable |
+| list | `LPUSH/LRANGE` | listpack | quicklist |
+| set | `SADD/SMEMBERS` | intset / listpack | hashtable |
+| zset | `ZADD/ZRANGE` | listpack | skiplist + dict |
+
+**为什么要知道编码**：编码决定内存占用与命令复杂度，`HGETALL` 在 hashtable 上是 O(N)。
+
+### 持久化：两种保住数据的方式
+
+| 方式 | 机制 | 丢多少 | 代价 |
+| --- | --- | --- | --- |
+| RDB | 定时快照（fork + COW） | 两次快照之间的写入 | fork 时内存翻倍风险 |
+| AOF | 追加写命令日志 | 取决于 `appendfsync` | 文件更大、恢复更慢 |
+| 混合 | AOF 里带 RDB 前导 | 通常最少 | 7.x 默认推荐 |
+
+## 二、动手 A：装起来，先确认活着
+
+### 第 1 步：按发行版安装
+
+**Rocky / Alma 8+**
+
+```bash
+sudo dnf module list redis 2>/dev/null | head -5
+sudo dnf module enable -y redis:6 2>/dev/null || true
 sudo dnf install -y redis
 sudo systemctl enable --now redis
+systemctl is-active redis
+# 预期：active
+```
+
+**CentOS 7**
+
+```bash
+sudo yum install -y epel-release
+sudo yum install -y redis
+sudo systemctl enable --now redis
+redis-server --version
+# 预期：Redis server v=3.2.x（版本偏老，后续 ACL 相关命令会缺失，属正常）
+```
+
+**Ubuntu / Debian**
+
+```bash
+sudo apt update
+sudo apt install -y redis-server
+sudo systemctl enable --now redis-server
+systemctl is-active redis-server
+# 预期：active（Ubuntu 上服务名是 redis-server，不是 redis）
+```
+
+**有 Docker 的替代路线（版本统一，推荐给 CentOS 7）**
+
+```bash
+docker run -d --name redis -p 6379:6379 redis:7-alpine
+docker exec -it redis redis-server --version
+# 预期：Redis server v=7.x
+```
+
+### 第 2 步：连通性三连
+
+```bash
 redis-cli ping
-# 预期：返回 PONG
-redis-cli INFO server | head -8
+redis-cli info server | grep -E 'redis_version|os|tcp_port'
+redis-cli config get dir
+# 预期：PONG；打印版本与端口；打印数据目录
 ```
 
-2. 写关键配置：
+| 报错 | 原因 | 处置 |
+| --- | --- | --- |
+| `Connection refused` | 服务没起 | `systemctl status redis` 看日志 |
+| `NOAUTH Authentication required` | 配了密码 | `redis-cli -a 密码` |
+| `DENIED Redis is running in protected mode` | 改了 bind 没设密码 | 配 `requirepass` 或只监听 127.0.0.1 |
 
-只监听本机，对外必须配密码加防火墙；设内存上限、淘汰策略与 AOF 刷盘。
-
-```conf
-# /etc/redis/redis.conf
-bind 127.0.0.1 ::1
-protected-mode yes
-requirepass 换成你的密码
-maxmemory 512mb
-maxmemory-policy allkeys-lru
-appendonly yes
-appendfsync everysec
-```
-
-3. 验证结构与编码：
-
-用 OBJECT ENCODING 看元素多少时的底层编码转换，是理解底层最直接的办法。
+### 第 3 步：改成本机可实验的配置（可选）
 
 ```bash
-redis-cli -a 密码 OBJECT ENCODING mylist
-# 预期：元素少且短时为 listpack
-redis-cli -a 密码 RPUSH mylist $(seq 1 200) >/dev/null
-redis-cli -a 密码 OBJECT ENCODING mylist
-# 预期：超过阈值后转为 quicklist
-redis-cli -a 密码 MEMORY USAGE mylist
-redis-cli -a 密码 --bigkeys
+sudo sed -i 's/^bind 127.0.0.1.*/bind 127.0.0.1/' /etc/redis/redis.conf 2>/dev/null || \
+sudo sed -i 's/^bind 127.0.0.1.*/bind 127.0.0.1/' /etc/redis.conf
+sudo systemctl restart redis 2>/dev/null || sudo systemctl restart redis-server
+redis-cli config get bind
+# 预期：只监听 127.0.0.1（实验机绝不要暴露公网）
 ```
 
-4. 压测并观察淘汰：
+## 三、动手 B：五种类型逐个验证
 
-把内存调到小额度，按策略写满，观察 evicted_keys 增长与命中率变化。
+### 第 1 步：string 与计数器
 
 ```bash
-redis-cli -a 密码 CONFIG SET maxmemory 50mb
-redis-cli -a 密码 CONFIG SET maxmemory-policy allkeys-lru
-redis-benchmark -h 127.0.0.1 -a 密码 -n 100000 -c 50 -t set,get -q
-redis-cli -a 密码 INFO stats | grep -E "evicted_keys|keyspace_hits|keyspace_misses"
+redis-cli flushall
+redis-cli set user:1:name 水冰月
+redis-cli get user:1:name
+redis-cli incr page:views
+redis-cli incrby page:views 10
+redis-cli get page:views
+redis-cli object encoding page:views
+# 预期：OK / 水冰月 / 1 / 11 / 11 / int（整数用 int 编码，最省内存）
 ```
 
-evicted_keys 开始增长，说明已触到 maxmemory 并按策略淘汰，这就是缓存命中率突然掉的现场。
+### 第 2 步：hash（存对象）
 
-## 三、判据表
+```bash
+redis-cli hset user:1 name 水冰月 role 队长 level 9
+redis-cli hget user:1 name
+redis-cli hgetall user:1
+redis-cli object encoding user:1
+# 预期：3 / 水冰月 / 三行键值 / listpack（小 hash 用紧凑编码）
+```
+
+### 第 3 步：list（队列）与 set（去重）
+
+```bash
+redis-cli rpush queue:jobs job-a job-b job-c
+redis-cli llen queue:jobs
+redis-cli lpop queue:jobs
+redis-cli lrange queue:jobs 0 -1
+# 预期：3 / 3 / job-a / job-b job-c
+
+redis-cli sadd tags:post1 linux redis 缓存 redis
+redis-cli smembers tags:post1
+redis-cli scard tags:post1
+# 预期：3 / 去重后 3 个成员 / 3（重复的 redis 只算一次）
+```
+
+### 第 4 步：zset（排行榜）
+
+```bash
+redis-cli zadd rank 90 水冰月 85 水野亚美 95 火野丽
+redis-cli zrevrange rank 0 -1 withscores
+redis-cli zscore rank 水野亚美
+redis-cli zrank rank 水野亚美
+# 预期：火野丽 95 / 水冰月 90 / 水野亚美 85；85；0（升序排名）
+```
+
+| 类型 | 一句话用途 | 真实场景 |
+| --- | --- | --- |
+| string | 单值、计数 | 配置、浏览量、验证码 |
+| hash | 小对象 | 用户资料、商品属性 |
+| list | 有序队列 | 简单任务队列、最新 N 条 |
+| set | 去重集合 | 标签、共同好友 |
+| zset | 带分数排序 | 排行榜、延迟队列 |
+
+## 四、动手 C：亲手制造"重启丢数据"再救回来
+
+### 第 1 步：默认配置下写入后重启
+
+```bash
+redis-cli set survive:test "重启前写入"
+redis-cli get survive:test
+sudo systemctl restart redis 2>/dev/null || sudo systemctl restart redis-server
+sleep 1
+redis-cli get survive:test
+# 预期：重启前能读到"重启前写入"；重启后可能变成 (nil) —— 说明数据丢了
+```
+
+**为什么会丢**：默认 RDB 只在"900 秒内至少 1 次写"等条件下快照；刚写完就重启，还没到快照点。
+
+### 第 2 步：打开 AOF（每写一次就落盘）
+
+```bash
+CONF=$(redis-cli config get dir | tail -1)
+echo "数据目录：$CONF"
+redis-cli config set appendonly yes
+redis-cli config set appendfsync everysec
+redis-cli config get appendonly
+# 预期：everysec；appendonly 变 yes（运行期生效，需写进配置文件才永久）
+```
+
+写入并重启验证：
+
+```bash
+redis-cli set survive:aof "AOF 已开启"
+sudo systemctl restart redis 2>/dev/null || sudo systemctl restart redis-server
+sleep 2
+redis-cli get survive:aof
+# 预期：AOF 已开启（这次没丢）
+```
+
+**永久生效**要改配置文件：
+
+```bash
+sudo sed -i 's/^appendonly no/appendonly yes/' /etc/redis/redis.conf 2>/dev/null || \
+sudo sed -i 's/^appendonly no/appendonly yes/' /etc/redis/redis.conf
+grep -n '^appendonly' /etc/redis/redis.conf 2>/dev/null || grep -n '^appendonly' /etc/redis.conf
+# 预期：appendonly yes
+```
+
+| `appendfsync` | 丢多少 | 性能 |
+| --- | --- | --- |
+| `always` | 几乎不丢 | 最慢 |
+| `everysec` | 最多 1 秒 | 推荐 |
+| `no` | 交给操作系统（可能几十秒） | 最快 |
+
+### 第 3 步：验证淘汰策略（内存满时丢谁）
+
+```bash
+redis-cli config set maxmemory 2mb
+redis-cli config set maxmemory-policy allkeys-lru
+redis-cli config get maxmemory-policy
+
+i=0
+while [ $i -lt 3000 ]; do
+  redis-cli set "k:$i" "$(head -c 200 /dev/zero | tr '\0' x)" > /dev/null
+  i=$((i+1))
+done
+redis-cli dbsize
+redis-cli info stats | grep evicted_keys
+# 预期：dbsize 远小于 3000；evicted_keys 大于 0（说明确实在淘汰）
+```
+
+| 策略 | 行为 | 适用 |
+| --- | --- | --- |
+| `noeviction` | 写满就报错 | 数据不容丢 |
+| `allkeys-lru` | 所有键里淘汰最久未用 | **纯缓存首选** |
+| `volatile-lru` | 只在设了过期时间的键里淘汰 | 缓存与持久数据混存 |
+| `allkeys-lfu` | 淘汰访问频率最低 | 热点集中 |
+| `volatile-ttl` | 淘汰最快过期的 | 临时数据 |
+
+```bash
+redis-cli config set maxmemory 0
+redis-cli flushall
+# 预期：实验完恢复默认（0 = 不限制）
+```
+
+### 第 4 步：一条慢命令拖死全库的验证
+
+```bash
+redis-cli config set slowlog-log-slower-than 0
+redis-cli config set slowlog-max-len 128
+redis-cli slowlog reset
+redis-cli keys '*' > /dev/null
+redis-cli slowlog get 3
+# 预期：能看到 KEYS 的耗时记录（生产禁用 KEYS，改用 SCAN）
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 命中率低 | 淘汰过频、键设计太散或 TTL 太短 | INFO stats 的 hits/misses、evicted_keys |
-| 内存涨但键数没涨 | 大 key、碎片或客户端缓冲 | --bigkeys、INFO memory 的碎片率 |
-| 偶发卡顿 P99 尖刺 | 慢命令、fork 或 AOF 重写 | SLOWLOG GET、INFO persistence 的 fork 耗时 |
-| 写入报 OOM command not allowed | 策略为 noeviction 且已满 | CONFIG GET maxmemory 相关项 |
-| 从库数据比主库少一点 | 异步复制延迟 | INFO replication 的主从偏移差值 |
-| 重启后数据少了 | 只有 RDB 且间隔长 | INFO persistence 与配置里的 save 行 |
-| 某键读写明显拖慢全实例 | 单 key 过大或命令过重 | --bigkeys 与 SLOWLOG 定位大对象命令 |
+| 服务起不来 | 端口占用 / 配置语法错 | `journalctl -u redis -n 50` |
+| 重启丢数据 | 只有 RDB 且未到快照点 | `CONFIG GET appendonly` |
+| 内存一直涨 | 没设 `maxmemory` | `INFO memory` |
+| 写入报 `OOM command not allowed` | `noeviction` 且已满 | 改策略或扩容 |
+| 命令突然很慢 | 大 key、`KEYS`、`HGETALL` | `SLOWLOG GET` |
+| 连接数打满 | 客户端没连接池 | `INFO clients` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把 Redis 当数据库**
-   现象：主库一挂，没有落盘或从库，数据直接没。
-   原因：把能丢部分的热数据放进了被当作唯一数据源的位置。
-   怎么避免：唯一数据源留在数据库，Redis 只做加速层，必要时配从库与持久化。
+1. **把 Redis 当数据库用**
+   现象：重启/淘汰后数据没了。
+   怎么避免：核心数据落库，Redis 只做缓存或可重建数据。
 
-2. **KEYS 全库扫描上生产**
-   现象：一次扫描阻塞全实例，其余命令排队超时。
-   原因：KEYS 在单线程里全库遍历，几十万键就是秒级阻塞。
-   怎么避免：用 SCAN 分批遍历，生产禁止 KEYS。
+2. **生产用 `KEYS *`**
+   现象：单线程被占，全站超时。
+   怎么避免：`SCAN` 游标遍历。
 
-3. **单 key 存大 JSON**
-   现象：读写都要序列化几百 KB，还拖慢迁移与持久化。
-   原因：大对象在单线程里整体读写与释放。
-   怎么避免：按字段拆分哈希或分段，大对象不入缓存。
+3. **大 key（几十万元素的 hash/list）**
+   现象：删除/读取阻塞。
+   怎么避免：拆分、限制长度、用 `UNLINK` 异步删。
 
-4. **maxmemory 不设**
-   现象：内存吃满被系统 OOM Killer 干掉，比被 Redis 淘汰更惨。
-   原因：没有上限，进程随增长吃到宿主内存耗尽。
-   怎么避免：按实例规划设 maxmemory 与匹配业务的淘汰策略。
+4. **`bind 0.0.0.0` 且无密码**
+   现象：被扫到后直接挖矿（真实高频事故）。
+   怎么避免：只监听内网 + `requirepass` + 安全组。
 
-5. **AOF 与 RDB 都关**
-   现象：重启即全丢，dump.rdb 还在时容易误判有备份。
-   原因：持久化全部关闭，内存数据没有落盘依据。
-   怎么避免：开 AOF everysec 或混合持久化，核对持久化状态。
+5. **以为 `appendonly yes` 就一定不丢**
+   现象：`everysec` 仍可能丢 1 秒。
+   怎么避免：关键写走数据库事务，或 `always`（代价高）。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] maxmemory 与淘汰策略已设，且与业务能否丢数据一致
-[ ] 只监听内网，配了密码，防火墙只放应用网段
-[ ] appendonly 开启，appendfsync=everysec
-[ ] 有 --bigkeys 的例行检查
-[ ] SLOWLOG 阈值已调（如 10ms），并有监控
-[ ] 从库、哨兵或集群至少有一种高可用形态
-[ ] 知道 6.0 多线程只做网络 IO，命令执行仍单线程
-[ ] 慢命令用 SCAN 分批，禁止 KEYS 上生产
-[ ] 大内存实例评估 fork 停顿成本，关闭透明大页
-[ ] 敏感强一致数据不放在 Redis，留数据库兜底
-```
+**要点**
+
+- 快在内存 + 单线程 + 多路复用，代价是容量与"慢命令拖全库"；
+- 五种类型各有紧凑编码，小数据更省内存；
+- RDB 丢"最后一次快照之后"，AOF 丢"最后一个 fsync 周期"；
+- `maxmemory` 不设就是无限涨，纯缓存用 `allkeys-lru`；
+- 生产禁 `KEYS`，大 key 要拆。
+
+**练习**
+
+1. 用 `object encoding` 分别检查 10 个元素与 1000 个元素的 hash，记录编码变化。
+2. 把 `appendfsync` 改成 `always`，用 `redis-benchmark -t set -n 10000` 对比 `everysec` 的 QPS。
+3. 制造一个 10 万元素的 list，用 `DEL` 与 `UNLINK` 各删一次，对比耗时。
+4. 用 `INFO memory` 记录 `used_memory_human` 与 `mem_fragmentation_ratio`，解释碎片率 > 1.5 意味着什么。
+5. 把 `maxmemory-policy` 换成 `volatile-lru`，不设 TTL 的键是否还会被淘汰？用实验证明。

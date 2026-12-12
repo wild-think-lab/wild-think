@@ -1,227 +1,294 @@
 ---
-title: Redis 高可用：主从、哨兵与 Cluster 分片
+title: Redis 高可用：主从、哨兵与 Cluster 分片（手把手）
 module: 熟练篇
-summary: 复制靠什么同步、哨兵怎么选主、Cluster 的 16384 个槽是什么，先讲透三种形态的原理与代价，再动手搭一套三主三从。
-minutes: 60
+summary: 从"主库挂了，全站缓存穿透，数据库被打挂"讲起，先讲清复制靠什么同步、哨兵怎么选主、Cluster 的 16384 个槽是谁分的，再动手在同一台机器上起主从、配哨兵并亲手 kill 主库看自动切换、最后搭一套三主三从 Cluster 并用 MOVED 报错理解为什么必须用集群客户端。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：本章要在一台机器上跑 9 个 Redis 进程（1 主 1 从 + 3 哨兵 + 6 集群节点），**不需要 Docker**，但要先装好 `redis-server` 与 `redis-cli`。
 
+| 系统 | 安装命令 | 说明 |
+| --- | --- | --- |
+| Rocky 9 / Alma 9 | `sudo dnf install -y redis` | 6.2，够做全部实验 |
+| Rocky 8 / Alma 8 | `sudo dnf module enable redis:6 && sudo dnf install -y redis` | 先 enable |
+| CentOS 7 | `sudo yum install -y epel-release && sudo yum install -y redis` | **3.2 太老**，`redis-cli --cluster` 不可用 → 改用二进制或 Docker |
+| Ubuntu / Debian | `sudo apt install -y redis-server` | 7.x 推荐 |
+| 有 Docker（推荐给 CentOS 7） | `docker run -d --name redis -p 6379:6379 redis:7-alpine` | 版本统一，集群实验最省事 |
 
-- 本章属于「middleware」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+**版本红线**：`redis-cli --cluster` 是 3.0 之后的命令；CentOS 7 的 3.2 **支持**，但 3.2 的集群运维命令较少。若你的版本 `< 4.0`，建议走 Docker 路线。
 
-## 一、先弄懂它是什么
+### 需要什么
 
-高可用要回答几个必须分开的问题：数据不丢、读能分担靠复制；主挂了谁来顶靠故障转移；数据超过单机内存靠分片。这三件事是三个独立能力，很多人把主从当高可用，结果主库挂了没人切，业务照样全停。这一章讲主从复制、哨兵故障转移、Cluster 分片三种形态的原理与代价，再动手搭一套三主三从。持久化与内存淘汰在对应章节，这里聚焦高可用形态。
-
-### 三种形态对照
-
-```
-主从复制：读扩展、备份，全量副本，无自动切主，复杂度低
-哨兵：在主从之上做自动故障转移，不分片，复杂度中
-Cluster：分片加自带故障转移，16384 槽，复杂度高
-```
-
-| 形态 | 解决什么 | 数据分片 | 自动切主 | 复杂度 |
-| --- | --- | --- | --- | --- |
-| 主从复制 | 读扩展、备份 | 无（全量副本） | 无 | 低 |
-| 哨兵（Sentinel） | 自动故障转移 | 无 | 有 | 中 |
-| Cluster | 分片加自带故障转移 | 有（16384 槽） | 有 | 高 |
-
-### 复制是怎么同步的
-
-```
-① 从库连上主库，发 PSYNC <offset>
-② 首次或断线太久走全量同步：主库 fork 生成 RDB 发给从库，期间写命令暂存缓冲
-③ 之后增量：主库把写命令追加到 repl_backlog 环形缓冲，从库按 offset 顺序追
-④ 从库每收到一条就更新自己的 master_repl_offset
-```
-
-```
-repl_backlog_size  环形缓冲大小，太小则断线后无法增量只能全量重传
-master_repl_offset 主库写入位置
-slave_repl_offset  从库已应用位置
-lag                两者差值即复制延迟
-```
-
-`INFO replication` 里主库 offset 与从库 offset 差持续增大就是复制延迟，差值是从库读到的数据比主库旧多久。复制是异步的：主库写完就返回成功，不等从库确认，主库崩溃时最后几百毫秒的写入会丢；要更强一致性可开 WAIT 等待从库确认，但会显著增加延迟。
-
-### 哨兵在做什么
-
-```
-① 监控：每秒 PING 主库与从库
-② 主观下线 sdown：单个哨兵连续失败
-③ 客观下线 odown：达到 quorum 数量的哨兵都认为主库挂了
-④ 选举：哨兵之间投票选出领头哨兵，由它执行切换
-⑤ 切换：选一个从库提升为主，其它从库改跟随，通知客户端查询新主
-```
-
-quorum 是判定客观下线需要几个哨兵同意，一般为哨兵数除以二加一。哨兵要奇数部署：3 个容忍 1 个挂，2 个反而不安全。客户端必须问哨兵要主库地址，写死 IP 就失去意义。切换有几秒到几十秒窗口，期间写入会失败。
-
-### Cluster 的核心：16384 个哈希槽
-
-```
-总槽数 16384（0–16383），分给各主节点
-键定位：slot = CRC16(key) mod 16384，决定键属于哪个主
-每个主节点负责一段槽
-```
-
-槽位信息要在节点间用 bitmap 交换，16384 对应约 2KB，规模一般不超千节点已经够分，所以不是 65536。客户端重定向分两种：MOVED 表示键永久属于另一节点，客户端应更新槽映射；ASK 表示迁移进行中，这次先去目标节点问一下，不更新本地映射。
-
-### Cluster 的硬限制
-
-```
-① 多 key 操作要求所有 key 在同一槽，用 hash tag 强制同槽
-② 事务与 Lua 脚本跨槽无效
-③ 不支持 SELECT 切库，只有 db0
-④ 节点间用 gossip 交换状态，网络抖动会放大
-```
-
-hash tag 写法如 `{user:1000}:name`、`{user:1000}:age`，大括号内的部分参与槽计算，强制落在同一槽。多 key 命令、事务、Lua 跨槽都会报 CROSSSLOT。
-
-### 脑裂与保护
-
-主库与哨兵或集群网络断开，但主库仍在写；哨兵判它下线并提升新主，旧主恢复后带着一批新主没有的写入，数据分叉。缓解手段是 `min-replicas-to-write` 加 `min-replicas-max-lag`：可用从库少于 N 个或延迟超阈值时，主库拒绝写入。宁可不写，也不要写出无法合并的数据。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 说明 |
 | --- | --- |
-| 主从复制 | 主库写、从库复制，分担读与备份 |
-| repl_backlog | 断线后增量追写的环形缓冲 |
-| 复制延迟 | 主从 offset 差值 |
-| 哨兵 | 监控并在主挂后自动切换的组件 |
-| quorum | 判定客观下线所需哨兵同意数 |
-| 哈希槽 | 16384 个键归属分片的区间 |
-| MOVED/ASK | 永久重定向与迁移中临时重定向 |
-| 脑裂 | 网络分叉后新旧主各自写入 |
-
-合格高可用设计与把主从当高可用的差别在三能力分清、复制延迟看得懂、哨兵奇数多数派、槽与限制清楚、脑裂有保护：
-
-- 合格：复制分担读、哨兵切主、Cluster 分片各司其职，客户端发现地址，backlog 扛抖动，配脑裂保护，定期演练。
-- 不合格：只有主从没人切，哨兵只上 2 个，把 Cluster 当更大单机，高峰迁槽，不做故障演练。
-
-**底线：复制、切主、分片是三个独立能力；异步复制主崩可能丢最后写入；哨兵奇数部署且客户端问哨兵要主；Cluster 按 16384 槽定位，多 key 需同槽；脑裂靠最少从库与延迟阈值拒写；单机装得下不上 Cluster。**
-
-## 二、动手：搭一套三主三从
-
-1. 起六个节点：
+| ≥ 4GB 内存 | 9 个实例，每个基础占 10–30MB |
+| 端口范围 | 6379–6385、26379–26381 空闲 |
+| `redis-server` | 路径用 `command -v redis-server` 确认 |
 
 ```bash
-for p in 7001 7002 7003 7004 7005 7006; do
-  mkdir -p /data/redis-cluster/$p
-  docker run -d --name redis-$p --net host \
-    -v /data/redis-cluster/$p:/data \
-    redis:7 redis-server \
-    --port $p --cluster-enabled yes --cluster-config-file nodes.conf \
-    --cluster-node-timeout 5000 --appendonly yes --protected-mode no
-done
+command -v redis-server redis-cli
+redis-server --version
+# 预期：两个绝对路径；版本 v=6.x 或 7.x（3.2 也可继续，但集群部分请用 Docker）
+mkdir -p ~/redis-lab && cd ~/redis-lab
 ```
 
-2. 建三主三从集群：
+## 一、先弄懂：三种形态解决不同问题
+
+### 三者对比
+
+| 形态 | 解决什么 | 数据量上限 | 写能力 | 切换方式 |
+| --- | --- | --- | --- | --- |
+| 主从 | 读扩展 + 备份 | 单机内存 | 单点写 | 手动 |
+| 哨兵 | 自动选主 | 单机内存 | 单点写 | 自动（秒级） |
+| Cluster | 分片扩容 + 高可用 | N 台内存之和 | 多主并行写 | 自动（槽迁移） |
+
+### 复制的关键点
+
+| 点 | 说明 |
+| --- | --- |
+| 首次同步 | 主库 fork 出 RDB 发从库（`FULLRESYNC`） |
+| 增量同步 | 主库维护 `repl_backlog`，从库按 offset 续传 |
+| 异步复制 | 主库不等从库确认 → **可能丢最后几条** |
+| 只读从库 | 默认 `replica-read-only yes` |
+
+### 哨兵的三个活
+
+```text
+① 监控：每秒 PING 主从
+② 判定：主观下线（单哨兵）→ 客观下线（quorum 个哨兵）
+③ 选举：哨兵之间选 Leader，由它提升某个从库为新主
+```
+
+### Cluster 的 16384 个槽
+
+| 事实 | 说明 |
+| --- | --- |
+| 槽数固定 16384 | `CRC16(key) % 16384` |
+| 每个主库负责一段槽 | 三主大约各 5461 个 |
+| 跨槽命令受限 | `MGET` 跨槽会报 `CROSSSLOT` |
+| 解决办法 | hash tag：`{user:1}:name` 与 `{user:1}:age` 落同槽 |
+
+## 二、动手 A：一主一从 + 验证复制
+
+### 第 1 步：起主库（6379）与从库（6380）
 
 ```bash
-docker run -it --rm --net host redis:7 \
-  redis-cli --cluster create \
+# 主库：直接用系统服务（若没装服务版，用下面命令行方式）
+redis-cli -p 6379 ping 2>/dev/null || redis-server --port 6379 --daemonize yes --dir ~/redis-lab
+
+# 从库：命令行直接指定 replicaof
+redis-server --port 6380 --daemonize yes --dir ~/redis-lab \
+  --replicaof 127.0.0.1 6379 --logfile ~/redis-lab/6380.log
+
+sleep 2
+redis-cli -p 6380 info replication | head -6
+# 预期：role:slave；master_link_status:up；master_port:6379
+```
+
+### 第 2 步：验证"主写从读"
+
+```bash
+redis-cli -p 6379 set repl:test "从主库写入"
+sleep 1
+redis-cli -p 6380 get repl:test
+redis-cli -p 6380 set 从库写入试试 1
+# 预期：读到"从主库写入"；最后一条报 READONLY You can't write against a read only replica.
+```
+
+### 第 3 步：看复制偏移量判断"延迟"
+
+```bash
+redis-cli -p 6379 info replication | grep -E 'master_repl_offset|connected_slaves'
+redis-cli -p 6380 info replication | grep -E 'slave_repl_offset|master_last_io_seconds_ago'
+# 预期：两个 offset 接近（差几十以内）；master_last_io_seconds_ago 为 0
+```
+
+| 指标 | 含义 |
+| --- | --- |
+| `master_link_status:down` | 从库连不上主库 |
+| `master_last_io_seconds_ago` 变大 | 主库长时间没发数据 |
+| offset 差距持续拉大 | 从库跟不上（网络/磁盘慢） |
+
+## 三、动手 B：哨兵自动切换
+
+### 第 1 步：写三份哨兵配置
+
+```bash
+for p in 26379 26380 26381; do
+cat > ~/redis-lab/sentinel-$p.conf <<EOF
+port $p
+daemonize yes
+logfile ~/redis-lab/sentinel-$p.log
+dir ~/redis-lab
+sentinel monitor mymaster 127.0.0.1 6379 2
+sentinel down-after-milliseconds mymaster 3000
+sentinel failover-timeout mymaster 10000
+sentinel parallel-syncs mymaster 1
+EOF
+done
+ls ~/redis-lab/sentinel-*.conf
+# 预期：三份配置文件
+
+redis-server ~/redis-lab/sentinel-26379.conf --sentinel
+redis-server ~/redis-lab/sentinel-26380.conf --sentinel
+redis-server ~/redis-lab/sentinel-26381.conf --sentinel
+sleep 3
+redis-cli -p 26379 sentinel master mymaster | head -8
+# 预期：name mymaster / ip 127.0.0.1 / port 6379 / num-slaves 1 / quorum 2
+```
+
+**`quorum 2` 的含义**：至少 2 个哨兵认为主库挂了才判客观下线；要真正切换，还需要哨兵之间选出 Leader（多数派）。
+
+### 第 2 步：亲手 kill 主库看切换
+
+```bash
+redis-cli -p 26379 sentinel replicas mymaster | head -6
+# 预期：列出 6380 这个从库
+
+redis-cli -p 6379 shutdown nosave 2>/dev/null || kill $(pgrep -f 'port 6379')
+sleep 8
+redis-cli -p 26379 sentinel get-master-addr-by-name mymaster
+# 预期：127.0.0.1 与 6380 —— 主库已经切到从库
+
+redis-cli -p 6380 info replication | grep role
+redis-cli -p 6380 set after:failover "切换后能写"
+# 预期：role:master；OK（新主可写）
+```
+
+### 第 3 步：把旧主加回来（它会变成从库）
+
+```bash
+redis-server --port 6379 --daemonize yes --dir ~/redis-lab
+sleep 8
+redis-cli -p 6379 info replication | grep -E 'role|master_port'
+# 预期：role:slave；master_port:6380（哨兵自动让它跟随新主）
+```
+
+| 现象 | 原因 | 处置 |
+| --- | --- | --- |
+| 一直没切换 | quorum 不够 / 哨兵数不足 | 至少 3 个哨兵、quorum 2 |
+| 切换后客户端连旧主 | 客户端没走哨兵 | 用哨兵感知客户端 |
+| 切换后丢数据 | 异步复制 | 接受，或对关键写做确认 |
+| 旧主回来数据比新主多 | 脑裂 | 配 `min-replicas-to-write` |
+
+## 四、动手 C：三主三从 Cluster
+
+### 第 1 步：起 6 个节点
+
+```bash
+mkdir -p ~/redis-lab/cluster
+for p in 7001 7002 7003 7004 7005 7006; do
+  mkdir -p ~/redis-lab/cluster/$p
+  cat > ~/redis-lab/cluster/$p/redis.conf <<EOF
+port $p
+daemonize yes
+dir ~/redis-lab/cluster/$p
+cluster-enabled yes
+cluster-config-file nodes-$p.conf
+cluster-node-timeout 5000
+appendonly yes
+logfile ~/redis-lab/cluster/$p/redis.log
+EOF
+  redis-server ~/redis-lab/cluster/$p/redis.conf
+done
+sleep 3
+redis-cli -p 7001 cluster info | head -3
+# 预期：cluster_state:fail（还没组集群，正常）
+```
+
+### 第 2 步：建集群（3 主 3 从）
+
+```bash
+echo yes | redis-cli --cluster create \
   127.0.0.1:7001 127.0.0.1:7002 127.0.0.1:7003 \
   127.0.0.1:7004 127.0.0.1:7005 127.0.0.1:7006 \
-  --cluster-replicas 1 --cluster-yes
+  --cluster-replicas 1 2>&1 | tail -12
+# 预期：出现 "All 16384 slots covered." 与 "[OK] All nodes agree about slots configuration."
 ```
 
-3. 验证槽分布与重定向：
+### 第 3 步：验证分片与 MOVED
 
 ```bash
 redis-cli -p 7001 cluster info | grep cluster_state
-redis-cli -p 7001 cluster nodes
-redis-cli -c -p 7001 set k1 v1
-redis-cli -p 7001 cluster keyslot k1
-# 预期：cluster_state 为 ok，nodes 看到主从与槽区间，-c 自动跟随 MOVED
+redis-cli -p 7001 cluster nodes | head -7
+# 预期：cluster_state:ok；6 行节点信息，其中 3 个 master、3 个 slave
+
+redis-cli -c -p 7001 set u:1 水冰月
+redis-cli -c -p 7001 get u:1
+# 预期：-c 模式会自动跟随 MOVED 重定向，写入读取都成功
+
+redis-cli -p 7001 set u:2 水野亚美
+# 预期：报 MOVED 5461 127.0.0.1:7002（不加 -c 就直接暴露重定向）
 ```
 
-4. 杀主观察自动切换：
+| 报错 | 含义 | 处置 |
+| --- | --- | --- |
+| `MOVED 5461 ...` | 这个 key 属于别的槽 | 客户端开启集群模式 / `-c` |
+| `CROSSSLOT Keys in request don't hash to the same slot` | 多 key 不在同槽 | 用 hash tag `{user:1}:*` |
+| `CLUSTERDOWN The cluster is down` | 槽没覆盖全 / 多数主库失联 | `cluster info` 看槽 |
+
+### 第 4 步：模拟一个主库挂掉
 
 ```bash
-docker stop redis-7001
-sleep 12
-redis-cli -p 7002 cluster nodes | grep master
-redis-cli -p 7002 cluster info | grep cluster_state
-docker start redis-7001
-# 预期：约 5–15 秒完成切换，旧主回来后自动变成从库
+MASTER=$(redis-cli -p 7001 cluster nodes | awk '$3 ~ /master/ {print $2}' | head -1 | cut -d: -f2 | cut -d@ -f1)
+echo "将要 kill 的主库端口：$MASTER"
+redis-cli -p $MASTER shutdown nosave 2>/dev/null || true
+sleep 10
+redis-cli -p 7001 cluster info | grep cluster_state
+redis-cli -c -p 7001 set u:1 切换后再写
+# 预期：cluster_state:ok；写入成功（从库被提升）
 ```
 
-5. 哨兵配置与客户端发现：
-
-```bash
-# sentinel.conf
-port 26379
-sentinel monitor mymaster 10.0.0.11 6379 2
-sentinel down-after-milliseconds mymaster 5000
-sentinel failover-timeout mymaster 60000
-```
-
-```python
-from redis.sentinel import Sentinel
-s = Sentinel([('10.0.0.21', 26379), ('10.0.0.22', 26379)], socket_timeout=0.5)
-master = s.master_for('mymaster', socket_timeout=0.5)
-master.set('k', 'v')
-```
-
-## 三、判据表
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 切主后业务连旧主 | 客户端写死了 IP | 是否通过哨兵或集群发现地址 |
-| 切换一直不触发 | quorum 配错或哨兵数为 2 | sentinel ckquorum 核对多数派 |
-| 从库数据少一截 | 复制延迟或 backlog 太小 | INFO replication 的 offset 差 |
-| Cluster 报 CROSSSLOT | 多 key 不在同一槽 | cluster keyslot 逐个算，改 hash tag |
-| 节点频繁失联 | cluster-node-timeout 太短 | 调大超时并查网络抖动 |
-| 旧主恢复后数据混乱 | 脑裂分叉 | 配 min-replicas-to-write 拒写保护 |
-| 断线后只能全量重传 | repl_backlog 太小 | 核对 backlog 大小与断线时长 |
-| 迁移槽时网络 CPU 抖动 | 高峰搬迁大量键 | 避开业务高峰再 reshard |
+| `master_link_status:down` | 主库地址/防火墙/密码 | 从库日志 |
+| 哨兵不切换 | quorum 配错、哨兵少于 3 | `sentinel master` 输出 |
+| 切换后写入报 READONLY | 客户端还连旧主 | 重连/用哨兵客户端 |
+| `cluster_state:fail` | 槽未全覆盖 | `cluster nodes` 看 slots |
+| 跨 key 操作报 CROSSSLOT | 没用 hash tag | 改 key 设计 |
+| 集群频繁切换 | `cluster-node-timeout` 太小 | 调到 5000–15000 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **只有主从没有哨兵**
-   现象：主挂了要人肉切，凌晨没人响应。
-   原因：复制不提供自动故障转移。
-   怎么避免：主从之上加哨兵或用自带转移的 Cluster。
+1. **以为主从就是高可用**
+   现象：主库挂了没人接管。
+   怎么避免：主从 + 哨兵，或直接 Cluster。
 
-2. **哨兵只部署 2 个**
-   现象：任一挂掉就无法形成多数派，等于没有。
-   原因：多数派需要奇数与 quorum。
-   怎么避免：哨兵奇数部署，一般 3 个，quorum 按半数加一配。
+2. **哨兵只起 1 个**
+   现象：自己都挂了，谈不上仲裁。
+   怎么避免：至少 3 个，奇数。
 
-3. **把 Cluster 当更大的单机**
-   现象：多 key、事务、Lua 跨槽被限制打回原形。
-   原因：没理解槽位与跨槽限制。
-   怎么避免：多 key 用 hash tag 同槽，跨槽操作拆成单槽命令。
+3. **Cluster 用单机思维写多 key 命令**
+   现象：`MGET k1 k2` 报 CROSSSLOT。
+   怎么避免：hash tag 或客户端聚合。
 
-4. **迁移槽时业务高峰跑**
-   现象：reshard 大量搬迁键，网络与 CPU 抖动。
-   原因：搬迁时机选在高峰。
-   怎么避免：避开高峰分批迁移，观察槽搬迁进度与负载。
+4. **切主后没验证客户端**
+   现象：业务全报 READONLY。
+   怎么避免：客户端接哨兵/集群拓扑，并做切换演练。
 
-5. **不做故障演练**
-   现象：真出事才发现客户端不支持重连、缓存不刷新。
-   原因：切换路径没在演练中验证。
-   怎么避免：定期杀主演练，记录切换耗时与客户端重连行为。
+5. **不演练故障**
+   现象：真出事时才发现切不过来。
+   怎么避免：每季度做一次 `shutdown` 演练。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 主从加哨兵或 Cluster，哨兵与主节点数为奇数
-[ ] 客户端通过哨兵或集群发现地址，不写死 IP
-[ ] repl_backlog 足够大，能扛住一次网络抖动
-[ ] min-replicas-to-write 已设，防脑裂写入
-[ ] 每季度做一次杀掉主库演练，记录切换耗时
-[ ] 集群规模与业务量匹配，单机装得下不上 Cluster
-[ ] 理解异步复制主崩可能丢最后写入，WAIT 会增加延迟
-[ ] 认得 MOVED 与 ASK 两种重定向的差别
-[ ] 知道 Cluster 多 key、事务、Lua 需同槽，只有 db0
-[ ] 有练习环境，敢起三主三从并观察一次自动切换
-```
+**要点**
+
+- 主从解决读扩展与备份，哨兵解决自动选主，Cluster 解决分片扩容；
+- 复制是异步的，切主可能丢最后几条；
+- 哨兵靠 quorum 判客观下线，靠多数派选 Leader；
+- Cluster 固定 16384 槽，跨槽命令受限；
+- 高可用必须演练，不演练等于没有。
+
+**练习**
+
+1. 把 `down-after-milliseconds` 改成 10000，重新 kill 主库，记录切换耗时变化。
+2. 在从库上执行 `replicaof no one`，观察它变成独立主库后哨兵的反应。
+3. 用 `{user:1}:name` 与 `{user:1}:age` 验证 hash tag 落在同槽（`cluster keyslot`）。
+4. 在 Cluster 里 `set u:1` 不加 `-c`，抄下 MOVED 报错原文并解释数字含义。
+5. 用 `redis-cli --cluster check 127.0.0.1:7001` 看集群健康报告，记录槽分布。
