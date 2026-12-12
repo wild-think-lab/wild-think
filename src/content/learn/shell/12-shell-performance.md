@@ -1,227 +1,290 @@
 ---
-title: 第 12 章 · 脚本性能与并发：减少子进程，并行有上限
+title: 第 12 章 · 脚本性能与并发：减少子进程，并行有上限（手把手）
 module: 进阶篇
-summary: 识别子进程开销，用内建与批量减少 fork，受控并行、wait 回收，trap 接住中断。
-minutes: 45
+summary: 从"一个脚本跑 40 分钟"讲起，用 time 找出热点，按"能不 fork 就不 fork、能内建就内建、能批量就批量"三层优化，再用 xargs -P 与后台 PID 池做有上限的并发，最后用同一份任务对比串行与并行的实测耗时。
+minutes: 100
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky 用 `dnf`，Ubuntu/Debian 用 `apt`；**`time` 的用法不同**：CentOS 7 的最小安装可能没有独立的 `/usr/bin/time`，用 bash 内建 `time` 即可；`bc`、`parallel` 需要额外装。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **Shell**：bash 4.0+（`bash --version`），Linux / macOS / WSL 均可
-- **权限**：普通用户即可，涉及系统目录时才用 `sudo`
-- **编辑器**：任意文本编辑器，注意保存为 LF 换行
-- **前置章节**：[第 1 章](/wild-think/learn/shell/01-what-is-a-script/) 已跑通第一个脚本
-
-> Windows 用户请用 WSL 或 Git Bash，PowerShell 语法不同，本章命令不适用。
-
-## 一、先弄懂它是什么
-
-想象搬家：一个人一趟只搬一个箱子（串行 fork）；会整理的人先把箱子打成一批一次搬，再约两三个人并行搬，但不会一次叫来五十个人堵在楼道里。脚本慢多半不是 CPU 不够，而是反复起子进程和逐个做 IO。这一章讲子进程开销、读取方式对比、批量替代与真实测量；变量参数在变量那一章，函数日志在函数那一章，重定向管道在重定向那一章，这里不展开。
-
-### 性能瓶颈先分三类
-
-```
-fork 子进程：外部命令、命令替换、管道每段都创建回收进程
-等待 IO：读写文件、网络调用、数据库查询阻塞
-CPU 计算：纯内存运算，Shell 本身不擅长
-```
-
-判据：CPU 占用不高但很慢，多半在等 IO 或反复 fork，先测量再优化，不要一上来就上并行。
-
-### 子 shell 与管道的进程代价
-
-```
-命令替换 $(...)：起子进程执行命令，再把结果接回变量
-管道 |：每一段在独立子进程里跑，两侧并行但都有创建回收开销
-循环里反复调外部命令：每行 fork 一次，进程开销远大于计算本身
-```
-
-内建命令（echo、cd、let、read、printf）由 Shell 自身执行，不另起进程；能用内建完成的字符串与数值处理，不要调外部工具。
-
-### `$(cat file)` 与 `while read` 的开销对比
-
-```
-content=$(cat file)：一次性把整文件读进变量，大文件占内存，且起 cat 子进程
-while read -r line; ... done < file：流式逐行读，内存占用低，不额外起 cat
-```
-
-判据：小文件一次性读进变量尚可；大文件必须流式。`while read` 在管道右段会进子 shell，需要保留累计结果时改用进程替换 `done < <(cmd)`。
-
-### 批量处理替代逐条调用
-
-能用命令行参数一次传完的对象，不要循环逐个调；数据库写入同理用批量语句。
-
-```
-慢：for f in *.txt; do cp "$f" out/; done     # 每个文件一次调用
-快：cp *.txt out/                              # 一条命令带多个参数
-```
-
-### 受控并行与回收
-
-并发数按核数与 IO 承受力取小值；目标服务不能被自己打成拒绝服务。后台任务记录 pid，结束前逐个 `wait` 回收退出码。
-
-```
-xargs -P N：按 N 个并发跑任务
-后台 & + pid 数组：记录 $!，循环 wait "$p"
-```
-
-### 用 time 与 hyperfine 测真实差异
-
-```
-time 命令：看 real/user/sys 三段耗时，定位时间花在哪
-hyperfine：多次运行取统计，消除单次抖动，对比两种写法的中位耗时
-```
-
-判据：优化前后都要有测量数据；凭感觉"应该更快"不算结论。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 要求 |
 | --- | --- |
-| 子进程 | 外部命令或命令替换 fork 出的独立进程，有创建回收开销 |
-| 内建命令 | Shell 自带、不另起进程，如 echo、cd、let、read |
-| 批量处理 | 多个对象交一条命令一次完成，替代循环逐个调用 |
-| 并行 | 后台 `&`、`xargs -P` 同时跑，缩短总等待 |
-| 限流 | 给并行数设上限，避免进程或连接数失控 |
-| wait | 等待后台子进程结束并回收，拿到退出码 |
-| 流式处理 | 逐行读入内存处理，不把整个大文件一次读进数组 |
-
-一套合格的脚本性能优化与一套不合格的，差别在先测量定位、减少 fork、批量替代、并行有上限：
-
-- 合格：用 time/hyperfine 证实瓶颈，内建替代外部命令，流式读大文件，批量传参，并发限流并 wait 回收。
-- 不合格：凭感觉上并行，循环里反复 fork，整文件读进内存，并行不铺开，后台任务不回收，中断留半成品。
-
-**底线：先测量再优化；内建优先、减少 fork；大文件流式读；能批量不逐条；并行设上限并 wait 回收；trap 接住中断。**
-
-## 二、动手：从慢写法走到受控并行
-
-1. 定位瓶颈，建练习目录：
+| 系统 | Rocky 9 / Ubuntu 22.04 / CentOS 7 |
+| 工具 | `bash` `xargs` `time` `seq`，可选 `parallel` |
+| CPU | 至少 2 核（观察并发效果） |
 
 ```bash
-mkdir -p ~/lab/perf && cd ~/lab/perf
-seq 1 200 > list.txt
-time while read -r line; do echo "$line" | awk '{print $1}'; done < list.txt
-# 预期：明显更慢，循环里反复 fork awk
+nproc
+# 预期：>=2，记下这个数，后面并发上限参考它
+
+mkdir -p ~/sh-lab/perf && cd ~/sh-lab/perf
 ```
 
-CPU 不高但慢，先怀疑 fork 或 IO，别急着上并行。
+## 一、先弄懂：Shell 慢的三个真实来源
 
-2. 对比读取方式：一次性读进变量与流式逐行：
+| 来源 | 表现 | 代价量级 |
+| --- | --- | --- |
+| 子进程太多 | 循环里 `$(...)`、`grep`、`cat` | 每次 fork ~1ms 起 |
+| 循环处理大文件 | `while read` 逐行 | 几十万行就慢 |
+| 串行做 I/O | 一个个 ssh/curl | 线性叠加 |
+
+### 关键认知：内建 vs 外部命令
 
 ```bash
-# 一次性读进变量（小文件可行）
-time content=$(cat list.txt); echo "$content" | wc -l
-# 流式逐行（大文件推荐）
-time while read -r line; do :; done < list.txt
+type -a echo printf test [ [[
+# 预期：echo/printf/test/[ 可能是内建或外部；[[ 是关键字（最快）
 ```
 
-预期：大文件时一次性读入内存占用明显上升；流式读取内存平稳。
+| 写法 | 子进程 | 说明 |
+| --- | --- | --- |
+| `[[ ... ]]` | 0 | bash 关键字 |
+| `[ ... ]` | 0（内建）但更弱 | 不支持正则 |
+| `$(cmd)` | 1 | 每次替换都 fork |
+| `while read` 管道 | 1 个循环子 shell | 变量改动会丢（管道子 shell） |
 
-3. 内建替代外部命令，一条流式命令读完：
+## 二、动手 A：先测量，别猜
 
-```bash
-# 慢：每行管道起一个外部命令
-time while read -r line; do echo "$line" | awk '{print $1}'; done < list.txt
-# 快：一条 awk 流式读完，只起一次进程
-time awk '{print $1}' list.txt > /dev/null
-```
-
-时间差主要花在等待 fork 上，就优先把循环里的外部命令合并成一条流式命令。
-
-4. 批量替代逐个循环：
+### 第 1 步：造一个"慢脚本"
 
 ```bash
-mkdir -p out1 out2
-for f in *.txt; do cp "$f" out1/; done
-cp *.txt out2/
-# 预期：out1、out2 内容一致，后者一条命令带多个参数
-```
-
-5. 受控并行与回收：
-
-```bash
-printf '%s\n' 1 2 3 4 5 6 | xargs -n1 -P3 -I{} sh -c 'echo "job {}"; sleep 1'
-# 预期：最多 3 个任务同时跑，6 个任务约 2s 完成
-pids=()
-for f in *.txt; do cp "$f" out2/ & pids+=($!); done
-for p in "${pids[@]}"; do wait "$p"; done
-```
-
-预期：后台拷贝全部结束后脚本才退出，`wait` 回收退出码。
-
-6. 注册中断处理并测量对比：
-
-```bash
-cat > stop.sh <<'EOF'
+cat > slow.sh <<'EOF'
 #!/usr/bin/env bash
-trap 'echo "interrupted, cleaning up"; exit 130' INT TERM
-n=0
-while (( n < 1000 )); do
-  n=$((n+1)); sleep 1
+set -uo pipefail
+for i in $(seq 1 200); do
+  n=$(echo "$i" | grep -c '[0-9]')      # 两次 fork
+  m=`cat /etc/hostname | wc -c`          # 两次 fork，且没用上
+  printf '%s\n' "$n" >/dev/null
 done
 EOF
-chmod +x stop.sh
+chmod +x slow.sh
+time ./slow.sh
+# 预期：real 约 1s 以上，具体视机器
 ```
 
-有 hyperfine 时用 `hyperfine '旧写法' '新写法'` 跑多轮对比中位耗时；没有就用 `time` 各跑几次看 real 段。
+### 第 2 步：用 strace 数 fork
 
-**演练要求**：会用 time 定位 fork/IO/CPU；知道内建不另起进程；对比过一次性读入与流式读；批量替代逐条；并行有上限并 wait 回收；trap 接 INT/TERM；优化前后有测量数据。
+```bash
+strace -f -c -e trace=clone,fork,vfork ./slow.sh 2>&1 | tail -8
+# 预期：clone 次数约 800+（每次 $(...) 与管道都算）
+```
 
-## 三、判据表
+**`-c` 出汇总表**，看 `calls` 列就知道 fork 有多少。
+
+### 第 3 步：改成零 fork 版本
+
+```bash
+cat > fast.sh <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+for ((i=1;i<=200;i++)); do
+  [[ $i =~ [0-9] ]] && n=1 || n=0
+  printf '%s\n' "$n" >/dev/null
+done
+EOF
+chmod +x fast.sh
+time ./fast.sh
+# 预期：real 明显小于 slow.sh
+```
+
+```bash
+for f in slow.sh fast.sh; do printf '%s ' "$f"; ( time ./$f ) 2>&1 | grep real; done
+# 预期：fast.sh 的 real 更小
+```
+
+## 三、动手 B：文件处理的正确姿势
+
+### 第 1 步：while read 逐行 vs awk 一次
+
+```bash
+seq 1 200000 | awk '{print "line"$1}' > big.txt
+wc -l big.txt
+# 预期：200000 big.txt
+
+time (while IFS= read -r l; do :; done < big.txt)
+# 预期：较慢（数秒级）
+
+time awk '{n++} END{print n}' big.txt
+# 预期：明显更快
+```
+
+### 第 2 步：避免管道子 shell 丢变量
+
+```bash
+count=0
+cat big.txt | while IFS= read -r l; do count=$((count+1)); done
+echo "管道里 count=$count"
+# 预期：count=0 —— 变量在子 shell 里丢了
+
+count=0
+while IFS= read -r l; do count=$((count+1)); done < big.txt
+echo "重定向 count=$count"
+# 预期：count=200000
+```
+
+**用 `< file` 重定向而不是 `cat |`**，循环就在当前 shell 里跑。
+
+### 第 3 步：批量替代逐个
+
+```bash
+time (for f in $(seq 1 50); do touch "f$f" >/dev/null; done)
+time (seq 1 50 | xargs -n 50 touch)
+# 预期：后者更快（一次 exec 多个参数）
+```
+
+## 四、动手 C：有上限的并发
+
+### 第 1 步：xargs -P（最省事）
+
+```bash
+cat > job.sh <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+sleep 0.3
+echo "done $1"
+EOF
+chmod +x job.sh
+
+time (seq 1 12 | xargs -n1 -P4 ./job.sh)
+# 预期：12 个任务、并发 4，real 约 1s（12/4*0.3）
+```
+
+```bash
+time (seq 1 12 | xargs -n1 -P4 ./job.sh | wc -l)
+# 预期：12
+```
+
+**`-P` 必须给上限**，`-P0`（不限）会打满机器。
+
+### 第 2 步：PID 池控制并发（需要精细控制时）
+
+```bash
+cat > pool.sh <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+MAX=${MAX:-4}
+running=0
+
+for i in $(seq 1 12); do
+  ./job.sh "$i" &
+  running=$((running+1))
+  if (( running >= MAX )); then
+    wait -n      # 等任意一个结束
+    running=$((running-1))
+  fi
+done
+wait
+echo "全部完成，峰值并发 $MAX"
+EOF
+chmod +x pool.sh
+time ./pool.sh
+# 预期：real 约 1s，最后打印"全部完成，峰值并发 4"
+```
+
+```bash
+MAX=2 ./pool.sh
+# 预期：real 约 2s（并发越低越慢）
+```
+
+**`wait -n` 需要 bash 4.3+**，CentOS 7 的 bash 4.2 **没有**，要用 `jobs -r | wc -l` 轮询：
+
+```bash
+# CentOS 7 兼容写法
+while (( $(jobs -rp | wc -l) >= MAX )); do sleep 0.1; done
+```
+
+### 第 3 步：并发 + 失败处理
+
+```bash
+cat > safe-parallel.sh <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+fail=0
+export -f 2>/dev/null || true
+
+run_one() {
+  local id=$1
+  if [[ $((id % 5)) -eq 0 ]]; then
+    echo "FAIL $id" >&2
+    return 1
+  fi
+  echo "OK $id"
+}
+export -f run_one
+
+seq 1 10 | xargs -n1 -P4 -I{} bash -c 'run_one {}' || fail=1
+echo "fail=$fail"
+# 预期：两个 FAIL、八个 OK，fail=1
+EOF
+chmod +x safe-parallel.sh
+./safe-parallel.sh
+```
+
+### 第 4 步：并发上限怎么定
+
+| 任务类型 | 建议并发 | 理由 |
+| --- | --- | --- |
+| CPU 密集（压缩/计算） | = 核数 | 超了只增加切换 |
+| 网络 I/O（curl/ssh） | 核数 × 4~10 | 等网络时能交错 |
+| 磁盘 I/O（大量小文件） | 2~4 | 磁盘寻道是瓶颈 |
+| 对端有限流 | 按对方限制 | 超了会被封 |
+
+```bash
+nproc; grep -c ^processor /proc/cpuinfo
+# 两个数应一致，作为 CPU 密集任务的并发基准
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 脚本 CPU 不高但很慢 | 循环里反复 fork 外部命令或在等 IO | time 分段计时，看子进程调用次数 |
-| 一次启动几百个进程机器变卡 | 并行没设上限，`&` 全量铺开 | 加 `-P` 并发数或 pid 数组限流 |
-| 脚本退出后任务还在跑 | 后台任务没 wait 回收，变孤儿 | 收集 pid，循环 `wait "$p"` |
-| 大文件脚本占满内存 | 整文件读进变量而非流式 | 改 while read/awk 逐行流式 |
-| Ctrl+C 后留半成品文件 | 没接 INT/TERM 信号处理 | 注册 trap，清理函数删临时产物 |
-| 并行输出顺序乱掉 | 多任务同时写 stdout 交错 | 需要有序结果加 `--keep-order` 或临时文件合并 |
-| 优化后说不清快了多少 | 没有前后测量对比 | time/hyperfine 跑两种写法取统计 |
-| 重试把故障放大 | 失败后无限重试不退避 | 限次数加固定退避，到上限退出告警 |
+| 脚本运行时间随行数线性涨 | 每行 fork | `strace -c -f` 看 clone |
+| 循环里变量不生效 | 管道子 shell | 改 `< file` |
+| 并发跑完更慢 | 并发超过瓶颈 | 降 `-P`，看 CPU/IO |
+| `wait -n` 报错 | bash 版本低 | `bash --version` |
+| xargs 参数被拆错 | 含空格 | `-0` + `find -print0` |
+| 内存暴涨 | 把大文件读进变量 | 改流式处理 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **循环里反复调外部命令**
-   现象：每行走命令替换或管道调外部命令，进程创建回收开销远大于计算。
-   原因：不了解内建与外部命令的进程代价差别。
-   怎么避免：慢写法先用 time 证实，再合并成一条流式命令或改用内建。
+1. **循环里 `$(cmd)` 当免费**
+   现象：200 行就 1 秒。
+   怎么避免：先 `strace -c` 量化，再换内建。
 
-2. **逐个对象串行处理**
-   现象：循环里一次拷一个文件、一次插一行数据库，IO 等待被拉长。
-   原因：没用批量接口一次传多个对象。
-   怎么避免：能批量传参的交一条命令，数据库用批量语句。
+2. **`cat file | while read` 改不了外层变量**
+   现象：计数器永远是 0。
+   怎么避免：`while ... done < file`。
 
-3. **并行不加限流**
-   现象：`for` 里直接 `&` 铺开几千任务，形成 fork 风暴。
-   原因：并发上限缺失，本机和目标服务都被打满。
-   怎么避免：`xargs -P N` 或 pid 数组控制并发，N 取小不取大。
+3. **`xargs -P0`**
+   现象：把机器打满，别人任务被拖死。
+   怎么避免：显式给上限，按任务类型定。
 
-4. **后台任务不 wait**
-   现象：父脚本退出后后台子进程没人回收，变成孤儿继续跑。
-   原因：没记录 pid 也没等待回收。
-   怎么避免：记录 pid 数组，结束前逐个 wait，退出码据此判断成败。
+4. **CentOS 7 上抄了 `wait -n`**
+   现象：`wait: -n: invalid option`。
+   怎么避免：`jobs -rp | wc -l` 轮询。
 
-5. **不测量就优化**
-   现象：改了一堆写法，速度没有可验证的提升。
-   原因：凭感觉判断瓶颈，缺少前后耗时对比。
-   怎么避免：先用 time/hyperfine 定位瓶颈与基线，优化后再测同一组命令对比。
+5. **并发任务失败被吞**
+   现象：xargs 返回 123 但脚本没检查。
+   怎么避免：`|| fail=1` 收集，最后统一返回。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 先用 time 定位瓶颈是 fork、IO 还是 CPU，再动手优化
-[ ] 知道 echo/cd/let/read 这类内建不另起进程
-[ ] 大文件用流式读取，不整体读进内存变量
-[ ] 会用 $(cat) 与 while read 的适用边界
-[ ] 用批量命令替代逐个循环调用
-[ ] 并行有明确并发上限，用 xargs -P 或 pid 数组 + wait
-[ ] 后台任务都 wait 回收，退出码可查
-[ ] 用 trap 接住 INT/TERM，中断时执行清理
-[ ] 优化前后用 time 或 hyperfine 留下耗时对比
-[ ] 重试有限次数与退避，到上限退出告警
-```
+**要点**
+
+- 先测后调：`time` + `strace -c` 定位 fork 热点；
+- 内建 `[[ ]]`、C 风格 for、`< file` 重定向是三大提速点；
+- 批量 exec（xargs -n）优于逐个调用；
+- 并发必须有上限，按 CPU/IO/对端三类分别定；
+- 兼容性：CentOS 7 没有 `wait -n`。
+
+**练习**
+
+1. 把 `slow.sh` 改到 fork 次数 < 10，用 strace 证明。
+2. 用 200 万行文件对比 `while read` 与 `awk` 的耗时。
+3. 用 `xargs -P` 与 PID 池各写一遍同一任务，比较代码量与耗时。
+4. 造一个 20% 失败率的任务集，让脚本最后正确返回非 0。
+5. 在你的机器上测出"磁盘小文件任务"的最佳并发数并说明依据。
