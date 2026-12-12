@@ -1,206 +1,408 @@
 ---
-title: Vue 3 的响应式：ref 与 reactive 凭什么自动更新
+title: Vue 3 的响应式：ref 与 reactive 凭什么自动更新（手把手）
 module: 入门篇
-summary: Proxy 拦截了哪些操作、track 与 trigger 怎么配对、为什么解构会丢响应性，讲清原理再用 API。
-minutes: 50
+summary: 从"我改了对象里的值，页面却纹丝不动"讲起，先讲清 Proxy 拦了哪些操作、track 与 trigger 怎么配对，再动手建一个 Vue 3 项目、用 console 观察读取与写入时到底触发了什么、复现"解构丢响应性"并修好，最后搞清 ref 与 reactive 的选择边界。
+minutes: 130
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：需要 Node 18+（Vite 5/6 要求）。Rocky/CentOS 8+：`dnf module install nodejs:20`；Ubuntu 22.04 自带 Node 12 **跑不了 Vite**，必须 NodeSource/nvm；Debian 12 自带 Node 18 可用；CentOS 7 必须 NodeSource。国内慢先执行 `npm config set registry https://registry.npmmirror.com`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「vue3」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+| 项目 | 说明 |
+| --- | --- |
+| Node 18+ / npm | 建项目、跑 dev |
+| 浏览器 | 看页面与控制台 |
 
-## 一、先弄懂它是什么
-
-**Vue 3 的响应式没有任何魔法，就是"读的时候记录依赖，写的时候通知依赖"。**
-
-```
-reactive(obj) → new Proxy(obj, { get, set, deleteProperty, ... })
-  get  → track（把当前正在执行的副作用记到该 key 的依赖表里）
-  set  → trigger（把该 key 的副作用全部重新执行）
+```bash
+node -v && npm -v
+# 预期：v18+ 与 9+
+mkdir -p ~/vue-lab && cd ~/vue-lab
 ```
 
-### ref 与 reactive 的边界
+### 第 0 步：建一个 Vue 3 项目
 
-| API | 存的是什么 | 能否整体替换 | 解构是否保留响应性 |
-| --- | --- | --- | --- |
-| `ref(x)` | `{ value: x }` 包装对象 | 可以（`r.value = 新对象`） | 否，解构出的是普通值 |
-| `reactive(x)` | Proxy 代理原对象 | 不能，换了就丢代理 | 否，解构出原始值 |
-
-```js
-const r = ref(0);
-r.value++;                 // 通过 .value 访问才被追踪
-
-const s = reactive({ n: 0 });
-s.n++;                     // 直接属性访问
-// const { n } = s;        // 解构后 n 是普通数字，不再响应
+```bash
+npm create vite@latest reactive-demo -- --template vue > /dev/null 2>&1
+cd reactive-demo
+npm install > /dev/null 2>&1
+ls src
+# 预期：App.vue  components  main.js  style.css
 ```
 
-判据：模板没更新，先查是否解构了响应式对象，或整体替换了 reactive。基本类型用 ref，对象用 reactive；JS 里 ref 必须 `.value`，模板里自动解包。
-
-### effect 依赖收集与触发
-
-```
-组件渲染函数 = 一个 effect（会收集依赖）
-数据变 → 对应 effect 进调度队列 → 微任务批量刷新（同一 tick 多次改只渲染一次）
+```bash
+npm run dev > dev.log 2>&1 &
+sleep 4
+tail -5 dev.log
+# 预期：Local: http://localhost:5173/
 ```
 
-连改三次只渲染一次，是调度器把更新合并了。依赖只在 effect 执行期间被读取时收集，effect 外读不会进依赖表。
+浏览器打开 `http://localhost:5173/`，看到 Vite + Vue 默认页即成功。
 
-### watch 与 watchEffect 差别
+## 一、先弄懂：Proxy 的两件事
 
-| 函数 | 依赖收集 | 时机 |
+### track 与 trigger
+
+| 阶段 | 动作 | 调用 |
 | --- | --- | --- |
-| `computed` | 自动 | 懒求值加缓存 |
-| `watch` | 显式指定源 | 源变化后回调，可拿新旧值 |
-| `watchEffect` | 自动（执行时收集） | 立即执行一次再监听 |
+| 读到属性 | 记录"谁依赖了这个属性" | `track(target, key)` |
+| 写属性 | 找出所有依赖者并重新执行 | `trigger(target, key)` |
 
-```js
-const double = computed(() => r.value * 2);
-watch(r, (v, old) => {}, { deep: true });
-watchEffect(() => console.log(r.value));
+```text
+渲染函数执行 → 读到 state.count → 记下"渲染依赖 count"
+state.count++ → trigger → 渲染函数重新执行 → 页面更新
 ```
 
-判据：需要新旧值对比用 watch；不需要、只想自动跟随用 watchEffect。
+### 为什么必须是 Proxy
 
-### shallowRef 的使用场景
+| 方案 | 问题 |
+| --- | --- |
+| `Object.defineProperty`（Vue 2） | 新增/删除属性要 `$set`，数组下标要重写方法 |
+| Proxy（Vue 3） | 增删改查、数组索引、`in`、`delete` 全都能拦 |
 
-`reactive` 是深层代理，访问嵌套对象时惰性建代理；代价是深层对象全部被代理。大列表、第三方大对象、不需要深层响应的数据，用 `shallowRef` 只代理顶层，配合 `markRaw` 标记不转代理，避免性能塌方。
+### ref 与 reactive 的选择
 
-### 失去响应性的三种写法
+| API | 适用于 | 访问方式 | 注意 |
+| --- | --- | --- | --- |
+| `ref(x)` | 任意值（含基本类型） | 脚本里 `.value`，模板里自动解包 | 最通用 |
+| `reactive(obj)` | 对象/数组 | 直接 `obj.x` | 解构会丢响应性 |
+| `shallowRef` | 大对象整体替换 | `.value` | 内部改动不触发 |
+| `shallowReactive` | 只关心顶层字段 | 直接访问 | 深层不追踪 |
 
-```
-① 解构：const { n } = reactive(obj)，拿到普通原始值
-② 整体替换 reactive：obj = { ... }，换的是变量不是代理
-③ 用副本/拷贝：把对象展开或深拷贝后赋给新变量，脱离代理
-```
+## 二、动手 A：看清"读"和"写"到底发生了什么
 
-改法：解构用 `toRefs`；整体替换改用 ref；需要保留引用就别拷贝原代理对象。
+### 第 1 步：写一个能看见副作用的组件
 
-一套合格的响应式理解与一套不合格的，差别在收集触发清楚、API 边界分明、丢响应能定位：
+```bash
+cat > src/components/Track.vue <<'EOF'
+<template>
+  <div class="card">
+    <h2>track / trigger 观察台</h2>
+    <p>count = <b>{{ state.count }}</b>（模板渲染依赖了 count）</p>
+    <p>other = <b>{{ state.other }}</b>（模板没用到 other）</p>
+    <p>
+      <button @click="incCount">count++（应触发重渲染）</button>
+      <button @click="incOther">other++（不应触发重渲染）</button>
+    </p>
+    <p class="hint">按 F12 打开 Console，点按钮看日志与渲染次数</p>
+  </div>
+</template>
 
-- 合格：ref/reactive 按类型选，解构用 toRefs，大对象用 shallowRef，watch 按需选，丢响应先查解构与替换。
-- 不合格：解构 reactive 当响应式用，整体替换代理，ref 忘 .value，第三方大对象也深层代理。
+<script setup>
+import { reactive, onUpdated, ref } from 'vue';
 
-**底线：读时收集写时触发；基本类型 ref、对象 reactive；解构用 toRefs；大对象 shallowRef；watch 要新旧值、watchEffect 自动跟随。**
+const state = reactive({ count: 0, other: 0 });
+const renders = ref(0);
 
-## 二、动手：手写一个最小响应式
+onUpdated(() => {
+  renders.value++;
+  console.log('[重渲染] 第', renders.value, '次；count =', state.count, ', other =', state.other);
+});
 
-1. 写最小 track/trigger/reactive/effect：
-
-```js
-// mini-reactivity.mjs
-let activeEffect = null;
-const targetMap = new WeakMap();
-
-function track(target, key) {
-  if (!activeEffect) return;
-  let depsMap = targetMap.get(target);
-  if (!depsMap) targetMap.set(target, (depsMap = new Map()));
-  let dep = depsMap.get(key);
-  if (!dep) depsMap.set(key, (dep = new Set()));
-  dep.add(activeEffect);
+function incCount() {
+  console.log('--- 写 count 前');
+  state.count++;
+  console.log('--- 写 count 后（重渲染发生在微任务里）');
 }
 
-function trigger(target, key) {
-  targetMap.get(target)?.get(key)?.forEach((eff) => eff());
+function incOther() {
+  state.other++;
+  console.log('--- 写 other 后（没人依赖它，不重渲染）');
+}
+</script>
+
+<style scoped>
+.card { background: #1b1f27; color: #e6e8ee; padding: 16px; border-radius: 10px; font-family: system-ui; }
+button { font: inherit; padding: 6px 12px; margin-right: 8px; border: 0; border-radius: 6px; background: #ff8a3d; cursor: pointer; }
+.hint { color: #9aa4b2; font-size: 13px; }
+</style>
+EOF
+echo "已写入 Track.vue"
+# 预期：生成 src/components/Track.vue
+```
+
+### 第 2 步：挂到 App.vue 上
+
+```bash
+cat > src/App.vue <<'EOF'
+<template>
+  <Track />
+</template>
+
+<script setup>
+import Track from './components/Track.vue';
+</script>
+EOF
+sleep 2
+curl -s -o /dev/null -w 'dev=%{http_code}\n' http://localhost:5173/
+# 预期：dev=200；页面出现"track / trigger 观察台"
+```
+
+### 第 3 步：验证结论
+
+| 操作 | Console 里看到 | 结论 |
+| --- | --- | --- |
+| 点 count++ | `[重渲染] 第 1 次` | 模板读过 count → 被 track |
+| 点 other++ | 只看到"写 other 后"，无重渲染 | 模板没读过 other → 没被 track |
+| 连续点 count 三次 | 可能只重渲染 1 次 | 同一 tick 内合并 |
+
+**关键理解**：响应式不是"改了值就刷新"，而是"**谁读过这个值，谁才在它变时被通知**"。
+
+## 三、动手 B：解构丢响应性——复现与修复
+
+### 第 1 步：复现有 bug 的写法
+
+```bash
+cat > src/components/Destructure.vue <<'EOF'
+<template>
+  <div class="card">
+    <h2>解构丢响应性</h2>
+    <p>错误写法：count = {{ count }}（点了不变）</p>
+    <p>正确写法：count = {{ state.count }}（点了会变）</p>
+    <p>toRefs 写法：count = {{ c.value }}（点了也会变）</p>
+    <p>
+      <button @click="bad">改解构出来的 count</button>
+      <button @click="good">改 state.count</button>
+      <button @click="fix">改 toRefs 出来的 c</button>
+    </p>
+  </div>
+</template>
+
+<script setup>
+import { reactive, toRefs } from 'vue';
+
+const state = reactive({ count: 0 });
+
+const { count } = state;        // 拿到的只是一个数字（0），与 state 断开了
+const { count: c } = toRefs(state);   // 拿到的是一个 ref，仍连在 state 上
+
+function bad() {
+  count++;                      // 改的是局部变量，模板读的还是那个旧数字
+  console.log('bad 后，state.count =', state.count, '，局部 count =', count);
 }
 
-function reactive(obj) {
-  return new Proxy(obj, {
-    get(t, k, recv) { track(t, k); return Reflect.get(t, k, recv); },
-    set(t, k, v, recv) { const ok = Reflect.set(t, k, v, recv); trigger(t, k); return ok; },
-  });
+function good() { state.count++; }
+function fix() { c.value++; }
+</script>
+
+<style scoped>
+.card { background: #1b1f27; color: #e6e8ee; padding: 16px; border-radius: 10px; font-family: system-ui; margin-top: 16px; }
+button { font: inherit; padding: 6px 12px; margin-right: 8px; border: 0; border-radius: 6px; background: #232833; color: #e6e8ee; cursor: pointer; }
+</style>
+EOF
+cat > src/App.vue <<'EOF'
+<template>
+  <Track />
+  <Destructure />
+</template>
+
+<script setup>
+import Track from './components/Track.vue';
+import Destructure from './components/Destructure.vue';
+</script>
+EOF
+curl -s -o /dev/null -w 'page=%{http_code}\n' http://localhost:5173/
+# 预期：page=200；点"改解构出来的 count"，第一行数字不动，Console 显示 state.count 仍是 0
+```
+
+### 第 2 步：三种修法对比
+
+| 修法 | 写法 | 代价 |
+| --- | --- | --- |
+| 不解构 | 一直用 `state.count` | 模板稍啰嗦 |
+| `toRefs` | `const { count } = toRefs(state)` | 要写 `.value` |
+| 只解构函数 | `const { inc } = store` | 函数不带状态，安全 |
+
+```bash
+cat > src/components/DestructureFixed.vue <<'EOF'
+<template>
+  <div class="card">
+    <h2>推荐写法：状态留对象，函数随便解构</h2>
+    <p>count = {{ count }}</p>
+    <button @click="inc">+1</button>
+  </div>
+</template>
+
+<script setup>
+import { reactive, toRefs } from 'vue';
+
+const state = reactive({ count: 0, step: 1 });
+const { count } = toRefs(state);      // 模板里自动解包，写起来像普通值
+
+function inc() { state.count += state.step; }
+</script>
+
+<style scoped>
+.card { background: #1b1f27; color: #e6e8ee; padding: 16px; border-radius: 10px; font-family: system-ui; margin-top: 16px; }
+button { font: inherit; padding: 6px 12px; border: 0; border-radius: 6px; background: #ff8a3d; cursor: pointer; }
+</style>
+EOF
+echo "已写入 DestructureFixed.vue"
+# 预期：文件生成（在 App.vue 里引入后可见）
+```
+
+## 四、动手 C：computed、watch 与 shallow
+
+### 第 1 步：computed 是缓存，watch 是副作用
+
+```bash
+cat > src/components/ComputedWatch.vue <<'EOF'
+<template>
+  <div class="card">
+    <h2>computed / watch</h2>
+    <p>单价：{{ price }}，数量：{{ qty }}</p>
+    <p>总价（computed）：{{ total }}，含税：{{ withTax }}</p>
+    <p>
+      <button @click="qty++">数量 +1</button>
+      <button @click="reads++">手动触发一次渲染（reads={{ reads }}）</button>
+    </p>
+    <p class="hint">Console 里每次重渲染只应打一次"计算 total"，说明 computed 有缓存</p>
+  </div>
+</template>
+
+<script setup>
+import { ref, computed, watch } from 'vue';
+
+const price = ref(99);
+const qty = ref(1);
+const reads = ref(0);
+
+const total = computed(() => {
+  console.log('[计算 total]');
+  return price.value * qty.value;
+});
+
+const withTax = computed(() => Math.round(total.value * 1.13 * 100) / 100);
+
+watch(qty, (n, o) => {
+  console.log('[watch qty] 从', o, '变成', n, '，此时 total =', total.value);
+});
+
+watch(total, (n) => {
+  if (n > 500) console.log('[watch total] 超过 500 了：', n);
+});
+</script>
+
+<style scoped>
+.card { background: #1b1f27; color: #e6e8ee; padding: 16px; border-radius: 10px; font-family: system-ui; margin-top: 16px; }
+button { font: inherit; padding: 6px 12px; margin-right: 8px; border: 0; border-radius: 6px; background: #232833; color: #e6e8ee; cursor: pointer; }
+.hint { color: #9aa4b2; font-size: 13px; }
+</style>
+EOF
+curl -s -o /dev/null -w 'cw=%{http_code}\n' http://localhost:5173/
+# 预期：cw=200（需要在 App.vue 里引入后可见）
+```
+
+### 第 2 步：`watch` 与 `watchEffect` 的差别
+
+| API | 依赖怎么来 | 首次执行 | 适用 |
+| --- | --- | --- | --- |
+| `watch(src, cb)` | 显式指定 | 否（除非 `immediate`） | 明确知道依赖 |
+| `watchEffect(fn)` | 自动收集 fn 里读到的 | 是 | 依赖多、懒得列 |
+
+```bash
+node -e "console.log('在组件里写 watchEffect 时，console.log 会在挂载阶段先打一次')"
+# 预期：打印提示（实际效果需在 Vue 组件中观察）
+```
+
+### 第 3 步：shallowRef 与"整体替换"
+
+```bash
+cat > src/components/Shallow.vue <<'EOF'
+<template>
+  <div class="card">
+    <h2>shallowRef：大对象只关心整体替换</h2>
+    <p>列表长度：{{ list.value.length }}</p>
+    <p>第一项：{{ list.value[0] && list.value[0].name }}</p>
+    <p>
+      <button @click="mutate">改内部（不触发）</button>
+      <button @click="replace">整体替换（触发）</button>
+    </p>
+  </div>
+</template>
+
+<script setup>
+import { shallowRef, triggerRef } from 'vue';
+
+const list = shallowRef([{ name: '水冰月' }, { name: '水野亚美' }]);
+
+function mutate() {
+  list.value[0].name = '改了内部' + Math.random().toFixed(2);   // 深层改动不触发
+  console.log('内部改了但页面不动；需要时手动 triggerRef');
 }
 
-function effect(fn) { activeEffect = fn; fn(); activeEffect = null; }
+function replace() {
+  list.value = [{ name: '火野丽' }, ...list.value];             // 换引用才触发
+}
 
-const state = reactive({ n: 0 });
-effect(() => console.log('render', state.n));
-state.n = 1;
-state.n = 2;
+// 想强制刷新时：
+// triggerRef(list);
+</script>
+
+<style scoped>
+.card { background: #1b1f27; color: #e6e8ee; padding: 16px; border-radius: 10px; font-family: system-ui; margin-top: 16px; }
+button { font: inherit; padding: 6px 12px; margin-right: 8px; border: 0; border-radius: 6px; background: #232833; color: #e6e8ee; cursor: pointer; }
+</style>
+EOF
+echo "已写入 Shallow.vue"
+# 预期：文件生成
 ```
 
-```
-$ node mini-reactivity.mjs
-render 0
-render 1
-render 2
-```
+| API | 深层改动 | 换引用 | 场景 |
+| --- | --- | --- | --- |
+| `ref` | 触发 | 触发 | 一般数据 |
+| `shallowRef` | 不触发 | 触发 | 大列表、图表实例、第三方对象 |
 
-预期：输出 `render 0 / 1 / 2`，与 Vue 的读时收集、写时触发同构；effect 外读对象不进依赖表。
-
-2. 对照三种丢响应写法：
-
-```js
-const s = reactive({ n: 0 });
-const { n } = s;          // ① 解构：n 是普通数字
-// s = { n: 1 };          // ② 整体替换：丢代理
-const copy = { ...s };    // ③ 展开副本：脱离代理
-```
-
-预期：改 `n`、`copy` 都不触发 effect；改用 `toRefs(s)` 保持引用，或整体替换改用 ref。
-
-3. 观察 watch 与 watchEffect 触发差异：`watch` 只在源变化时回调并给新旧值，`watchEffect` 立即跑一次再收集；大列表数据用 `shallowRef` 只追顶层，避免深层代理开销。
-
-**演练要求**：能说清 track/trigger 配对；ref/reactive 边界分清；解构用 toRefs；watch 与 watchEffect 按是否需要新旧值选；大对象用 shallowRef；三种丢响应写法能改回。
-
-## 三、判据表
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 改了数据视图不动 | 解构/丢代理/用了非响应式副本 | 是否 .value、是否 reactive 原对象 |
-| 深层修改不响应 | 用了 shallowRef/markRaw | API 选择是否应为 reactive |
-| computed 不更新 | 依赖的源不是响应式 | 依赖链上的 ref/reactive |
-| 视图更新两次 | 同一 tick 未合并（跨 await） | nextTick 后观察更新批次 |
-| 内存增长 | 大量深层 reactive 对象未释放 | 是否应改 shallowRef |
-| 大列表卡顿 | 深层代理开销 | shallowRef + markRaw |
-| watchEffect 漏依赖 | 依赖收集跨越 await | 异步前先同步读完依赖 |
-| ref 在 JS 里取值是对象 | 忘记 .value | 模板自动解包、JS 必须手动 |
+| 改了值页面不动 | 改了非响应式副本 | 是否解构过 |
+| 只改了对象内部没反应 | 用了 `shallowRef` | 换引用或 `triggerRef` |
+| 页面频繁闪烁 | 每帧多次改状态 | 合并写、用 `computed` |
+| `computed` 里又写状态 | 用了副作用 | 改成 `watch` |
+| 模板里 `.value` 报错 | 模板自动解包，写多了 | 模板里去掉 `.value` |
+| 新增属性不响应 | 用了 `reactive` 后整体赋值 | `Object.assign(state, {})` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **const { a } = reactive(obj)**
-   现象：解构出的值改了不触发更新。
-   原因：解构拿到普通原始值，脱离代理。
-   怎么避免：需要解构用 `toRefs`，保留 ref 引用。
+1. **`const { count } = reactive({...})`**
+   现象：数字不再更新。
+   怎么避免：用 `toRefs` 或不解构。
 
-2. **整体替换 reactive**
-   现象：重新赋值后视图不更新。
-   原因：换的是变量，不是原代理对象。
-   怎么避免：整体替换改用 ref，`r.value = 新对象`。
+2. **`reactive` 整体重新赋值**
+   现象：`state = {...}` 断掉引用。
+   怎么避免：`Object.assign(state, next)`。
 
-3. **把 ref 当普通值在 JS 里用**
-   现象：读到的是包装对象而不是值。
-   原因：忘了 JS 侧 `.value`，模板才自动解包。
-   怎么避免：JS 代码统一 `.value`，组件模板内才省略。
+3. **在 `computed` 里发请求**
+   现象：重复请求、难以取消。
+   怎么避免：请求放 `watch`/`onMounted`。
 
-4. **第三方大对象也 reactive**
-   现象：全部属性被代理，大列表性能塌方。
-   原因：深层代理遍历整个对象。
-   怎么避免：大对象用 shallowRef，必要处 markRaw 标记不转代理。
+4. **用 `ref` 包超大对象**
+   现象：深层代理拖慢性能。
+   怎么避免：`shallowRef` + 换引用。
 
-5. **watchEffect 里跨 await 收集依赖**
-   现象：异步后再读的源变化不触发。
-   原因：依赖收集在 await 之前已结束。
-   怎么避免：同步阶段读完依赖，异步写不放在收集路径里。
+5. **忘了 `watch` 默认浅比较**
+   现象：对象内部变化不触发。
+   怎么避免：`{ deep: true }` 或 watch 具体字段。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 基本类型用 ref，对象用 reactive
-[ ] 需要解构时用 toRefs
-[ ] ref 在 JS 侧访问带 .value
-[ ] 不需要深层响应用 shallowRef / markRaw
-[ ] 派生值用 computed，不在模板算重逻辑
-[ ] watch 需要新旧值，watchEffect 自动跟随
-[ ] 整体替换用 ref，不替换 reactive 代理
-[ ] 大列表避免深层代理
-[ ] watchEffect 依赖在同步阶段读完
-[ ] 丢响应先查解构、替换与副本三种写法
-```
+**要点**
+
+- 响应式 = 读时 `track`、写时 `trigger`，靠 Proxy 实现；
+- 只通知"真正读过它"的依赖；
+- 解构 `reactive` 会断开连接，`toRefs` 可救；
+- `computed` 有缓存，`watch` 是副作用；
+- 大对象用 `shallowRef`，靠换引用触发。
+
+**练习**
+
+1. 在 `Track.vue` 里把 `other` 也渲染出来，验证点 `other++` 开始触发重渲染。
+2. 给 `Destructure.vue` 加 `toRefs` 版按钮，对比三个按钮的效果。
+3. 用 `watchEffect` 打印 `total`，观察首次挂载就会执行一次。
+4. 把 `Shallow.vue` 改成 `ref`，验证内部改动会立刻触发。
+5. 用 `computed` 写一个"购物车总价 + 满 200 减 30"，不许在 computed 里改任何状态。

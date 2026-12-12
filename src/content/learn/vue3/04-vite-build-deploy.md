@@ -1,193 +1,350 @@
 ---
-title: Vite 构建与部署：从 dev 到线上产物
+title: Vite 构建与部署：从 dev 到线上产物（手把手）
 module: 进阶篇
-summary: Vite 为什么冷启动快、环境变量为什么必须带前缀、产物为什么要按 chunk 拆，以及部署到静态主机的完整流程。
-minutes: 50
+summary: 从"本地 dev 一秒启动，打包却要 40 秒、产物体积还失控"讲起，先讲清 Vite 为什么冷启动快（esbuild 预构建 + 原生 ESM）与 build 为什么仍用 Rollup，再动手看一次产物结构、配环境变量、按 chunk 拆包、用 preview 验证，最后部署到 nginx 与 GitHub Pages 两种环境。
+minutes: 130
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：需要 Node 18+（Vite 5 要求 18+，Vite 6 建议 20+）。Rocky/CentOS 8+：`dnf module install nodejs:20`；Ubuntu 22.04 自带 Node 12 不行，需 NodeSource/nvm；Debian 12 自带 Node 18 可用；CentOS 7 必须 NodeSource。部署到 nginx 时：Rocky `dnf install nginx && systemctl enable --now nginx`，Ubuntu/Debian `apt install nginx && systemctl enable --now nginx`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「vue3」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-**Vite 的思路是"开发时不打包，生产时用 Rollup 打包"。** 这一章讲构建产物结构、`base` 与 history 路由的 404 坑、环境变量注入与泄漏、静态主机回退配置、sourcemap 与包体积分析。组件写法、状态管理与路由基础在 Vue 基础章节，这里不展开。
-
-```
-dev：浏览器请求哪个文件就即时编译哪个（ESM + esbuild 预构建依赖）
-build：Rollup 一次性分析依赖 → 产出 chunk + 带 hash 的资源
-```
-
-这解释了 dev 启动几百毫秒就绪：它不预先处理全部源码，只是懒编译；也解释了"dev 里路径写错也能跑，build 就报错"——生产打包才做完整静态分析。
-
-### 环境变量的三条硬规则
-
-```
-① 只有 VITE_ 前缀变量会注入客户端（防止误泄密钥）
-② 注入是编译期文本替换，不是运行时读取
-③ 不同模式加载不同文件：.env / .env.development / .env.production
-```
+| 项目 | 说明 |
+| --- | --- |
+| Vue 3 + Vite 项目 | 见第 1 章第 0 步 |
+| nginx（可选） | 生产化部署 |
+| git（可选） | Pages 部署 |
 
 ```bash
-# .env.production
-VITE_API_BASE=https://api.example.com
+cd ~/vue-lab/reactive-demo 2>/dev/null || { echo "先按第 1 章建项目"; exit 1; }
+node -e "console.log('vite:', require('./node_modules/vite/package.json').version)"
+# 预期：vite: 5.x 或 6.x
 ```
 
-```js
-// 代码里
-const base = import.meta.env.VITE_API_BASE;
+## 一、先弄懂：dev 与 build 是两套引擎
+
+### 为什么 dev 快
+
+| 阶段 | 传统打包器 | Vite |
+| --- | --- | --- |
+| 启动 | 先把整个应用打一遍 | 只预构建依赖（esbuild，Go 写的） |
+| 改一个文件 | 重新打相关 chunk | 只让浏览器重取那一个模块 |
+| 浏览器请求 | 一次拿一个大 bundle | 按 `import` 逐个拿 ESM |
+
+### 为什么 build 还用 Rollup
+
+| 原因 | 说明 |
+| --- | --- |
+| 产物优化成熟 | 摇树、chunk 拆分、压缩链完整 |
+| 兼容性 | 能产出面向老浏览器的降级产物 |
+| 生态 | 大量插件基于 Rollup |
+
+### 产物体积的三个来源
+
+| 来源 | 典型占比 | 手段 |
+| --- | --- | --- |
+| 业务代码 | 小 | 按路由懒加载 |
+| 第三方库 | 大 | 按需引入、拆 chunk |
+| 框架运行时 | 固定 | Vue 3 已很轻，别重复引入 |
+
+## 二、动手 A：打一次包，把产物看懂
+
+### 第 1 步：构建并列出产物
+
+```bash
+npm run build 2>&1 | tail -12
+ls -la dist dist/assets | head -20
+# 预期：dist/index.html + dist/assets/*.js|*.css，文件名带 hash
 ```
 
-判据："本地能连、线上连不上"，先查有没有写 `.env.production`、变量名是否带 `VITE_`。**反向判据：任何放进 `VITE_` 的值都会被打进浏览器产物，等于公开，密钥绝不能进前端。**
+### 第 2 步：看每个文件多大
 
-### base 与产物路径
+```bash
+du -sh dist
+ls -lh dist/assets | awk '{print $5, $9}' | sort -h | tail -10
+# 预期：按大小递增列出，最大的通常是 vendor 或主包
+```
 
-```js
-// vite.config.js
+### 第 3 步：找"谁把包撑大了"
+
+```bash
+npm i -D rollup-plugin-visualizer > /dev/null 2>&1
+cat > vite.analyze.config.js <<'EOF'
+import { defineConfig } from 'vite';
+import vue from '@vitejs/plugin-vue';
+import { visualizer } from 'rollup-plugin-visualizer';
+
 export default defineConfig({
-  base: '/wild-think/',
-  build: { outDir: 'dist', assetsDir: 'assets', sourcemap: false },
+  plugins: [vue(), visualizer({ filename: 'dist/stats.html', gzipSize: true, open: false })],
 });
+EOF
+npx vite build --config vite.analyze.config.js 2>&1 | tail -4
+ls -lh dist/stats.html
+# 预期：生成 dist/stats.html，浏览器打开可看每个模块占比
 ```
 
-`base` 错了会怎样：HTML 里的资源指向域名根，子路径部署直接 404，页面白屏。部署在域名根就用 `/`，部署在子路径必须与实际子路径一致。
+| 在 stats.html 里看到 | 结论 |
+| --- | --- |
+| 一个库占了 40% | 考虑按需引入或换轻量替代 |
+| 同一库出现两份 | 依赖版本不统一，用 `npm ls 包名` 查 |
+| 业务代码被塞进主包 | 没做路由懒加载 |
 
-### chunk 拆分的动机
+## 三、动手 B：环境变量与拆包
 
-```
-① 首屏体积：页面级路由懒加载，不首屏的代码不进初始包
-② 缓存命中：稳定的第三方库单独成 chunk，业务改动不刷掉它
-③ 并行加载：大依赖拆成多个 chunk，但要控制请求数量
-```
+### 第 1 步：环境变量必须带 `VITE_` 前缀
 
-### history 路由的 404 坑
+```bash
+cat > .env <<'EOF'
+VITE_APP_TITLE=野生思考演示站
+VITE_API_BASE=/api
+SECRET_TOKEN=不该出现在前端
+EOF
 
-history 模式下，URL 是真实路径（如 `/order/123`），刷新时静态主机按路径找文件，文件不存在就 404。必须配路径回退：找不到静态资源时回退到 `index.html`，由前端路由接管。hash 路由（`/#/order`）没有这个问题，但 URL 不美观。
+cat > .env.production <<'EOF'
+VITE_API_BASE=https://api.example.com
+EOF
 
-### sourcemap 与包体积
-
-sourcemap 能把压缩后的堆栈映射回源码，线上排查很有用，但直接上线会暴露源码结构。常规做法：生产关闭 sourcemap，需要排查时把 map 文件上传到内部错误平台，不公网可下载。包体积用可视化报告定位大块依赖，再决定拆 chunk、懒加载或替换。
-
-一套合格的构建部署与一套不合格的，差别在路径正确、变量不泄密、体积可查、回退配齐：
-
-- 合格：`base` 与部署路径一致，只把非敏感配置注入前端，chunk 拆分合理，回退规则与缓存策略齐全，产物体积有报告。
-- 不合格：子路径白屏、密钥被打进前端、首屏包体臃肿、刷新 404、sourcemap 直接公开。
-
-**底线：前端注入的都是公开值；`base` 与子路径对齐；history 路由必须配回退；先看体积报告再决定怎么拆包。**
-
-## 二、动手：构建、分析产物并配好静态部署
-
-1. 执行生产构建，观察产物目录与各 chunk 大小：
-
-```
-$ npm run build
-
-> wild-think@1.0.0 build
-> vite build
-✓ 132 modules transformed.
-dist/index.html                   0.51 kB
-dist/assets/index-a1b2c3.js      128.40 kB │ gzip: 41.2 kB
-dist/assets/vendor-d4e5f6.js      96.10 kB │ gzip: 30.7 kB
-dist/assets/order-7f89ab.js       31.02 kB │ gzip: 10.4 kB
-✓ built in 1.8s
-```
-
-预期：产物里文件名带 hash，可长缓存；单个 chunk 明显偏大时进入体积分析，而不是直接再加打包配置。
-
-2. 用可视化插件生成产物体积报告，定位大块依赖：
-
-```
-$ npx vite build --mode report
-$ ls dist/report.html
-dist/report.html
-```
-
-报告里各模块按体积堆叠展示；占比最大的第三方库拆成独立 vendor chunk，路由级组件用懒加载拆出首屏包。
-
-3. 核对环境变量是否泄漏到产物：在打包结果里搜敏感关键字，确认只有 `VITE_` 非敏感值出现：
-
-```
-$ grep -RIn "SECRET\|API_KEY\|password" dist/assets/ | head
-（无输出）
-```
-
-预期：无敏感关键字命中；若命中，检查是否把密钥写进了 `VITE_` 变量或代码常量。
-
-4. 配静态主机回退与缓存策略（子路径部署为例）：
-
-```nginx
-location /wild-think/ {
-  alias /var/www/wild-think/dist/;
-  try_files $uri $uri/ /wild-think/index.html;
+cat > src/env-demo.js <<'EOF'
+export function readEnv() {
+  return {
+    title: import.meta.env.VITE_APP_TITLE,
+    api: import.meta.env.VITE_API_BASE,
+    mode: import.meta.env.MODE,
+    prod: import.meta.env.PROD,
+    secret: import.meta.env.SECRET_TOKEN,     // undefined：没前缀不会注入
+  };
 }
-location /wild-think/assets/ {
-  alias /var/www/wild-think/dist/assets/;
-  expires 1y;
-  add_header Cache-Control "public, immutable";
-}
+EOF
+node -e "
+import('./src/env-demo.js').then(m => console.log(m.readEnv())).catch(e => console.log('需在 Vite 环境中运行:', e.message))
+"
+# 预期：在 Vite 里运行时 secret 为 undefined；直接 node 跑会报 import.meta 相关错误（正常）
 ```
 
-观察点：`try_files` 把不存在的路径回退到 index.html，子页刷新不再 404；`index.html` 短缓存，hash 资源长缓存，否则用户拿到旧的资源引用。
+| 变量 | 会不会进产物 |
+| --- | --- |
+| `VITE_XXX` | 会（**等于公开**） |
+| `XXX`（无前缀） | 不会 |
+| 任何密钥 | 一律不要放前端，哪怕加前缀 |
 
-**演练要求**：`base` 与部署路径一致；环境变量仅非敏感且带前缀；路由与重组件懒加载、第三方单独 chunk；产物体积有报告；回退规则与缓存策略配齐；sourcemap 不公网暴露。
+### 第 2 步：按路由懒加载 + 手动拆 vendor
 
-## 三、判据表
+```bash
+cat > vite.split.config.js <<'EOF'
+import { defineConfig } from 'vite';
+import vue from '@vitejs/plugin-vue';
+
+export default defineConfig({
+  plugins: [vue()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules')) {
+            if (id.includes('vue-router')) return 'vendor-router';
+            if (id.includes('pinia')) return 'vendor-pinia';
+            if (id.includes('/vue/')) return 'vendor-vue';
+            return 'vendor';
+          }
+        },
+        chunkFileNames: 'assets/[name]-[hash].js',
+        entryFileNames: 'assets/[name]-[hash].js',
+        assetFileNames: 'assets/[name]-[hash][extname]',
+      },
+    },
+    chunkSizeWarningLimit: 600,     // 超过 600KB 才警告
+    sourcemap: false,               // 生产默认关；要排查再单独出
+  },
+});
+EOF
+npx vite build --config vite.split.config.js 2>&1 | tail -8
+ls dist/assets | head -12
+# 预期：出现 vendor-vue / vendor-router 等独立文件
+```
+
+| 拆法 | 好处 | 代价 |
+| --- | --- | --- |
+| 不拆 | 配置简单 | 改一行业务代码，用户重下整包 |
+| 按库拆 | 库很少变，可长期缓存 | 多几个请求（HTTP/2 下无妨） |
+| 按路由拆 | 首屏只加载当前页 | 切页有一次请求延迟 |
+
+### 第 3 步：验证缓存命中
+
+```bash
+grep -o 'assets/[a-zA-Z0-9._-]*\.js' dist/index.html | head -5
+# 预期：列出带 hash 的入口与预加载
+cat > nginx-cache.conf <<'EOF'
+location /assets/ {
+    expires 1y;
+    add_header Cache-Control "public, immutable";
+}
+location = /index.html {
+    add_header Cache-Control "no-cache";
+}
+EOF
+head -4 nginx-cache.conf
+# 预期：html 不缓存、assets 长缓存 —— hash 变了浏览器才会重下
+```
+
+## 四、动手 C：preview 与两种部署
+
+### 第 1 步：本地用 preview 验证生产产物
+
+```bash
+npx vite preview --port 4176 > preview.log 2>&1 &
+sleep 4
+curl -s -o /dev/null -w 'home=%{http_code}\n' http://127.0.0.1:4176/
+curl -s http://127.0.0.1:4176/ | grep -o 'assets/[^"]*\.js' | head -3
+# 预期：home=200；能列出真实产物文件名
+```
+
+**为什么必须 preview**：`npm run dev` 走的是源码 + HMR，跟产物行为可能不同（尤其 `base`、环境变量、动态导入）。
+
+### 第 2 步：部署到 nginx（Rocky / Ubuntu 通用）
+
+```bash
+cat > deploy-nginx.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIST="${1:-./dist}"
+TARGET="${2:-/var/www/wild-demo}"
+
+# 发行版差异：Rocky/CentOS 用 dnf，Ubuntu/Debian 用 apt
+if command -v dnf >/dev/null 2>&1; then
+  sudo dnf install -y nginx
+elif command -v apt >/dev/null 2>&1; then
+  sudo apt update && sudo apt install -y nginx
+else
+  echo "未识别的包管理器，请手动安装 nginx"; exit 1
+fi
+
+sudo mkdir -p "$TARGET"
+sudo rsync -a --delete "$DIST"/ "$TARGET"/
+sudo systemctl enable --now nginx
+
+cat <<CONF | sudo tee /etc/nginx/conf.d/wild-demo.conf >/dev/null
+server {
+    listen 8080;
+    server_name _;
+    root $TARGET;
+    index index.html;
+    location /assets/ { expires 1y; add_header Cache-Control "public, immutable"; }
+    location / { try_files \$uri \$uri/ /index.html; }
+}
+CONF
+
+sudo nginx -t && sudo systemctl reload nginx
+echo "部署完成：http://<服务器IP>:8080"
+EOF
+chmod +x deploy-nginx.sh
+bash -n deploy-nginx.sh && echo "语法检查通过"
+# 预期：语法检查通过（真正执行需要有 sudo 权限的机器）
+```
+
+| 检查项 | 命令 |
+| --- | --- |
+| 配置语法 | `nginx -t` |
+| 是否生效 | `curl -I http://IP:8080/` |
+| 深层路由 | `curl -o /dev/null -w '%{http_code}' http://IP:8080/user/1` 应为 200 |
+| 资源缓存头 | `curl -I http://IP:8080/assets/xxx.js` 应有 `immutable` |
+
+### 第 3 步：部署到 GitHub Pages（子路径）
+
+```bash
+cat > vite.pages.config.js <<'EOF'
+import { defineConfig } from 'vite';
+import vue from '@vitejs/plugin-vue';
+
+export default defineConfig({
+  base: '/reactive-demo/',      // 仓库名，必须以 / 开头和结尾
+  plugins: [vue()],
+  build: { outDir: 'dist' },
+});
+EOF
+
+cat > .github-workflow-note.md <<'EOF'
+# Pages 部署要点
+1. 仓库 Settings → Pages → Source 选 GitHub Actions
+2. vite base 设为 /<仓库名>/
+3. 路由用 createWebHistory(import.meta.env.BASE_URL)
+4. 复制 dist/index.html 为 dist/404.html，解决刷新 404
+5. 每次 push main 触发构建并发布
+EOF
+cat .github-workflow-note.md
+# 预期：五条要点
+```
+
+| 症状 | 原因 |
+| --- | --- |
+| 页面白屏、控制台 404 `/assets/...` | `base` 没设成仓库名 |
+| 首页正常、深层刷新 404 | 缺 `404.html` 回退 |
+| 图片 404 | 用了绝对路径 `/img/x.png`，改成 `import.meta.env.BASE_URL + 'img/x.png'` |
+
+### 第 4 步：构建失败的常见原因
+
+| 报错 | 原因 | 处置 |
+| --- | --- | --- |
+| `JavaScript heap out of memory` | 依赖太多/大文件 | `NODE_OPTIONS=--max-old-space-size=4096` |
+| `Rollup failed to resolve import` | 路径大小写不一致 | Linux 区分大小写，改成真实文件名 |
+| `Cannot find module 'xxx'` | 幽灵依赖 | 显式写进 dependencies |
+| `Top-level await is not available` | target 太低 | `build.target: 'es2022'` |
+
+```bash
+NODE_OPTIONS=--max-old-space-size=4096 npm run build 2>&1 | tail -3
+# 预期：大项目也能完成构建（内存受限机器上尤其有用）
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 线上白屏 | base 不匹配，资源 404 | Network 面板首个 404 与资源路径 |
-| 发布后用户看到旧版 | index.html 被缓存 | HTML 的 Cache-Control 与是否强刷 |
-| 环境变量是 undefined | 名字没 VITE_ 前缀或模式不对 | .env.* 文件与变量名前缀 |
-| 首屏包体超大 | 路由没懒加载、全量引入 UI 库 | chunk 体积报告与依赖占比 |
-| dev 正常 build 报错 | 动态路径或大小写不一致 | 报错文件路径与导入大小写 |
-| 子页刷新 404 | 无回退规则，静态主机找不到文件 | try_files 或 404.html 配置 |
-| 产物里出现密钥 | 敏感值被写进前端变量或常量 | 打包结果中的敏感关键字 |
-| 线上堆栈对不上源码 | sourcemap 配置缺失或未上传 | 构建 sourcemap 设置与错误平台 |
+| dev 正常、preview 白屏 | `base` 或资源路径 | 打开控制台看 404 |
+| 改动一行整包重下 | 没拆 vendor | `manualChunks` |
+| 首屏很慢 | 没懒加载 | 路由用 `() => import()` |
+| 环境变量读不到 | 少了 `VITE_` 前缀 | `.env` 文件 |
+| 密钥泄露 | 把密钥写进 `VITE_` | 挪到服务端 |
+| 打包内存溢出 | 依赖过大 | 提高 heap + 拆分 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把密钥写在 VITE_ 变量里**
-   现象：密钥随前端 JS 被任何人查看源码拿到。
-   原因：`VITE_` 前缀变量会被打进客户端产物，本身就是公开内容。
-   怎么避免：前端只放非敏感公开配置，密钥留在后端，前端向后端取临时凭证。
+1. **把密钥写进 `VITE_XXX`**
+   现象：产物里能直接搜到。
+   怎么避免：密钥只放服务端。
 
-2. **用 process.env 读前端变量**
-   现象：构建后变量取不到，报错 `process is not defined`。
-   原因：浏览器端没有 Node 的 process，Vite 注入走 `import.meta.env`。
-   怎么避免：客户端一律用 `import.meta.env.VITE_*`，不引用 `process.env`。
+2. **只在 dev 里验证**
+   现象：上线才白屏。
+   怎么避免：每次发布前 `vite preview` 走一遍。
 
-3. **sourcemap 上线公开**
-   现象：线上可下载 map 文件，源码目录与变量名被还原。
-   原因：生产构建开了 sourcemap 且随静态资源发布。
-   怎么避免：生产关闭公网 sourcemap，需要排查时上传到内部错误平台。
+3. **`base` 与路由 base 不一致**
+   现象：子路径部署整站 404。
+   怎么避免：两处同时改，路由用 `import.meta.env.BASE_URL`。
 
-4. **手动改 dist 里的文件**
-   现象：临时改完正常，下次构建又被覆盖回去。
-   原因：dist 是构建产物，不接受手工修改。
-   怎么避免：改动进源码与配置，重新构建生成产物。
+4. **所有依赖打进一个 vendor**
+   现象：改一行代码，用户重下 1MB。
+   怎么避免：按库拆 chunk。
 
-5. **忽略路径大小写差异**
-   现象：Windows 本地能跑，Linux CI 部署后模块 404。
-   原因：导入路径大小写与文件系统大小写敏感不一致。
-   怎么避免：导入路径大小写与文件名严格一致，CI 在区分大小写环境跑构建。
+5. **生产开 sourcemap 又不限制访问**
+   现象：源码公开。
+   怎么避免：默认关，需要时上传到私有错误平台。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] base 与实际部署子路径一致
-[ ] 只有非敏感配置进 VITE_ 变量，密钥不进前端
-[ ] 代码通过 import.meta.env 读取变量，不用 process.env
-[ ] 路由与重组件懒加载，第三方库单独 chunk
-[ ] 每次发布看过产物体积报告，大块依赖有处置
-[ ] index.html 短缓存，hash 资源长缓存
-[ ] history 路由配了 try_files 回退规则
-[ ] 生产 sourcemap 不公网暴露
-[ ] 打包结果无敏感关键字命中
-[ ] 产物由源码重新构建生成，不手工改 dist
-```
+**要点**
+
+- dev 用 esbuild 预构建 + 原生 ESM，build 用 Rollup；
+- 产物三块：业务、第三方、框架，各用不同手段控制；
+- 环境变量只有 `VITE_` 前缀会进产物，等于公开；
+- 按库/按路由拆 chunk，配合 hash 长缓存；
+- 部署必须配 SPA 回退，子路径要改两处 base。
+
+**练习**
+
+1. 用 `stats.html` 找出体积最大的三个模块，写出优化方案。
+2. 把 `manualChunks` 改成"全部塞进 vendor"，对比两次构建的文件数与总体积。
+3. 给项目加一个 600KB 的假依赖，观察 `chunkSizeWarningLimit` 是否触发。
+4. 用 `deploy-nginx.sh` 部署到本机 8080，验证 `/user/1` 直接访问返回 200。
+5. 把项目部署到子路径 `/app/`，故意只改 vite `base`，记录白屏时的控制台报错。
