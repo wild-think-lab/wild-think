@@ -1,0 +1,341 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import { u } from '../../lib/url';
+import { getCollection } from 'astro:content';
+import { COURSES } from '../../data/courses';
+
+const all = await getCollection('learn');
+
+/** 与命令行统计口径一致：含「### 第 1 步」或「## N、动手 A」即视为手把手版 */
+const isDone = (body: string) =>
+  /### 第 1 步/.test(body) || /^## \d+、动手 A/m.test(body);
+
+type Row = {
+  id: string;
+  name: string;
+  tag: string;
+  accent: string;
+  done: number;
+  total: number;
+  pending: { slug: string; title: string }[];
+};
+
+const rows: Row[] = COURSES.map((c) => {
+  const chs = all
+    .filter((e) => e.id.startsWith(c.id + '/'))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const pending = chs
+    .filter((e) => !isDone(e.body ?? ''))
+    .map((e) => ({
+      slug: e.id.split('/').slice(1).join('/').replace(/\.md$/, ''),
+      title: (e.data as any).title?.replace('（手把手）', '') ?? e.id,
+    }));
+  return {
+    id: c.id,
+    name: c.name,
+    tag: c.tag,
+    accent: c.accent,
+    done: chs.length - pending.length,
+    total: chs.length,
+    pending,
+  };
+});
+
+const doneAll = rows.reduce((s, r) => s + r.done, 0);
+const totalAll = rows.reduce((s, r) => s + r.total, 0);
+const pct = totalAll ? Math.round((doneAll / totalAll) * 1000) / 10 : 0;
+
+// 构建时间（北京时间）
+const builtAt = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  dateStyle: 'medium',
+  timeStyle: 'short',
+}).format(new Date());
+
+const finished = rows.filter((r) => r.total > 0 && r.done === r.total);
+const running = rows.filter((r) => r.done > 0 && r.done < r.total);
+const untouched = rows.filter((r) => r.done === 0);
+---
+
+<BaseLayout
+  title="改写进度看板"
+  description={`野生思考学习中心手把手改写进度：${doneAll}/${totalAll} 章（${pct}%）。每次推送构建时自动统计，无需人工维护。`}
+  active="learn"
+>
+  <section class="section progress-page">
+    <div class="container">
+      <div class="page-head">
+        <div class="kicker">LEARN · 改写进度</div>
+        <h1>写到哪一章了，<br />这里一眼能看到</h1>
+        <p>
+          这个页面在每次站点构建时<strong>自动扫描全部章节正文</strong>，只要一章里出现「第 1 步」分步实验或「动手 A」结构，
+          就计入已完成。所以你看到的数字就是仓库最新状态，不需要谁来手动更新。
+        </p>
+        <p class="build-at">数据来自构建时扫描 · 生成于 {builtAt}</p>
+      </div>
+
+      <div class="sum">
+        <div class="sum-num">{doneAll}<span>/{totalAll}</span></div>
+        <div class="sum-side">
+          <div class="sum-label">章已完成手把手改写 · {pct}%</div>
+          <div class="bar"><i style={`width:${pct}%`}></i></div>
+          <div class="sum-sub">
+            已完成 {finished.length} 门 · 进行中 {running.length} 门 · 待开 {untouched.length} 门
+          </div>
+        </div>
+      </div>
+
+      <h2 class="grp">已完成（{finished.length} 门）</h2>
+      <div class="chips">
+        {finished.map((r) => (
+          <a class="chip ok" href={u(`/learn/${r.id}`)}>
+            <b>{r.name}</b><span>{r.done}/{r.total}</span>
+          </a>
+        ))}
+      </div>
+
+      <h2 class="grp">进行中（{running.length} 门）</h2>
+      <div class="list">
+        {
+          running.map((r) => (
+            <div class="row" style={`--c:${r.accent}`}>
+              <div class="row-head">
+                <a href={u(`/learn/${r.id}`)}><b>{r.name}</b></a>
+                <span class="row-num">
+                  {r.done}/{r.total} · {Math.round((r.done / r.total) * 100)}%
+                </span>
+              </div>
+              <div class="bar sm"><i style={`width:${(r.done / r.total) * 100}%`}></i></div>
+              {r.pending.length > 0 && (
+                <details>
+                  <summary>还差 {r.pending.length} 章</summary>
+                  <ul class="pending">
+                    {r.pending.map((p) => (
+                      <li>
+                        <a href={u(`/learn/${r.id}/${p.slug}`)}>{p.title}</a>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </div>
+          ))
+        }
+      </div>
+
+      <h2 class="grp">待开（{untouched.length} 门）</h2>
+      <div class="chips">
+        {untouched.map((r) => (
+          <a class="chip" href={u(`/learn/${r.id}`)}>
+            <b>{r.name}</b><span>0/{r.total}</span>
+          </a>
+        ))}
+      </div>
+
+      <div class="note">
+        <b>判定口径</b>
+        <p>
+          一章正文里出现 <code>### 第 1 步</code>，或出现 <code>## N、动手 A</code> 这类分步动手小节，即视为已改写；
+          只看标题里有没有「（手把手）」会误判。少量章节用「故障 1/2/3」等自有结构，实际已达标但可能被口径低估，
+          这类会在下一轮复核时单独标注。
+        </p>
+        <p>
+          想更细的原始记录：仓库根目录的 <code>PROGRESS.md</code> 有每一批的提交号、章节清单和统计值。
+        </p>
+      </div>
+    </div>
+  </section>
+</BaseLayout>
+
+<style>
+  .progress-page {
+    padding-top: 40px;
+  }
+  .build-at {
+    color: var(--dim);
+    font-size: 13px;
+    font-family: var(--font-mono);
+  }
+  .sum {
+    display: flex;
+    gap: 24px;
+    align-items: center;
+    padding: 22px 24px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+    margin: 26px 0 8px;
+  }
+  .sum-num {
+    font-family: var(--font-mono);
+    font-size: 44px;
+    line-height: 1;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+  .sum-num span {
+    font-size: 20px;
+    color: var(--dim);
+  }
+  .sum-side {
+    flex: 1;
+    min-width: 0;
+  }
+  .sum-label {
+    font-size: 14px;
+    color: var(--muted);
+    margin-bottom: 8px;
+  }
+  .sum-sub {
+    font-size: 13px;
+    color: var(--dim);
+    margin-top: 8px;
+  }
+  .bar {
+    height: 8px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.07);
+    overflow: hidden;
+  }
+  .bar i {
+    display: block;
+    height: 100%;
+    background: linear-gradient(90deg, var(--accent), #ffb27a);
+  }
+  .bar.sm {
+    height: 5px;
+    margin: 8px 0 6px;
+    background: rgba(255, 255, 255, 0.06);
+  }
+  .grp {
+    font-size: 15px;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    margin: 34px 0 14px;
+    text-transform: none;
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 99px;
+    background: var(--bg-soft);
+    font-size: 13px;
+    color: var(--muted);
+    text-decoration: none;
+  }
+  .chip b {
+    font-weight: 600;
+    color: var(--text);
+  }
+  .chip span {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--dim);
+  }
+  .chip.ok {
+    border-color: rgba(110, 231, 168, 0.32);
+  }
+  .chip.ok span {
+    color: var(--ok);
+  }
+  .chip:hover {
+    border-color: var(--accent-line);
+  }
+  .list {
+    display: grid;
+    gap: 12px;
+  }
+  .row {
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--c, var(--accent));
+    border-radius: var(--radius-sm);
+    background: var(--panel);
+    padding: 14px 16px;
+  }
+  .row-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    align-items: baseline;
+  }
+  .row-head a {
+    color: var(--text);
+    text-decoration: none;
+    font-size: 14px;
+  }
+  .row-head a:hover {
+    color: var(--accent);
+  }
+  .row-num {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--dim);
+    white-space: nowrap;
+  }
+  details {
+    margin-top: 6px;
+  }
+  summary {
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--dim);
+  }
+  .pending {
+    margin: 8px 0 0;
+    padding-left: 18px;
+  }
+  .pending li {
+    font-size: 13px;
+    line-height: 1.8;
+    color: var(--muted);
+  }
+  .pending a {
+    color: var(--muted);
+    text-decoration: none;
+  }
+  .pending a:hover {
+    color: var(--accent);
+  }
+  .note {
+    margin-top: 40px;
+    padding: 18px 20px;
+    border: 1px dashed var(--line-strong);
+    border-radius: var(--radius);
+  }
+  .note b {
+    font-size: 13px;
+    color: var(--text);
+  }
+  .note p {
+    margin: 8px 0 0;
+    font-size: 13px;
+    line-height: 1.8;
+    color: var(--muted);
+  }
+  .note code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--bg-soft);
+    color: var(--accent);
+  }
+  @media (max-width: 620px) {
+    .sum {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 12px;
+    }
+    .sum-num {
+      font-size: 36px;
+    }
+  }
+</style>
