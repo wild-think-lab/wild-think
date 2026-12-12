@@ -1,205 +1,459 @@
 ---
-title: 前端性能：首屏、Core Web Vitals 与真实测量
+title: 前端性能：首屏、Core Web Vitals 与真实测量（手把手）
 module: 进阶篇
-summary: LCP/CLS/INP 各管什么、为什么"体积小"还是慢、缓存该分几层，以及用 Lighthouse 正确读数的姿势。
-minutes: 55
+summary: 从"本地打开秒开、上线卡三秒"讲起，先讲清 FCP/LCP/CLS/INP 各自衡量什么、哪些是"实验室数据"哪些是"真实用户数据"，再动手用本地静态页复现慢首屏、用 DevTools 与 Lighthouse 量出来、逐项优化图片/字体/JS/布局偏移，最后用 PerformanceObserver 在页面里自采指标。
+minutes: 140
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：本章核心只用浏览器 + `python3 -m http.server`。**Lighthouse 有两条路**：① Chrome DevTools 内置（无需安装，推荐）；② 命令行 `npm i -g lighthouse`（CentOS 7 上 Node 版本老，需先装 Node 18+：`dnf module install nodejs:18` 或 `curl -fsSL https://rpm.nodesource.com/setup_20.x | sudo bash - && sudo dnf install nodejs`；Ubuntu 用 `nodesource` 同法或 `apt install nodejs npm`）。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「frontend」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-**性能不是一个数字，是用户感知的三段：多久看到东西、过程中是否抖、操作是否跟手。** 这一章讲 Core Web Vitals 三个指标的测量方法、LCP 常见根因排序与优化优先级；布局盒模型在布局底盘那一章，这里不展开。
-
-| 指标 | 回答的问题 | 合格线 |
+| 项目 | 要求 | 说明 |
 | --- | --- | --- |
-| LCP（最大内容绘制） | 主要内容什么时候可见 | ≤ 2.5s |
-| CLS（累积布局偏移） | 内容是否跳动 | ≤ 0.1 |
-| INP（交互到下次绘制） | 点击后多久有反馈 | ≤ 200ms |
-| TTFB | 服务器首字节 | ≤ 0.8s |
-| FCP | 首次绘制 | ≤ 1.8s |
+| Chrome/Edge | 最新 | DevTools + Lighthouse |
+| 静态服务器 | python3 | |
+| 慢网模拟 | DevTools Network 节流 | 关键 |
+| Node（可选） | 18+ | 命令行 Lighthouse |
 
-关键认知：这些大多是**现场数据（field data）**，实验室测（Lighthouse）只能近似，真实结论要来自真实用户监控（RUM）。
-
-### 三种测量口径别混
-
-```
-实验室数据：受控网络与机型下 Lighthouse/DevTools 跑一次，适合开发阶段回归
-现场数据：真实用户在各自网络/机型上采集，反映真实体验，用于定级
-合成对比：固定脚本固定环境多次跑，用于改动前后对照
+```bash
+mkdir -p ~/fe-lab/perf && cd ~/fe-lab/perf
+python3 -m http.server 8002 &
+sleep 1
+curl -s -o /dev/null -w 'server=%{http_code}\n' http://127.0.0.1:8002/
+# 预期：server=404
 ```
 
-判据：实验室分数好看但现场差，先看网络条件、机型分布与首屏资源优先级，不要只追分数。
+## 一、先弄懂：四个指标与两类数据
 
-### LCP 常见根因排序
+### Core Web Vitals
 
-按出现频率与影响，从高到低：
+| 指标 | 衡量 | 好 | 需改进 | 差 |
+| --- | --- | --- | --- | --- |
+| LCP（Largest Contentful Paint） | 最大内容元素出现时间 | ≤2.5s | 2.5–4s | >4s |
+| CLS（Cumulative Layout Shift） | 布局偏移累计 | ≤0.1 | 0.1–0.25 | >0.25 |
+| INP（Interaction to Next Paint） | 交互到下次绘制 | ≤200ms | 200–500ms | >500ms |
+| FCP（First Contentful Paint） | 首次内容绘制（参考） | ≤1.8s | 1.8–3s | >3s |
 
+### 实验室 vs 现场
+
+| 类型 | 来源 | 用途 |
+| --- | --- | --- |
+| 实验室（Lab） | Lighthouse、DevTools 节流 | 开发期定位问题 |
+| 现场（Field） | 真实用户 RUM | 判断真实体验 |
+
+**两者会不一致**：实验室用固定机型与网速，现场有千种设备。**上线后必须看现场数据**。
+
+### 首屏慢的四个常见根因
+
+| 根因 | 表现 | 修法 |
+| --- | --- | --- |
+| 大图未压缩 | LCP 5s+ | 转 WebP/AVIF + 尺寸匹配 |
+| 首屏 JS 阻塞 | FCP 被推后 | 拆包、`defer`、减少同步脚本 |
+| 字体闪烁/阻塞 | 文字晚出现或跳变 | `font-display: swap` + 预加载 |
+| 无尺寸占位 | CLS 高 | 图片/广告位写死宽高 |
+
+## 二、动手 A：造一个"慢"页面并量出来
+
+### 第 1 步：生成一张大图（模拟未优化图片）
+
+```bash
+python3 - <<'PY'
+# 生成一张 2000x1400 的 BMP（未压缩，体积很大）——只用标准库
+import struct
+w, h = 2000, 1400
+row = bytes([200, 120, 60] * w)
+data = row * h
+file_size = 54 + len(data)
+header = b'BM' + struct.pack('<IHHI', file_size, 0, 0, 54)
+dib = struct.pack('<IiiHHIIiiII', 40, w, h, 1, 24, 0, len(data), 2835, 2835, 0, 0)
+open('hero.bmp', 'wb').write(header + dib + data)
+PY
+ls -lh hero.bmp | awk '{print $5}'
+# 预期：约 8MB（这就是"没优化的大图"）
 ```
-① 服务器响应慢（TTFB 高）：后端查询或接口阻塞，浏览器拿不到首屏数据
-② 首屏图/资源优先级低：大图在瀑布后面，没被提前请求
-③ 阻塞渲染：关键 CSS/JS 挡住首屏绘制
-④ 资源体积大：未压缩、未分包、字体或图片过大
-⑤ 渲染阻塞：主线程忙，布局绘制被推迟
+
+### 第 2 步：写一个故意慢的页面
+
+```bash
+cat > slow.html <<'EOF'
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>慢页面</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; }
+  .hero { width: 100%; display: block; }        /* 没有宽高比 → CLS */
+  .banner { background: #ff8a3d; color: #14171d; padding: 12px; }
+</style>
+</head>
+<body>
+  <h1>首屏很慢的页面</h1>
+  <img class="hero" src="hero.bmp" alt="大图">
+  <div id="slot"></div>
+  <p>下面这段文字要等脚本跑完才会出现后续内容。</p>
+  <script>
+    // 同步长任务：阻塞主线程 1.2 秒
+    var t = performance.now();
+    while (performance.now() - t < 1200) {}
+    var d = document.createElement('div');
+    d.className = 'banner';
+    d.textContent = '这段是脚本插入的横幅（插入后把下方内容顶下去 → CLS）';
+    document.getElementById('slot').appendChild(d);
+  </script>
+  <p>正文第二段。</p>
+</body>
+</html>
+EOF
+curl -s -o /dev/null -w 'slow=%{http_code}\n' http://127.0.0.1:8002/slow.html
+# 预期：slow=200
 ```
 
-判据：先拆 LCP 各阶段时间（TTFB → 资源加载 → 渲染），哪一段占比最大就先优化哪一段，不要全局平均用力。
+### 第 3 步：用 DevTools 量
 
-### 优化优先级表
+1. 打开 `http://127.0.0.1:8002/slow.html`
+2. `F12` → **Network** → 选 `Fast 3G`（或 `Slow 4G`）
+3. **Performance** → 点录制 → 刷新 → 停止
+4. **Lighthouse** → 勾 `Performance` → `Analyze page load`
 
-| 优先级 | 动作 | 解决的指标 | 成本 |
-| --- | --- | --- | --- |
-| 高 | 首屏图加尺寸与优先级，非首屏懒加载 | LCP / CLS | 低 |
-| 高 | 关键 CSS 内联，脚本 defer/async | LCP / FCP | 低 |
-| 高 | 图片 WebP/AVIF 与 srcset，字体子集化 | LCP | 中 |
-| 中 | TTFB 优化：缓存、CDN、静态化 | LCP / TTFB | 中 |
-| 中 | 长任务分片或搬 Worker | INP | 中 |
-| 低 | 全站代码拆分与预取 | LCP / INP | 高 |
-
-### 缓存分四层
-
+```bash
+# 命令行版（需 Node 18+；没有就只用 DevTools）
+npx --yes lighthouse@11 http://127.0.0.1:8002/slow.html \
+  --only-categories=performance --throttling-method=simulate \
+  --chrome-flags="--headless=new" --output=json --output-path=/tmp/lh-slow.json 2>&1 | tail -3
+python3 - <<'PY'
+import json
+try:
+    d = json.load(open('/tmp/lh-slow.json'))
+    for k in ('first-contentful-paint','largest-contentful-paint','cumulative-layout-shift','total-blocking-time'):
+        print(k, d['audits'][k]['displayValue'])
+    print('score', round(d['categories']['performance']['score'] * 100))
+except Exception as e:
+    print('无 Lighthouse 结果（用 DevTools 看即可）:', e)
+PY
+# 预期：LCP 数秒级、CLS > 0.1、TBT 明显偏高
 ```
-① 浏览器缓存：Cache-Control + ETag，hash 文件名走长缓存
-② CDN 缓存：边缘节点命中率
-③ 应用层缓存：接口/页面片段
-④ 数据层缓存：数据库/查询缓存
+
+## 三、动手 B：逐项优化
+
+### 第 1 步：图片给宽高比 + 压缩 + 懒加载
+
+```bash
+# 生成一张小得多的 JPEG 替代品（用 Python 标准库做不到 JPEG，这里用最小 PNG）
+python3 - <<'PY'
+import zlib, struct
+w, h = 1200, 400          # 接近 3:1，与显示区域匹配
+rows = b''
+for y in range(h):
+    rows += b'\x00' + bytes([(x * 255 // w), 160, 90] for x in range(w) for _ in range(1))
+def chunk(tag, data):
+    c = struct.pack('>I', len(data)) + tag + data
+    return c + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+png = b'\x89PNG\r\n\x1a\n'
+png += chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+png += chunk(b'IDAT', zlib.compress(rows, 9))
+png += chunk(b'IEND', b'')
+open('hero.png', 'wb').write(png)
+PY
+ls -lh hero.png | awk '{print $5}'
+# 预期：几百 KB 以内（相比 8MB 的 BMP）
 ```
 
-规则：`index.html` 不缓存或短缓存（`no-cache`），带 hash 的资源 `max-age=31536000, immutable`。
+```bash
+cat > fast.html <<'EOF'
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>快页面</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; }
+  .hero-wrap { aspect-ratio: 3 / 1; background: #eceef2; }   /* 先占位，防 CLS */
+  .hero { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .banner { background: #ff8a3d; color: #14171d; padding: 12px; }
+  .slot { min-height: 44px; }                                /* 预留空间 */
+</style>
+</head>
+<body>
+  <h1>优化后的页面</h1>
+  <div class="hero-wrap">
+    <img class="hero" src="hero.png" alt="首屏图" width="1200" height="400"
+         fetchpriority="high" decoding="async">
+  </div>
+  <div class="slot" id="slot"></div>
+  <p>正文第一段（不等脚本）。</p>
+  <script>
+    // 延迟到浏览器空闲再插入横幅，避免阻塞首屏
+    requestIdleCallback(function () {
+      var d = document.createElement('div');
+      d.className = 'banner';
+      d.textContent = '空闲时插入的横幅（已预留空间，不再顶动内容）';
+      document.getElementById('slot').appendChild(d);
+    });
+  </script>
+  <p>正文第二段。</p>
+</body>
+</html>
+EOF
+curl -s -o /dev/null -w 'fast=%{http_code}\n' http://127.0.0.1:8002/fast.html
+# 预期：fast=200
+```
 
-### 长任务与 INP
+**四项关键改动**：`aspect-ratio` 占位、压缩图、`fetchpriority=high`、`requestIdleCallback`。
 
-主线程单次任务超过 50ms 即长任务；解法是 `requestIdleCallback` 分片、Web Worker 搬计算、减少同步布局。点击卡住先看主线程火焰图，确认是长任务还是等待接口。
+### 第 2 步：再量一次并对比
 
-一套合格的性能理解与一套不合格的，差别在口径分清、根因分段、优先级有数：
+```bash
+npx --yes lighthouse@11 http://127.0.0.1:8002/fast.html \
+  --only-categories=performance --throttling-method=simulate \
+  --chrome-flags="--headless=new" --output=json --output-path=/tmp/lh-fast.json 2>&1 | tail -2
+python3 - <<'PY'
+import json
+try:
+    for name, path in (('慢页','/tmp/lh-slow.json'), ('快页','/tmp/lh-fast.json')):
+        d = json.load(open(path))
+        a = d['audits']
+        print(name, 'LCP', a['largest-contentful-paint']['displayValue'],
+              '| CLS', a['cumulative-layout-shift']['displayValue'],
+              '| TBT', a['total-blocking-time']['displayValue'],
+              '| score', round(d['categories']['performance']['score']*100))
+except Exception as e:
+    print('改用 DevTools 手看：', e)
+PY
+# 预期：快页 LCP 明显下降、CLS 接近 0、TBT 大幅下降
+```
 
-- 合格：先看现场数据，LCP 分段定位根因，按优先级排优化，改动前后同环境对比。
-- 不合格：只追 Lighthouse 分数，首屏图也懒加载，缓存头配反，长任务不拆，体积小却仍慢。
+### 第 3 步：常见优化对照表
 
-**底线：现场数据优先；LCP 先分段再优化；首屏资源优先加载；缓存 html 短、hash 资源长；长任务分片；改动同环境复测。**
+| 问题 | 手段 | 预期收益 |
+| --- | --- | --- |
+| 图片太大 | WebP/AVIF + `srcset` + 正确尺寸 | LCP −50% 以上 |
+| 图片无尺寸 | `width/height` 或 `aspect-ratio` | CLS → 0 |
+| 首屏图加载晚 | `<link rel=preload>`、`fetchpriority=high` | LCP 提前 |
+| 字体闪烁 | `font-display: swap` + 子集化 | 文字更早可见 |
+| JS 阻塞 | `defer`/`async`、代码分割 | TBT 下降 |
+| 第三方脚本 | 延迟加载、`loading=lazy` iframe | 主线程空闲 |
+| 长任务 | 拆分、`requestIdleCallback`/`scheduler.postTask` | INP 下降 |
 
-## 二、动手：测量与优化对照
+## 四、动手 C：在页面里自采指标
 
-1. 用 PerformanceObserver 采集三个核心指标并打印：
+### 第 1 步：用 PerformanceObserver 采集
 
-```js
-const perf = {};
-new PerformanceObserver((list) => {
-  for (const e of list.getEntries()) {
-    if (e.entryType === 'largest-contentful-paint') perf.lcp = e.startTime;
-    if (e.entryType === 'layout-shift' && !e.hadRecentInput) perf.cls = (perf.cls || 0) + e.value;
-    if (e.entryType === 'event') perf.inp = e.processingDuration + e.duration;
+```bash
+cat > collect.html <<'EOF'
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>指标自采</title>
+<style>
+  body { font-family: system-ui, sans-serif; padding: 24px; }
+  .hero-wrap { aspect-ratio: 3 / 1; background: #eceef2; } 
+  .hero { width: 100%; height: 100%; object-fit: cover; display: block; }
+  #out { margin-top: 16px; font-family: ui-monospace, monospace; font-size: 13px; white-space: pre-wrap; }
+  #shift { height: 40px; }
+</style>
+</head>
+<body>
+  <h1>指标自采</h1>
+  <div class="hero-wrap"><img class="hero" src="hero.png" alt="图" width="1200" height="400"></div>
+  <div id="shift"></div>
+  <button id="btn">点我测 INP</button>
+  <div id="out">等待指标…</div>
+
+<script>
+(function () {
+  var log = [];
+  function push(name, value) {
+    log.push(name + ' = ' + (typeof value === 'number' ? value.toFixed(1) : value));
+    document.getElementById('out').textContent = log.join('\n');
+    // 真实项目这里 fetch('/rum', {method:'POST', body: JSON.stringify({name, value})})
   }
-  console.log('CWV', perf);
-}).observe({ type: 'largest-contentful-paint', buffered: true });
+
+  // LCP
+  try {
+    new PerformanceObserver(function (list) {
+      var entries = list.getEntries();
+      var last = entries[entries.length - 1];
+      push('LCP(ms)', last.startTime);
+    }).observe({ type: 'largest-contentful-paint', buffered: true });
+  } catch (e) { push('LCP', '不支持'); }
+
+  // CLS
+  var cls = 0;
+  try {
+    new PerformanceObserver(function (list) {
+      list.getEntries().forEach(function (e) {
+        if (!e.hadRecentInput) cls += e.value;
+      });
+      push('CLS', cls);
+    }).observe({ type: 'layout-shift', buffered: true });
+  } catch (e) { push('CLS', '不支持'); }
+
+  // FCP
+  try {
+    new PerformanceObserver(function (list) {
+      list.getEntries().forEach(function (e) { push('FCP(ms)', e.startTime); });
+    }).observe({ type: 'paint', buffered: true });
+  } catch (e) {}
+
+  // INP（简化：记录最大交互延迟）
+  var maxInp = 0;
+  try {
+    new PerformanceObserver(function (list) {
+      list.getEntries().forEach(function (e) {
+        // duration 近似交互到下次绘制的耗时
+        if (e.duration > maxInp) { maxInp = e.duration; push('INP 近似(ms)', maxInp); }
+      });
+    }).observe({ type: 'event', buffered: true, durationThreshold: 16 });
+  } catch (e) {}
+
+  // 导航耗时
+  window.addEventListener('load', function () {
+    var nav = performance.getEntriesByType('navigation')[0];
+    if (nav) {
+      push('TTFB(ms)', nav.responseStart);
+      push('DOMContentLoaded(ms)', nav.domContentLoadedEventEnd);
+      push('load(ms)', nav.loadEventEnd);
+    }
+  });
+
+  // 制造一次布局偏移 + 一次慢交互
+  document.getElementById('btn').addEventListener('click', function () {
+    var d = document.createElement('div');
+    d.style.height = '80px';
+    d.style.background = '#ff8a3d';
+    d.textContent = '插入的块（造成 CLS）';
+    document.getElementById('shift').appendChild(d);
+    var t = performance.now();
+    while (performance.now() - t < 150) {}   // 150ms 长任务 → INP 变差
+  });
+})();
+</script>
+</body>
+</html>
+EOF
+curl -s -o /dev/null -w 'collect=%{http_code}\n' http://127.0.0.1:8002/collect.html
+# 预期：collect=200
 ```
 
-```
-CWV { lcp: 1842.3, cls: 0.03, inp: 86 }
-```
+**在浏览器里**：打开页面等一会儿 → 看到 FCP/LCP/TTFB 数值；点按钮 → CLS 变大、INP 近似值出现。
 
-预期：`lcp` 单位毫秒、`cls` 为累计偏移、`inp` 为交互耗时；数值落在合格线内即达标，超线按根因分段定位。
+### 第 2 步：用 Resource Timing 找"最慢的资源"
 
-2. 用 Lighthouse 在固定环境跑性能分类，读关键审计项：
-
-```
-$ npx lighthouse http://localhost:3000 --only-categories=performance \
-  --output=json --output-path=lh.json
-$ node -e "const r=require('./lh.json');console.log(r.audits['largest-contentful-paint'].displayValue, r.audits['cumulative-layout-shift'].displayValue)"
-1.8 s 0.03
-```
-
-预期：输出 LCP 与 CLS 显示值；同环境、同网络条件下多次跑留对比数据，单次实验室结果不下定论。
-
-3. 关键资源优先级与图片尺寸：
-
-```html
-<link rel="preconnect" href="https://cdn.example.com">
-<link rel="preload" as="font" href="/fonts/x.woff2" type="font/woff2" crossorigin>
-<script src="/app.js" defer></script>
-<img src="/hero.webp" width="1200" height="600" fetchpriority="high" alt="">
-<img src="/thumb.webp" loading="lazy" width="320" height="180" alt="">
-```
-
-预期：首屏大图带尺寸与高优先级，非首屏懒加载；给图片写 `width/height` 直接消掉 CLS，`preconnect` 让 TLS 握手提前，`defer` 不阻塞 HTML 解析。
-
-4. 长任务分片让出主线程：
-
-```js
-function chunkedWork(items, fn) {
-  let i = 0;
-  function next() {
-    const end = Math.min(i + 50, items.length);
-    for (; i < end; i++) fn(items[i]);
-    if (i < items.length) setTimeout(next, 0);
-  }
-  next();
-}
+```bash
+cat > res.html <<'EOF'
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>资源耗时</title></head>
+<body>
+<h1>资源耗时自采</h1>
+<pre id="out">加载中…</pre>
+<img src="hero.png" alt="">
+<img src="hero.bmp" alt="" style="width:120px">
+<script>
+window.addEventListener('load', function () {
+  var rows = performance.getEntriesByType('resource')
+    .map(function (r) {
+      return { name: r.name.split('/').pop(), dur: Math.round(r.duration), size: r.transferSize };
+    })
+    .sort(function (a, b) { return b.dur - a.dur; })
+    .slice(0, 8)
+    .map(function (r) { return r.name + '  ' + r.dur + 'ms  ' + r.size + 'B'; });
+  document.getElementById('out').textContent = rows.join('\n') || '无资源记录';
+});
+</script>
+</body>
+</html>
+EOF
+curl -s -o /dev/null -w 'res=%{http_code}\n' http://127.0.0.1:8002/res.html
+# 预期：res=200；页面列出按耗时排序的资源，hero.bmp 明显排前
 ```
 
-预期：单次处理不超过 50 条，每轮之间让出主线程；DevTools Performance 里长任务被切短，INP 下降。
+**`transferSize` 为 0** 通常是缓存命中或跨域未带 `Timing-Allow-Origin`。
 
-**演练要求**：现场数据先于实验室；PerformanceObserver 采得到三项指标；LCP 分段看过根因；首屏图优先、其余懒加载；字体子集化加 swap；长任务分片；改动前后同环境对比。
+### 第 3 步：验证"预加载"的收益
 
-## 三、判据表
+```bash
+cat > preload.html <<'EOF'
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>预加载</title>
+<link rel="preload" as="image" href="hero.png" fetchpriority="high">
+<style>
+  body { font-family: system-ui; margin: 0; }
+  .hero { width: 100%; aspect-ratio: 3/1; object-fit: cover; display: block; background: #eceef2; }
+</style>
+</head>
+<body>
+  <img class="hero" src="hero.png" alt="预加载的图">
+  <p>这张图在解析到 img 之前就开始下载了。</p>
+</body>
+</html>
+EOF
+curl -s -o /dev/null -w 'preload=%{http_code}\n' http://127.0.0.1:8002/preload.html
+# 预期：preload=200
+```
+
+在 DevTools Network 里看 `hero.png` 的 **Priority** 变成 `High`，且开始时间早于 DOM 解析到 `<img>`。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| LCP 差但资源体积不大 | 首屏图未预加载或优先级低 | fetchpriority 与 Network 瀑布 |
-| 页面加载时内容跳动 | 图片/广告位无占位尺寸 | CLS 来源列表与宽高属性 |
-| 点击后半天无反馈 | 主线程长任务阻塞 | Performance 火焰图与任务时长 |
-| TTFB 偏高 | 后端查询慢或无 CDN | 首字节时间与请求区域 |
-| 字体闪一下才显示 | 未 swap 或字体文件过大 | font-display 与字体体积 |
-| 二次访问仍然慢 | 缓存响应头未配 | Cache-Control 与文件名 hash |
-| 实验室快、现场慢 | 真实网络/机型更弱 | RUM 分网络与机型分布 |
-| 滚动长列表卡顿 | 大列表一次性渲染 | 是否虚拟滚动或分片渲染 |
+| LCP 高但 TTFB 正常 | 图片太大/太晚发现 | Resource Timing |
+| LCP 高且 TTFB 也高 | 服务端/网络慢 | `curl -w` 测首字节 |
+| CLS 高 | 图片/广告无尺寸 | 搜 `<img` 有无宽高 |
+| TBT 高 | 长任务 | Performance 火焰图 |
+| 实验室好现场差 | 用户设备/网络复杂 | 上 RUM |
+| DevTools 快、手机慢 | 没有节流测试 | 用 Fast 3G |
+| 字体导致跳动 | `font-display` 默认 | 加 `swap` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **只追 Lighthouse 分数**
-   现象：实验室分数高，真实用户仍反馈慢。
-   原因：受控网络与机型和真实环境差很远。
-   怎么避免：先看 RUM 现场数据，实验室只做开发回归。
+1. **只优化"实验室分数"**
+   现象：分数 100，用户还是慢。
+   怎么避免：上线接现场数据。
 
-2. **全站图片都懒加载**
-   现象：首屏主图也被推迟，LCP 反而更差。
-   原因：懒加载作用到了首屏关键资源。
-   怎么避免：首屏图 `fetchpriority="high"`，仅非首屏 `loading="lazy"`。
+2. **`<img>` 不写宽高**
+   现象：CLS 高。
+   怎么避免：`width/height` 或 `aspect-ratio`。
 
-3. **有依赖的脚本用 async**
-   现象：脚本执行顺序不可控，报错依赖未定义。
-   原因：async 下载完即执行，不保证先后。
-   怎么避免：有执行顺序要求的脚本用 `defer`，无依赖的才用 async。
+3. **首屏图用 `loading="lazy"`**
+   现象：LCP 反而更慢。
+   怎么避免：首屏图不要 lazy，用 `fetchpriority=high`。
 
-4. **首屏数据也走懒加载接口**
-   现象：多一次往返，FCP 与 LCP 更差。
-   原因：关键数据被推迟到客户端再请求。
-   怎么避免：首屏数据随首屏响应下发，非关键数据再异步拉。
+4. **字体不做子集**
+   现象：中文字体几 MB。
+   怎么避免：子集化 + `swap`。
 
-5. **大列表一次性全量渲染**
-   现象：滚动与点击卡顿，INP 崩。
-   原因：单次渲染节点过多，主线程长任务堆积。
-   怎么避免：上虚拟滚动或分片渲染，超出视口的节点不建。
+5. **第三方脚本同步加载**
+   现象：TBT 爆表。
+   怎么避免：`defer`/`async`/空闲加载。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 先看现场 RUM 数据，再看实验室数据
-[ ] PerformanceObserver 采得到 LCP/CLS/INP
-[ ] LCP 分段看过 TTFB/加载/渲染占比
-[ ] 入口 html 走短缓存，带 hash 的静态资源长缓存
-[ ] 首屏图预加载加明确尺寸，其余懒加载
-[ ] 图片走 WebP/AVIF 与 srcset
-[ ] 字体子集化并设 font-display: swap
-[ ] 长任务分片或搬到 Web Worker
-[ ] 优化按高/中/低优先级排序推进
-[ ] 改动前后同环境复测并留对比
-```
+**要点**
+
+- 四个核心指标：LCP/CLS/INP（+FCP 参考）；
+- 实验室定位问题，现场判断真实体验；
+- 图片三件套：压缩、正确尺寸、宽高占位；
+- 长任务拆分，首屏 JS 不阻塞；
+- 指标要自己采（PerformanceObserver + RUM）。
+
+**练习**
+
+1. 用 `slow.html` 与 `fast.html` 各跑一次 Lighthouse，抄下 LCP/CLS/TBT。
+2. 把 `hero.bmp`（8MB）与 `hero.png`（几百 KB）分别作为首屏图，比较 LCP。
+3. 删掉 `fast.html` 的 `aspect-ratio`，观察 CLS 变化。
+4. 用 `collect.html` 采一次真实 LCP 与 CLS，点按钮后看 CLS 增长。
+5. 给首屏图加 `preload`，在 Network 面板确认 Priority 与开始时间变化。

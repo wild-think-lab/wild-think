@@ -1,210 +1,433 @@
 ---
-title: 联调与调试：CORS、代理、抓包三件事
+title: 联调与调试：CORS、代理、抓包三件事（手把手）
 module: 进阶篇
-summary: 跨域到底是谁拦的、预检请求什么时候触发、Cookie 为什么带不过去，以及怎么把一次失败请求看到底。
-minutes: 50
+summary: 从"接口用 curl 通、在浏览器里报 CORS"讲起，先讲清同源策略到底限制什么、预检请求何时发生，再动手起前后端两个端口复现跨域失败、用服务端响应头修复、用同源代理绕过、抓包看请求头，最后处理带 Cookie 的跨域与常见 401/403 混淆。
+minutes: 130
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：本章后端用 Python 标准库起两个 HTTP 服务（**任何发行版都零依赖**），也给出 Node/nginx 两条替代路线。nginx 安装：Rocky `dnf install nginx`、Ubuntu/Debian `apt install nginx`（`systemctl enable --now nginx`）。Node 仅在你选 Express 路线时需要（CentOS 7 需先换 NodeSource 源装 18+）。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「frontend」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+| 项目 | 说明 |
+| --- | --- |
+| python3 | 起两个服务（8003 前端、8004 后端） |
+| 浏览器 | 看控制台报错 |
+| curl | 命令行对照 |
+| nginx（可选） | 反代路线 |
 
-## 一、先弄懂它是什么
-
-**CORS 不是"服务器拒绝你"，而是"浏览器阻止你读取响应"。**
-
+```bash
+python3 --version
+mkdir -p ~/fe-lab/cors && cd ~/fe-lab/cors
+# 预期：Python 3.x
 ```
-请求其实发出去了，服务器也返回了 → 浏览器检查响应头里有没有 Access-Control-Allow-Origin
-没有 → 把响应丢掉，控制台报 CORS error
-```
 
-这解释了两个常见困惑：Postman/curl 能通、浏览器不通，是因为只有浏览器执行同源策略；服务器日志里有请求但前端报错，说明请求到达了，只是响应被浏览器拦下。
+## 一、先弄懂：同源策略限制的是什么
 
 ### 同源的定义
 
+| 组成 | 必须相同 |
+| --- | --- |
+| 协议 | `http` vs `https` 不同源 |
+| 主机 | `localhost` vs `127.0.0.1` 不同源 |
+| 端口 | `:8003` vs `:8004` 不同源 |
+
+**三者任一不同即跨源**。`localhost` 与 `127.0.0.1` 在浏览器里是不同源，这是最常见的"我明明本机"的坑。
+
+### CORS 到底谁在拦
+
 ```
-同源 = 协议 + 域名 + 端口 三者完全相同
-http://a.com:80 与 https://a.com:443 不同源（协议、端口都不同）
+浏览器 → 判断跨源 → 发请求（或先发 OPTIONS 预检）→ 收到响应 → 检查 Access-Control-Allow-* → 不通过则丢弃响应并报错
 ```
 
-跨域四种解法：
+| 关键点 | 说明 |
+| --- | --- |
+| 拦截方是**浏览器** | 服务端已经收到并处理了请求 |
+| `curl` 不受限 | 所以"curl 通、浏览器不通"是正常现象 |
+| 简单请求不发预检 | GET/HEAD/POST + 安全头 + `text/plain` 等 |
+| 其他请求先发 `OPTIONS` | 需服务端回 `Access-Control-Allow-*` |
+
+### 三类解决方案
 
 | 方案 | 适用 | 代价 |
 | --- | --- | --- |
-| 服务端加 CORS 头 | 前后端都能改 | 需正确处理凭据与预检 |
-| 开发代理（Vite proxy） | 仅本地开发 | 生产仍需服务端方案 |
-| 同域部署（后端反代前端） | 生产常用 | 需要网关配置 |
-| JSONP | 已过时 | 只支持 GET |
+| 服务端加 CORS 头 | 前后端分离、域名可控 | 需处理预检与凭据 |
+| 同源反向代理 | 生产最常见（`/api` 转发） | 需 nginx/网关 |
+| JSONP / `postMessage` | 历史方案 | 只支持 GET，不推荐 |
 
-### 预检报文逐行解读
+## 二、动手 A：复现跨域失败
 
-非简单请求先发到 `OPTIONS`，浏览器靠响应头判断能否继续：
+### 第 1 步：起后端（不带 CORS 头）
 
-```
-OPTIONS /users HTTP/1.1
-Origin: https://portal.demo.local
-Access-Control-Request-Method: POST
-Access-Control-Request-Headers: content-type,authorization
-```
+```bash
+cat > backend.py <<'PY'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
 
-```
-HTTP/1.1 204
-Access-Control-Allow-Origin: https://portal.demo.local
-Access-Control-Allow-Methods: GET,POST,PUT,DELETE
-Access-Control-Allow-Headers: Content-Type,Authorization
-Access-Control-Max-Age: 7200
-Vary: Origin
-```
+class H(BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
-判据：`Request-Method` 必须出现在 `Allow-Methods`；`Request-Headers` 必须出现在 `Allow-Headers`；来源必须被 `Allow-Origin` 接受。
+    def do_GET(self):
+        if self.path.startswith('/api/user'):
+            self._send(200, {'id': 1, 'name': '水冰月'})
+        else:
+            self._send(404, {'error': 'not found'})
 
-### 四种典型报错原文
+    def do_POST(self):
+        n = int(self.headers.get('Content-Length') or 0)
+        raw = self.rfile.read(n) if n else b'{}'
+        try:
+            data = json.loads(raw.decode() or '{}')
+        except Exception:
+            data = {}
+        self._send(201, {'created': data})
 
-```
-① No 'Access-Control-Allow-Origin' header is present on the requested resource
-② Request header field authorization is not allowed by Access-Control-Allow-Headers
-③ Method POST is not allowed by Access-Control-Allow-Methods
-④ The value of the 'Access-Control-Allow-Origin' header must not be '*' when credentials mode is 'include'
-```
+    def log_message(self, fmt, *args):
+        print("[backend]", self.address_string(), fmt % args, flush=True)
 
-判据：报错原文点名哪个头或方法不被允许，就先核对对应响应头，不笼统怀疑网络。
+HTTPServer(('127.0.0.1', 8004), H).serve_forever()
+PY
 
-### 凭据模式禁止通配
-
-```
-① 前端：fetch(url, { credentials: 'include' })
-② 服务端：Access-Control-Allow-Credentials: true
-③ 服务端：Allow-Origin 必须是具体域名，不能是 *
-```
-
-通配 `*` 与凭据模式浏览器直接拒绝；跨站 Cookie 还要 `SameSite=None; Secure` 且必须 HTTPS。
-
-### 代理为什么能绕开跨域
-
-浏览器请求同源的 `/api`，开发服务器转发到后端；浏览器只看请求的是同源地址，转发发生在服务端，不涉及同源策略。
-
-一套合格的 CORS 调试与一套不合格的，差别在分清拦截方、逐头对照、凭据条件齐：
-
-- 合格：判断是浏览器拦响应还是服务端拒请求，预检逐头对照，凭据三条件齐全，`Vary: Origin` 防缓存污染。
-- 不合格：curl 能通就怪浏览器，通配加凭据，错误响应没带头，OPTIONS 走进业务逻辑。
-
-**底线：CORS 是浏览器读响应受限；预检逐头对照；凭据模式 Origin 不用 *；错误响应也要带头；加 Vary: Origin。**
-
-## 二、动手：Vite 代理 + 服务端 CORS
-
-1. Vite 开发代理：
-
-```js
-// vite.config.js
-const cfg = defineConfig({
-  server: {
-    proxy: {
-      '/api': {
-        target: 'http://127.0.0.1:8080',
-        changeOrigin: true,
-        rewrite: (p) => p.replace(/^\/api/, ''),
-      },
-    },
-  },
-});
-export default cfg;
+python3 backend.py > backend.log 2>&1 &
+sleep 1
+curl -s http://127.0.0.1:8004/api/user; echo
+curl -s -o /dev/null -w 'options=%{http_code}\n' -X OPTIONS http://127.0.0.1:8004/api/user
+# 预期：{"id": 1, "name": "水冰月"}；options=501（未实现）
 ```
 
-前端统一走相对路径，环境变量只决定是否加前缀：
+### 第 2 步：起前端并跨域请求
 
-```js
-const base = import.meta.env.VITE_API_BASE || '/api';
-fetch(`${base}/users`, { credentials: 'include' });
+```bash
+cat > frontend.html <<'EOF'
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>CORS 实验</title></head>
+<body>
+<h1>CORS 实验</h1>
+<button id="get">GET /api/user（简单请求）</button>
+<button id="post">POST /api/user（触发预检）</button>
+<pre id="out">点按钮看结果</pre>
+<script>
+var out = document.getElementById('out');
+function show(x) { out.textContent = x; }
+
+document.getElementById('get').onclick = function () {
+  show('请求中…');
+  fetch('http://127.0.0.1:8004/api/user')
+    .then(function (r) { return r.json(); })
+    .then(function (j) { show('成功: ' + JSON.stringify(j)); })
+    .catch(function (e) { show('失败: ' + e); });
+};
+
+document.getElementById('post').onclick = function () {
+  show('请求中…');
+  fetch('http://127.0.0.1:8004/api/user', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },   // 非简单头 → 预检
+    body: JSON.stringify({ name: '水野亚美' })
+  })
+    .then(function (r) { return r.json(); })
+    .then(function (j) { show('成功: ' + JSON.stringify(j)); })
+    .catch(function (e) { show('失败: ' + e); });
+};
+</script>
+</body>
+</html>
+EOF
+
+python3 -m http.server 8003 > front.log 2>&1 &
+sleep 1
+curl -s -o /dev/null -w 'front=%{http_code}\n' http://127.0.0.1:8003/frontend.html
+# 预期：front=200
 ```
 
-2. 服务端最小 CORS 配置（Go 示例）：
+**在浏览器打开** `http://127.0.0.1:8003/frontend.html` → 点两个按钮：
+- GET 会报 `blocked by CORS policy: No 'Access-Control-Allow-Origin' header`
+- POST 先发 `OPTIONS`，同样被拦
 
-```go
-w.Header().Set("Access-Control-Allow-Origin", "https://portal.demo.local")
-w.Header().Set("Access-Control-Allow-Credentials", "true")
-w.Header().Set("Vary", "Origin")
-if r.Method == http.MethodOptions {
-    w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE")
-    w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Authorization")
-    w.Header().Set("Access-Control-Max-Age", "7200")
-    w.WriteHeader(http.StatusNoContent)
-    return
+**再看后端日志**：请求确实到了后端（`[backend] 127.0.0.1 "GET /api/user HTTP/1.1" 200 -`）——证明拦截发生在浏览器侧。
+
+## 三、动手 B：用响应头修复
+
+### 第 1 步：加 CORS 头（含预检）
+
+```bash
+cat > backend_cors.py <<'PY'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+
+ALLOW_ORIGIN = 'http://127.0.0.1:8003'
+
+class H(BaseHTTPRequestHandler):
+    def _cors(self):
+        self.send_header('Access-Control-Allow-Origin', ALLOW_ORIGIN)
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+        self.send_header('Access-Control-Max-Age', '600')
+
+    def _send(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self._cors()
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def do_GET(self):
+        if self.path.startswith('/api/user'):
+            self._send(200, {'id': 1, 'name': '水冰月'})
+        else:
+            self._send(404, {'error': 'not found'})
+
+    def do_POST(self):
+        n = int(self.headers.get('Content-Length') or 0)
+        raw = self.rfile.read(n) if n else b'{}'
+        try:
+            data = json.loads(raw.decode() or '{}')
+        except Exception:
+            data = {}
+        self._send(201, {'created': data})
+
+    def log_message(self, fmt, *args):
+        print("[cors]", fmt % args, flush=True)
+
+HTTPServer(('127.0.0.1', 8004), H).serve_forever()
+PY
+
+pkill -f "backend.py" 2>/dev/null
+python3 backend_cors.py > backend_cors.log 2>&1 &
+sleep 1
+curl -s -i -X OPTIONS http://127.0.0.1:8004/api/user -H 'Origin: http://127.0.0.1:8003' -H 'Access-Control-Request-Method: POST' | head -8
+# 预期：HTTP/1.1 204；Access-Control-Allow-Origin: http://127.0.0.1:8003 等
+```
+
+刷新浏览器页面，两个按钮都应成功。**这就是 CORS 修复**：服务端对预检回 204 + 三个 `Allow-*` 头。
+
+### 第 2 步：常见四种报错对照
+
+| 报错关键词 | 原因 | 修法 |
+| --- | --- | --- |
+| `No 'Access-Control-Allow-Origin'` | 没加头 | 加响应头 |
+| `The 'Access-Control-Allow-Origin' header contains multiple values` | 加了两次（nginx + 应用都加） | 只在一层加 |
+| `Request header field authorization is not allowed` | `Allow-Headers` 漏了 | 补上该头 |
+| `Credentials flag is true, but Allow-Origin is '*'` | 带 Cookie 却用了 `*` | 回显具体 Origin + `Allow-Credentials: true` |
+
+### 第 3 步：带 Cookie 的跨域
+
+```bash
+cat > backend_cred.py <<'PY'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+
+ALLOW_ORIGIN = 'http://127.0.0.1:8003'
+
+class H(BaseHTTPRequestHandler):
+    def _cors(self):
+        self.send_header('Access-Control-Allow-Origin', ALLOW_ORIGIN)   # 必须是具体源
+        self.send_header('Access-Control-Allow-Credentials', 'true')    # 允许带凭据
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+
+    def _send(self, code, obj, cookie=None):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self._cors()
+        if cookie:
+            self.send_header('Set-Cookie', cookie)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204); self._cors(); self.send_header('Content-Length','0'); self.end_headers()
+
+    def do_GET(self):
+        if self.path.startswith('/api/login'):
+            self._send(200, {'ok': True}, cookie='sid=abc123; Path=/; SameSite=None; Secure')
+        elif self.path.startswith('/api/me'):
+            self._send(200, {'cookie': self.headers.get('Cookie') or '(无)'})
+        else:
+            self._send(404, {'error': 'not found'})
+
+    def log_message(self, *a): pass
+
+HTTPServer(('127.0.0.1', 8004), H).serve_forever()
+PY
+echo "写好凭据版后端（HTTPS 才能让 Secure Cookie 生效，本地可先用 SameSite=Lax 放宽验证）"
+# 预期：提示
+```
+
+| Cookie 属性 | 跨站时需要 |
+| --- | --- |
+| `SameSite=None` | 是（否则不发送） |
+| `Secure` | 是（必须 HTTPS） |
+| `Domain` | 父域共享时设置 |
+| `HttpOnly` | 建议（防 XSS 读取） |
+
+**本地 `http://` 无法用 `Secure` Cookie**：要验证就得配本地 HTTPS（自签证书 + `--ignore-certificate-errors` 或 mkcert）。
+
+## 四、动手 C：同源代理（生产主流做法）
+
+### 第 1 步：nginx 反代 `/api`
+
+```bash
+sudo tee /etc/nginx/conf.d/fe-lab.conf >/dev/null <<'EOF'
+server {
+    listen 8080;
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8004/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
 }
+EOF
+
+sudo nginx -t
+sudo systemctl reload nginx
+curl -s -i http://127.0.0.1:8080/api/user | head -6
+# 预期：nginx -t 成功；返回 200 与用户 JSON（同源，不需要 CORS 头）
 ```
 
-3. 用 curl 带 Origin 复现预检，与 DevTools Network 对照：
+**关键点**：浏览器只访问 `http://127.0.0.1:8080`，`/api` 由 nginx 转发到 8004，**全程同源**，不需要任何 CORS 头。
 
+### 第 2 步：Python 版简易代理（无 nginx 时）
+
+```bash
+cat > proxy.py <<'PY'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import urllib.request
+
+UPSTREAM = 'http://127.0.0.1:8004'
+
+class H(BaseHTTPRequestHandler):
+    def _proxy(self, method):
+        path = self.path                       # 形如 /api/user
+        target = UPSTREAM + path[len('/api'):] or '/'
+        body = None
+        n = int(self.headers.get('Content-Length') or 0)
+        if n:
+            body = self.rfile.read(n)
+        req = urllib.request.Request(target, data=body, method=method)
+        for h in ('Content-Type', 'Authorization'):
+            if self.headers.get(h):
+                req.add_header(h, self.headers[h])
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                data = r.read()
+                self.send_response(r.status)
+                self.send_header('Content-Type', r.headers.get('Content-Type', 'application/json'))
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        except Exception as e:
+            msg = str(e).encode()
+            self.send_response(502)
+            self.send_header('Content-Length', str(len(msg)))
+            self.end_headers()
+            self.wfile.write(msg)
+
+    def do_GET(self):  self._proxy('GET')
+    def do_POST(self): self._proxy('POST')
+    def log_message(self, *a): pass
+
+HTTPServer(('127.0.0.1', 8005), H).serve_forever()
+PY
+
+python3 proxy.py > proxy.log 2>&1 &
+sleep 1
+curl -s http://127.0.0.1:8005/api/user; echo
+# 预期：{"id": 1, "name": "水冰月"}（同源，浏览器可直接 fetch 8005）
 ```
-$ curl -i -X OPTIONS http://127.0.0.1:8080/users \
-  -H 'Origin: https://portal.demo.local' \
-  -H 'Access-Control-Request-Method: POST' \
-  -H 'Access-Control-Request-Headers: authorization'
-HTTP/1.1 204
-Access-Control-Allow-Origin: https://portal.demo.local
-Access-Control-Allow-Headers: Authorization
+
+**前端改成请求同源 `/api/...`**，开发环境用一个代理端口，就彻底没有 CORS 问题。
+
+### 第 3 步：抓包确认请求头
+
+```bash
+# 方法一：curl 带 Origin 观察响应头
+curl -s -D - -o /dev/null http://127.0.0.1:8004/api/user -H 'Origin: http://127.0.0.1:8003' | grep -i 'access-control'
+
+# 方法二：tcpdump 抓本机回环（需 root）
+sudo timeout 5 tcpdump -i lo -A -c 20 'tcp port 8004' > /tmp/cap.txt 2>/dev/null &
+sleep 1
+curl -s -o /dev/null http://127.0.0.1:8004/api/user
+sleep 1
+grep -a -E 'GET|Origin|Host' /tmp/cap.txt | head -8
+# 预期：能看到明文 HTTP 请求行与头（HTTP/1.1 未加密）
 ```
 
-预期：预检返回 204，方法与头都被允许；缺哪个头，对照上面四类报错原文定位。DevTools Network 里看 `OPTIONS` 的响应头与浏览器控制台 CORS 提示，二者一致即定位到服务端配置。
+**抓 HTTPS 是密文**：只能看到 SNI 与目标端口，看不到头；要看内容得用 `SSLKEYLOGFILE` 或中间人代理。
 
-**演练要求**：能分清是浏览器拦响应还是服务端拒请求；预检报文逐头对照；凭据三条件齐全；错误响应也带 CORS 头；加 `Vary: Origin`；curl 与 DevTools 结果能对上。
-
-## 三、判据表
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 缺 Allow-Origin 报错 | 服务端未返回该头 | 响应头与是否命中 OPTIONS |
-| 预检 4xx | 未处理 OPTIONS 路由 | 路由与中间件顺序 |
-| authorization 头不被允许 | Allow-Headers 未含该头 | 预检 Allow-Headers 配置 |
-| POST 方法不被允许 | Allow-Methods 未含 POST | 预检 Allow-Methods 配置 |
-| Cookie 带不过去 | 缺 credentials 或 Origin 写成 * | 凭据三条件逐条核对 |
-| 偶发 CORS（部分用户） | CDN 缓存了错误 Vary | 是否带 Vary: Origin |
-| 请求 200 但前端拿不到数据 | 响应被浏览器拦截 | 控制台 CORS 提示 |
-| 代理生效但线上 404 | 生产未配反代 | 网关路由与前缀 |
+| curl 通、浏览器不通 | 浏览器同源策略 | DevTools Console 报错原文 |
+| `Allow-Origin` 出现两次 | 两层都加了头 | `curl -D -` 看响应头 |
+| `localhost` 通了 `127.0.0.1` 不通 | 两者不同源 | 统一域名 |
+| 预检 405/501 | 服务端没实现 `OPTIONS` | 加 `do_OPTIONS` |
+| 带 Cookie 失败 | `*` + credentials 组合 | 回显具体 Origin |
+| 生产没问题、本地有问题 | 生产走同源代理 | 本地也配代理 |
+| 401 而非 CORS 错误 | 请求通了但没鉴权 | 看响应体 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **Allow-Origin: * 又带 credentials**
-   现象：浏览器直接拒绝，报凭据模式不能用通配。
-   原因：通配来源与携带 Cookie 不可共存。
-   怎么避免：凭据模式下 Origin 回显具体白名单域名。
+1. **以为"后端给 `*` 就万事大吉"**
+   现象：带 Cookie 时失效。
+   怎么避免：凭据场景回显具体 Origin。
 
-2. **只在成功分支设 CORS 头**
-   现象：错误响应没有头，前端只看到 CORS error 而非真实错误。
-   原因：中间件没在所有响应上统一加头。
-   怎么避免：CORS 头在最外层中间件统一设置，错误路径也带上。
+2. **nginx 与应用都加 CORS 头**
+   现象：`contains multiple values`。
+   怎么避免：只在入口层加。
 
-3. **把预检当普通请求处理**
-   现象：OPTIONS 走进业务逻辑，返回 401。
-   原因：预检未被单独短路处理。
-   怎么避免：OPTIONS 在 CORS 中间件直接返回 204，不进业务。
+3. **`localhost` 与 `127.0.0.1` 混用**
+   现象：偶发跨域。
+   怎么避免：前端统一用相对路径。
 
-4. **生产仍用开发代理地址**
-   现象：请求打到 localhost 自己机器。
-   原因：环境变量未切换，生产缺反代。
-   怎么避免：生产走同域反代，环境变量按构建注入。
+4. **把 401/403 当 CORS 问题**
+   现象：改半天头无效。
+   怎么避免：先看 Network 里响应状态码。
 
-5. **跨站 Cookie 没设 SameSite**
-   现象：凭据请求不带 Cookie。
-   原因：SameSite 默认策略拦截跨站 Cookie。
-   怎么避免：跨站设 `SameSite=None; Secure`，站点必须 HTTPS。
+5. **生产用 `*` 图省事**
+   现象：任何站点都能读你的接口。
+   怎么避免：白名单。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 前端统一相对路径 + 环境变量前缀
-[ ] 开发用代理，生产用反代同域
-[ ] 服务端 CORS 头在所有响应上设置
-[ ] 预检单独处理返回 204
-[ ] Allow-Methods/Headers 覆盖实际请求
-[ ] 带 Cookie 三条件齐全且走 HTTPS
-[ ] 凭据模式 Origin 为具体域名，不用 *
-[ ] 加 Vary: Origin 防缓存污染
-[ ] 报错原文能对应到具体缺失的头
-[ ] curl 与 DevTools Network 结果可对照
-```
+**要点**
+
+- 同源看协议 + 主机 + 端口三者全同；
+- CORS 是浏览器行为，服务端其实已处理请求；
+- 非简单请求先 `OPTIONS` 预检，要回 `Allow-*`；
+- 带 Cookie 不能用 `*`，要回显 Origin + `Allow-Credentials`；
+- 生产首选同源代理，CORS 只作必要补充。
+
+**练习**
+
+1. 起 8003/8004 两个服务，复现 GET 与 POST 两种失败。
+2. 加 CORS 头后验证预检返回 204，并抄下三个 `Allow-*` 头。
+3. 用 nginx 把 `/api` 反代到 8004，验证同源可访问。
+4. 用 `curl -D -` 观察响应头，找出 `Allow-Origin` 是否重复。
+5. 用 `tcpdump -i lo -A` 抓一次明文请求，指出请求行与 `Origin` 头。
