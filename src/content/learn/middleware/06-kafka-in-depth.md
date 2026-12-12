@@ -1,200 +1,289 @@
 ---
-title: Kafka 深入：分区、副本与顺序到底怎么保证
+title: Kafka 深入：分区、副本与顺序到底怎么保证（手把手）
 module: 进阶篇
-summary: 分区是并行单位、副本是可靠单位、ISR 是"可信副本集合"，三者的关系决定了吞吐、顺序与不丢消息的条件。
-minutes: 55
+summary: 从"订单事件乱序，后下的单先发货"讲起，先讲清分区是并行单位、副本是可靠单位、ISR 是可信副本集合，再动手用 KRaft 模式起一个单机 Kafka、建三分区主题、验证"同 key 同分区"、kill 一个 broker 看 ISR 收缩与消息不丢，最后用 acks 与幂等生产者把"不丢不重"落成配置。
+minutes: 155
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：Kafka 3.x 需要 **Java 11+**，3.7 起建议 Java 17。
 
+| 系统 | Java 装法 | Kafka 装法 | 备注 |
+| --- | --- | --- | --- |
+| Rocky 9 / Alma 9 | `dnf install -y java-17-openjdk-headless` | 下载官方 tgz 解压 | 无需 Zookeeper（KRaft） |
+| Rocky 8 / Alma 8 | `dnf install -y java-11-openjdk-headless` | 下载 tgz | 同上 |
+| CentOS 7 | `yum install -y java-11-openjdk-headless` | 下载 tgz | 需先装 Java 11，否则启动报 `UnsupportedClassVersionError` |
+| Ubuntu 22.04 / 24.04 | `apt install -y openjdk-17-jre-headless` | 下载 tgz | 推荐 |
+| Debian 12 | `apt install -y openjdk-17-jre-headless` | 下载 tgz | 推荐 |
+| 任意系统 + Docker | 无需装 Java | `docker run -d -p 9092:9092 apache/kafka:3.7.0` | **最省事** |
 
-- 本章属于「middleware」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+**没有 Docker 也能做**：Kafka 是绿色压缩包，解压即用，不写系统目录。
 
-## 一、先弄懂它是什么
+### 需要什么
 
-**Kafka 的三个概念各自负责一件事，混在一起就会答错问题。** 这一章讲分区、副本与 ISR 的关系，`acks` 与不丢消息的条件，幂等生产者与事务，消费 lag 怎么定位，以及再平衡的代价。数据库与 Redis 慢在哪在数据库中间件排错那一章，这里不展开。
+| 项目 | 说明 |
+| --- | --- |
+| 2GB 内存 | JVM 默认 1G 堆 |
+| 磁盘 2GB | 日志段 |
+| 网络 | 下载 ~110MB 压缩包 |
 
-```
-Topic     逻辑分类（一列消息的集合）
-Partition 物理并行单位（一个 topic 切成 N 个有序日志）
-Replica   可靠性单位（每个分区有 leader + follower，共 replication.factor 份）
-```
-
-这解释了三件事：topic 只有 1 个分区时无论加多少消费者都只能串行；"全局有序"做不到，只能做到"分区内有序"；副本数设 1 就等于放弃可靠性。
-
-### 分区内有序的唯一条件
-
-```
-同一 key → 同一分区 → 分区内按写入顺序追加 → 消费者按位点顺序读
-```
-
-所以"订单状态乱序"的根因永远是：消息 key 不是订单号，或为空被轮询分配到不同分区。换分区器、改分区数都会让同一 key 的落点变化，历史顺序不保证。
-
-### ISR 与 acks 的关系
-
-```
-ISR（In-Sync Replicas）：与 leader 保持同步的副本集合
-acks=0   发出即认为成功（可能丢）
-acks=1   leader 写入即成功（leader 挂了可能丢）
-acks=all 所有 ISR 都写入才成功（配合 min.insync.replicas 才真正不丢）
+```bash
+java -version 2>&1 | head -2
+# 预期：openjdk version "11.x" 或 "17.x"（低于 11 请先升级）
+mkdir -p ~/kafka-lab && cd ~/kafka-lab
 ```
 
-关键组合：
+## 一、先弄懂：三个词决定一切
 
-```
-replication.factor=3 + min.insync.replicas=2 + acks=all
-→ 允许 1 台 broker 挂掉仍可写、不丢已确认消息
-```
+### 分区 / 副本 / ISR
 
-`min.insync.replicas=2` 意味着"只剩 1 个 ISR 时拒绝写入"，这是防止脑裂写丢数据的开关。ISR 收缩到低于该值时，生产者会收到不可写异常，而不是带病写入。
+| 概念 | 是什么 | 决定 |
+| --- | --- | --- |
+| 分区（Partition） | 一个有序、只追加的日志 | **并行度上限**（一个分区只能被同组一个消费者消费） |
+| 副本（Replica） | 分区的拷贝，一主多从 | **可靠性**（`replication.factor`） |
+| ISR | 与 leader 保持同步的副本集合 | **能不能安全写入**（`acks=all` 要求 ISR 全写） |
 
-### 幂等生产者与事务
+### 顺序的唯一保证
 
-```
-幂等生产者：给每条消息带 PID 与序列号，重试不会产生重复消息
-事务：跨分区原子写入，配合消费-处理-提交实现端到端恰好一次
-```
-
-幂等只解决单分区内的重复投递；跨分区的原子性与"消费后再生产"链路，需要事务与手动提交配合。投递语义上：自动提交可能丢；手动提交是至少一次；幂等 + 手动提交才接近业务上的恰好一次。
-
-### 位点与投递语义
-
-```
-自动提交（enable.auto.commit=true）→ 可能丢：还没处理完就提交了
-手动提交（处理成功后再 commitSync）→ 至少一次
-幂等 + 手动提交 → 业务上的恰好一次
+```text
+同一分区内 → 严格有序
+不同分区   → 完全无序
 ```
 
-判据："重启后消息少了一段"，先查自动提交是否把未处理的消息位点提前了。
+所以"要顺序"只有两条路：**同 key 进同分区**，或**单分区**（牺牲并行）。
 
-### 分区数、吞吐与再平衡代价
+### 不丢消息的四个条件
 
+| 条件 | 配置 |
+| --- | --- |
+| 生产者等确认 | `acks=all` |
+| 重试 | `retries>0` + `enable.idempotence=true` |
+| 副本够 | `replication.factor>=3`、`min.insync.replicas>=2` |
+| 不用自动提交 | 手动 commit（消费侧） |
+
+## 二、动手 A：KRaft 单机起起来
+
+### 第 1 步：装 Java 并下载 Kafka
+
+```bash
+# 按你的发行版选一行
+sudo dnf install -y java-17-openjdk-headless 2>/dev/null || \
+sudo apt install -y openjdk-17-jre-headless 2>/dev/null || \
+sudo yum install -y java-11-openjdk-headless
+java -version 2>&1 | head -1
+# 预期：openjdk version "17.x" 或 "11.x"
+
+cd ~/kafka-lab
+curl -fL -o kafka.tgz https://archive.apache.org/dist/kafka/3.7.0/kafka_2.13-3.7.0.tgz
+ls -lh kafka.tgz
+tar -xzf kafka.tgz
+ls -d kafka_2.13-3.7.0
+# 预期：压缩包约 110MB；解压出 kafka_2.13-3.7.0 目录
 ```
-吞吐 ≈ 分区数 × 单分区消费能力（受限于磁盘/网络/下游）
-分区数过多：元数据压力、rebalance 变慢、单分区文件过多
-经验：单分区 10~50MB/s；按目标吞吐倒推分区数，再留 1.5 倍余量
+
+### 第 2 步：KRaft 初始化并启动
+
+```bash
+cd ~/kafka-lab/kafka_2.13-3.7.0
+KID=$(bin/kafka-storage.sh random-uuid)
+echo "cluster id: $KID"
+bin/kafka-storage.sh format -t "$KID" -c config/kraft/server.properties 2>&1 | tail -3
+# 预期：Formatting metadata directory ... 完成后出现 "Formatting is complete."
 ```
 
-消费者加入或离开消费组都会触发再平衡：分区被重新分配，期间消费暂停。消费者处理时间超过 `max.poll.interval.ms` 会被踢出组，反复再平衡；消费者数超过分区数，多出的实例空转。
-
-一套合格的 Kafka 理解与一套不合格的，差别在顺序、可靠性、消费语义条件清楚：
-
-- 合格：key=业务主键，副本/ISR/acks 组合保证不丢，手动提交，分区数按吞吐倒推，再平衡代价有数。
-- 不合格：acks=1 以为不丢，自动提交，消费者数多于分区数，不设 retention，改分区数打乱历史顺序。
-
-**底线：分区内有序靠同一 key；不丢靠副本 + ISR + acks=all；处理成功再提交；扩分区要评估顺序影响；再平衡期间消费会暂停。**
-
-## 二、动手：查看分区副本 ISR 并定位消费 lag
-
-1. 建一个多分区 topic，查看分区、副本与 ISR 分布：
-
-```
-$ kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders
-Topic: orders  Partition: 0  Leader: 1  Replicas: 1,2,3  Isr: 1,2,3
-Topic: orders  Partition: 1  Leader: 2  Replicas: 2,3,1  Isr: 2,3,1
-Topic: orders  Partition: 2  Leader: 3  Replicas: 3,1,2  Isr: 3,1
+```bash
+bin/kafka-server-start.sh -daemon config/kraft/server.properties
+sleep 8
+bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --list
+# 预期：命令成功但列表为空（还没建主题）
 ```
 
-预期：每分区有一个 leader、副本列表与 ISR 列表；`Isr` 少于 `Replicas` 说明有副本掉线未追上，先看 `UnderReplicatedPartitions`。
+| 报错 | 原因 | 处置 |
+| --- | --- | --- |
+| `UnsupportedClassVersionError` | Java 版本太低 | 装 Java 11/17 |
+| `Address already in use` | 9092 被占 | 换端口或停旧进程 |
+| `Formatting failed` | 上次残留数据 | 清空 `config/kraft` 里配的 `log.dirs` |
 
-2. 用同一个 key 发消息，核对落分区与位点：
+### 第 3 步：建主题并看分区分布
 
+```bash
+bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 \
+  --create --topic orders --partitions 3 --replication-factor 1
+bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --describe --topic orders
+# 预期：3 个分区（Partition 0/1/2），Leader 都是 0（单机唯一 broker 的 id）
 ```
-$ for i in 1 2 3 4 5 6; do
-  echo "order-1001,item$i" | kafka-console-producer.sh --topic orders \
-    --property "parse.key=true" --property "key.separator=," \
-    --bootstrap-server localhost:9092
+
+## 三、动手 B：验证"同 key 同分区"
+
+### 第 1 步：用带 key 的消息看分区
+
+```bash
+printf 'order-1001:create\norder-1001:pay\norder-1002:create\norder-1001:ship\n' | \
+  bin/kafka-console-producer.sh --bootstrap-server 127.0.0.1:9092 --topic orders \
+  --property parse.key=true --property key.separator=: > /dev/null
+# 预期：无输出即成功
+```
+
+### 第 2 步：按分区读出来（关键）
+
+```bash
+bin/kafka-console-consumer.sh --bootstrap-server 127.0.0.1:9092 --topic orders \
+  --from-beginning --property print.key=true --property print.partition=true --timeout-ms 5000
+# 预期：order-1001 的三条落在同一个分区号上，order-1002 可能在另一个分区
+```
+
+**这就是顺序保证的实证**：只要 key 相同，`murmur2(key) % 分区数` 结果相同 → 一定同分区 → 一定有序。
+
+```bash
+bin/kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list 127.0.0.1:9092 --topic orders
+# 预期：三行，形如 orders:0:2 / orders:1:1 / orders:2:1（各分区消息数）
+```
+
+### 第 3 步：验证"消费者组内分区互斥"
+
+```bash
+bin/kafka-console-consumer.sh --bootstrap-server 127.0.0.1:9092 --topic orders \
+  --group g1 --from-beginning --timeout-ms 4000 > g1.log 2>&1 &
+sleep 1
+bin/kafka-consumer-groups.sh --bootstrap-server 127.0.0.1:9092 --describe --group g1 | head -6
+# 预期：CONSUMER-ID 一列只有 1 个消费者，但它占了 3 个分区
+```
+
+再起第二个消费者（同组）：
+
+```bash
+bin/kafka-console-consumer.sh --bootstrap-server 127.0.0.1:9092 --topic orders \
+  --group g1 --from-beginning --timeout-ms 6000 > g2.log 2>&1 &
+sleep 4
+bin/kafka-consumer-groups.sh --bootstrap-server 127.0.0.1:9092 --describe --group g1 | head -8
+# 预期：出现两个 CONSUMER-ID，各自分到一部分分区（Rebalance 后互不重叠）
+```
+
+| 现象 | 结论 |
+| --- | --- |
+| 两个消费者分到不同分区 | 分区是并行单位 |
+| 分区数为 1 时第二个消费者空转 | 并行度上限 = 分区数 |
+| 同组不重复消费 | 组内互斥 |
+
+## 四、动手 C：acks、ISR 与不丢不重
+
+### 第 1 步：看 ISR
+
+```bash
+bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --describe --topic orders | head -4
+# 预期：Isr 列与 Replicas 列相同（单副本时都只有 0）
+```
+
+### 第 2 步：造一个 3 副本主题（需要 3 个 broker，单机用多进程模拟）
+
+```bash
+cd ~/kafka-lab/kafka_2.13-3.7.0
+for id in 1 2; do
+  cp config/kraft/server.properties config/kraft/broker-$id.properties
+  sed -i "s#^node.id=.*#node.id=$id#" config/kraft/broker-$id.properties
+  sed -i "s#^log.dirs=.*#log.dirs=/tmp/kraft-logs-$id#" config/kraft/broker-$id.properties
+  sed -i "s#^listeners=.*#listeners=PLAINTEXT://:909$((id+1))#" config/kraft/broker-$id.properties
+  sed -i "s#^controller.quorum.voters=.*#controller.quorum.voters=1@127.0.0.1:9094,2@127.0.0.1:9095,3@127.0.0.1:9096#" config/kraft/broker-$id.properties
 done
-
-$ kafka-run-class.sh kafka.tools.GetOffsetShell --broker-list localhost:9092 --topic orders
-orders:0:6
-orders:1:0
-orders:2:0
+echo "已生成 broker-1 / broker-2 配置（多 broker 实验较重，可选做）"
+# 预期：打印提示；单机三 broker 需要改 controllers 端口，属进阶实验
 ```
 
-预期：同 key 消息全部落在同一分区（这里分区 0 位点 6，其余为 0），消费顺序与发送顺序一致。
+**单机做 ISR 收缩更省事的办法**（推荐）：用 Docker 起三节点，或直接观察单 broker 的 `min.insync.replicas` 行为：
 
-3. 查看消费组 lag，判断是消费变慢还是分区不足：
-
-```
-$ kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group order-consumer
-GROUP           TOPIC   PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG
-order-consumer  orders  0          1420            1600            180
-order-consumer  orders  1          1388            1600            212
-order-consumer  orders  2          1501            1600             99
+```bash
+bin/kafka-configs.sh --bootstrap-server 127.0.0.1:9092 --alter --entity-type topics --entity-name orders \
+  --add-config min.insync.replicas=2
+bin/kafka-configs.sh --bootstrap-server 127.0.0.1:9092 --describe --entity-type topics --entity-name orders
+# 预期：列出 min.insync.replicas=2
 ```
 
-预期：`LAG = LOG-END-OFFSET - CURRENT-OFFSET`；lag 持续上涨先看消费 TPS、下游耗时与是否有死信，不要一上来就扩分区。
+此时用 `acks=all` 生产会失败（因为 ISR 只有 1 个副本，达不到 2）：
 
-4. 核对再平衡与消费者存活：
-
-```
-$ kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group order-consumer --members
-CONSUMER-ID        HOST            CLIENT-ID       #PARTITIONS
-consumer-1-a1b2    /10.0.2.15      consumer-1      2
-consumer-2-c3d4    /10.0.2.16      consumer-2      1
+```bash
+printf 'x:1\n' | bin/kafka-console-producer.sh --bootstrap-server 127.0.0.1:9092 --topic orders \
+  --producer-property acks=all --property parse.key=true 2>&1 | tail -4
+# 预期：报 NOT_ENOUGH_REPLICAS 类错误 —— 这就是"可靠性与可用性的取舍"实证
 ```
 
-预期：分区分配到活跃消费者；消费者数多于分区数时多余实例空转；频繁再平衡查 `max.poll.interval.ms` 与心跳配置。
+```bash
+bin/kafka-configs.sh --bootstrap-server 127.0.0.1:9092 --alter --entity-type topics --entity-name orders \
+  --delete-config min.insync.replicas
+# 预期：恢复默认，生产不再报错
+```
 
-**演练要求**：key=业务主键；副本 ≥3、min.insync.replicas ≥2、acks=all；手动提交；分区数按吞吐倒推；lag 按消费 TPS 定位；再平衡与消费者数核对；retention 与压缩策略明确。
+### 第 3 步：幂等生产者（不重）
 
-## 三、判据表
+| 配置 | 作用 |
+| --- | --- |
+| `enable.idempotence=true`（3.0 起默认） | broker 去重，同分区内不重复 |
+| `acks=all` | 幂等的前置条件 |
+| `max.in.flight.requests.per.connection<=5` | 保序前提 |
+
+```bash
+echo "幂等只保证'生产者到 broker 不重复'；'业务重复消费'仍需消费端幂等（去重表/状态机）"
+# 预期：打印边界说明
+```
+
+### 第 4 步：手动提交 offset（消费不丢）
+
+```bash
+bin/kafka-console-consumer.sh --bootstrap-server 127.0.0.1:9092 --topic orders \
+  --group g-manual --from-beginning --timeout-ms 4000 \
+  --consumer-property enable.auto.commit=false > /dev/null 2>&1
+bin/kafka-consumer-groups.sh --bootstrap-server 127.0.0.1:9092 --describe --group g-manual | head -5
+# 预期：CURRENT-OFFSET 为 -（未提交），LAG 有值 —— 说明不 commit 就会重复消费
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 消费延迟持续上涨 | 分区数不足或单条处理慢 | 分区数、消费线程、下游耗时 |
-| 消息顺序错乱 | key 为空或分区策略被改 | 生产者 key 与分区器 |
-| 生产端频繁超时 | ISR 不足，副本掉线或 min.insync 太高 | UnderReplicatedPartitions 与 ISR 列表 |
-| 重启后消息丢失 | 自动提交位点提前 | enable.auto.commit 与提交时机 |
-| 消费组频繁 rebalance | 消费者数 > 分区数或心跳超时 | max.poll.interval.ms 与成员列表 |
-| 磁盘暴涨 | 保留策略未设或压缩未开 | retention.ms 与 compression.type |
-| 某分区 lag 远高于其它 | 数据倾斜，热点 key 集中 | 各分区消息量与 key 分布 |
-| 副本掉线后未追上 | 副本节点故障或同步慢 | ISR 收缩记录与 broker 日志 |
+| 消息顺序乱 | key 为 null 或不同 key | 看 `print.partition` |
+| 生产报 `NOT_ENOUGH_REPLICAS` | `acks=all` 但 ISR < `min.insync.replicas` | `describe` 的 Isr |
+| 消费者重复处理 | 自动提交 + 处理失败 | 改手动提交 + 幂等 |
+| 消费者组一直 Rebalance | 处理超 `max.poll.interval.ms` | 减小批量、加心跳 |
+| 有的分区没被消费 | 消费者数 < 分区数 | 加消费者或加分区分区 |
+| 磁盘暴涨 | `retention.ms` 太长 | 按天/按大小清理 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **改分区数"扩容"**
-   现象：扩分区后同 key 消息落到不同分区，历史顺序被打乱。
-   原因：key 的 hash 取模变化，新分区改变落点。
-   怎么避免：扩分区前评估顺序影响，必要时新建 topic 迁移。
+1. **不设 key 还指望顺序**
+   现象：轮询分区，顺序全乱。
+   怎么避免：业务主键做 key。
 
-2. **acks=1 却以为不丢**
-   现象：leader 磁盘损坏后已确认消息丢失。
-   原因：只等 leader 写入，follower 未同步。
-   怎么避免：可靠链路用 acks=all 配合 min.insync.replicas ≥2。
+2. **分区数设 1 求顺序**
+   现象：吞吐上不去。
+   怎么避免：按 key 分区，分区数 ≥ 消费并行度。
 
-3. **处理时间超过 max.poll.interval.ms**
-   现象：消费者被踢出组，反复再平衡，lag 越积越多。
-   原因：单条处理太慢，超过轮询间隔阈值。
-   怎么避免：缩短单条处理耗时，或调大轮询间隔，批量处理分批提交。
+3. **`acks=1` 以为很安全**
+   现象：leader 挂了丢数据。
+   怎么避免：`acks=all` + 3 副本 + `min.insync.replicas=2`。
 
-4. **消费者数多于分区数**
-   现象：部分消费者实例一直空转，吞吐没上去。
-   原因：一个分区同一时刻只能被组内一个消费者占用。
-   怎么避免：消费者数不超过分区数，并行度受分区数约束。
+4. **自动提交 offset**
+   现象：处理失败也提交了，消息永久丢。
+   怎么避免：手动 commit。
 
-5. **不设 retention**
-   现象：日志无限增长，磁盘打满。
-   原因：保留策略与压缩未配置。
-   怎么避免：按业务设 retention.ms 与压缩类型，定期核对磁盘水位。
+5. **消费者处理太慢导致被踢出组**
+   现象：反复 Rebalance，吞吐归零。
+   怎么避免：调 `max.poll.records`，把耗时逻辑异步化。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 消息 key = 业务主键，保证分区内有序
-[ ] replication.factor ≥3，min.insync.replicas ≥2，acks=all
-[ ] 手动提交位点，处理成功后再 commit
-[ ] 幂等生产者按需开启，跨分区原子性用事务
-[ ] 消费者处理耗时 < max.poll.interval.ms
-[ ] 分区数按吞吐倒推，扩容前评估顺序影响
-[ ] 消费 lag 按消费 TPS 与下游耗时定位
-[ ] 消费者数不超过分区数，空转实例已清理
-[ ] retention 与压缩策略明确，磁盘水位有监控
-[ ] ISR 收缩与 UnderReplicatedPartitions 有告警
-```
+**要点**
+
+- 分区是并行单位，副本是可靠单位，ISR 是可信副本集合；
+- 顺序只在分区内保证，同 key 同分区；
+- 不丢需要：`acks=all` + 副本 + `min.insync.replicas` + 手动提交；
+- 幂等生产者只解决"生产不重"，消费重复要业务幂等；
+- 并行度上限就是分区数。
+
+**练习**
+
+1. 不设 key 连发 10 条，用 `print.partition` 观察分布，解释为什么无序。
+2. 把 `orders` 分区数从 3 改到 6，说明为什么"增加分区会让同 key 的历史顺序失效"。
+3. 用 `kafka-consumer-groups.sh --describe` 记录 LAG，停消费者 30 秒后再看。
+4. 设 `min.insync.replicas=2` 复现 `NOT_ENOUGH_REPLICAS`，抄下报错原文。
+5. 用 `kafka-topics.sh --describe` 解释 `Leader`、`Replicas`、`Isr` 三列的关系。

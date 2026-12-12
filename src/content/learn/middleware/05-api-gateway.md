@@ -1,219 +1,354 @@
 ---
-title: 注册中心与 API 网关：服务怎么被找到、请求怎么被拦住
+title: 注册中心与 API 网关：服务怎么被找到、请求怎么被拦住（手把手）
 module: 进阶篇
-summary: 注册中心解决"地址会变"，网关解决"入口要统一"，先讲清服务发现三种模型与网关的五层职责，再动手起 Nacos 与 APISIX。
-minutes: 60
+summary: 从"服务扩到 6 个实例，前端还在写死 IP"讲起，先讲清服务发现的三种模型与网关的五层职责，再动手用 nginx 搭一个真能干活的网关（路由、改头、限流、健康检查，零 Docker）、用两个后端验证负载与摘除，最后用 APISIX 做一次对照，理解"为什么不自己写"。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：本章主路线只用 nginx + python，**不需要 Docker，CentOS 7 也能完整做完**。
 
-
-- 本章属于「middleware」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-这是两个不同问题的两套答案，经常被混为一谈。注册中心回答服务实例在哪，解决地址会变、实例会扩缩容；API 网关回答外部请求怎么进来，解决统一入口、鉴权、限流、路由。没有注册中心时，配置文件写死 IP 端口，实例扩容到三个、换机器、滚动发布，配置就得跟着改，改漏一个就 502。没有网关时，每个服务自己写鉴权、自己写限流、自己配证书，改一次规则要改二十个服务。这一章讲服务发现三种模型、注册中心四件事、网关五层职责与 Nacos、APISIX 实操。服务间调用的重试超时与 mTLS 在 Mesh 章节展开。
-
-### 服务发现的三种模型
-
-| 模型 | 怎么知道地址 | 代表 | 代价 |
+| 系统 | nginx 装法 | python3 | 说明 |
 | --- | --- | --- | --- |
-| 客户端发现 | 客户端向注册中心查列表，自己选一个 | Nacos、Eureka、Consul | 客户端集成 SDK，处理缓存与重试 |
-| 服务端发现 | 请求先到负载均衡或网关，由它转发 | K8s Service、Nginx upstream、网关 | 多一跳，但客户端无感 |
-| DNS 发现 | 把实例注册成 DNS 记录 | Consul DNS、Headless Service | 受 DNS 缓存 TTL 影响，摘除不够快 |
+| Rocky 9 / Alma 9 | `dnf install -y nginx` | 自带 3.9 | 开箱可用 |
+| Rocky 8 / Alma 8 | `dnf install -y nginx` | 自带 3.6 | 可用 |
+| CentOS 7 | `yum install -y epel-release && yum install -y nginx` | **需 `yum install -y python3`** | nginx 1.20+，够用 |
+| Ubuntu 22.04 / 24.04 | `apt install -y nginx` | 自带 | 配置目录 `/etc/nginx/sites-enabled/` |
+| Debian 12 | `apt install -y nginx` | 自带 | 同上 |
+| 想把 APISIX 也跑起来 | Docker `apache/apisix:3` | — | 选做，第 C 节 |
 
-选型上，Java/Spring 生态、要配置中心与命名空间用 Nacos；只要服务注册与健康检查、要 KV 与多数据中心用 Consul；已经在 K8s 里直接 Service 加 headless，不必再叠一层。
+**没有 Docker 完全没问题**：第 A、B 节是本章的核心（网关真本事），第 C 节 APISIX 只是对照。
 
-### 注册中心在做什么（四件事）
+### 需要什么
 
-```
-① 注册：实例启动上报 ip:port、元数据（版本、权重、机房）
-② 心跳：定期续约，超时未续则摘除（临时实例）
-③ 推送/订阅：变更主动通知订阅者，避免客户端轮询
-④ 保护：阈值保护（健康实例比例过低时不再摘除，防止全摘光）
-```
-
-上线后 502 一分钟的常见成因：实例刚启动、还没通过健康检查就被摘除，或心跳超时设得太短。元数据里的版本、权重、机房用于灰度与就近路由；临时实例靠心跳续约，永久实例由注册中心持久化登记。
-
-### 网关的五层职责（按处理顺序）
-
-```
-① 接入：TLS 终止、HTTP/2、连接复用
-② 路由：按 host / path / header 选后端（含灰度权重）
-③ 治理：鉴权（JWT/OIDC）、限流（令牌桶/漏桶）、熔断、黑白名单
-④ 变换：重写路径、加删请求头、请求响应体裁剪
-⑤ 观测：访问日志、上游耗时、trace id 透传
-```
-
-网关不是性能优化手段，是治理入口。它让限流规则、鉴权规则只有一处可改、可审计。五层职责按请求处理顺序递进，接入层先终止 TLS，路由层选定后端，治理层拦截与放行，变换层调整报文，观测层留下证据。
-
-### 网关与 Ingress、与 Service Mesh 的边界
-
-| 组件 | 管什么 | 不管什么 |
-| --- | --- | --- |
-| Ingress / Gateway API | K8s 集群的 HTTP 入口路由 | 业务鉴权、复杂流控 |
-| API 网关（APISIX/Kong） | 南北向流量的治理 | 服务间的东西向调用 |
-| Service Mesh | 服务间调用的重试、超时、mTLS | 对外入口 |
-
-南北向即外部到内部用网关，东西向即服务到服务用 mesh，两者不互相替代。
-
-### APISIX 的核心概念（实验用它）
-
-```
-Route     路由：匹配 uri/host/method，绑定 upstream 与插件
-Upstream  上游：后端节点列表加负载均衡算法加健康检查
-Plugin    插件：限流、鉴权、改写、缓存、可观测，挂在 route 上
-Consumer  调用方身份：给 key-auth/jwt 授权用
-Service   一组 route 的公共上游（可选）
-```
-
-选 APISIX 做实验，因为它声明式可写进 Git、插件热加载、原生支持 etcd 做配置存储，和配置即代码的思路一致。
-
-### 灰度权重与健康检查口径
-
-灰度靠权重分流：upstream nodes 上的权重或 weight 插件决定新老版本流量比例。健康检查分主动与被动，主动按独立路径定时探测，被动按连续错误判定摘除。健康检查路径要独立于业务鉴权，避免鉴权失败被误判成后端挂掉；权重写错层级会导致灰度不生效。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 说明 |
 | --- | --- |
-| 注册中心 | 登记实例地址与元数据，处理健康摘除 |
-| 服务发现 | 客户端或负载均衡获取可用实例列表 |
-| 心跳续约 | 实例定期上报存活，超时未续被摘除 |
-| 阈值保护 | 健康实例比例过低时不再摘除 |
-| API 网关 | 南北向统一入口，承载治理规则 |
-| 路由 | 按 host/path/header 选后端 |
-| 限流 | 按维度限制单位时间请求量 |
-| Upstream | 后端节点列表加均衡算法加健康检查 |
-| 南北向 | 外部到内部的入口流量 |
-| 东西向 | 服务之间的内部调用 |
-
-合格服务架构与混用组件的差别在发现模型、注册续约、治理入口、限流维度、健康检查：
-
-- 合格：注册带元数据与命名空间，心跳留足周期配阈值保护，网关承载鉴权限流观测，限流按用户租户接口维度，上游有独立健康检查。
-- 不合格：注册中心当配置中心，心跳太短抖动全摘，网关只转发不治理，限流只按 IP，不做上游健康检查。
-
-**底线：注册中心解决地址会变，网关解决入口统一；三种发现模型按生态选择；注册靠心跳续约加阈值保护；网关五层职责是治理入口；南北向走网关、东西向走 mesh；限流别只按 IP；上游健康检查要独立路径。**
-
-## 二、动手：Nacos 与 APISIX
-
-1. 起 Nacos 单机：
+| nginx | 网关本体 |
+| python3 | 两个假后端 |
+| `curl` | 验证 |
 
 ```bash
-docker run -d --name nacos -p 8848:8848 -p 9848:9848 \
-  -e MODE=standalone \
-  -e NACOS_AUTH_ENABLE=true \
-  -e NACOS_AUTH_TOKEN=SecretKey012345678901234567890123456789012345678901234567890123456789 \
-  -e NACOS_AUTH_IDENTITY_KEY=serverIdentity \
-  -e NACOS_AUTH_IDENTITY_VALUE=security \
-  nacos/nacos-server:v2.3.2
+mkdir -p ~/gw-lab && cd ~/gw-lab
+nginx -v 2>&1 | head -1
+python3 -V
+# 预期：nginx version: nginx/1.x；Python 3.x
 ```
 
-2. 注册实例并查询列表：
+## 一、先弄懂：两件事，四个概念
+
+### 注册中心解决什么
+
+| 问题 | 没有注册中心 | 有注册中心 |
+| --- | --- | --- |
+| 地址会变 | 配置里写死 IP | 服务上报，客户端按名字查 |
+| 扩缩容 | 改配置重启 | 自动上下线 |
+| 健康检查 | 靠人工 | 心跳 + 摘除 |
+
+### 服务发现三种模型
+
+| 模型 | 谁去查 | 例子 | 代价 |
+| --- | --- | --- | --- |
+| 客户端发现 | 调用方查注册中心再直连 | Nacos + Ribbon | 客户端要带 SDK |
+| 服务端发现 | 网关/负载均衡查 | K8s Service + Ingress | 多一跳 |
+| DNS 发现 | 靠 DNS 解析 | Headless Service、Consul DNS | 缓存导致摘除慢 |
+
+### 网关的五层职责
+
+```text
+① 路由：/api/user/* → user-service
+② 协议转换：HTTP → gRPC、外部 → 内部
+③ 横切：鉴权、限流、熔断、重试、超时
+④ 可观测：访问日志、TraceID、指标
+⑤ 聚合：BFF（可选，多个后端合成一个响应）
+```
+
+**边界**：网关不做业务逻辑，越薄越稳。
+
+## 二、动手 A：两个后端 + 一个 nginx 网关
+
+### 第 1 步：起两个能"自报身份"的后端
 
 ```bash
-curl -X POST 'http://127.0.0.1:8848/nacos/v1/ns/instance' \
-  -d 'serviceName=demo-api&ip=10.0.0.21&port=8080&ephemeral=true'
+cat > backend.py <<'PY'
+import http.server, socketserver, sys, json, os
 
-curl 'http://127.0.0.1:8848/nacos/v1/ns/instance/list?serviceName=demo-api'
-# 预期：hosts 列表返回注册实例；停掉心跳约 15 秒后列表变空即摘除
+PORT = int(sys.argv[1])
+NAME = sys.argv[2]
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({
+            'from': NAME,
+            'port': PORT,
+            'path': self.path,
+            'xff': self.headers.get('X-Forwarded-For'),
+            'trace': self.headers.get('X-Trace-Id'),
+        }, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(('127.0.0.1', PORT), H) as s:
+    print('backend', NAME, 'on', PORT, flush=True)
+    s.serve_forever()
+PY
+
+python3 backend.py 8081 user-a > a.log 2>&1 &
+python3 backend.py 8082 user-b > b.log 2>&1 &
+python3 backend.py 8083 order-a > c.log 2>&1 &
+sleep 2
+curl -s http://127.0.0.1:8081/api/users | head -c 120; echo
+# 预期：{"from": "user-a", "port": 8081, ...}
 ```
 
-3. 起 etcd 与 APISIX：
+### 第 2 步：写网关配置（路由 + 改头 + 上游）
 
 ```bash
-docker run -d --name etcd -p 2379:2379 \
-  quay.io/coreos/etcd:v3.5.11 /usr/local/bin/etcd \
-  --advertise-client-urls=http://0.0.0.0:2379 \
-  --listen-client-urls=http://0.0.0.0:2379
+NGXCONF=/etc/nginx/conf.d/gw-lab.conf
+sudo tee $NGXCONF > /dev/null <<'EOF'
+upstream user_service {
+    server 127.0.0.1:8081 max_fails=2 fail_timeout=5s;
+    server 127.0.0.1:8082 max_fails=2 fail_timeout=5s;
+    keepalive 16;
+}
 
-docker run -d --name apisix --network host \
-  -e APISIX_ETCD_HOST=127.0.0.1:2379 \
-  apache/apisix:3.9.1-debian
+upstream order_service {
+    server 127.0.0.1:8083;
+}
+
+# 限流：每 IP 每秒 5 个请求，突发 10
+limit_req_zone $binary_remote_addr zone=perip:10m rate=5r/s;
+
+server {
+    listen 8080;
+    server_name _;
+
+    # 统一注入追踪头
+    proxy_set_header X-Trace-Id $request_id;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+
+    location /api/users/ {
+        limit_req zone=perip burst=10 nodelay;
+        limit_req_status 429;
+        proxy_pass http://user_service;
+    }
+
+    location /api/orders/ {
+        proxy_pass http://order_service;
+        proxy_read_timeout 3s;
+    }
+
+    # 网关自身健康检查
+    location = /healthz {
+        access_log off;
+        return 200 'ok';
+    }
+
+    # 未定义路径统一 404，不要落到默认站点
+    location / {
+        return 404 '{"error":"no route"}';
+        add_header Content-Type application/json;
+    }
+}
+EOF
+sudo nginx -t && sudo nginx -s reload
+curl -s -o /dev/null -w 'health=%{http_code}\n' http://127.0.0.1:8080/healthz
+# 预期：nginx: configuration file ... test is successful；health=200
 ```
 
-4. 建带限流与鉴权的路由：
+### 第 3 步：验证路由、负载与注入头
 
 ```bash
-curl -X PUT 'http://127.0.0.1:9188/apisix/admin/routes/demo' \
- -H 'X-API-KEY: edd1c9f034335f136f87ad84b625c8f1' \
- -H 'Content-Type: application/json' -d '{
-   "uri": "/api/*",
-   "plugins": {
-     "limit-count": {"count": 100, "time_window": 60, "rejected_code": 429,
-                     "key_type": "var", "key": "remote_addr"},
-     "proxy-rewrite": {"regex_uri": ["^/api/(.*)", "/$1"]}
-   },
-   "upstream": {
-     "type": "roundrobin",
-     "nodes": {"10.0.0.21:8080": 1, "10.0.0.22:8080": 1},
-     "checks": {"active": {"http_path": "/healthz", "healthy": {"interval": 5}}}
-   }
- }'
+for i in 1 2 3 4; do curl -s http://127.0.0.1:8080/api/users/1 | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['from'],d['trace'][:8])"; done
+# 预期：user-a 与 user-b 交替出现（轮询），trace 每次不同
+
+curl -s http://127.0.0.1:8080/api/orders/9
+# 预期：{"from": "order-a", ...}（走 order_service）
+
+curl -s -o /dev/null -w 'noRoute=%{http_code}\n' http://127.0.0.1:8080/nope
+# 预期：noRoute=404（没有落到默认站点）
 ```
 
-5. 验证限流生效：
+| 验证点 | 结果说明 |
+| --- | --- |
+| 两个 `from` 交替 | upstream 轮询生效 |
+| `trace` 非空 | `proxy_set_header X-Trace-Id` 生效 |
+| `/nope` 返回 404 JSON | 路由边界清晰 |
+
+## 三、动手 B：限流、超时与故障摘除
+
+### 第 1 步：压一下限流
 
 ```bash
-for i in $(seq 1 120); do curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:9080/api/ping; done | sort | uniq -c
-# 预期：前 100 次 200，之后出现 429；响应头带 X-RateLimit 相关字段
+for i in $(seq 1 20); do
+  curl -s -o /dev/null -w '%{http_code} ' http://127.0.0.1:8080/api/users/1
+done
+echo
+# 预期：前若干 200，后面出现 429（每 IP 5r/s + burst 10）
 ```
 
-## 三、判据表
+### 第 2 步：验证超时保护
+
+```bash
+cat > slow.py <<'PY'
+import http.server, socketserver, time
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        time.sleep(6)                 # 故意慢于网关的 3s 超时
+        self.send_response(200); self.end_headers(); self.wfile.write(b'slow ok')
+    def log_message(self, *a): pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(('127.0.0.1', 8084), H) as s: s.serve_forever()
+PY
+python3 slow.py > slow.log 2>&1 &
+sleep 1
+
+sudo sed -i 's#proxy_pass http://order_service;#proxy_pass http://127.0.0.1:8084;#' $NGXCONF
+sudo nginx -t && sudo nginx -s reload
+time curl -s -o /dev/null -w 'slow=%{http_code}\n' http://127.0.0.1:8080/api/orders/1
+# 预期：约 3 秒后返回 slow=504（网关主动切断，而不是无限等）
+```
+
+### 第 3 步：验证故障摘除
+
+```bash
+sudo sed -i 's#proxy_pass http://127.0.0.1:8084;#proxy_pass http://order_service;#' $NGXCONF
+sudo nginx -s reload
+
+kill %2 2>/dev/null          # 杀掉 user-b（8082）
+sleep 1
+for i in 1 2 3 4 5 6; do
+  curl -s --max-time 3 http://127.0.0.1:8080/api/users/1 | python3 -c "import sys,json;print(json.load(sys.stdin)['from'])" 2>/dev/null || echo "failed"
+done
+# 预期：全部成功且都是 user-a（8082 被 max_fails 摘除，请求不再打到它）
+```
+
+| 配置 | 作用 |
+| --- | --- |
+| `max_fails=2 fail_timeout=5s` | 连续失败 2 次，5 秒内不再选它 |
+| `proxy_next_upstream` | 失败后自动换下一个上游 |
+| `keepalive 16` | 复用长连接，降延迟 |
+
+```bash
+sudo tee /etc/nginx/conf.d/gw-retry.conf > /dev/null <<'EOF'
+# 显式声明"哪些情况换上游重试"
+# proxy_next_upstream error timeout http_502 http_503;
+EOF
+echo "提示：默认遇到 error/timeout 会换上游；写清楚更可控"
+# 预期：打印说明
+```
+
+### 第 4 步：注册中心该怎么接进来
+
+| 场景 | 做法 |
+| --- | --- |
+| K8s 内 | 用 Service + Ingress，别自己维护 upstream |
+| 虚拟机 + Nacos | 网关从 Nacos 拉实例列表，动态生成 upstream（需 Lua/插件或旁路程序） |
+| 小规模稳定服务 | 静态 upstream + 健康检查就够，别过度设计 |
+
+```bash
+echo "判断标准：实例会频繁上下线（弹性伸缩）才需要注册中心；固定几台机器用静态配置更省心。"
+# 预期：打印判断标准
+```
+
+## 四、动手 C：APISIX 对照（选做，需 Docker）
+
+### 第 1 步：起 APISIX
+
+```bash
+docker run -d --name apisix -p 9180:9180 -p 9080:9080 apache/apisix:3
+sleep 15
+curl -s http://127.0.0.1:9180/apisix/admin/routes -H 'X-API-KEY: edd1c9f034335f136f87ad84b625c8f1' | head -c 200; echo
+# 预期：返回 JSON（默认 admin key，仅供实验）
+```
+
+### 第 2 步：用 API 建一条路由（不用改配置文件）
+
+```bash
+curl -s http://127.0.0.1:9180/apisix/admin/routes/1 \
+  -H 'X-API-KEY: edd1c9f034335f136f87ad84b625c8f1' \
+  -H 'Content-Type: application/json' \
+  -X PUT -d '
+{
+  "uri": "/api/users/*",
+  "upstream": {
+    "type": "roundrobin",
+    "nodes": { "127.0.0.1:8081": 1, "127.0.0.1:8082": 1 }
+  }
+}' | head -c 200; echo
+# 预期：{"key":"/apisix/routes/1", ...}
+
+curl -s http://127.0.0.1:9080/api/users/1 | head -c 120; echo
+# 预期：{"from": "user-a"...} 或 user-b
+```
+
+### 第 3 步：网关自研 vs 现成
+
+| 维度 | nginx 手配 | APISIX | 自研 Java 网关 |
+| --- | --- | --- | --- |
+| 上手成本 | 低 | 中 | 高 |
+| 动态路由 | 改配置 reload | API 实时生效 | 自己实现 |
+| 插件生态 | 有限 | 丰富（限流/鉴权/灰度） | 全自己写 |
+| 性能 | 很高 | 高 | 看实现 |
+| 适合 | 小团队、固定拓扑 | 中型、需要动态 | 有特殊需求的大厂 |
+
+> 注：容器内 `127.0.0.1:8081` 指的是**容器自己**。要让 APISIX 访问宿主机的后端，Docker 下请把 nodes 写成 `host.docker.internal:8081`（Mac/Win）或在 Linux 上用宿主机内网 IP。这是新手最常踩的坑。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 实例列表为空但服务在跑 | 心跳未续约，或命名空间分组不一致 | 注册参数与 beat 日志 |
-| 新实例上线被立刻摘除 | 健康检查未通过 | 实例 health 路径与网关 checks 配置 |
-| 网关 429 大面积出现 | 限流 key 选得太粗，都在 NAT 后 | key_type 与真实来源 IP |
-| 灰度不生效 | 权重写在错误层级 | upstream nodes 权重或 weight 插件 |
-| 502 但后端正常 | 健康检查路径写错或端口写错 | checks.active.http_path 与节点端口 |
-| 配置改了不生效 | 写到本地文件而非 etcd，未 reload | 配置源与 apisix reload 状态 |
-| 客户端反复轮询注册中心 | 未订阅推送，靠定时拉取列表 | 订阅机制与变更通知是否接入 |
+| 502 Bad Gateway | 后端没起 / 端口错 | `curl` 后端直连 |
+| 504 Gateway Timeout | 后端慢于 `proxy_read_timeout` | 后端耗时日志 |
+| 所有请求都打一台 | upstream 只有一个 / 会话保持 | `upstream` 配置 |
+| 429 一直出现 | 限流阈值太低 | `limit_req_zone` |
+| 拿不到真实 IP | 没配 `X-Forwarded-For` | `proxy_set_header` |
+| 改了配置没生效 | 忘 `nginx -s reload` | `nginx -t` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **注册中心当配置中心用**
-   现象：配置改动靠重启实例生效。
-   原因：把注册与配置混在一起，变更不走配置下发。
-   怎么避免：配置用专门配置中心或配置文件版本管理，注册中心只管实例登记。
+1. **网关里写业务逻辑**
+   现象：每次改业务都要发网关。
+   怎么避免：网关只做路由与横切。
 
-2. **心跳间隔太短**
-   现象：网络抖一下就全量摘除，反而制造故障。
-   原因：心跳与超时周期设得过小，无抖动余量。
-   怎么避免：心跳间隔留足健康检查周期倍数，配阈值保护。
+2. **不设超时**
+   现象：一个慢后端拖住所有连接。
+   怎么避免：`proxy_read_timeout` + 客户端超时。
 
-3. **网关只做转发不做治理**
-   现象：多了一跳，鉴权限流观测一处都没落。
-   原因：网关只配路由，没挂治理插件。
-   怎么避免：把鉴权、限流、观测规则收敛到网关统一管理。
+3. **`limit_req` 只配了 `rate` 没配 `burst`**
+   现象：正常突发也被拒。
+   怎么避免：`burst` + `nodelay` 按业务调。
 
-4. **限流只按 IP**
-   现象：公司出口一个 IP，一人打满所有人被限。
-   原因：限流 key 选成 remote_addr，未区分用户或租户。
-   怎么避免：按用户、租户、接口分维度选限流 key。
+4. **以为注册中心能替代健康检查**
+   现象：实例假死仍在列表里。
+   怎么避免：注册中心心跳 + 网关 `max_fails` 双保险。
 
-5. **不做上游健康检查**
-   现象：后端挂了网关还往里打，错误率被放大。
-   原因：upstream 未配主动被动健康检查。
-   怎么避免：配独立健康检查路径，摘除异常节点再分流。
+5. **容器里写 `127.0.0.1` 指向宿主机**
+   现象：502 且后端日志无请求。
+   怎么避免：用宿主机 IP 或 `host.docker.internal`。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 服务注册带明确 namespace、group、version，避免同名冲突
-[ ] 心跳间隔留足健康检查周期倍数，且配阈值保护
-[ ] 网关路由声明式管理进 Git，改配置有 review
-[ ] 限流按用户、租户、接口分维度，不只按 IP
-[ ] 上游健康检查有独立路径，不依赖业务鉴权
-[ ] 网关透传 trace id，日志能与后端串起来
-[ ] 能分清南北向走网关、东西向走 mesh 的边界
-[ ] 知道临时实例靠心跳续约，永久实例由注册中心持久化
-[ ] 灰度权重写在 upstream 或 weight 插件正确层级
-[ ] 有练习环境，敢起 Nacos 与 APISIX 验证注册摘除与限流
-```
+**要点**
+
+- 注册中心解决"地址会变"，网关解决"入口要统一"；
+- 服务发现三模型：客户端、服务端、DNS；
+- 网关五职责：路由、协议、横切、可观测、聚合；
+- 超时与故障摘除比"多副本"更能救命；
+- 拓扑稳定就别上注册中心。
+
+**练习**
+
+1. 给 `user_service` 加 `least_conn` 负载策略，用并发请求观察分布变化。
+2. 把 `limit_req` 改成 `rate=1r/s burst=3`，记录第几个请求开始 429。
+3. 配一条 `location /api/users/` 的 `add_header X-GW user-gateway always`，用 `curl -I` 验证。
+4. 杀掉两个 user 后端，观察网关返回什么状态码，并解释与 `proxy_next_upstream` 的关系。
+5. 用 APISIX 加一个 `limit-count` 插件（Docker 环境），对比与 nginx 的配置方式差异。

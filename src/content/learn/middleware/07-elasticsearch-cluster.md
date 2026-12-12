@@ -1,208 +1,322 @@
 ---
-title: Elasticsearch 集群与查询：分片、refresh 与慢查询
+title: Elasticsearch 集群与查询：分片、refresh 与慢查询（手把手）
 module: 进阶篇
-summary: 分片是并行的单位、副本是高可用的单位、refresh 决定"多快能看到"，三个机制解释了 ES 的绝大多数反常现象。
-minutes: 55
+summary: 从"索引越建越多，集群天天 yellow，查询越来越慢"讲起，先讲清分片分配与副本恢复、refresh/merge 的开销、慢查询日志怎么开，再动手在单机上把副本调成 green、制造一次未分配分片并修好、开慢日志抓一条烂查询、用 profile 看时间花在哪。
+minutes: 145
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：本章接着[第 4 章](/wild-think/learn/middleware/04-search-engine/)装好的引擎做，**不重复安装**。若还没装：
 
+| 系统 | 装法 | 备注 |
+| --- | --- | --- |
+| Ubuntu / Debian | 官方 apt 源装 OpenSearch 2.x | 见第 4 章完整命令 |
+| Rocky / Alma | 官方 yum 源装 OpenSearch 2.x | 同上 |
+| CentOS 7 | 建议 Docker | glibc 与 systemd 太旧 |
+| 任意 + Docker | `opensearchproject/opensearch:2` | 最省事 |
 
-- 本章属于「middleware」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+**多节点集群**需要额外 3 个实例：有 Docker 用 compose（第 C 节），没 Docker 也能用"同机多进程 + 不同端口"模拟（第 C 节给了配置要点）。
 
-## 一、先弄懂它是什么
+### 需要什么
 
-**ES 是"把 Lucene 索引切成多个分片，再把查询分发到所有分片做归并"的系统。**
+| 项目 | 说明 |
+| --- | --- |
+| 已运行的 9200 | 第 4 章装好的单节点 |
+| 密码 | 第 4 章设置的 admin 密码 |
+| `vm.max_map_count=262144` | 多节点时必须 |
 
-```
-索引（Index）
-  └─ 分片（Shard，一个 Lucene 实例，不可再分）
-       └─ 副本（Replica，分片的完整拷贝，用于读负载与容灾）
-```
-
-三条硬规则：
-
-```
-① 主分片数创建后不能改，只能重建索引 + reindex
-② 副本数可随时改，调大后集群自动复制
-③ 写请求先到主分片，再同步副本；读可打任意分片/副本
-```
-
-### 选主与脑裂
-
-多节点集群启动时要由合格节点选出主节点，负责元数据与分片分配：
-
-```
-cluster.initial_master_nodes：首次集群引导时列出有资格选主的节点
-discovery.seed_hosts：种子地址，节点据此互相发现
-脑裂：网络分区后两侧各自选主，元数据分叉 → 新版 ES 靠法定票数（quorum）避免
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' https://127.0.0.1:9200/_cluster/health?pretty | head -8
+# 预期：能看到 status（green/yellow）、number_of_nodes
 ```
 
-判据：多节点集群必须明确引导与种子配置；节点掉线后看 `cluster.health` 与选主结果，分区未恢复前不要反复重启节点。
+## 一、先弄懂：三个机制的代价
 
-### 分片与副本规划
+### 分片分配
 
-```
-经验：单分片 10~50GB；分片数 ≈ 数据总量 / 30GB 向上取整
-单节点分片数（含副本）一般不超过 20~30 个
-小索引（<1GB）用 1 分片，不要切成 5 个
-```
+| 事实 | 说明 |
+| --- | --- |
+| 主分片建索引时定死 | 想改只能 reindex 或 split |
+| 副本可随时改 | `PUT /索引/_settings` |
+| 单节点 + 1 副本 = yellow | 副本没地方放，属正常 |
+| 分片太多 | 集群状态更新变慢、查询扇出变大 |
 
-副本是高可用单位：主分片在某节点丢失，副本可提升为主；副本也分担读负载。单节点集群副本无处可放，必然 yellow。
+### refresh / merge 的开销
 
-### refresh 与"写完看不到"
+| 动作 | 频率 | 代价 |
+| --- | --- | --- |
+| refresh | 默认 1s/索引 | 生成新 segment，CPU + IO |
+| flush | 自动 | segment 落盘 + 清 translog |
+| merge | 后台 | 大量磁盘 IO，可能拖慢查询 |
 
-```
-写入 → 内存缓冲 + translog → refresh（默认 1s）→ 生成新 segment → 可被搜索
-```
+**所以**：批量导入时把 `refresh_interval` 设 `-1`、副本设 0，导完再改回来，是最常见的提速手段。
 
-刚写入查不到，默认 1 秒才 refresh，不是数据丢了；需要立即可见可显式 `?refresh=true`，代价是频繁小 segment。flush 把内存刷到磁盘并清 translog；merge 后台合并小 segment。
+### 慢查询分两层
 
-### 集群颜色含义
+| 层 | 抓什么 | 配置 |
+| --- | --- | --- |
+| 查询慢日志 | `query` 阶段耗时 | `index.search.slowlog.threshold.query.warn` |
+| 取数慢日志 | `fetch` 阶段耗时 | `...threshold.fetch.warn` |
 
-```
-green   全部主副分片就绪
-yellow  主分片就绪，副本未分配（单节点常态）
-red     有主分片未分配 → 数据不完整
-```
+## 二、动手 A：把 yellow 变 green，再制造未分配分片
 
-yellow 不是故障，是副本没地方放；red 需要立即查主分片丢失原因。
+### 第 1 步：看当前状态与分片
 
-### 写入拒绝 es_rejected_execution
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' 'https://127.0.0.1:9200/_cat/indices?v&s=index'
+# 预期：health 列可能为 yellow，docs.count 为第 4 章写入的条数
 
-写队列或线程池满时，新写请求被拒绝，返回 `es_rejected_execution`。常见原因：索引跟不上写入速率、分片过多、磁盘水位高、大批量导入未限流。判据：先看写线程池队列与拒绝计数，再判断是容量不足还是突发写入。
-
-一套合格的 ES 集群理解与一套不合格的，差别在选主清楚、分片规划有数、未分配与拒绝可定位：
-
-- 合格：引导与种子配置明确，分片副本按数据量规划，健康颜色与未分配分片可查，写入拒绝按线程池定位。
-- 不合格：小索引切 5 分片，改主分片数以为能动态调，yellow 当故障，red 不查 allocation，写入拒绝就加副本。
-
-**底线：主分片数建后不可改；副本可调；引导配置明确；颜色先分 yellow/red；未分配看 allocation explain；写入拒绝先看线程池与水位。**
-
-## 二、动手：本地起一个单节点并观察 refresh
-
-1. 起单节点并看集群健康：
-
-```
-$ docker run -d --name es -p 9200:9200 \
-  -e discovery.type=single-node \
-  -e ES_JAVA_OPTS="-Xms1g -Xmx1g" \
-  docker.elastic.co/elasticsearch/elasticsearch:8.13.4
-
-$ curl -s localhost:9200/_cluster/health?pretty
-{
-  "cluster_name" : "docker-cluster",
-  "status" : "yellow",
-  "active_shards" : 1,
-  "unassigned_shards" : 1
-}
+curl -k -s -u admin:'Lab-Pass-2026!' 'https://127.0.0.1:9200/_cat/shards/goods?v'
+# 预期：副本分片 state 为 UNASSIGNED
 ```
 
-预期：单节点副本无处分配，`status` 为 yellow；`unassigned_shards` 为副本，不是主分片丢失。
+### 第 2 步：单节点把副本设为 0（唯一正确做法）
 
-2. 建索引并观察可见性延迟：
-
-```
-$ curl -s -XPUT localhost:9200/orders -H 'Content-Type: application/json' -d '{
-  "settings": {"number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "1s"},
-  "mappings": {"properties": {"order_id": {"type":"keyword"}, "amount": {"type":"scaled_float","scaling_factor":100}, "ts": {"type":"date"}}}
-}'
-$ curl -s -XPOST localhost:9200/orders/_doc/1 -H 'Content-Type: application/json' \
-  -d '{"order_id":"o1","amount":12.34,"ts":"2026-11-30T10:00:00+08:00"}'
-$ curl -s "localhost:9200/orders/_count?pretty"
-{ "count" : 0 }
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X PUT 'https://127.0.0.1:9200/goods/_settings' -d '{"index":{"number_of_replicas":0}}'
+sleep 3
+curl -k -s -u admin:'Lab-Pass-2026!' 'https://127.0.0.1:9200/_cluster/health?pretty' | grep status
+# 预期：status 为 green
 ```
 
-```
-$ sleep 1
-$ curl -s "localhost:9200/orders/_count?pretty"
-{ "count" : 1 }
-```
+### 第 3 步：故意制造一个未分配分片
 
-预期：第一次 `_count` 为 0，1 秒后变 1，即 refresh 可见性延迟。
-
-3. 查未分配分片原因：
-
-```
-$ curl -s localhost:9200/_cat/shards/orders?v
-index  shard prirep state      docs
-orders 0     p      STARTED    1
-orders 0     r      UNASSIGNED
-
-$ curl -s localhost:9200/_cluster/allocation/explain?pretty
-{ "unassigned": { "reason": "NODE_LEFT" } }
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X PUT 'https://127.0.0.1:9200/goods/_settings' -d '{"index":{"number_of_replicas":1}}'
+sleep 3
+curl -k -s -u admin:'Lab-Pass-2026!' 'https://127.0.0.1:9200/_cluster/allocation/explain?pretty' \
+  -H 'Content-Type: application/json' -X GET -d '{"index":"goods","shard":0,"primary":false}' | head -20
+# 预期：allocate_explanation 里说明"没有其它节点可以放副本"
 ```
 
-预期：`UNASSIGNED` 分片用 allocation explain 看具体原因；单节点副本未分配属正常，主分片 UNASSIGNED 才是 red。
+| `explain` 里的关键词 | 含义 |
+| --- | --- |
+| `no valid shard copy` | 数据损坏/丢失 |
+| `not enough nodes` | 节点数少于副本+1 |
+| `disk watermark exceeded` | 磁盘水位超限 |
+| `allocation decider` | 被某个决策器拦下 |
 
-4. 看写入拒绝与线程池：
+### 第 4 步：磁盘水位导致只读（真实高频事故）
 
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' 'https://127.0.0.1:9200/_cat/allocation?v'
+# 预期：看 disk.percent；超过 85% 会触发 low watermark，95% 触发 read_only_allow_delete
+
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X PUT 'https://127.0.0.1:9200/_cluster/settings' -d '
+{"transient":{"cluster.routing.allocation.disk.watermark.low":"90%","high":"95%","flood_stage":"97%"}}'
+# 预期：acknowledged true（临时放宽水位，生产要清理磁盘而不是放宽）
 ```
-$ curl -s localhost:9200/_cat/thread_pool/write?v
-node_name  active  queue  rejected
-es-node-1  2       0      137
+
+恢复副本：
+
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X PUT 'https://127.0.0.1:9200/goods/_settings' -d '{"index":{"number_of_replicas":0}}'
 ```
 
-预期：`rejected` 持续增长即写入被拒；结合队列长度与磁盘水位判断是突发批量还是容量不足。
+## 三、动手 B：慢日志与 profile
 
-**演练要求**：引导与种子配置说清；分片副本按数据量规划；健康颜色能区分 yellow/red；未分配分片用 explain 定位；写入拒绝看写线程池；refresh 延迟可复现。
+### 第 1 步：给索引开慢日志
 
-## 三、判据表
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X PUT 'https://127.0.0.1:9200/goods/_settings' -d '
+{"index":{"search":{"slowlog":{"threshold":{"query":{"warn":"100ms","info":"50ms"},"fetch":{"warn":"100ms"}}}}}}'
+# 预期：acknowledged true
+```
+
+### 第 2 步：制造一条"烂查询"
+
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X POST 'https://127.0.0.1:9200/goods/_search' -d '
+{"size":100,"query":{"wildcard":{"title":"*杯*"}},"aggs":{"b":{"terms":{"field":"brand","size":100}}}}' | head -8
+# 预期：能返回结果，但这是最差的查法（wildcard 前置通配 + 大聚合）
+```
+
+### 第 3 步：用 profile 看时间花在哪
+
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X POST 'https://127.0.0.1:9200/goods/_search' -d '
+{"profile":true,"query":{"match":{"title":"保温杯"}}}' | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+sh = d['profile']['shards'][0]
+q = sh['searches'][0]['query'][0]
+print('query_type:', q['query_type'] if 'query_type' in q else q.get('type'))
+print('time_in_nanos:', q.get('time_in_nanos'))
+for c in q.get('children', [])[:3]:
+    print('  child:', c.get('type'), c.get('time_in_nanos'))
+" 2>/dev/null || echo "无 python 就直接看原始 JSON 里的 time_in_nanos"
+# 预期：打印耗时与子查询耗时（判断是打分慢还是遍历慢）
+```
+
+| profile 里看到 | 结论 |
+| --- | --- |
+| `time_in_nanos` 很大但在少量文档 | 打分/脚本开销 |
+| 子查询数量巨大 | 查询扇出太多（分片多） |
+| `fetch` 阶段占比高 | 返回字段太多，加 `_source` 过滤 |
+
+### 第 4 步：四条立刻见效的优化
+
+| 优化 | 做法 |
+| --- | --- |
+| 少返回字段 | `"_source": ["title","price"]` |
+| 过滤用 filter | `bool.filter` 替代 `must` |
+| 避免前置通配 | 用 ngram 或 keyword 前缀查询 |
+| 控制聚合规模 | `terms.size` 调小、加 `shard_size` 限制 |
+
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' -H 'Content-Type: application/json' \
+  -X POST 'https://127.0.0.1:9200/goods/_search' -d '
+{"_source":["title","price"],"size":2,"query":{"bool":{"filter":[{"term":{"brand":"水冰月"}}]}}}' | head -12
+# 预期：返回精简字段，且 _score 为 0（纯过滤，不做相关性打分）
+```
+
+## 四、动手 C：多节点集群（选做）
+
+### 第 1 步：Docker Compose 起三节点
+
+```bash
+mkdir -p ~/os-cluster && cd ~/os-cluster
+cat > docker-compose.yml <<'EOF'
+services:
+  os01:
+    image: opensearchproject/opensearch:2
+    environment:
+      - cluster.name=lab-cluster
+      - node.name=os01
+      - discovery.seed_hosts=os01,os02,os03
+      - cluster.initial_master_nodes=os01,os02,os03
+      - bootstrap.memory_lock=true
+      - OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=Lab-Pass-2026!
+      - DISABLE_SECURITY_PLUGIN=true
+    ulimits: { memlock: { soft: -1, hard: -1 } }
+    ports: ["9201:9200"]
+  os02:
+    image: opensearchproject/opensearch:2
+    environment:
+      - cluster.name=lab-cluster
+      - node.name=os02
+      - discovery.seed_hosts=os01,os02,os03
+      - cluster.initial_master_nodes=os01,os02,os03
+      - OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m
+      - DISABLE_SECURITY_PLUGIN=true
+  os03:
+    image: opensearchproject/opensearch:2
+    environment:
+      - cluster.name=lab-cluster
+      - node.name=os03
+      - discovery.seed_hosts=os01,os02,os03
+      - cluster.initial_master_nodes=os01,os02,os03
+      - OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m
+      - DISABLE_SECURITY_PLUGIN=true
+EOF
+docker compose up -d
+sleep 60
+curl -s http://127.0.0.1:9201/_cluster/health?pretty | head -8
+# 预期：number_of_nodes 为 3，status 可能 yellow（副本还没分配完，等一会变 green）
+```
+
+### 第 2 步：验证副本真正分布（green 的含义）
+
+```bash
+curl -s http://127.0.0.1:9201/_cat/nodes?v
+curl -s -X PUT 'http://127.0.0.1:9201/goods2' -H 'Content-Type: application/json' -d '
+{"settings":{"number_of_shards":2,"number_of_replicas":1}}' > /dev/null
+sleep 5
+curl -s 'http://127.0.0.1:9201/_cat/shards/goods2?v'
+# 预期：4 行（2 主 2 副本），主副本分布在不同节点上
+```
+
+### 第 3 步：kill 一个节点看副本顶上
+
+```bash
+docker stop os-cluster-os03-1 2>/dev/null || docker compose stop os03
+sleep 30
+curl -s http://127.0.0.1:9201/_cluster/health?pretty | grep -E 'status|number_of_nodes'
+# 预期：number_of_nodes 为 2，status 仍为 green（副本自动提升为主）
+```
+
+**没 Docker 怎么做**：在同一台机器起 3 个进程，关键是三处不同——`node.name`、`http.port`、`path.data`，且 `discovery.seed_hosts` 与 `cluster.initial_master_nodes` 写全三个节点地址。内存紧张时把 `-Xms256m -Xmx256m` 写进 `jvm.options`。
+
+| 参数 | 三节点必须一致 | 必须不同 |
+| --- | --- | --- |
+| `cluster.name` | ✓ | |
+| `node.name` | | ✓ |
+| `network.host` | ✓ | |
+| `http.port` | | ✓ |
+| `path.data` | | ✓ |
+
+### 第 4 步：集群该看哪几个指标
+
+| 指标 | 红线 |
+| --- | --- |
+| `cluster_health_status` | 长期 yellow 说明副本缺失 |
+| `unassigned_shards` | > 0 且不下降 |
+| `disk.percent` | > 85% 开始限制分配 |
+| `search_rate` / `search_latency` | 延迟随数据量线性涨说明索引设计有问题 |
+| `thread_pool.search.queue` | 持续 > 0 说明打满 |
+
+```bash
+curl -k -s -u admin:'Lab-Pass-2026!' 'https://127.0.0.1:9200/_nodes/stats/thread_pool?pretty' | grep -A3 '"search"' | head -8
+# 预期：能看到 queue / rejected，rejected 非 0 就是打满了
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 写入后查不到 | 未 refresh（默认 1s） | refresh_interval 与显式 refresh |
-| 集群 yellow | 副本无处分配（单节点） | _cat/shards 的 UNASSIGNED 副本 |
-| 集群 red | 主分片丢失（节点掉线/磁盘满） | allocation/explain 与节点状态 |
-| 写入被拒 es_rejected_execution | 写队列满或线程池打满 | write 线程池 active/queue/rejected |
-| 查询越来越慢 | 分片过多或深度分页 | _cat/shards 与 from+size |
-| 磁盘水位告警 | 分片未合并或副本过多 | _cat/allocation 与水位设置 |
-| 选主反复抖动 | 引导/种子配置或网络分区 | initial_master_nodes 与 seed_hosts |
-| 聚合很慢 | 高基数字段做 terms 聚合 | fielddata 与 doc_values |
+| 一直 yellow | 副本无处分配 | `_cat/shards` + `allocation/explain` |
+| 索引变只读 | 磁盘水位 flood_stage | `_cat/allocation` |
+| 写入变慢 | refresh 太频繁 | `refresh_interval` |
+| 查询忽快忽慢 | merge 抢 IO | `_cat/segments`、节点 IO |
+| 聚合超时 | `terms` 桶太多 | 限 `size`、加 filter |
+| rejected 增长 | 线程池队列满 | 降并发 / 加节点 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **默认 5 分片建小索引**
-   现象：几百万条数据切成 5 份，分片归并开销大于收益。
-   原因：没按数据量估算分片数。
-   怎么避免：小索引 1 分片，单分片控制在 10~50GB。
+1. **单节点非要 green**
+   现象：反复调副本，浪费半天。
+   怎么避免：单节点把副本设 0。
 
-2. **以为主分片数能动态改**
-   现象：想调 number_of_shards，发现索引已建不可变。
-   原因：主分片数创建后固定。
-   怎么避免：建索引前按总量规划，扩容走重建索引加 reindex。
+2. **磁盘 90% 还继续写**
+   现象：索引变只读，写入全挂。
+   怎么避免：监控水位 + 定期清理旧索引。
 
-3. **from+size 翻到很深的页**
-   现象：协调节点内存暴涨，查询超时。
-   原因：每分片都返回前 N 条再排序。
-   怎么避免：深分页用 search_after 或 scroll，不用大 from。
+3. **分片数按"以后会大"拍 20**
+   现象：小索引一堆分片，查询扇出爆炸。
+   怎么避免：按当前数据量估，宁可后续 split。
 
-4. **text 字段拿来做精确匹配**
-   现象：分词后精确值匹配不上。
-   原因：text 被分词，精确匹配应用 keyword。
-   怎么避免：需要精确匹配与聚合的字段建 keyword 子字段。
+4. **把 `refresh_interval` 全局设成 `-1`**
+   现象：数据"永远搜不到"。
+   怎么避免：只在批量导入期间临时设。
 
-5. **多节点集群引导配置缺失**
-   现象：节点加入后选主混乱，元数据分叉风险。
-   原因：initial_master_nodes 与 seed_hosts 未明确。
-   怎么避免：首次引导列出合格主节点，种子地址固定，扩容按法定票数加入。
+5. **不看 profile 就盲目加机器**
+   现象：钱花了还是慢。
+   怎么避免：先定位是查询、聚合还是取数慢。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 分片数按数据量估，小索引 1 分片
-[ ] 副本数与高可用要求匹配，单节点副本为 0
-[ ] 多节点 initial_master_nodes 与 seed_hosts 配置明确
-[ ] 精确匹配/聚合字段用 keyword
-[ ] 深度分页用 search_after，不用 from+size
-[ ] refresh_interval 按业务可见性要求调整
-[ ] 集群颜色与未分配分片有监控
-[ ] 未分配主分片用 allocation explain 定位
-[ ] 写入拒绝看 write 线程池与磁盘水位
-[ ] 生产开启认证，9200 不对公网开放
-```
+**要点**
+
+- 主分片定死、副本可调；单节点设副本 0 才是 green；
+- 未分配分片先看 `allocation/explain`，别猜；
+- 磁盘水位会把索引打成只读；
+- refresh 是"可见性"旋钮，不是越快越好；
+- 慢查询分 query/fetch 两层，profile 定位到具体子句。
+
+**练习**
+
+1. 用 `_cat/shards` 记录 `goods` 在副本 0 与 1 时的行数与 state。
+2. 把 `refresh_interval` 设成 `30s`，连续写入 100 条，观察何时能搜到。
+3. 用 `profile` 对比 `match` 与 `wildcard *x*` 的 `time_in_nanos`。
+4. 在 compose 集群里 kill 一个节点，记录 `_cat/shards` 的变化过程。
+5. 用 `_cat/allocation` 找到磁盘占用最高的节点，写三条清理策略。

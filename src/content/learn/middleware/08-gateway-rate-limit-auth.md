@@ -1,201 +1,442 @@
 ---
-title: 网关的限流与鉴权：四种算法与三种凭证
+title: 网关的限流与鉴权：四种算法与三种凭证（手把手）
 module: 进阶篇
-summary: 令牌桶和漏桶到底差在哪、分布式限流怎么不失控、JWT 与 mTLS 各自能证明什么，讲清再配。
-minutes: 50
+summary: 从"被爬虫一夜打掉 30 万次，数据库连接池爆了"讲起，先讲清令牌桶与漏桶的差别、单机限流为什么在集群里会失控、JWT/HMAC/mTLS 各自能证明什么，再动手在 nginx 上配固定窗口与并发连接限制并用 ab/curl 压出 429、用 Lua 或 auth_request 做 JWT 校验、最后用两把"钥匙"验证分布式限流为什么需要共享存储。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：
 
-
-- 本章属于「middleware」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-**网关做两件事：决定"这个请求能不能进来"（鉴权），以及"进来多少"（限流）。** 这一章讲网关层的限流算法、凭证选择与常见误配；应用侧鉴权与会话在 Web 与 API 安全那一章，这里不展开。
-
-```
-请求 → 身份识别（谁） → 权限判定（能做什么） → 速率控制（允许多快） → 转发
-```
-
-### 四种限流算法的真实差别
-
-| 算法 | 机制 | 允许突发 | 典型实现 |
+| 系统 | nginx | 压测工具 | 说明 |
 | --- | --- | --- | --- |
-| 固定窗口 | 每 N 秒重置计数 | 边界处可双倍突刺 | 简单计数，不推荐 |
-| 滑动窗口 | 按时间窗滚动统计 | 较平滑 | Redis ZSET |
-| 漏桶 | 恒定速率流出，多余排队/丢弃 | 不允许 | 队列加定时消费 |
-| 令牌桶 | 按速率发令牌，桶容量定突发上限 | 允许（受容量限制） | Redis + Lua |
+| Rocky 9 / Alma 9 | `dnf install -y nginx` | `dnf install -y httpd-tools`（ab） | 推荐 |
+| Rocky 8 / Alma 8 | `dnf install -y nginx` | 同上 | 可用 |
+| CentOS 7 | `yum install -y epel-release nginx httpd-tools` | 同上 | nginx 1.20+ |
+| Ubuntu 22.04 / 24.04 | `apt install -y nginx apache2-utils` | `ab` 在 apache2-utils | 推荐 |
+| Debian 12 | `apt install -y nginx apache2-utils` | 同上 | 推荐 |
 
-判据：需要"允许瞬时突发但长期不超速"用令牌桶；需要"严格匀速"（下游很脆弱）用漏桶。固定窗口的经典漏洞：限流 100 次/分钟，第 59 秒和第 60 秒各打 100 次，两秒内 200 次。
+**JWT 校验**需要 `nginx -V 2>&1 | grep -o with-http_auth_request_module` 确认模块存在（发行版默认包都有）。
 
-### 分布式限流的三个坑
+### 需要什么
 
+| 项目 | 说明 |
+| --- | --- |
+| nginx | 网关 |
+| ab 或 `curl` 循环 | 压限流 |
+| python3 | 造 JWT |
+
+```bash
+mkdir -p ~/gw-sec && cd ~/gw-sec
+nginx -V 2>&1 | grep -o 'with-http_auth_request_module' || echo "缺 auth_request 模块"
+python3 -V
+# 预期：打印 with-http_auth_request_module；Python 3.x
 ```
-① 每个实例各自计数 → 集群总速率 = 实例数 × 单实例阈值
-② 先读后写非原子 → 并发下计数丢失，必须用 Lua 或 Redis 原子命令
-③ 限流键选错 → 按 IP 限流会被 NAT 后的整栋楼误伤
+
+## 一、先弄懂：算法与凭证
+
+### 四种限流算法
+
+| 算法 | 允许突发 | 平滑度 | 实现成本 | 常见实现 |
+| --- | --- | --- | --- | --- |
+| 固定窗口 | 边界处可翻倍 | 差 | 最低 | nginx `limit_req`（本质是漏桶队列） |
+| 滑动窗口 | 较准 | 中 | 中 | Redis ZSET |
+| 漏桶 | 不允许（匀速流出） | 最好 | 低 | nginx `limit_req burst=0` |
+| 令牌桶 | 允许（桶容量） | 好 | 低 | Guava RateLimiter、nginx `burst` |
+
+**一句话**：`limit_req rate=5r/s burst=10 nodelay` ≈ 令牌桶；`burst=10`（不带 nodelay）≈ 漏桶排队。
+
+### 单机限流为什么会失控
+
+```text
+3 个网关实例，每个限 100/s → 全站实际 300/s
+用户以为是 100/s，后端被打了 3 倍
 ```
 
-### 三种凭证各自证明什么
-
-| 方式 | 证明 | 局限 |
+| 方案 | 精度 | 代价 |
 | --- | --- | --- |
-| API Key | "你是哪个调用方" | 无法表达用户身份，泄露即长期有效 |
-| JWT | "谁签发、谁、什么权限、何时过期" | 无法即时吊销，除非加黑名单 |
-| mTLS | "客户端持有对应私钥" | 运维成本高，移动端难落地 |
+| 单机限流 | 每实例独立 | 总量 = 实例数 × 阈值 |
+| 按实例数分摊阈值 | 近似 | 扩容要改配置 |
+| 集中式（Redis） | 准 | 多一次网络往返 |
+| 网关集群共享令牌（如 APISIX + Redis） | 准 | 组件依赖 |
 
-JWT 是自包含的，网关验签即可，不用查库——代价是吊销困难。标准做法是短过期（5~15 分钟）加 refresh token。
+### 三种凭证能证明什么
 
-### JWT 校验步骤与常见误配
+| 凭证 | 证明 | 不能证明 | 适合 |
+| --- | --- | --- | --- |
+| JWT（签名） | "这个声明是我签的" | 用户是否还有权限、是否已登出 | 无状态鉴权 |
+| HMAC 签名 | "请求未被篡改 + 持有密钥" | 用户身份本身 | 开放平台、回调 |
+| mTLS | "对方持有证书私钥" | 用户级权限 | 服务间调用 |
 
-```
-① 拆分 header/payload/signature 三段
-② 取出算法 alg，强制使用预期算法，拒绝 none
-③ 用配置的公钥/密钥验签，签名不符直接拒绝
-④ 校验 exp 是否过期、nbf 是否未生效
-⑤ 取出 subject/scope 做权限判定
-```
+## 二、动手 A：固定窗口限流压出 429
 
-常见误配：只解码不验签；`alg=none` 被放行；过期不校验；签名算法与密钥不匹配仍通过。判据：令牌能伪造通过，先查验签与 alg 校验是否缺失。
+### 第 1 步：起后端与网关
 
-### 租户配额
-
-按租户维度设配额：每租户独立令牌桶，接口级与租户级两层限流；限流键用租户 ID，不用 IP。配额按压测与业务峰值定，超配额返回 429 并带可重试提示。
-
-### 网关还应做的三件事
-
-```
-统一超时与重试策略，避免下游被重试打爆
-请求体大小限制与超时，防慢速与大包
-访问日志带 traceId，链路追踪不断在入口
-```
-
-一套合格的网关配置与一套不合格的，差别在算法选对、计数原子、验签完整：
-
-- 合格：集中化原子限流，键按租户/用户，JWT 强制验签并查过期，配额按压测定，重试有退避上限。
-- 不合格：实例各自计数，固定窗口当滑动窗口，只解码不验签，alg=none 放行，重试不带退避。
-
-**底线：限流集中且原子；键按业务维度；令牌桶管突发、漏桶管匀速；JWT 强制验签查过期；配额按压测定；重试带退避上限。**
-
-## 二、动手：本地验证限流与 JWT 校验
-
-1. nginx 按 IP 配令牌桶限流，限速 10r/s、突发 20：
-
-```nginx
-limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
-
-location /api/ {
-  limit_req zone=api burst=20 nodelay;
-  proxy_pass http://order_upstream;
-  proxy_read_timeout 10s;
-  client_max_body_size 2m;
-}
-```
-
-2. 打并发请求，观察 429 比例：
-
-```
-$ seq 1 40 | xargs -P 20 -I{} curl -s -o /dev/null -w "%{http_code}\n" \
-  http://127.0.0.1/api/ping | sort | uniq -c
-  21 200
-  19 429
-```
-
-预期：突发额度内返回 200，超出返回 429；`nodelay` 让突发额度立即消耗，去掉则请求排队平滑，这就是令牌桶与漏桶在配置里的具体体现。
-
-3. 拆解 JWT 结构，核对 alg 与过期：
-
-```
-$ python3 - <<'PY'
-import base64, json
-tok = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSIsInNjb3BlIjoib3JkZXI6cmVhZCIsImV4cCI6MTcwMDAwMDAwMH0.sig"
-h, p, s = tok.split('.')
-pad = lambda x: x + '=' * (-len(x) % 4)
-print(json.loads(base64.urlsafe_b64decode(pad(h))))
-print(json.loads(base64.urlsafe_b64decode(pad(p))))
+```bash
+cat > backend.py <<'PY'
+import http.server, socketserver
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{"ok":true}'
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(('127.0.0.1', 8091), H) as s: s.serve_forever()
 PY
-{'alg': 'HS256'}
-{'sub': 'u1', 'scope': 'order:read', 'exp': 1700000000}
+python3 backend.py > be.log 2>&1 &
+sleep 1
+curl -s http://127.0.0.1:8091/ ; echo
+# 预期：{"ok":true}
 ```
 
-预期：header 里 `alg` 必须是预期的 HS256/RS256，不是 none；payload 的 `exp` 已过期则拒绝；真正上线由网关用密钥/公钥验签，脚本只做结构核对。
+```bash
+sudo tee /etc/nginx/conf.d/limit-lab.conf > /dev/null <<'EOF'
+# 每 IP 每秒 5 个请求；burst 10 允许突发；nodelay 让突发立即处理
+limit_req_zone $binary_remote_addr zone=ip5:10m rate=5r/s;
+# 每 IP 最多 3 个并发连接
+limit_conn_zone $binary_remote_addr zone=conn3:10m;
 
-4. APISIX 侧按租户配配额与 JWT 校验（片段）：
+server {
+    listen 8090;
+    server_name _;
 
-```yaml
-routes:
-  - uri: /api/order/*
-    plugins:
-      limit-count:
-        count: 1000
-        time_window: 60
-        key_type: var
-        key: consumer_tenant
-        rejected_code: 429
-      jwt-auth: {}
+    location /api/ {
+        limit_req zone=ip5 burst=10 nodelay;
+        limit_req_status 429;
+        limit_conn conn3 3;
+        limit_conn_status 503;
+
+        add_header X-RateLimit-Limit "5r/s" always;
+        add_header Retry-After 1 always;
+        proxy_pass http://127.0.0.1:8091;
+    }
+}
+EOF
+sudo nginx -t && sudo nginx -s reload
+curl -s -o /dev/null -w 'one=%{http_code}\n' http://127.0.0.1:8090/api/
+# 预期：one=200
 ```
 
-预期：同一租户 60 秒内超 1000 次返回 429；未带合法 JWT 的请求在网关被拒，不进后端。
+### 第 2 步：压出 429
 
-**演练要求**：限流集中化且计数原子；键按租户/用户而非 IP；令牌桶容量与速率按压测定；JWT 强制验签、拒绝 none、查过期；网关统一超时限体积；重试带退避与上限。
+```bash
+for i in $(seq 1 30); do curl -s -o /dev/null -w '%{http_code} ' http://127.0.0.1:8090/api/; done; echo
+# 预期：前 15 个左右 200（5r/s + burst 10），之后出现 429
+```
 
-## 三、判据表
+用 ab 更直观：
+
+```bash
+ab -n 100 -c 1 http://127.0.0.1:8090/api/ 2>&1 | grep -E 'Complete requests|Non-2xx|Requests per second'
+# 预期：Non-2xx 数量明显（429 被统计）
+```
+
+### 第 3 步：看清 burst 与 nodelay 的差别
+
+| 配置 | 行为 | 适合 |
+| --- | --- | --- |
+| `rate=5r/s` 无 burst | 超一点就拒 | 严格保护 |
+| `burst=10 nodelay` | 允许 10 个立刻过，之后拒 | 页面并发加载 |
+| `burst=10`（不加 nodelay） | 多的排队，排队久了超时 | 削峰 |
+
+```bash
+sudo sed -i 's/limit_req zone=ip5 burst=10 nodelay;/limit_req zone=ip5 burst=10;/' /etc/nginx/conf.d/limit-lab.conf
+sudo nginx -s reload
+time curl -s -o /dev/null -w 'queued=%{http_code}\n' http://127.0.0.1:8090/api/
+# 预期：响应变慢（在排队），说明漏桶式削峰生效
+```
+
+## 三、动手 B：并发连接限制与"单机限流失控"
+
+### 第 1 步：让后端变慢再压并发
+
+```bash
+cat > slow.py <<'PY'
+import http.server, socketserver, time
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        time.sleep(1)
+        self.send_response(200); self.send_header('Content-Length','2'); self.end_headers(); self.wfile.write(b'ok')
+    def log_message(self, *a): pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(('127.0.0.1', 8092), H) as s: s.serve_forever()
+PY
+python3 slow.py > slow.log 2>&1 &
+sleep 1
+sudo sed -i 's#proxy_pass http://127.0.0.1:8091;#proxy_pass http://127.0.0.1:8092;#' /etc/nginx/conf.d/limit-lab.conf
+sudo nginx -s reload
+
+ab -n 20 -c 8 http://127.0.0.1:8090/api/ 2>&1 | grep -E 'Complete|Non-2xx|Failed'
+# 预期：出现 503（超过 limit_conn 3），或 429
+```
+
+| 指令 | 保护什么 |
+| --- | --- |
+| `limit_req` | 请求速率（QPS） |
+| `limit_conn` | 同时在处理的连接数（防慢请求占满） |
+
+**两个都要配**：只限 QPS，慢请求仍能把连接池占满；只限连接，瞬时高 QPS 仍能打崩 CPU。
+
+### 第 2 步：证明单机限流的"总量失控"
+
+```bash
+sudo tee /etc/nginx/conf.d/limit-lab2.conf > /dev/null <<'EOF'
+limit_req_zone $binary_remote_addr zone=ip5b:10m rate=5r/s;
+server {
+    listen 8093;
+    location /api/ {
+        limit_req zone=ip5b burst=10 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:8091;
+    }
+}
+EOF
+sudo nginx -t && sudo nginx -s reload
+
+echo "--- 只打 8090（限 5r/s）"
+for i in $(seq 1 20); do curl -s -o /dev/null -w '%{http_code} ' http://127.0.0.1:8090/api/; done; echo
+echo "--- 同时打 8090 与 8093（两个"实例"各限 5r/s）"
+for i in $(seq 1 10); do
+  curl -s -o /dev/null -w '%{http_code} ' http://127.0.0.1:8090/api/ &
+  curl -s -o /dev/null -w '%{http_code} ' http://127.0.0.1:8093/api/ &
+done; wait; echo
+# 预期：第二个场景通过的请求数约为单实例的两倍 —— 这就是"单机限流总量失控"
+```
+
+### 第 3 步：用 Redis 做集中式限流（有 redis 时）
+
+```bash
+command -v redis-cli > /dev/null && redis-cli ping || echo "无 redis 可跳过，理解原理即可"
+```
+
+```bash
+cat > redis_limit.py <<'PY'
+import time, sys, redis  # pip install redis
+
+r = redis.Redis(host='127.0.0.1', port=6379, decode_responses=True)
+
+def allow(key, rate, window=1):
+    """固定窗口计数：key 在 window 秒内最多 rate 次"""
+    bucket = int(time.time() // window)
+    k = f'rl:{key}:{bucket}'
+    n = r.incr(k)
+    if n == 1:
+        r.expire(k, window * 2)
+    return n <= rate, n
+
+for i in range(12):
+    ok, n = allow('ip:1.2.3.4', 5)
+    print(i + 1, 'allow' if ok else 'block', 'count=', n, flush=True)
+PY
+python3 redis_limit.py 2>/dev/null || echo "缺 python redis 客户端（pip install redis）或没装 Redis，可跳过"
+# 预期：前 5 次 allow，之后 block（跨秒后重新计数）
+```
+
+| 集中式方案 | 特点 |
+| --- | --- |
+| Redis 固定窗口 | 简单，边界可翻倍 |
+| Redis ZSET 滑动窗口 | 准，内存高 |
+| Redis + Lua 令牌桶 | 准且省，推荐 |
+| 网关插件（APISIX limit-count） | 免自己写 |
+
+## 四、动手 C：JWT 校验（auth_request）
+
+### 第 1 步：造一个 HS256 的 JWT（不引第三方库）
+
+```bash
+cat > mkjwt.py <<'PY'
+import base64, hmac, hashlib, json, time, sys
+
+SECRET = b'lab-secret-2026'
+
+def b64(b):
+    return base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+
+def make(payload, exp_seconds=300):
+    header = {'alg': 'HS256', 'typ': 'JWT'}
+    body = dict(payload, exp=int(time.time()) + exp_seconds, iat=int(time.time()))
+    h = b64(json.dumps(header, separators=(',', ':')).encode())
+    p = b64(json.dumps(body, separators=(',', ':')).encode())
+    sig = hmac.new(SECRET, f'{h}.{p}'.encode(), hashlib.sha256).digest()
+    return f'{h}.{p}.{b64(sig)}'
+
+if __name__ == '__main__':
+    role = sys.argv[1] if len(sys.argv) > 1 else 'user'
+    print(make({'sub': 'shuibingyue', 'role': role}))
+PY
+TOKEN=$(python3 mkjwt.py user)
+echo "$TOKEN" | cut -c1-40; echo "..."
+# 预期：打印 JWT 前 40 字符
+```
+
+### 第 2 步：写一个校验子请求（nginx auth_request 调用它）
+
+```bash
+cat > verify.py <<'PY'
+import base64, hmac, hashlib, json, time, http.server, socketserver, sys
+
+SECRET = b'lab-secret-2026'
+NEED_ROLE = sys.argv[1] if len(sys.argv) > 1 else None
+
+def b64d(s):
+    return base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+
+def verify(token):
+    try:
+        h, p, s = token.split('.')
+    except ValueError:
+        return None, '格式错误'
+    sign = base64.urlsafe_b64encode(
+        hmac.new(SECRET, f'{h}.{p}'.encode(), hashlib.sha256).digest()
+    ).rstrip(b'=').decode()
+    if not hmac.compare_digest(sign, s):
+        return None, '签名不匹配'
+    body = json.loads(b64d(p))
+    if body.get('exp', 0) < time.time():
+        return None, '已过期'
+    if NEED_ROLE and body.get('role') != NEED_ROLE:
+        return None, '角色不足'
+    return body, None
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        auth = self.headers.get('Authorization', '')
+        token = auth[7:] if auth.startswith('Bearer ') else ''
+        body, err = verify(token)
+        if err:
+            self.send_response(401)
+            self.send_header('X-Auth-Error', err)
+            self.end_headers()
+            self.wfile.write(err.encode())
+            return
+        self.send_response(200)
+        self.send_header('X-User', body.get('sub', ''))
+        self.send_header('X-Role', body.get('role', ''))
+        self.end_headers()
+
+    def log_message(self, *a): pass
+
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(('127.0.0.1', 8095), H) as s:
+    print('verify on 8095, need_role =', NEED_ROLE, flush=True)
+    s.serve_forever()
+PY
+python3 verify.py > verify.log 2>&1 &
+sleep 1
+curl -s -o /dev/null -w 'noToken=%{http_code}\n' http://127.0.0.1:8095/
+# 预期：noToken=401
+```
+
+### 第 3 步：让 nginx 在转发前先校验
+
+```bash
+sudo tee /etc/nginx/conf.d/auth-lab.conf > /dev/null <<'EOF'
+server {
+    listen 8096;
+    server_name _;
+
+    location /api/ {
+        auth_request /_verify;
+        auth_request_set $user $upstream_http_x_user;
+        auth_request_set $role $upstream_http_x_role;
+
+        proxy_set_header X-User $user;
+        proxy_set_header X-Role $role;
+        proxy_pass http://127.0.0.1:8091;
+    }
+
+    location = /_verify {
+        internal;
+        proxy_pass http://127.0.0.1:8095/;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Authorization $http_authorization;
+    }
+}
+EOF
+sudo nginx -t && sudo nginx -s reload
+
+TOKEN=$(python3 mkjwt.py user)
+echo "--- 无 token"
+curl -s -o /dev/null -w 'anon=%{http_code}\n' http://127.0.0.1:8096/api/
+echo "--- 有 token"
+curl -s -o /dev/null -w 'auth=%{http_code}\n' -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8096/api/
+echo "--- 篡改签名"
+curl -s -o /dev/null -w 'tampered=%{http_code}\n' -H "Authorization: Bearer ${TOKEN}x" http://127.0.0.1:8096/api/
+# 预期：anon=401 / auth=200 / tampered=401
+```
+
+### 第 4 步：JWT 的三个真实坑
+
+| 坑 | 说明 | 处置 |
+| --- | --- | --- |
+| 无法主动登出 | 签名有效就一直有效 | 短有效期 + 黑名单 |
+| `alg: none` 攻击 | 某些库接受未签名 token | 服务端固定算法白名单 |
+| 把敏感信息放 payload | payload 只是 base64，等于明文 | 只放 id/role |
+
+```bash
+python3 - <<'PY'
+import base64, json
+token = open('/dev/stdin').read().strip() if False else ''
+p = 'eyJzdWIiOiJzaHVpYmluZ3l1ZSIsInJvbGUiOiJ1c2VyIn0'
+print('payload 解码：', base64.urlsafe_b64decode(p + '==').decode())
+PY
+# 预期：payload 解码： {"sub":"shuibingyue","role":"user"} —— 明文可见
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 集群总 QPS 超阈值 | 各实例独立计数 | 限流是否集中到 Redis/网关 |
-| 限流计数不准 | 读-写非原子 | 是否用 Lua 或原子命令 |
-| 正常用户被误伤 | 按 IP 限流加 NAT 共享 | 限流键是否改为用户/租户 |
-| 伪造令牌通过校验 | 只解码未验签 | 是否校验签名与 alg |
-| 注销后仍能访问 | JWT 无状态未吊销 | 短过期机制与黑名单 |
-| 下游被重试打爆 | 网关重试放大 | 重试次数与退避策略 |
-| 突发过后持续 429 | 桶容量或速率配得过小 | 令牌桶参数与压测基线 |
-| 大请求拖慢网关 | 未限请求体大小 | client_max_body_size 配置 |
+| 限流完全不生效 | `limit_req_zone` 写在 server 里 | 必须在 `http` 块 |
+| 429 太早出现 | `burst` 太小 | 按峰值并发调 |
+| 扩容后限流失效 | 单机阈值 × 实例数 | 改集中式 |
+| 401 但 token 没到期 | 网关没转发 `Authorization` | `proxy_set_header` |
+| 401 且日志说签名错 | 密钥不一致 / 算法不同 | 对齐 secret 与 alg |
+| 登出后还能访问 | JWT 无状态 | 短 TTL + 黑名单 |
+| 慢请求把连接占满 | 只配了 `limit_req` | 加 `limit_conn` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **固定窗口当滑动窗口用**
-   现象：窗口边界出现双倍突刺，下游被瞬间打满。
-   原因：固定窗口在切换边界放行两段计数。
-   怎么避免：高流量场景用滑动窗口或令牌桶，不用简单固定计数。
+1. **只限 QPS 不限并发**
+   现象：慢接口把 worker 连接占死。
+   怎么避免：两个指令都配。
 
-2. **限流只在网关做，内部服务不做**
-   现象：绕过网关的内部调用无人限流，照样压垮下游。
-   原因：防护只放在入口一层。
-   怎么避免：关键下游在服务侧也有限流与熔断，形成多层防线。
+2. **限流按 IP 一律 5r/s**
+   现象：NAT 后一家公司共用一个出口，全被限。
+   怎么避免：按用户/API key 维度，IP 只做兜底。
 
-3. **验签不校验 alg**
-   现象：`alg: none` 或换弱算法的令牌被放行。
-   原因：网关接受 header 声明的算法。
-   怎么避免：验签强制指定预期算法，拒绝 none 与未配置算法。
+3. **JWT 里放权限明细**
+   现象：改权限要等 token 过期。
+   怎么避免：token 只放身份，权限查缓存。
 
-4. **JWT 长期有效存 localStorage**
-   现象：一次 XSS 令牌被盗，长期可用。
-   原因：令牌有效期长且难吊销。
-   怎么避免：短过期加 refresh，敏感操作必要时加黑名单，令牌存储防 XSS。
+4. **`alg` 不校验**
+   现象：`alg:none` 直接绕过。
+   怎么避免：固定算法白名单。
 
-5. **重试不带退避**
-   现象：下游抖动时各请求同时重试，把下游打挂。
-   原因：重试无退避与次数上限。
-   怎么避免：重试加指数退避与最大次数，网关统一超时策略。
+5. **限流阈值拍脑袋**
+   现象：要么误伤要么没用。
+   怎么避免：先压测出单机容量，再按 70% 设阈值。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 限流集中化（Redis 原子脚本或专用网关）
-[ ] 限流键按用户/租户/接口，不只看 IP
-[ ] 令牌桶容量与速率按压测结果定
-[ ] 算法匹配场景：突发用令牌桶，匀速用漏桶
-[ ] JWT 强制验签，拒绝 alg=none
-[ ] 验签校验 exp/nbf，过期令牌拒绝
-[ ] JWT 短过期 + 刷新机制 + 必要黑名单
-[ ] 租户配额独立计数，超配额返回 429
-[ ] 网关统一超时、限体积、重试带退避上限
-[ ] 访问日志带 traceId，链路可追
-```
+**要点**
+
+- `limit_req` 管速率，`limit_conn` 管并发，缺一不可；
+- `burst` + `nodelay` ≈ 令牌桶，不加 `nodelay` ≈ 漏桶排队；
+- 单机限流的总量 = 阈值 × 实例数，必须集中式或按实例分摊；
+- JWT 证明"我签的"，不证明"他现在还有权限"；
+- 鉴权失败要能区分 401（没身份）与 403（有身份没权限）。
+
+**练习**
+
+1. 把 `rate` 改成 `1r/s`、`burst=0`，记录第几个请求开始 429。
+2. 用 `limit_conn 1` + 慢后端，观察 503 出现的时间点。
+3. 用两个 nginx 实例复现"总量翻倍"，再写一句结论。
+4. 造一个 `exp` 已过期的 JWT，验证网关返回 401 且 `X-Auth-Error` 为"已过期"。
+5. 给 `verify.py` 加角色校验（只允许 `admin`），用 `mkjwt.py admin` 与 `user` 各验证一次。
