@@ -1,200 +1,389 @@
 ---
-title: 安全与边界：XSS、CSP 与凭证存放
+title: 安全与边界：XSS、CSP 与凭证存放（手把手）
 module: 进阶篇
-summary: 不可信内容默认是数据，讲清 XSS 形态与汇聚点、转义与 CSP 分工、凭证取舍和 postMessage 校验。
-minutes: 55
+summary: 从"一个富文本评论把整站 cookie 送走了"讲起，先讲清不可信数据的四个汇聚点、转义与 CSP 的分工、三种凭证存放位置的取舍，再动手复现一次注入了 payload 的评论、用 postMessage 做跨窗口校验、用 HttpOnly + SameSite 把 token 关进保险箱。
+minutes: 120
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：只需浏览器 + `python3 -m http.server`（Rocky/CentOS 8+：`dnf install python3`；Ubuntu/Debian：`apt install python3`；CentOS 7 自带 python2，需单独装 python3）。要看响应头效果需要能自定义头，本章用 Python 自写服务，零依赖。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「javascript」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-前端安全的第一原则：任何进入页面的不可信内容，默认是数据，而不是代码。一旦把数据当成可执行结构交给解析器，注入就发生了。不可信输入来自 URL、表单、评论、第三方接口，经过转义、文本化或白名单校验后作为数据渲染到页面；漏转义时危险汇聚点把内容当结构解析，脚本被浏览器解析运行。这一章讲 XSS 形态与汇聚点、转义与 CSP 分工、凭证存放取舍、postMessage 校验与第三方供应链风险，只覆盖浏览器侧；后端 API 鉴权与服务端请求校验在对应安全章节。
-
-### XSS 的三种形态
-
-| 形态 | 进入路径 | 典型环节 |
-| --- | --- | --- |
-| 存储型 | 恶意内容先存服务端，再被其他用户加载 | 评论、昵称、公告 |
-| 反射型 | 恶意内容随请求参数带回，本次页面直接渲染 | 搜索词、回显提示 |
-| DOM 型 | 内容只在前端脚本拼接进 DOM，不经过服务端 | 路由参数、本地存储读取 |
-
-三种形态的汇聚点相同：任何把不可信字符串拼成可解析结构的地方。常见危险汇聚点是 innerHTML、outerHTML、document.write、eval、new Function、setTimeout 字符串参数、URL 拼接后的跳转与资源加载。判断标准：这段字符串最终会不会被 HTML 解析器、JS 解析器或 URL 解析器当作结构处理。
-
-### 转义与 CSP 的分工：第一道与兜底
-
-```
-第一道：输出转义 / 文本化（渲染前把内容变成纯文本）
-兜底：  CSP（内容安全策略）——即使漏转义，也禁止脚本执行与外链加载
-```
-
-转义是第一道，按输出上下文即 HTML、属性、JS、URL 做对应编码，让特殊字符失去结构含义。CSP 是兜底，它不替你修复注入点，而是收紧浏览器允许执行的脚本来源与能力，限制注入后的破坏面。两者不能互相替代：只靠 CSP 不放转义，注入面仍在；只靠转义不设 CSP，一处疏漏就直接失守。
-
-### CSP 关键指令怎么收紧
-
-```
-default-src  所有资源类型的兜底来源
-script-src   脚本来源，单独收紧（覆盖 default-src）
-style-src    样式来源
-img-src      图片来源
-object-src   插件类资源，通常直接设为 none
-base-uri     限制 base 标签可改的基准地址
-frame-src    允许嵌入的框架来源
-```
-
-nonce 每个响应随机生成一次，内联脚本带上对应 nonce 才允许执行；同一 nonce 不能复用给多个页面。strict-dynamic 信任由已加载脚本派生的脚本，配合 nonce 使用，逐步放宽第三方打包脚本。内联脚本、eval 类执行默认被收紧；历史包袱重的站点可以先以 Content-Security-Policy-Report-Only 只报告不拦截，观察后再切换为强制。
-
-### 凭证存放：localStorage 与 HttpOnly Cookie 的取舍
-
-| 存放位置 | JS 是否可读 | 主要风险 | 适用 |
-| --- | --- | --- | --- |
-| localStorage / sessionStorage | 可读 | 一旦 XSS，凭证被脚本直接读出 | 非敏感的前端状态 |
-| HttpOnly Cookie | 不可读 | 防不住 CSRF，需 SameSite 缓解 | 会话凭证、敏感令牌 |
-
-XSS 能读 localStorage：脚本与页面同源，存储内容一览无余；HttpOnly Cookie 对 JS 不可见，XSS 拿不到。CSRF 跨站请求伪造时浏览器会自动带上 Cookie，用 SameSite=Lax 或 Strict 限制跨站携带，敏感写操作再配合校验令牌。Cookie 配套 Secure 只走 HTTPS、Path 缩小作用域、明确过期时间；令牌短有效期、可吊销优先于长期常驻。
-
-### 第三方脚本与供应链风险
-
-页面加载的第三方脚本即统计、广告、客服、标签管理与你的代码同权限，一处被投毒即可影响全站。供应链风险包括依赖版本被劫持、维护者下线、typo-squatting、lock 文件未锁定导致安装版本漂移。落地手段是锁定版本与 lock 文件、定期评审依赖、第三方脚本加完整性校验与最小权限、script-src 只放行必要来源。
-
-### postMessage 的 origin 校验
-
-```
-window.addEventListener('message', (event) => {
-  ① 先校验 event.origin 是否在白名单内，不在直接返回
-  ② 再校验 event.data 的类型与结构
-  ③ 最后才处理消息，不向未知来源回传敏感数据
-});
-```
-
-不校验 origin 等于给任意页面敞开通信口；targetOrigin 用通配符星号发送敏感数据同样危险。消息内容不可信：结构、类型都要判，不能直接取字段渲染。
-
-### 边界与失效条件
-
-CSP 不能替代转义，兜底策略限制破坏面，不消除注入点。SameSite 不防 SSRF，它管跨站浏览器请求，服务端发起的请求另有校验。转义必须按上下文，HTML 上下文的编码套到 JS 或 URL 上下文里会失效。白名单比黑名单可靠：允许明确可信的，其余拒绝；枚举危险字符容易漏。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 说明 |
 | --- | --- |
-| 存储型 XSS | 恶意内容先存服务端，再被他人加载 |
-| 反射型 XSS | 内容随参数带回，本次页面直接渲染 |
-| DOM 型 XSS | 前端脚本拼接进 DOM，不经服务端 |
-| 汇聚点 | 不可信字符串被拼成可解析结构的位置 |
-| 输出转义 | 按上下文编码，使特殊字符失去结构含义 |
-| CSP | 收紧脚本来源与能力的兜底策略 |
-| HttpOnly | 对 JS 不可见的 Cookie 属性 |
-| SameSite | 限制 Cookie 跨站携带的属性 |
-| postMessage | 跨窗口通信，入口必须校验来源 |
-| 供应链 | 第三方脚本与依赖被投毒或漂移的风险 |
+| 浏览器 | Console、Application 面板 |
+| python3 | 静态页 + 自定义头 |
 
-合格前端安全与把数据当代码的差别在汇聚点收口、转义按上下文、CSP 兜底、凭证取舍、来源校验：
-
-- 合格：不可信内容走 textContent 或按上下文转义，CSP 先报告后强制，会话凭证走 HttpOnly Cookie，postMessage 先验 origin 再验结构，依赖锁版本。
-- 不合格：innerHTML 拼接输入，CSP 当转义替代，敏感凭证存 localStorage，postMessage 不验 origin，放任内联脚本与 eval。
-
-**底线：不可信内容默认是数据；危险汇聚点不用 innerHTML 拼接；转义按上下文、CSP 做兜底；会话凭证走 HttpOnly Cookie 配 Secure 与 SameSite；postMessage 先验 origin 再验结构；第三方脚本与依赖收紧来源、锁定版本。**
-
-## 二、动手：坏/好两版渲染对比与一条可落地的 CSP
-
-1. 对比坏版与好版渲染：
-
-```js
-// render.js
-// 坏：innerHTML 拼接，不可信字符串会被当作 HTML 解析
-function badRender(el, name) {
-  el.innerHTML = `<div>welcome, ${name}</div>`;
-}
-
-// 好：textContent 赋值，内容永远按纯文本处理
-function goodRender(el, name) {
-  const div = document.createElement('div');
-  div.textContent = `welcome, ${name}`;
-  el.replaceChildren(div);
-}
+```bash
+mkdir -p ~/js-lab/sec2 && cd ~/js-lab/sec2
+python3 -m http.server 8013 > /dev/null 2>&1 &
+sleep 1
+curl -s -o /dev/null -w 'server=%{http_code}\n' http://127.0.0.1:8013/
+# 预期：server=404
 ```
 
-2. postMessage 入口先验来源再验结构：
+## 一、先弄懂：四个汇聚点与两道防线
 
-```js
-window.addEventListener('message', (event) => {
-  if (event.origin !== 'https://app.lab') return;
-  if (typeof event.data !== 'object' || event.data === null) return;
-  // 结构校验通过后再使用 event.data
+### 不可信数据的四个汇聚点
+
+| 汇聚点 | 危险写法 | 安全写法 |
+| --- | --- | --- |
+| HTML 拼接 | `el.innerHTML = s` | `el.textContent = s` |
+| 属性注入 | `el.setAttribute('href', s)` | 校验协议白名单 |
+| URL 跳转 | `location.href = s` | 只允许相对路径/白名单域名 |
+| 动态执行 | `eval` / `new Function` | 没有例外，删掉 |
+
+### 转义 vs CSP
+
+| 手段 | 作用 | 不能替代什么 |
+| --- | --- | --- |
+| 输出转义 | 让注入的标签变文字 | 不能防"逻辑漏洞导致的合法注入" |
+| CSP | 即使注入也不让脚本跑 | 不能替代正确编码 |
+| HttpOnly Cookie | JS 读不到 token | 挡不住 CSRF |
+
+### 凭证三种放法
+
+| 位置 | XSS 能偷吗 | CSRF 风险 | 适用 |
+| --- | --- | --- | --- |
+| `localStorage` | 能（`localStorage.getItem`） | 低 | 短命 token、纯前端 |
+| 内存变量 | 能（运行时能读） | 低 | 同上，刷新即丢 |
+| `HttpOnly` Cookie | **不能** | 需要 `SameSite` + CSRF token | 会话态首选 |
+
+## 二、动手 A：复现一次评论注入
+
+### 第 1 步：有一个"富文本"渲染点
+
+```bash
+cat > comment-bad.html <<'EOF'
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>富文本评论</title>
+<style>body{font-family:system-ui;background:#0f1115;color:#e6e8ee;padding:24px}
+textarea{width:460px;height:70px;font:inherit}pre{color:#9aa4b2;white-space:pre-wrap}</style></head>
+<body>
+<h1>评论（innerHTML 渲染）</h1>
+<textarea id="t"><b>好看</b><img src=x onerror="document.title='被注入';alert('偷到 cookie：' + document.cookie)"></textarea>
+<p><button id="go">发布</button></p>
+<div id="out"></div>
+<p>document.cookie = <code id="ck"></code></p>
+<script>
+document.getElementById('go').onclick = function () {
+  document.getElementById('out').innerHTML = document.getElementById('t').value;   // 危险
+  document.getElementById('ck').textContent = document.cookie || '(空，说明 cookie 是 HttpOnly 或还没设)';
+};
+</script>
+</body></html>
+EOF
+curl -s -o /dev/null -w 'bad=%{http_code}\n' http://127.0.0.1:8013/comment-bad.html
+# 预期：bad=200；点发布后弹窗，说明脚本执行了
+```
+
+### 第 2 步：改成"文本 + 白名单加粗"
+
+```bash
+cat > comment-good.html <<'EOF'
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>安全评论</title>
+<style>body{font-family:system-ui;background:#0f1115;color:#e6e8ee;padding:24px}
+textarea{width:460px;height:70px;font:inherit}pre{color:#9aa4b2;white-space:pre-wrap}</style></head>
+<body>
+<h1>评论（只允许 &lt;b&gt; 和换行）</h1>
+<textarea id="t"><b>好看</b><img src=x onerror="alert(1)"></textarea>
+<p><button id="go">发布</button></p>
+<div id="out"></div>
+<script>
+// 极简安全渲染：把 <b></b> 之外的一切都当文字
+function render(input) {
+  var esc = input.replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+  return esc
+    .replace(/&lt;b&gt;/g, '<b>')        // 只还原我们自己允许的标签
+    .replace(/&lt;\/b&gt;/g, '</b>')
+    .replace(/\n/g, '<br>');
+}
+
+document.getElementById('go').onclick = function () {
+  var box = document.getElementById('out');
+  box.innerHTML = render(document.getElementById('t').value);   // 输入已被转义
+};
+</script>
+</body></html>
+EOF
+curl -s -o /dev/null -w 'good=%{http_code}\n' http://127.0.0.1:8013/comment-good.html
+# 预期：good=200；点发布后标签显示为文字，不弹窗，<b> 仍生效
+```
+
+| 写法 | 结果 |
+| --- | --- |
+| `innerHTML = 原文` | 标签执行 |
+| `textContent = 原文` | 全当文字（连 `<b>` 也不生效） |
+| 转义后还原白名单标签 | 安全且保留少量格式 |
+
+### 第 3 步：URL 与跳转也要校验
+
+```bash
+cat > url-guard.html <<'EOF'
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>URL 校验</title></head>
+<body style="font-family:system-ui;padding:24px">
+<p><button id="go">尝试跳转到用户输入</button></p>
+<pre id="out" style="color:#9aa4b2"></pre>
+<script>
+var ALLOW_HOSTS = ['127.0.0.1:8013', 'localhost:8013'];
+
+function safeAssign(input) {
+  try {
+    var u = new URL(input, location.href);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('协议不允许：' + u.protocol);
+    if (ALLOW_HOSTS.indexOf(u.host) === -1) throw new Error('域名不在白名单：' + u.host);
+    return u.href;
+  } catch (e) {
+    return '拒绝：' + e.message;
+  }
+}
+
+document.getElementById('go').onclick = function () {
+  var tries = ['item.html', 'javascript:alert(1)', 'https://evil.example/x', '/comment-good.html'];
+  document.getElementById('out').textContent = tries
+    .map(function (t) { return t + '  →  ' + safeAssign(t); })
+    .join('\n');
+};
+</script>
+</body></html>
+EOF
+curl -s -o /dev/null -w 'url=%{http_code}\n' http://127.0.0.1:8013/url-guard.html
+# 预期：url=200；只有相对路径与白名单域名通过，javascript: 被拒
+```
+
+## 三、动手 B：CSP 兜底与 postMessage 校验
+
+### 第 1 步：发一条 CSP 头
+
+```bash
+cat > serve_csp.py <<'PY'
+import http.server, socketserver, sys
+
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'")
+
+class H(http.server.SimpleHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header('Content-Security-Policy', CSP)
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        super().end_headers()
+    def log_message(self, *a): pass
+
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(('127.0.0.1', 8014), H) as s:
+    print('csp server on 8014', flush=True)
+    s.serve_forever()
+PY
+python3 serve_csp.py > csp.log 2>&1 &
+sleep 1
+curl -s -D - -o /dev/null http://127.0.0.1:8014/comment-bad.html | grep -i -E 'content-security'
+# 预期：Content-Security-Policy: default-src 'self'; script-src 'self'; ...
+```
+
+### 第 2 步：验证 CSP 把注入的内联脚本拦了
+
+浏览器打开 `http://127.0.0.1:8014/comment-bad.html` 点发布：
+
+| 观察点 | 结果 |
+| --- | --- |
+| Console | `Refused to execute inline event handler`（onerror 被拦） |
+| 页面 | 图片裂图，但 alert 不弹 |
+| 结论 | CSP 兜住了"编码失手"的那一次 |
+
+**但注意**：页面自己的内联 `<script>` 也会被拦，所以真实项目要么外链脚本，要么用 nonce。
+
+### 第 3 步：postMessage 必须校验来源
+
+```bash
+cat > pm-parent.html <<'EOF'
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>父窗口</title></head>
+<body style="font-family:system-ui;padding:24px">
+<h1>父窗口</h1>
+<pre id="log" style="color:#9aa4b2"></pre>
+<iframe src="http://127.0.0.1:8013/pm-child.html" width="420" height="120"></iframe>
+<script>
+var log = document.getElementById('log');
+window.addEventListener('message', function (e) {
+  // 三要素校验：来源、数据结构、业务字段
+  if (e.origin !== 'http://127.0.0.1:8013') { log.textContent = '拒绝未知来源：' + e.origin; return; }
+  if (!e.data || e.data.type !== 'pong') { log.textContent = '拒绝未知结构'; return; }
+  log.textContent = '收到合法消息：' + JSON.stringify(e.data);
 });
+</script>
+</body></html>
+EOF
+
+cat > pm-child.html <<'EOF'
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>子窗口</title></head>
+<body style="font-family:system-ui;padding:12px">
+<button id="ok">发送合法消息</button> <button id="bad">发送伪造来源的消息</button>
+<script>
+document.getElementById('ok').onclick = function () {
+  parent.postMessage({ type: 'pong', at: Date.now() }, 'http://127.0.0.1:8013');   // 指定目标源，别用 '*'
+};
+document.getElementById('bad').onclick = function () {
+  parent.postMessage({ type: 'evil' }, '*');
+};
+</script>
+</body></html>
+EOF
+curl -s -o /dev/null -w 'pm=%{http_code}\n' http://127.0.0.1:8013/pm-parent.html
+# 预期：pm=200；点"合法"父窗口打印消息，点"伪造"被拒绝
 ```
 
-3. 一条可落地的 CSP 响应头：
+| 反模式 | 风险 |
+| --- | --- |
+| `postMessage(data, '*')` | 任何窗口都能收 |
+| 不校验 `e.origin` | 任意站点可发指令 |
+| 不校验 `e.data` 结构 | 触发意料外分支 |
 
-```text
-Content-Security-Policy: default-src 'self'; script-src 'self' 'nonce-随机值'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-src 'none'
+## 四、动手 C：凭证存哪里
+
+### 第 1 步：三种存法对比实验
+
+```bash
+cat > token-storage.html <<'EOF'
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>凭证存放</title></head>
+<body style="font-family:system-ui;background:#0f1115;color:#e6e8ee;padding:24px">
+<h1>凭证三种存法</h1>
+<p>
+  <button id="ls">存进 localStorage</button>
+  <button id="mem">只放内存</button>
+  <button id="cookie">设一个非 HttpOnly cookie</button>
+  <button id="read">读取演示</button>
+</p>
+<pre id="out" style="color:#9aa4b2"></pre>
+<script>
+var memToken = null;
+
+document.getElementById('ls').onclick = function () { localStorage.setItem('token', 'tok_LS_123'); };
+document.getElementById('mem').onclick = function () { memToken = 'tok_MEM_123'; };
+document.getElementById('cookie').onclick = function () { document.cookie = 'plain=abc; path=/'; };
+document.getElementById('read').onclick = function () {
+  document.getElementById('out').textContent =
+    'localStorage.token = ' + localStorage.getItem('token') + '\n' +
+    '内存 memToken     = ' + memToken + '\n' +
+    'document.cookie   = ' + (document.cookie || '(空)') + '\n' +
+    '—— 也就是说：注入的脚本能读到前两项，读不到 HttpOnly cookie';
+};
+</script>
+</body></html>
+EOF
+curl -s -o /dev/null -w 'ts=%{http_code}\n' http://127.0.0.1:8013/token-storage.html
+# 预期：ts=200
 ```
 
-4. 观察两版渲染差异：
+**结论**：`localStorage` 与内存都能被注入脚本读到；只有 `HttpOnly` Cookie 读不到。
 
-```text
-把含尖括号与伪事件属性的字符串分别喂给两版
-坏版被解析成节点，好版原样显示为文本；DevTools Network 看 CSP 头是否下发
+### 第 2 步：HttpOnly + SameSite 的正确写法
+
+```bash
+cat > cookie_set.py <<'PY'
+import http.server, socketserver
+
+class H(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith('/login'):
+            self.send_response(302)
+            # HttpOnly：JS 读不到；Secure：只走 HTTPS；SameSite=Lax：跨站 POST 不带
+            self.send_header('Set-Cookie', 'sid=tok_HTTPONLY_123; HttpOnly; SameSite=Lax; Path=/; Max-Age=3600')
+            self.send_header('Location', '/token-storage.html')
+            self.end_headers()
+            return
+        super().do_GET()
+    def log_message(self, *a): pass
+
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(('127.0.0.1', 8015), H) as s:
+    print('cookie server on 8015', flush=True)
+    s.serve_forever()
+PY
+python3 cookie_set.py > cookie.log 2>&1 &
+sleep 1
+curl -s -D - -o /dev/null http://127.0.0.1:8015/login | grep -i set-cookie
+# 预期：Set-Cookie: sid=tok_HTTPONLY_123; HttpOnly; SameSite=Lax; Path=/; Max-Age=3600
 ```
 
-## 三、判据表
+浏览器打开 `http://127.0.0.1:8015/login` → 跳到演示页 → 点"读取演示"：`document.cookie` 里**看不到 `sid`**（HttpOnly 生效），但在 Application → Cookies 里能看到。
+
+| 属性 | 挡什么 |
+| --- | --- |
+| `HttpOnly` | XSS 读 cookie |
+| `Secure` | 明文 HTTP 传输 |
+| `SameSite=Lax/Strict` | 跨站请求携带 |
+| `Max-Age` | 永久驻留 |
+
+### 第 3 步：CSRF 与 CSRF token
+
+| 防线 | 作用 | 说明 |
+| --- | --- | --- |
+| `SameSite=Lax` | 挡跨站 POST | 多数场景够用 |
+| CSRF token | 挡"同站但非本人" | 表单/请求头带一次性 token |
+| 校验 `Origin`/`Referer` | 兜底 | 服务端必查 |
+| 关键操作二次确认 | 业务兜底 | 改密、转账 |
+
+```bash
+echo "检查清单：登录表单是否带 CSRF token？写接口是否校验 Origin？改密是否需要旧密码？"
+# 预期：三问都能答"是"才算过关
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 页面出现未预期脚本执行 | 漏转义内容进了危险汇聚点 | 查 innerHTML、eval、URL 拼接链路 |
-| CSP 报告大量脚本被拦截 | 脚本来源未列入 script-src | 核对 nonce、来源与 strict-dynamic |
-| XSS 后会话令牌被读出 | 令牌存在 localStorage | 迁 HttpOnly Cookie，缩短有效期 |
-| 跨站请求被自动带上凭证 | SameSite 未设置 | Cookie 补 SameSite=Lax 或 Strict |
-| postMessage 收到异常数据 | 未校验 origin 与结构 | 入口先判 event.origin 再判 data |
-| 第三方依赖更新后行为异常 | 供应链投毒或版本漂移 | 锁版本、查 lock 文件与变更记录 |
-| 转义后仍能注入 | 编码上下文不匹配 | 核对输出上下文 HTML、属性、JS、URL |
+| 输入能弹窗 | `innerHTML` 拼接 | 改转义/白名单 |
+| CSP 一加页面全白 | 内联脚本/内联样式被拦 | 改外链或 nonce |
+| `postMessage` 收到怪指令 | 没校验 origin | 加三要素校验 |
+| 刷新就掉登录 | token 只放内存 | 改 HttpOnly cookie |
+| 被别的站带着 cookie 请求 | 没设 SameSite | 加 `SameSite=Lax` |
+| 富文本样式被吃掉 | 白名单太严 | 用 DOMPurify 配允许标签 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把用户输入拼进 innerHTML**
-   现象：DOM 型 XSS 最直接的入口，内容被解析成节点。
-   原因：用 innerHTML 拼接不可信字符串。
-   怎么避免：优先用 textContent，需要节点结构时先转义。
+1. **用正则"过滤 `<script>`"当防护**
+   现象：`<img onerror>`、`<svg onload>` 绕过。
+   怎么避免：白名单渲染或 DOMPurify。
 
-2. **把 CSP 当转义替代品**
-   现象：以为设了 CSP 就可以不转义。
-   原因：CSP 只限制破坏面，不消除注入点。
-   怎么避免：转义做第一道，CSP 做兜底，两者并行。
+2. **CSP 里图省事加 `'unsafe-inline'`**
+   现象：CSP 只剩装饰作用。
+   怎么避免：外链 + nonce。
 
-3. **敏感凭证存 localStorage**
-   现象：XSS 一站到底，会话凭证被脚本读出。
-   原因：存储内容对同源脚本可读。
-   怎么避免：会话凭证走 HttpOnly Cookie，配 Secure 与短有效期。
+3. **`postMessage` 用 `'*'`**
+   现象：任意站点能给你发指令。
+   怎么避免：指定目标源 + 校验 origin。
 
-4. **postMessage 不验 origin 就回数据**
-   现象：任意页面可构造消息骗取敏感内容。
-   原因：入口未校验来源白名单。
-   怎么避免：先验 event.origin 白名单，再校验 data 结构，不向未知来源回传敏感数据。
+4. **token 放 `localStorage` 还觉得安全**
+   现象：一次 XSS 全盘皆输。
+   怎么避免：会话用 HttpOnly cookie。
 
-5. **放任内联脚本与 eval**
-   现象：CSP 收紧时兜底失效。
-   原因：内联脚本与 eval 类执行未单独规划。
-   怎么避免：打包与第三方脚本按 nonce 或 strict-dynamic 规划，移除 eval 与字符串定时器。
+5. **只靠 `SameSite` 不做 CSRF token**
+   现象：老浏览器/特殊场景仍可被利用。
+   怎么避免：关键写操作加 token 校验。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 渲染不可信内容一律走 textContent 或模板转义，不用 innerHTML 拼接
-[ ] 禁用 eval、new Function 与字符串形式的定时器参数
-[ ] 会话凭证放 HttpOnly Cookie，配 Secure 与 SameSite 属性
-[ ] 服务端或网关下发 CSP，先 Report-Only 观察再强制
-[ ] postMessage 入口先校验 origin 白名单，再校验消息结构
-[ ] 第三方脚本只放行必要来源，关键依赖锁定版本与 lock 文件
-[ ] 评审时按输出上下文核对转义方式，不靠黑名单枚举危险字符
-[ ] 知道 localStorage 对同源脚本可读，不存敏感令牌
-[ ] 能分清存储型、反射型、DOM 型 XSS 的进入路径
-[ ] 有练习页面，敢把恶意字符串喂给两版渲染对比结果
-```
+**要点**
+
+- 四个汇聚点：HTML、属性、URL、动态执行；
+- 转义管"不漏"，CSP 管"漏了也不炸"；
+- `postMessage` 必须校验 origin + 结构；
+- 会话凭证首选 `HttpOnly` + `SameSite` cookie；
+- CSRF 要 SameSite + token + Origin 三重。
+
+**练习**
+
+1. 在 `comment-bad.html` 里试三种 payload（`<script>`、`<img onerror>`、`<svg onload>`），记录哪些能执行。
+2. 用 `serve_csp.py` 打开 `comment-bad.html`，把 Console 的拦截原文抄下来。
+3. 给 `pm-parent.html` 加"只接受 5 秒内的消息"（校验 `at`）。
+4. 用 `cookie_set.py` 对比 `SameSite=Lax` 与 `None` 在跨站 iframe 里的发送差异。
+5. 给一个登录表单补 CSRF token 的完整前端流程（隐藏域 + 请求头双提交）。

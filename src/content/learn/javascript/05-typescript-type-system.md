@@ -1,197 +1,326 @@
 ---
-title: TypeScript 类型系统：结构类型、收窄与 any 的边界
+title: TypeScript 类型系统：结构类型、收窄与 any 的边界（手把手）
 module: 进阶篇
-summary: 类型编译后消失，结构类型匹配、控制流收窄，unknown 与 any 的边界及 as 与 satisfies 取舍。
-minutes: 55
+summary: 从"接口明明有字段，为什么传进去还是报错"讲起，先弄清类型在编译后全部消失、结构类型只看形状、联合类型靠控制流收窄，再动手用 tsc 逐条验证、把 any 换成 unknown 并加守卫、用 satisfies 保住字面量推断、最后开 strict 把坑一次扫干净。
+minutes: 125
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：需要 Node 18+ 才能用最新版 TypeScript。Rocky/CentOS 8+：`dnf module install nodejs:20`；Ubuntu 22.04 自带 Node 12（TS 5 跑不动），需 NodeSource/nvm；Debian 12 自带 Node 18 可用；CentOS 7 必须 NodeSource。国内装包慢先设镜像 `npm config set registry https://registry.npmmirror.com`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「javascript」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+| 项目 | 说明 |
+| --- | --- |
+| Node 18+ | 跑 tsc |
+| typescript | 本地 `npm i -D typescript` |
 
-## 一、先弄懂它是什么
+```bash
+mkdir -p ~/ts-lab/types && cd ~/ts-lab/types
+npm init -y > /dev/null
+npm i -D typescript@5 > /dev/null 2>&1
+npx tsc -v
+# 预期：Version 5.x.x
+```
 
-TypeScript 的类型是一套编译期检查系统：编译产物里一个类型都不会剩下，运行时不存在类型信息。源码经 tsc 或构建工具做类型检查（推断、收窄、报错），输出纯 JavaScript 产物，interface、type、泛型标注全部被擦除；浏览器或 Node 运行时，类型既不参与判断，也不抛类型错误。这一点决定了整条学习路径：类型能拦住的是写代码那一刻的形状错误；跨进程、跨网络、跨第三方库进来的数据，类型标注再漂亮，运行时照样可能不是那个形状。
+## 一、先弄懂：类型只是编译期的事
 
-### 类型在运行时完全不存在
+### 关键事实表
 
-interface 与 type 只是给编译器看的形状约定，不会生成任何运行时代码。类型标注不做运行时校验：传进来一个多字段、少字段、字段类型不符的对象，JS 引擎不会拦。真正在运行时起作用的只有少数带运行时语义的构造（如 enum、namespace），不要把它们当成类型校验工具。JSON 解析结果、第三方响应、URL 参数进入边界处，必须补运行时校验。
+| 事实 | 后果 |
+| --- | --- |
+| 类型编译后全部擦除 | 运行时没有类型检查，外部数据仍要验证 |
+| 结构类型（看形状不看名字） | 字段齐全就能互相赋值 |
+| 类型收窄靠控制流 | `typeof`/`in`/判空后类型变窄 |
+| `any` 关闭检查 | 一路污染到调用方 |
+| `unknown` 强制先验证 | 更安全，但每次用前要收窄 |
 
-### 结构化类型与名义类型
+### 顶层类型关系
 
-TypeScript 采用结构化类型（structural typing，俗称鸭子类型）：两个类型只要成员形状对得上，就互相兼容，不看名字。
+```text
+any    → 关闭一切检查（危险）
+unknown → 必须先收窄（安全版 any）
+never  → 不可能有值（用于穷尽检查）
+void   → 无返回值
+```
 
-| 对比项 | 结构化类型（TS） | 名义类型（Java/C# 等） |
-| --- | --- | --- |
-| 兼容依据 | 成员形状是否一致 | 类型名是否相同或有继承关系 |
-| 同名不同类 | 形状一致即可互传 | 必须显式继承或实现 |
-| 典型风险 | 两个无关对象被误判等价 | 为兼容不得不写继承层级 |
-| 典型收益 | 传字面量对象不用先声明类 | 类型边界更严格、可追溯 |
+## 二、动手 A：结构类型与类型擦除
 
-两个容易被忽略的机制：声明合并，同名 interface 会自动合并成员而不是覆盖，重复定义时字段叠加，排查问题先搜全项目同名声明；品牌类型绕过结构兼容，敏感类型需要在结构里塞一个不可伪造的标识（unique symbol 或私有字段），否则任何同形状对象都能蒙混过关。
+### 第 1 步：字段齐就能赋值
 
-### 泛型的约束与推断顺序
+```bash
+mkdir -p src
+cat > src/structural.ts <<'EOF'
+interface Point { x: number; y: number }
 
-泛型解决把类型当参数传递的问题：函数或类型在多个成员之间复用同一个类型变量，同时保留成员之间的对应关系。推断顺序：先从实参推断类型变量，再用约束 extends 检查是否满足，最后把推断结果带回返回值。约束限定类型变量必须具备的能力；推断失败时编译器不会自动收窄成具体类型，常退回约束类型或 unknown；泛型只描述编译期形状，不能约束运行时取值范围，那要靠运行时校验。
+const q = { x: 3, y: 4, z: 5 };          // 多一个 z，但先赋给了变量
 
-### 收窄：依赖控制流与类型守卫
+function len(pt: Point) { return Math.hypot(pt.x, pt.y); }
 
-收窄 narrowing 不是新类型，而是编译器顺着代码的控制流，把一个宽类型缩成更具体的分支类型。
+console.log(len(q));                     // 结构匹配：有 x、y 就行
 
-| 守卫写法 | 收窄依据 | 适用场景 |
-| --- | --- | --- |
-| typeof x === 'string' | 原始类型 | 字符串、数字、函数等 |
-| x instanceof Date | 原型链 | 类实例、内置对象 |
-| 'prop' in x | 属性存在性 | 联合类型按属性区分 |
-| 判别字段加 switch | 字面量联合 | 判别联合 |
+const p: Point = { x: 1, y: 2, z: 3 };   // 直接写字面量 → 多余属性检查，这行报错
+console.log(p, len(p));
+EOF
+npx tsc --noEmit --strict src/structural.ts 2>&1 | head -4
+# 预期：报 Object literal may only specify known properties（第 10 行那个字面量），其它行不报
+```
 
-收窄跟着控制流走：在 if 分支内收窄，出了分支恢复宽类型；赋值之后收窄结果作废。类型守卫函数（返回 x is T 的函数）可以把收窄逻辑复用出去，但它本身也是编译期约定，运行时不强制。
+**为什么一个报错一个不报**：对象**字面量**直接赋给带类型的变量会做"多余属性检查"；先赋给变量再传（`q`）就不检查——这就是结构类型。
 
-### unknown、any 与断言的边界
+### 第 2 步：类型运行时真的不存在
 
-| 写法 | 编译器态度 | 传播行为 |
-| --- | --- | --- |
-| unknown | 必须先收窄才能使用 | 安全：不收窄就报错 |
-| any | 关闭一切检查 | 污染：沿赋值与调用链扩散 |
-| as 断言 | 认定我比编译器懂 | 不做转换，只换标注 |
-| satisfies | 校验值符合某类型 | 保留值原本的字面量推断 |
+```bash
+cat > src/erase.ts <<'EOF'
+interface User { id: number; name: string }
 
-unknown 是安全版 any：拿到不可信数据先标 unknown，收窄成具体形状后再操作。any 会污染整条类型链，一个函数返回 any，调用方拿到 any 继续往下传，模块里再也查不出形状错误。as 只改标注不做运行时转换，raw as User 编译放行，但 raw 实际不是 User 时运行时照样取不到字段。satisfies 检查值是否符合类型，同时不把值推宽；as 是单方面覆盖，不做符合性校验。
+export function greet(u: User) { return '你好，' + u.name; }
 
-### 三条必须记住的边界
+console.log(greet({ id: 1, name: '水冰月' }));
+console.log(greet({ id: 2 } as User));       // 编译能过，运行打印 undefined
+EOF
+npx tsc --outDir dist src/erase.ts && node dist/erase.js
+# 预期：你好，水冰月 / 你好，undefined  ← 类型没拦住运行时
+```
 
-类型不防运行时注入：JSON 解析结果、第三方响应、URL 参数进入边界处必须补运行时校验。断言不是校验：as 掩盖的错误只会后移到运行时，且更难定位。结构类型在跨边界不可靠：离开当前编译单元后，形状约定没有强制力，敏感标识要靠品牌类型或运行时守卫兜底。
+**结论**：类型不校验外部数据。接口返回值、`JSON.parse` 结果、表单输入都要**运行时验证**。
 
-合格类型使用与被类型拖住的差别在收窄位置、断言克制、any 治理与边界校验：
+### 第 3 步：加一层运行时守卫
 
-- 合格：不可信入口先 unknown，字面量用 satisfies 校验，判别联合穷尽兜底，跨边界补守卫。
-- 不合格：为消报错滥用 as，返回 any 向下污染，把接口当运行时校验，结构类型下误判对象等价。
+```bash
+cat > src/guard.ts <<'EOF'
+type User = { id: number; name: string };
 
-**底线：类型编译后擦除；跨边界数据补运行时校验；优先 unknown 不用 any；as 只在确知形状时用；satisfies 保留字面量推断；收窄随控制流；敏感标识用品牌类型兜底。**
+function isUser(v: unknown): v is User {
+  return typeof v === 'object' && v !== null
+    && typeof (v as any).id === 'number'
+    && typeof (v as any).name === 'string';
+}
 
-## 二、动手：判别联合收窄、satisfies 校验配置与 as 的掩盖效果
+function greet(input: unknown) {
+  if (!isUser(input)) return '数据不合法：缺少 name 或 id';
+  return '你好，' + input.name;
+}
 
-1. 判别联合与穷尽兜底：
+console.log(greet({ id: 1, name: '水野亚美' }));
+console.log(greet({ id: 2 }));
+EOF
+npx tsc --outDir dist src/guard.ts && node dist/guard.js
+# 预期：你好，水野亚美 / 数据不合法：缺少 name 或 id
+```
 
-用判别字段 switch 收窄联合成员，default 分支把 s 赋给 never，一旦新增成员漏写 case 立刻报错。
+## 三、动手 B：联合类型与控制流收窄
 
-```ts
-// shape.ts
+### 第 1 步：五种收窄手法
+
+```bash
+cat > src/narrow.ts <<'EOF'
 type Shape =
-  | { kind: 'circle'; radius: number }
-  | { kind: 'rect'; width: number; height: number };
+  | { kind: 'circle'; r: number }
+  | { kind: 'rect'; w: number; h: number }
+  | { kind: 'text'; content: string };
 
 function area(s: Shape): number {
   switch (s.kind) {
-    case 'circle':
-      return Math.PI * s.radius * s.radius;
-    case 'rect':
-      return s.width * s.height;
+    case 'circle': return Math.PI * s.r ** 2;      // 这里 s 只剩 circle
+    case 'rect': return s.w * s.h;
+    case 'text': return s.content.length;
     default: {
-      const exhaustive: never = s;
-      return exhaustive;
+      const never: never = s;                      // 穷尽检查：漏一个就编译报错
+      return never;
     }
   }
 }
-```
 
-default 分支把 s 赋给 never，给 Shape 新增成员而漏写对应 case 时，这里立刻报错。
-
-2. satisfies 校验配置保留字面量：
-
-satisfies 校验对象符合 AppConfig，同时保留字面量推断；值不符合类型时编译报错。
-
-```ts
-interface AppConfig {
-  port: number;
-  host: string;
-  debug: boolean;
+function pad(v: string | number | null) {
+  if (v === null) return '空';
+  if (typeof v === 'number') return String(v).padStart(3, '0');
+  return v.toUpperCase();
 }
 
-const config = {
-  port: 3000,
-  host: 'app.lab',
-  debug: true,
-} satisfies AppConfig;
+function hasName(o: object): o is { name: string } { return 'name' in o; }
 
-// 取消注释会编译报错：port 是 string，不满足 AppConfig
-// const badConfig = { port: '8080' } satisfies AppConfig;
+console.log(area({ kind: 'circle', r: 2 }).toFixed(2));
+console.log(area({ kind: 'rect', w: 3, h: 4 }));
+console.log(pad(null), pad(7), pad('ab'));
+console.log(hasName({ name: '火野丽' }));
+EOF
+npx tsc --outDir dist src/narrow.ts && node dist/narrow.js
+# 预期：12.57 / 12 / 空 007 AB / true
 ```
 
-值看起来合理却报错，核对成员类型、可选标记与字面量；satisfies 不把值推宽，字面量类型仍保留。
+| 手法 | 例子 |
+| --- | --- |
+| 判别字段 | `s.kind === 'circle'` |
+| `typeof` | `typeof v === 'number'` |
+| `instanceof` | `e instanceof Error` |
+| `in` | `'name' in o` |
+| 自定义守卫 | `v is User` |
+| 穷尽检查 | `const _: never = s` |
 
-3. 观察 as 的掩盖效果：
-
-as 断言编译期放行，运行时不做任何形状校验；raw 若不是该形状，取字段可能得到 undefined。
-
-```ts
-const raw: unknown = JSON.parse('{"name":"robin"}');
-const user = raw as { name: string };
-console.log(user.name);
-```
+### 第 2 步：故意漏一个分支，看编译器抓不抓
 
 ```bash
-# 依赖：本地已安装 typescript（npm i -D typescript）
-npx tsc --noEmit shape.ts
+cat > src/exhaustive.ts <<'EOF'
+type Status = 'idle' | 'loading' | 'done';
+
+function label(s: Status): string {
+  switch (s) {
+    case 'idle': return '待机';
+    case 'loading': return '加载中';
+  }
+  const never: never = s;     // 漏了 'done'，这行会报错
+  return never;
+}
+EOF
+npx tsc --noEmit --strict src/exhaustive.ts 2>&1 | head -5
+# 预期：报错 Type 'string' is not assignable to type 'never'（提示你漏了 done）
 ```
 
-as 那行编译通过，但 raw 若不是该形状，运行时取 name 可能得到 undefined；去掉 as 改用守卫逐步收窄，错误才能在编译期暴露。
+## 四、动手 C：any / unknown / as / satisfies
 
-## 三、判据表
+### 第 1 步：any 怎么污染全链路
+
+```bash
+cat > src/any-poison.ts <<'EOF'
+function parseBad(json: string): any { return JSON.parse(json); }
+function parseGood(json: string): unknown { return JSON.parse(json); }
+
+const a = parseBad('{"name":"木野真琴"}');
+console.log(a.name.toUpperCase());          // 编译通过，运行时可能炸
+
+const b = parseGood('{"name":"木野真琴"}');
+// console.log(b.name);                     // 取消注释：编译直接报错，必须先收窄
+if (typeof b === 'object' && b && 'name' in b) {
+  console.log((b as { name: string }).name.toUpperCase());
+}
+EOF
+npx tsc --noEmit --strict src/any-poison.ts
+# 预期：无输出（证明 any 那句根本没被检查），unknown 那句被拦
+```
+
+### 第 2 步：`as` 与 `satisfies` 的区别
+
+```bash
+cat > src/satisfies.ts <<'EOF'
+type Route = { path: string; title: string };
+const routes = {
+  home: { path: '/', title: '首页' },
+  learn: { path: '/learn', title: '学习' },
+} satisfies Record<string, Route>;
+
+// routes.home.path 仍被推断为字面量类型 '/'，而不是 string
+const p: '/' = routes.home.path;
+
+// 用 as 就会丢掉具体类型
+const routesAs = {
+  home: { path: '/', title: '首页' },
+} as Record<string, Route>;
+// const q: '/' = routesAs.home.path;        // 取消注释会报错：string 不能给 '/'
+
+console.log(p, Object.keys(routes));
+EOF
+npx tsc --noEmit --strict src/satisfies.ts
+# 预期：无输出（satisfies 保留字面量类型，as 会放宽）
+```
+
+| 写法 | 检查 | 保留字面量 | 用在哪 |
+| --- | --- | --- | --- |
+| `: T` 注解 | 是 | 否（放宽到 T） | 函数参数、返回值 |
+| `as T` 断言 | 不检查（只要求形状兼容） | 否 | 你比编译器更清楚时 |
+| `satisfies T` | 是 | 是 | 配置对象、路由表 |
+
+### 第 3 步：开 strict 扫一遍
+
+```bash
+cat > tsconfig.json <<'EOF'
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "outDir": "dist"
+  },
+  "include": ["src"]
+}
+EOF
+npx tsc --noEmit 2>&1 | head -20
+# 预期：把前几步里故意留的问题逐条报出来（有报错才是正常工作）
+```
+
+| 开关 | 抓什么 |
+| --- | --- |
+| `strict` | 一揽子：`strictNullChecks` 等 |
+| `noUncheckedIndexedAccess` | `arr[0]` 可能是 undefined |
+| `exactOptionalPropertyTypes` | `foo?: T` 不许显式传 undefined |
+| `noImplicitAny` | 隐式 any 报错 |
+
+### 第 4 步：把 `any` 全清掉的顺序
+
+| 步骤 | 做法 |
+| --- | --- |
+| 1 | `grep -rn ": any" src` 列出全部 |
+| 2 | 外部数据入口先改 `unknown` + 守卫 |
+| 3 | 泛型处用 `<T extends object>` 代替 any |
+| 4 | 实在不确定用 `Record<string, unknown>` 过渡 |
+| 5 | 打开 `noImplicitAny` 防新增 |
+
+```bash
+grep -rn ": any" src | wc -l
+# 预期：打印当前 any 数量（作为改造基线）
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 分支内报 Property does not exist on type never | 收窄后分支不可达，或联合成员漏匹配 | 判别字段取值与 case 是否对齐 |
-| 断言后调用方法运行时抛 undefined is not a function | as 掩盖了真实形状 | 去掉 as，改用守卫逐步收窄 |
-| 模块到处不报错改动后才发现形状错 | 某层返回 any 向下污染链 | 开 noImplicitAny，把 any 换成 unknown |
-| 同名 interface 字段意外叠加 | 声明合并重复定义 | 全项目搜同名接口，确认合并结果 |
-| 第三方数据直接标注成业务类型 | 结构类型不做运行时校验 | 入口处补守卫或 schema 校验 |
-| satisfies 报错但值看起来合理 | 字面量被推断过宽或可选字段缺失 | 核对成员类型、可选标记与字面量 |
+| 编译过、运行时 undefined | 类型不校验外部数据 | 加守卫 |
+| 字面量对象多字段报错 | 多余属性检查 | 先赋给变量或断言 |
+| `switch` 漏分支没报错 | 没写 `never` 兜底 | 加穷尽检查 |
+| 到处 `as` | 类型设计有问题 | 用 `satisfies` 或拆类型 |
+| 配置对象 key 变 string | 用了 `: Record<...>` 注解 | 改 `satisfies` |
+| CI 类型全绿但线上崩 | `any` 太多 | 开 strict 逐条修 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把接口当运行时校验**
-   现象：跨边界传入形状不符的对象，运行时取不到字段才暴露问题。
-   原因：类型编译后被擦除，interface 与 type 不生成运行时检查。
-   怎么避免：跨边界数据补运行时校验，入口处用守卫或 schema 验证。
+1. **用 `any` 接接口返回**
+   现象：字段改名线上才炸。
+   怎么避免：`unknown` + 守卫/校验库。
 
-2. **为消报错滥用 as**
-   现象：编译通过，错误后移到运行时且更难定位。
-   原因：断言绕过检查，认定我比编译器懂，却不做形状转换。
-   怎么避免：评审拒绝为消报错加的 as，确知形状时才断言，其余用守卫收窄。
+2. **以为接口能约束运行时**
+   现象：后端少传字段，前端崩。
+   怎么避免：边界处验证。
 
-3. **返回 any 的结果继续传递**
-   现象：模块里到处不报错，改动后才发现形状错误。
-   原因：一个 any 污染整条类型链，沿赋值与调用链扩散。
-   怎么避免：逐步把 any 换成 unknown 加守卫，开 noImplicitAny 兜底。
+3. **`as` 一路断言**
+   现象：类型全过，逻辑全错。
+   怎么避免：只在收窄后断言，优先守卫。
 
-4. **结构类型下误判对象等价**
-   现象：两个无关同形状对象被互相传入，敏感标识被蒙混过关。
-   原因：结构类型只看成员形状，不看类型名与身份。
-   怎么避免：敏感标识加品牌类型，塞入不可伪造标识，不靠形状区分。
+4. **用 `enum` 做跨包常量**
+   现象：产物里带运行时代码、`const enum` 有编译差异。
+   怎么避免：用 `as const` 对象 + 联合类型。
 
-5. **泛型约束写太宽**
-   现象：推断结果退回宽类型，返回值失去具体对应关系。
-   原因：extends 约束过松，编译器无法保留成员间对应关系。
-   怎么避免：约束到必要能力形状，推断失败时补充类型参数说明。
+5. **忘了 `noUncheckedIndexedAccess`**
+   现象：`arr[i]` 当一定有值。
+   怎么避免：开启并用可选链兜底。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 不可信数据入口先标 unknown，收窄后再使用
-[ ] 对象字面量优先用 satisfies 校验，而非整体标注类型
-[ ] 代码评审拒绝为了消报错而加的 as 断言
-[ ] 判别联合用 never 兜底分支校验穷尽性
-[ ] 跨边界数据（JSON、第三方响应）补运行时校验
-[ ] 排查类型问题先看控制流：收窄在哪一步被重置
-[ ] 理解 any 会沿调用链污染，逐步替换为 unknown 加守卫
-[ ] 敏感类型使用品牌类型，塞入不可伪造标识
-[ ] 知道泛型只约束编译期形状，运行时取值范围另做校验
-[ ] 开 noImplicitAny，避免隐式 any 漏网
-```
+**要点**
+
+- 类型编译后消失，外部数据必须运行时验证；
+- 结构类型看形状，字面量有多余属性检查；
+- 收窄靠判别字段/typeof/in/守卫，`never` 做穷尽检查；
+- `any` 关检查、`unknown` 强制收窄；
+- 要"检查 + 保留字面量"用 `satisfies`。
+
+**练习**
+
+1. 把 `erase.ts` 里的 `as User` 去掉，换成守卫，验证运行结果变正确。
+2. 给 `Shape` 加一个 `{ kind: 'line' }` 分支，只加类型不加实现，看 `never` 是否报错。
+3. 用 `satisfies` 写一份 5 条路由的配置，验证 `path` 仍是字面量类型。
+4. 把 `any-poison.ts` 全改成 `unknown`，统计需要几处守卫。
+5. 开 `noUncheckedIndexedAccess` 后修 `arr[0].length` 类报错，写出两种修法。
