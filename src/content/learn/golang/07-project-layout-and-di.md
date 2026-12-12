@@ -1,276 +1,732 @@
 ---
-title: 工程布局与依赖注入：cmd、internal 与装配顺序
-module: 进阶篇
-summary: cmd/internal/pkg 可见性规则、main 只做装配、依赖注入本质与配置分层优先级，讲清工程骨架。
-minutes: 55
+title: 工程布局与依赖注入：cmd、internal 与装配顺序（手把手）
+module: 核心篇
+summary: 从"main 里 import 二十个包、改一个配置要动三处"讲起，先讲清 cmd/internal/pkg 的边界与"依赖指向内层"的原则，再动手把一个单文件服务拆成四层（入口、handler、service、repo），用构造函数显式注入，最后加配置加载、优雅退出与一个假实现做测试。
+minutes: 125
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`（Go 走官方 tar.gz），Rocky 用 `dnf install golang`，Ubuntu 用 `apt install golang-go`；本章不需要数据库，纯内存实现，任何发行版都能跑。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「golang」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-工程目录不是按代码分类堆文件夹，而是按可见性边界和装配位置划线。Go 没有包级访问控制开关，可见性规则靠目录约定配合编译器强制；main 函数只负责把各层拼起来，业务代码不自己造依赖。本章讲 cmd/internal/pkg 可见性规则、main 装配职责、依赖注入本质、装配顺序与配置分层优先级。
-
-### 三个核心目录的可见性规则
-
-```
-app/
-├── cmd/
-│   └── server/
-│       └── main.go          # 可执行入口，只做装配
-├── internal/
-│   ├── repo/                # 仅 internal 父目录树内可被导入
-│   ├── service/
-│   └── handler/
-└── pkg/
-    └── kit/                 # 对外可复用的通用库，允许外部导入
-```
-
-| 目录 | 可见性 | 装什么 |
-| --- | --- | --- |
-| `cmd` | 每个子目录一个可执行入口 | 启动、读配置、构造依赖、起服务 |
-| `internal` | 编译器强制：只有 internal 父目录树内的包能导入 | 本业务私有实现：repo、service、handler |
-| `pkg` | 任何项目都可导入 | 与业务无关、可复用的通用能力 |
-
-### internal 边界是编译器强制
-
-internal 的导入限制是编译器强制的，不是评审约定。在 internal 父目录之外写 import lab/internal/repo，直接编译报错 use of internal package not allowed。这条边界不靠自觉，越界在编译期就被拦下。
-
-### pkg 是对外承诺的 API
-
-pkg 里放的东西默认就是对外承诺的 API，改签名会影响下游；业务私有逻辑不该往 pkg 塞，否则等于把内部实现公开出去。pkg 只放与业务无关、可复用的通用能力，新增包前先判断是否需要被外部导入。
-
-### 为什么 main 只做装配
-
-```
-业务层（service / handler）        启动层（cmd/main）
-  依赖接口或具体类型               决定具体实现是谁
-  不关心实例从哪来                 负责 new、注入、生命周期
-  可被替换为测试替身               全局只做一次接线
-```
-
-如果 service 内部直接 repo.NewUserRepo()，依赖就被写死在业务代码里；想换内存实现、想打桩测试，都要改业务源码。装配上移之后，业务只声明我需要什么，启动处决定用哪个实现。main 里写业务逻辑会让入口层变成第二份 service，分层失效。
-
-### 依赖注入的本质
-
-依赖注入不是某个框架的专有概念，核心就一条：对象不自己创建自己依赖的东西，而是通过构造函数参数收进来。手写版本构造函数收依赖，main 负责按顺序造出来。业务层自己 new 依赖，依赖被写死，测试打桩要改源码；依赖必须经构造函数注入。
-
-### 装配顺序与注入工具取舍
-
-装配顺序从下往上：repo 无外部依赖，service 收 repo，handler 收 service，main 持有 handler。wire 这类工具的 provider set 思路：每个组件写一个提供者函数，输入依赖、输出组件，登记进集合后工具按依赖关系自动算出装配顺序，生成等价手写装配代码。先用手写版本把依赖关系理顺，再考虑引入生成工具；依赖方向画不清，自动装配只会把混乱放大。
-
-### 配置分层与优先级
-
-| 层级 | 来源 | 优先级 |
-| --- | --- | --- |
-| 默认值 | 代码里写的兜底 | 最低 |
-| 配置文件 | 仓库外或环境内的 yaml 或 env | 中 |
-| 环境变量 | 部署环境注入 | 高 |
-| 命令行参数 | 启动时显式覆盖 | 最高 |
-
-后一层覆盖前一层；同一份配置在不同环境只覆盖需要变的项。配置读取按默认、文件、环境变量、参数的优先级合并；环境变量没生效，先核对优先级绑定方向是否写反。
-
-### 依赖方向与循环引用
-
-分层依赖方向单向向下：handler 指向 service，service 指向 repo。底层反向引用上层会形成循环依赖，编译直接报错。同一服务两个入口初始化逻辑不一致，多为装配复制粘贴到多个 cmd 子目录；应抽公共初始化函数，入口只传差异项。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 要求 |
 | --- | --- |
-| cmd | 可执行入口目录，每个子目录一个服务或工具 |
-| internal | 编译器强制私有，父目录树内可导入 |
-| pkg | 对外可复用通用库，允许外部导入 |
-| 装配 | 启动处构造依赖并接线，集中管生命周期 |
-| 依赖注入 | 对象经构造函数收依赖，不自造下游 |
-| provider | 输入依赖输出组件的提供者函数 |
-| 配置优先级 | 默认、文件、环境变量、参数逐层覆盖 |
-| 循环依赖 | 底层反向引用上层，编译报错 |
+| Go | 1.21+ |
+| 端口 | 8080 |
+| 网络 | 拉依赖用（本章仅标准库） |
 
-合格工程骨架与分层混乱的差别在可见性边界、装配上移、注入方式、方向单向、配置分层：
-
-- 合格：入口在 cmd，私有代码落 internal，pkg 只放通用库，构造函数收依赖，main 按顺序装配，依赖单向向下，配置按优先级合并。
-- 不合格：业务层自己 new 依赖，私有实现塞 pkg，main 写业务逻辑，配置只认一层，依赖方向倒置形成循环。
-
-**底线：internal 边界编译器强制，pkg 是对外 API；main 只装配、起服务、管生命周期；依赖经构造函数注入，不自造下游；装配从 repo 到 service 到 handler；依赖方向单向向下不循环；配置按默认、文件、环境变量、参数逐层覆盖；先手写理顺依赖再考虑注入生成工具。**
-
-## 二、动手：手写装配的最小工程树与越界导入验证
-
-1. repo 层：
-
-```go
-// internal/repo/user.go
-package repo
-
-import "errors"
-
-var ErrNotFound = errors.New("user not found")
-
-type User struct {
-	ID   int
-	Name string
-}
-
-type UserRepo struct{}
-
-func NewUserRepo() *UserRepo { return &UserRepo{} }
-
-func (r *UserRepo) Get(id int) (*User, error) {
-	if id <= 0 {
-		return nil, ErrNotFound
-	}
-	return &User{ID: id, Name: "lab-user"}, nil
-}
+```bash
+go version
+mkdir -p ~/go-lab/layout && cd ~/go-lab/layout && go mod init example.com/layout
+# 预期：模块创建成功
 ```
 
-2. service 层收 repo：
+## 一、先弄懂：目录边界与依赖方向
 
-```go
-// internal/service/user.go
-package service
+### 推荐布局
 
-import "lab/internal/repo"
-
-type UserService struct {
-	repo *repo.UserRepo
-}
-
-func NewUserService(r *repo.UserRepo) *UserService {
-	return &UserService{repo: r}
-}
-
-func (s *UserService) DisplayName(id int) (string, error) {
-	u, err := s.repo.Get(id)
-	if err != nil {
-		return "", err
-	}
-	return u.Name, nil
-}
+```
+layout/
+├── cmd/
+│   └── api/main.go            # 唯一入口：读配置 → 装配 → 启动 → 优雅退出
+├── internal/                   # 外部模块无法 import（编译器保证）
+│   ├── config/config.go       # 配置结构 + 加载
+│   ├── handler/http.go        # HTTP 层：解析请求、写响应
+│   ├── service/user.go        # 业务层：规则、编排
+│   └── repo/memory.go         # 存储层：数据访问
+├── pkg/                        # 可被外部复用的工具（谨慎，尽量少）
+└── go.mod
 ```
 
-3. handler 层收 service：
+| 目录 | 放什么 | 不能放什么 |
+| --- | --- | --- |
+| `cmd/*` | `main` 包，只做装配 | 业务逻辑 |
+| `internal/*` | 全部业务代码 | 第三方拷贝 |
+| `pkg/*` | 真正通用的库 | 业务 |
 
-```go
-// internal/handler/user.go
-package handler
+### 依赖只能向内
 
-import "lab/internal/service"
-
-type UserHandler struct {
-	svc *service.UserService
-}
-
-func NewUserHandler(s *service.UserService) *UserHandler {
-	return &UserHandler{svc: s}
-}
-
-func (h *UserHandler) Greet(id int) (string, error) {
-	name, err := h.svc.DisplayName(id)
-	if err != nil {
-		return "", err
-	}
-	return "hello " + name, nil
-}
+```
+handler ──► service ──► repo（接口）
+   │            ▲
+   └── 不直接调 repo
 ```
 
-4. main 按顺序装配：
+**规则**：`service` 定义它需要的接口，`repo` 去实现；这样测试时可以用内存实现替换数据库。
 
-```go
-// cmd/server/main.go
+**别让 service import handler**，否则循环依赖立刻报错。
+
+### 为什么显式注入（而不是全局单例）
+
+| 方式 | 可测性 | 依赖可见性 | 并发安全 |
+| --- | --- | --- | --- |
+| 全局变量 | 差（无法替换） | 差 | 需自己保证 |
+| init 里建 | 差 | 差 | 差 |
+| 构造函数注入 | 好 | 一眼看清 | 天然 |
+
+## 二、动手 A：先写"坏的"单文件版
+
+### 第 1 步：一个能跑但难改的版本
+
+```bash
+mkdir -p cmd/api
+cat > cmd/api/main.go <<'EOF'
 package main
 
 import (
-	"fmt"
+	"encoding/json"
 	"log"
+	"net/http"
+	"strconv"
+	"sync"
+)
 
-	"lab/internal/handler"
-	"lab/internal/repo"
-	"lab/internal/service"
+var (
+	users = map[int]string{1: "水冰月"}
+	mu    sync.Mutex
+)
+
+func getUser(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(r.URL.Query().Get("id"))
+	mu.Lock()
+	name, ok := users[id]
+	mu.Unlock()
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]string{"name": name})
+}
+
+func createUser(w http.ResponseWriter, r *http.Request) {
+	var body struct{ Name string }
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	mu.Lock()
+	users[len(users)+1] = body.Name
+	mu.Unlock()
+	w.WriteHeader(http.StatusCreated)
+}
+
+func main() {
+	http.HandleFunc("/user", getUser)
+	http.HandleFunc("/users", createUser)
+	log.Fatal(http.ListenAndServe(":8080", nil))
+}
+EOF
+
+go run ./cmd/api &
+sleep 2
+curl -s "http://127.0.0.1:8080/user?id=1"; echo
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8080/users -d '{"name":"水野亚美"}'
+# 预期：{"name":"水冰月"} / 201
+```
+
+问题：数据、路由、日志、配置全在一个文件；想换存储只能改这里。
+
+## 三、动手 B：拆成四层
+
+### 第 1 步：定义领域模型与 repo 接口
+
+```bash
+mkdir -p internal/model internal/repo internal/service internal/handler internal/config
+
+cat > internal/model/user.go <<'EOF'
+package model
+
+type User struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+	Age  int    `json:"age"`
+}
+EOF
+
+cat > internal/repo/user.go <<'EOF'
+package repo
+
+import (
+	"context"
+	"errors"
+
+	"example.com/layout/internal/model"
+)
+
+var ErrNotFound = errors.New("user not found")
+
+// UserRepo 由使用者（service）定义需求，实现者（repo）来满足
+type UserRepo interface {
+	Get(ctx context.Context, id int) (model.User, error)
+	Create(ctx context.Context, u model.User) (model.User, error)
+	List(ctx context.Context, limit int) ([]model.User, error)
+}
+EOF
+```
+
+**接口放哪**：Go 的惯例是"接口在使用方定义"，所以也可以放 `service`；放 `repo` 也可接受（本章放 repo 便于对照）。
+
+### 第 2 步：内存实现
+
+```bash
+cat > internal/repo/memory.go <<'EOF'
+package repo
+
+import (
+	"context"
+	"sort"
+	"sync"
+
+	"example.com/layout/internal/model"
+)
+
+type MemoryUserRepo struct {
+	mu    sync.RWMutex
+	seq   int
+	users map[int]model.User
+}
+
+func NewMemoryUserRepo() *MemoryUserRepo {
+	r := &MemoryUserRepo{users: map[int]model.User{}}
+	_, _ = r.Create(context.Background(), model.User{Name: "水冰月", Age: 20})
+	return r
+}
+
+func (r *MemoryUserRepo) Get(_ context.Context, id int) (model.User, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	u, ok := r.users[id]
+	if !ok {
+		return model.User{}, ErrNotFound
+	}
+	return u, nil
+}
+
+func (r *MemoryUserRepo) Create(_ context.Context, u model.User) (model.User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.seq++
+	u.ID = r.seq
+	r.users[u.ID] = u
+	return u, nil
+}
+
+func (r *MemoryUserRepo) List(_ context.Context, limit int) ([]model.User, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]model.User, 0, len(r.users))
+	for _, u := range r.users {
+		out = append(out, u)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+EOF
+```
+
+### 第 3 步：业务层（规则都在这里）
+
+```bash
+cat > internal/service/user.go <<'EOF'
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"example.com/layout/internal/model"
+	"example.com/layout/internal/repo"
+)
+
+var ErrInvalid = errors.New("参数不合法")
+
+type UserService struct {
+	repo repo.UserRepo
+}
+
+func NewUserService(r repo.UserRepo) *UserService {
+	return &UserService{repo: r}
+}
+
+func (s *UserService) GetUser(ctx context.Context, id int) (model.User, error) {
+	if id <= 0 {
+		return model.User{}, fmt.Errorf("%w: id 必须为正", ErrInvalid)
+	}
+	return s.repo.Get(ctx, id)
+}
+
+func (s *UserService) CreateUser(ctx context.Context, name string, age int) (model.User, error) {
+	if name == "" {
+		return model.User{}, fmt.Errorf("%w: name 必填", ErrInvalid)
+	}
+	if age < 0 || age > 150 {
+		return model.User{}, fmt.Errorf("%w: age 超出范围", ErrInvalid)
+	}
+	return s.repo.Create(ctx, model.User{Name: name, Age: age})
+}
+
+func (s *UserService) ListUsers(ctx context.Context, limit int) ([]model.User, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	return s.repo.List(ctx, limit)
+}
+EOF
+```
+
+### 第 4 步：HTTP 层（只做协议转换）
+
+```bash
+cat > internal/handler/http.go <<'EOF'
+package handler
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+
+	"example.com/layout/internal/model"
+	"example.com/layout/internal/repo"
+	"example.com/layout/internal/service"
+)
+
+type API struct {
+	svc *service.UserService
+}
+
+func NewAPI(svc *service.UserService) *API { return &API{svc: svc} }
+
+func (a *API) Routes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /user", a.getUser)
+	mux.HandleFunc("POST /users", a.createUser)
+	mux.HandleFunc("GET /users", a.listUsers)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]string{"status": "ok"})
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (a *API) getUser(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "id 必须是整数"})
+		return
+	}
+	u, err := a.svc.GetUser(r.Context(), id)
+	switch {
+	case errors.Is(err, service.ErrInvalid):
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+	case errors.Is(err, repo.ErrNotFound):
+		writeJSON(w, 404, map[string]string{"error": "用户不存在"})
+	case err != nil:
+		writeJSON(w, 500, map[string]string{"error": "内部错误"})
+	default:
+		writeJSON(w, 200, u)
+	}
+}
+
+func (a *API) createUser(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name string `json:"name"`
+		Age  int    `json:"age"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "JSON 解析失败"})
+		return
+	}
+	u, err := a.svc.CreateUser(r.Context(), body.Name, body.Age)
+	if errors.Is(err, service.ErrInvalid) {
+		writeJSON(w, 422, map[string]string{"error": err.Error()})
+		return
+	}
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "内部错误"})
+		return
+	}
+	writeJSON(w, 201, u)
+}
+
+func (a *API) listUsers(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	us, err := a.svc.ListUsers(r.Context(), limit)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "内部错误"})
+		return
+	}
+	if us == nil {
+		us = []model.User{}
+	}
+	writeJSON(w, 200, us)
+}
+EOF
+```
+
+**`GET /user` 这种带方法的路由需要 Go 1.22+**；1.21 及以下改用 `mux.HandleFunc("/user", ...)` 并在 handler 里判 `r.Method`。
+
+### 第 5 步：配置层
+
+```bash
+cat > internal/config/config.go <<'EOF'
+package config
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+)
+
+type Config struct {
+	Addr            string
+	ShutdownTimeout time.Duration
+	LogLevel        string
+}
+
+func Load() (Config, error) {
+	c := Config{
+		Addr:            env("ADDR", ":8080"),
+		ShutdownTimeout: 10 * time.Second,
+		LogLevel:        env("LOG_LEVEL", "info"),
+	}
+	if v := os.Getenv("SHUTDOWN_TIMEOUT_SEC"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return c, fmt.Errorf("SHUTDOWN_TIMEOUT_SEC 不是整数: %w", err)
+		}
+		c.ShutdownTimeout = time.Duration(n) * time.Second
+	}
+	return c, nil
+}
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+EOF
+```
+
+### 第 6 步：装配（唯一知道全部依赖的地方）
+
+```bash
+cat > cmd/api/main.go <<'EOF'
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"example.com/layout/internal/config"
+	"example.com/layout/internal/handler"
+	"example.com/layout/internal/repo"
+	"example.com/layout/internal/service"
 )
 
 func main() {
-	r := repo.NewUserRepo()
-	s := service.NewUserService(r)
-	h := handler.NewUserHandler(s)
-
-	msg, err := h.Greet(1)
+	cfg, err := config.Load()
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("配置加载失败: %v", err)
 	}
-	fmt.Println(msg)
+
+	// 装配顺序：最底层 → 最外层
+	userRepo := repo.NewMemoryUserRepo()
+	userSvc := service.NewUserService(userRepo)
+	api := handler.NewAPI(userSvc)
+
+	mux := http.NewServeMux()
+	api.Routes(mux)
+
+	srv := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 3 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	go func() {
+		log.Printf("listen %s", cfg.Addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("listen: %v", err)
+		}
+	}()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	<-ctx.Done()
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutCtx); err != nil {
+		log.Printf("shutdown: %v", err)
+	}
+	log.Println("bye")
 }
+EOF
+
+gofmt -l . ; go vet ./... && echo "检查通过"
+go run ./cmd/api &
+sleep 2
+curl -s "http://127.0.0.1:8080/user?id=1"; echo
+curl -s -X POST http://127.0.0.1:8080/users -d '{"name":"水野亚美","age":21}'; echo
+curl -s "http://127.0.0.1:8080/users?limit=5"; echo
+curl -s -o /dev/null -w 'bad=%{http_code}\n' "http://127.0.0.1:8080/user?id=abc"
+curl -s -o /dev/null -w 'nf=%{http_code}\n' "http://127.0.0.1:8080/user?id=999"
+# 预期：用户 json / 201 新建 / 列表 / bad=400 / nf=404
 ```
 
-5. 初始化运行并验证越界导入：
+## 四、动手 C：用假实现测试 + 边界收尾
+
+### 第 1 步：service 层单测（不需要 HTTP，也不需要数据库）
 
 ```bash
-go mod init lab
-go run ./cmd/server
-# 预期：输出 hello lab-user，装配链 repo → service → handler 接通
+cat > internal/service/user_test.go <<'EOF'
+package service
 
-# 在 internal 父目录树外新建包 import lab/internal/repo 后：
-go build ./cmd/tool
-# 预期：编译报 use of internal package lab/internal/repo not allowed
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"example.com/layout/internal/model"
+	"example.com/layout/internal/repo"
+)
+
+type fakeRepo struct {
+	data map[int]model.User
+	err  error
+}
+
+func (f *fakeRepo) Get(_ context.Context, id int) (model.User, error) {
+	if f.err != nil {
+		return model.User{}, f.err
+	}
+	u, ok := f.data[id]
+	if !ok {
+		return model.User{}, repo.ErrNotFound
+	}
+	return u, nil
+}
+
+func (f *fakeRepo) Create(_ context.Context, u model.User) (model.User, error) {
+	u.ID = len(f.data) + 1
+	f.data[u.ID] = u
+	return u, nil
+}
+
+func (f *fakeRepo) List(_ context.Context, limit int) ([]model.User, error) {
+	out := make([]model.User, 0, len(f.data))
+	for _, u := range f.data {
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+func TestCreateUser_Invalid(t *testing.T) {
+	s := NewUserService(&fakeRepo{data: map[int]model.User{}})
+	cases := []struct{ name string; age int }{
+		{"", 20}, {"水冰月", -1}, {"水冰月", 200},
+	}
+	for _, c := range cases {
+		if _, err := s.CreateUser(context.Background(), c.name, c.age); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("%v 应该返回 ErrInvalid，得到 %v", c, err)
+		}
+	}
+}
+
+func TestGetUser_NotFound(t *testing.T) {
+	s := NewUserService(&fakeRepo{data: map[int]model.User{}})
+	_, err := s.GetUser(context.Background(), 1)
+	if !errors.Is(err, repo.ErrNotFound) {
+		t.Fatalf("期望 ErrNotFound，得到 %v", err)
+	}
+}
+
+func TestGetUser_OK(t *testing.T) {
+	s := NewUserService(&fakeRepo{data: map[int]model.User{1: {ID: 1, Name: "水冰月", Age: 20}}})
+	u, err := s.GetUser(context.Background(), 1)
+	if err != nil || u.Name != "水冰月" {
+		t.Fatalf("u=%v err=%v", u, err)
+	}
+}
+EOF
+
+go test ./internal/... -v 2>&1 | tail -10
+# 预期：三个用例全 PASS
 ```
 
-## 三、判据表
+**假实现让业务层测试不依赖网络与数据库**，速度是毫秒级。
+
+### 第 2 步：HTTP 层测试
+
+```bash
+cat > internal/handler/http_test.go <<'EOF'
+package handler
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"example.com/layout/internal/repo"
+	"example.com/layout/internal/service"
+)
+
+func newTestServer() *httptest.Server {
+	svc := service.NewUserService(repo.NewMemoryUserRepo())
+	mux := http.NewServeMux()
+	NewAPI(svc).Routes(mux)
+	return httptest.NewServer(mux)
+}
+
+func TestGetUser(t *testing.T) {
+	srv := newTestServer()
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/user?id=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var u struct{ Name string }
+	_ = json.NewDecoder(resp.Body).Decode(&u)
+	if resp.StatusCode != 200 || u.Name != "水冰月" {
+		t.Fatalf("status=%d u=%v", resp.StatusCode, u)
+	}
+}
+
+func TestCreateUserInvalid(t *testing.T) {
+	srv := newTestServer()
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/users", "application/json", strings.NewReader(`{"name":"","age":0}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 422 {
+		t.Fatalf("期望 422，得到 %d", resp.StatusCode)
+	}
+}
+EOF
+
+go test ./... -race 2>&1 | tail -6
+# 预期：ok 三个包，无 race
+```
+
+### 第 3 步：确认边界真的被编译器保护
+
+```bash
+mkdir -p /tmp/outside && cd /tmp/outside
+cat > main.go <<'EOF'
+package main
+
+import _ "example.com/layout/internal/service"
+
+func main() {}
+EOF
+cat > go.mod <<'EOF'
+module example.com/outside
+
+go 1.23
+
+require example.com/layout v0.0.0
+replace example.com/layout => /root/go-lab/layout
+EOF
+go build ./... 2>&1 | head -3
+# 预期：use of internal package example.com/layout/internal/service not allowed
+cd ~/go-lab/layout
+```
+
+**这就是 `internal` 的最大价值**：外部模块想乱 import 会被编译器拒绝。
+
+### 第 4 步：加一个"依赖方向"自检
+
+```bash
+cat > Makefile <<'EOF'
+.PHONY: check test run
+check:
+	gofmt -l . && go vet ./...
+	@echo "检查通过"
+
+test:
+	go test ./... -race -cover
+
+run:
+	go run ./cmd/api
+EOF
+
+make check test 2>&1 | tail -6
+# 预期：检查通过 + 覆盖率
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 编译报 internal package not allowed | 目录树外的包导入了 internal | 导入路径与 internal 父目录层级 |
-| 想换测试替身却要改业务源码 | 依赖在业务层内部 new 出来 | 构造函数是否通过参数收依赖 |
-| pkg 里类型被到处引用改不动 | 业务私有实现误放进了 pkg | 该类型是否真对外部有复用价值 |
-| 装配代码散落在各层构造函数里 | 没有统一启动处接线 | main 是否只做装配、各层是否自造依赖 |
-| 环境变量没生效配置仍取文件值 | 优先级绑定方向写反 | 配置读取顺序默认、文件、环境变量、参数 |
-| 两个入口初始化逻辑不一致 | 装配复制粘贴到多个 cmd 子目录 | 抽公共初始化函数，入口只传差异项 |
-| 循环依赖编译报错 | 分层方向倒置，handler 被 repo 反向引用 | 依赖方向是否始终指向更底层 |
+| `import cycle not allowed` | 层间反向依赖 | 谁 import 了谁 |
+| `use of internal package not allowed` | 外部模块引用 internal | 属正常保护 |
+| handler 里出现 SQL | 分层被破坏 | 把查询下沉到 repo |
+| 测试要起数据库 | 直接依赖具体实现 | 用接口 + 假实现 |
+| main 越来越长 | 装配与业务混在一起 | 只留装配与启停 |
+| 路由 404 | Go 版本 < 1.22 用方法路由 | 改 `HandleFunc` 判方法 |
+| 配置散落各处 | 没统一 config 包 | 集中到 `config.Load()` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **业务层自己 new 依赖**
-   现象：依赖被写死，测试打桩要改源码。
-   原因：下游实例在业务层内部构造。
-   怎么避免：依赖经构造函数参数注入，业务层不创建下游实例。
+1. **service 里 import handler**
+   现象：循环依赖。
+   怎么避免：依赖单向，handler 只被 main 引用。
 
-2. **把私有实现塞进 pkg**
-   现象：改签名处处受限，类型被到处引用。
-   原因：业务私有逻辑误放对外目录。
-   怎么避免：pkg 只放可复用通用能力，私有实现落 internal。
+2. **接口定义在实现方却塞满方法**
+   现象：假实现要写一堆。
+   怎么避免：按使用方需求拆分小接口。
 
-3. **main 里写业务逻辑**
-   现象：入口层变成第二份 service，分层失效。
-   原因：装配与业务职责混在 main。
-   怎么避免：main 只装配、起服务、管生命周期，业务逻辑下沉各层。
+3. **main 里写业务**
+   现象：无法单测。
+   怎么避免：main 只装配。
 
-4. **配置只认环境变量或只认文件**
-   现象：本地、测试、生产无法分层覆盖。
-   原因：未按优先级合并多层配置。
-   怎么避免：按默认、文件、环境变量、参数优先级合并，只覆盖需变项。
+4. **`pkg/` 塞业务代码**
+   现象：别人乱 import 你内部实现。
+   怎么避免：业务一律 `internal/`。
 
-5. **依赖方向倒置形成循环引用**
-   现象：底层反向引用上层，编译直接报错。
-   原因：分层方向倒置。
-   怎么避免：依赖只能从 handler 指向 service 指向 repo，单向向下。
+5. **配置读散各处**
+   现象：改一个环境变量要找十处。
+   怎么避免：`config.Load()` 一处出口。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 可执行入口都在 cmd 下，每个子目录对应一个服务或工具
-[ ] 业务私有代码全部落在 internal，pkg 只放对外可复用通用库
-[ ] 各组件通过构造函数接收依赖，业务层不自己创建下游实例
-[ ] main 按 repo、service、handler 顺序装配，生命周期集中管理
-[ ] 配置按默认值、文件、环境变量、命令行参数优先级分层覆盖
-[ ] 新增包前先判断可见性，是否需要被外部导入再定 internal 还是 pkg
-[ ] 分层依赖方向单向向下，不存在底层反向引用上层的循环依赖
-[ ] 能说清 internal 限制由编译器强制，越界导入编译期报错
-[ ] 理解 provider 思路，先用手写理顺依赖再考虑注入生成工具
-[ ] 有练习模块，敢越界导入验证编译报错并跑通装配链
-```
+**要点**
+
+- `cmd` 只装配，`internal` 装业务，`pkg` 少而通用；
+- 依赖单向向内：handler → service → repo 接口；
+- 构造函数显式注入，替身实现让测试飞快；
+- 配置集中 `Load()`，失败要 `%w` 上抛；
+- `internal` 的边界由编译器保证。
+
+**练习**
+
+1. 按本章骨架拆完四层，`make check` 通过。
+2. 给 service 写 3 个单测，用 fakeRepo 不依赖 HTTP。
+3. 用 httptest 测 `GET /user?id=abc` 返回 400。
+4. 在外部模块 import `internal/service`，记录编译器报错原文。
+5. 加一个 `DELETE /users` 接口，把权限校验放在哪一层并说明理由。

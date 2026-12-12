@@ -1,216 +1,649 @@
 ---
-title: gRPC 与服务间调用：proto、拦截器与超时重试
-module: 进阶篇
-summary: proto 字段兼容规则、HTTP/2 多路复用、拦截器链职责与 deadline 传递，讲清服务间调用边界。
-minutes: 55
+title: gRPC 与服务间调用：proto、拦截器与超时重试（手把手）
+module: 核心篇
+summary: 从"HTTP+JSON 够了为什么还要 gRPC"讲起，先讲清 proto 与四种调用模式，再动手写 proto、生成代码、起服务端与客户端跑通一元与流式调用，然后加拦截器（日志、请求 ID、鉴权）、超时与重试、错误码映射，最后用 grpcurl 与压测验证。
+minutes: 135
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`（Go 与 protoc 都要手动装），Rocky 用 `dnf install golang protobuf-compiler`，Ubuntu 用 `apt install golang-go protobuf-compiler`；**`protoc` 版本低于 3.20 时 `protoc-gen-go` 行为不同**，建议直接下官方 release。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「golang」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| Go | 1.21+ | |
+| `protoc` | 3.20+ | 生成代码 |
+| `protoc-gen-go` / `protoc-gen-go-grpc` | 最新 | 插件 |
+| `grpcurl` | 可选 | 命令行调试 |
+| 端口 | 50051 | 默认 |
 
-## 一、先弄懂它是什么
+```bash
+go version
+protoc --version 2>/dev/null || echo "未装 protoc"
+# 预期：go1.21+；protoc 版本或提示
+```
 
-把 gRPC 想成跨部门的标准化传令：先定一份协议（proto）写清每份工单的字段与编号，双方按同一份契约生成各自的代码；传令走 HTTP/2 一条连接上的多路复用通道，比传统 JSON 接口更紧凑、类型更严格。调用方与被调用方都不直接面对对方的内部对象，只对契约上的消息结构负责。
+### 第 0 步：装工具
 
-一句话定义：gRPC 基于 protobuf IDL 与 HTTP/2，用代码生成替代手写序列化，支持一元与流式调用；本章讲字段兼容、生成工具、拦截器职责、deadline 传递与重试边界。边界：不讲服务网格治理、多语言序列化细节与压测调优。
+```bash
+# protoc（官方二进制，最稳）
+PB_VER=25.1
+curl -fLO https://github.com/protocolbuffers/protobuf/releases/download/v${PB_VER}/protoc-${PB_VER}-linux-x86_64.zip
+sudo apt install -y unzip 2>/dev/null || sudo dnf install -y unzip
+sudo unzip -o protoc-${PB_VER}-linux-x86_64.zip -d /usr/local
+protoc --version
+# 预期：libprotoc 25.1
 
-### HTTP/2 与 IDL 的分工
+# Go 插件
+go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+export PATH="$PATH:$(go env GOPATH)/bin"
+which protoc-gen-go protoc-gen-go-grpc
+# 预期：两个路径
+```
 
-HTTP/2 负责传输：一条 TCP 连接上并发多个流，二进制分帧，服务端可主动推送。IDL（.proto）负责契约：定义服务方法、请求与响应消息，字段编号是消息在二进制里的位置标识。序列化格式由 protobuf 编解码完成，和传输层解耦。换用 HTTP/1.1 也能跑 protobuf，但会失去多路复用与流能力；反过来，HTTP/2 本身不规定消息结构，结构仍由 proto 约束。
+**`protoc-gen-go: program not found`**：`$(go env GOPATH)/bin` 不在 PATH，或 `go install` 拉不到（配 GOPROXY）。
 
-### proto3 字段编号与兼容规则
+## 一、先弄懂：gRPC 的三层与四种模式
 
-字段编号是字段的永久标识，不能复用、不能重排语义。新增字段给新编号，老版本读到不认识的字段会跳过；删除字段要把编号保留为 `reserved`，防止复用导致解析错位。proto3 数值默认 0、字符串默认空串，区分不出"没传"与"传了零"，需要可空语义时用 wrapper 类型。1–15 编号编码占一个字节，频繁出现的字段优先用小编号。
+### gRPC 与 REST 的差别
 
-### 代码生成与 buf 简述
+| 维度 | REST/JSON | gRPC |
+| --- | --- | --- |
+| 协议 | HTTP/1.1 或 2 | 必须 HTTP/2 |
+| 载荷 | JSON 文本 | Protobuf 二进制 |
+| 契约 | OpenAPI（可选） | `.proto`（强约束） |
+| 代码生成 | 可选 | 必选 |
+| 流式 | 需 SSE/WebSocket | 原生四种模式 |
+| 浏览器 | 直接支持 | 需要 grpc-web 代理 |
 
-`protoc` 是 protobuf 编译器，配合 Go 插件生成 `_pb.go` 消息结构与 gRPC 服务/客户端桩代码。生成产物纳入版本管理或在构建阶段产出，服务端与客户端用同一份 proto 生成，避免手写结构漂移。`buf` 是新一代工具链，用模块管理 proto 依赖，做 lint 与兼容检查（breaking change 检测），替代手工维护 include 路径；小型项目 protoc 直接可用，多团队多仓库时 buf 的依赖与校验更可控。
+### 四种调用模式
 
-### 一元与流式调用区别
+| 模式 | 形状 | 场景 |
+| --- | --- | --- |
+| Unary | 1 请求 → 1 响应 | 大多数接口 |
+| Server streaming | 1 请求 → N 响应 | 拉列表、日志流 |
+| Client streaming | N 请求 → 1 响应 | 上传、聚合 |
+| Bidirectional | N ↔ N | 实时双向 |
 
-一元调用是请求-响应一次往返，最常见；服务端流式是一次请求、服务端回推多条消息；客户端流式是客户端分段发送、服务端一次汇总响应；双向流式是双方各自独立地持续发送。流式适合日志推送、消息订阅、大批量分块传输；普通查询用一元即可，不要为了"先进"给简单接口套流。流的生命周期由 context 控制，断开连接后两侧流都要能收尾。
+### proto 的三类字段编号规则
 
-### 拦截器链：日志与鉴权
+| 区间 | 用途 |
+| --- | --- |
+| 1–15 | 高频字段（编码只占 1 字节） |
+| 16–2047 | 一般字段 |
+| 19000–19999 | 保留，不能用 |
 
-拦截器在方法执行前后插入横切逻辑，类似 Web 中间件。服务端可做鉴权、日志、panic 恢复；客户端可加身份凭证与跟踪标识。拦截器按链顺序执行，先进入的后退出。鉴权失败直接返回未认证错误，不进业务方法；日志只记方法名、耗时与错误码。
+**编号一旦发布就不能改**（改了就破坏兼容），删除字段要用 `reserved`。
 
-### context 超时、重试与幂等边界
+## 二、动手 A：从 proto 到能跑的服务
 
-每个调用都应带 context 与 deadline：超时从调用方一路传递到服务端，服务端据此中止长任务，避免连接堆积。`context.WithTimeout` 设定相对时长，`context.WithDeadline` 设定绝对时间点；下游超时后不要再依赖已取消的 context 发二次请求。重试只对幂等操作安全：查询、按主键更新可重试，创建订单、扣款这类非幂等操作盲目重试会产生重复副作用。重试要配退避（指数退避加抖动），限制最大次数，区分可重试错误与永久性错误。
+### 第 1 步：写 proto
 
-## 二、动手：带超时与日志拦截器的 helloworld 服务端
+```bash
+mkdir -p ~/go-lab/grpc/proto ~/go-lab/grpc/server ~/go-lab/grpc/client
+cd ~/go-lab/grpc && go mod init example.com/grpcdemo
 
-1. 写 proto 并生成 Go 桩代码：
-
-先定义服务与消息，字段编号稳定后再生成；新增字段用新编号，不改动已有编号语义。
-
-```protobuf
-// helloworld.proto
+cat > proto/user.proto <<'EOF'
 syntax = "proto3";
-package helloworld;
 
-service Greeter {
-  rpc SayHello (HelloRequest) returns (HelloReply) {}
+package user.v1;
+
+option go_package = "example.com/grpcdemo/gen/userv1;userv1";
+
+message GetUserRequest {
+  int64 id = 1;
 }
-message HelloRequest {
-  string name = 1;
+
+message User {
+  int64 id = 1;
+  string name = 2;
+  int32 age = 3;
 }
-message HelloReply {
-  string message = 1;
+
+message GetUserResponse {
+  User user = 1;
 }
+
+message ListUsersRequest {
+  int32 page_size = 1;
+}
+
+service UserService {
+  rpc GetUser(GetUserRequest) returns (GetUserResponse);
+  rpc ListUsers(ListUsersRequest) returns (stream User);
+}
+EOF
 ```
+
+### 第 2 步：生成代码
 
 ```bash
-protoc --go_out=. --go_opt=paths=source_relative \
-  --go-grpc_out=. --go-grpc_opt=paths=source_relative \
-  helloworld.proto
+mkdir -p gen
+protoc --proto_path=proto \
+  --go_out=gen --go_opt=paths=source_relative \
+  --go-grpc_out=gen --go-grpc_opt=paths=source_relative \
+  proto/user.proto
+
+find gen -name "*.go" | sort
+# 预期：gen/user.pb.go 与 gen/user_grpc.pb.go
+
+# 让 import 路径匹配 go_package
+sed -i 's|example.com/grpcdemo/gen/userv1;userv1|example.com/grpcdemo/gen|' proto/user.proto
+grep go_package proto/user.proto
 ```
 
-proto 改动要重新生成，避免桩代码与契约脱节。
+**生成的包路径要和 `go.mod` 模块名对得上**：否则 `import` 报错。
 
-2. 实现服务端一元方法：
+### 第 3 步：服务端
 
-业务方法接收 context 与请求消息，返回响应与错误；先做参数校验再处理逻辑。
+```bash
+cat > server/main.go <<'EOF'
+package main
 
-```go
+import (
+	"context"
+	"fmt"
+	"log"
+	"net"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	pb "example.com/grpcdemo/gen"
+)
+
 type server struct {
-  pb.UnimplementedGreeterServer
+	pb.UnimplementedUserServiceServer
+	users map[int64]*pb.User
 }
 
-func (s *server) SayHello(ctx context.Context, req *pb.HelloRequest) (*pb.HelloReply, error) {
-  if req.GetName() == "" {
-    return nil, status.Error(codes.InvalidArgument, "name required")
-  }
-  return &pb.HelloReply{Message: "hello " + req.GetName()}, nil
+func newServer() *server {
+	return &server{users: map[int64]*pb.User{
+		1: {Id: 1, Name: "水冰月", Age: 20},
+		2: {Id: 2, Name: "水野亚美", Age: 21},
+		3: {Id: 3, Name: "火野丽", Age: 19},
+	}}
 }
-```
 
-```bash
-go run ./server
-# 预期：监听 50051；非法参数返回 InvalidArgument
-```
-
-长任务定期检查 `ctx.Done()`，连接断开后及时退出释放资源。
-
-3. 接入日志与鉴权拦截器：
-
-拦截器先做鉴权，再记录方法名与耗时；鉴权失败直接返回未认证，不进业务方法。
-
-```go
-func authInterceptor(ctx context.Context, method string,
-  req, reply interface{}, cc *grpc.ClientConn,
-  invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-  md, ok := metadata.FromIncomingContext(ctx)
-  if !ok || len(md.Get("authorization")) == 0 {
-    return status.Error(codes.Unauthenticated, "token missing")
-  }
-  start := time.Now()
-  err := invoker(ctx, method, req, reply, cc, opts...)
-  log.Printf("method=%s cost=%s err=%v", method, time.Since(start), err)
-  return err
+func (s *server) GetUser(ctx context.Context, req *pb.GetUserRequest) (*pb.GetUserResponse, error) {
+	if req.GetId() <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "id 必须为正")
+	}
+	u, ok := s.users[req.GetId()]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "user %d 不存在", req.GetId())
+	}
+	return &pb.GetUserResponse{User: u}, nil
 }
+
+func (s *server) ListUsers(req *pb.ListUsersRequest, stream pb.UserService_ListUsersServer) error {
+	n := req.GetPageSize()
+	if n <= 0 || n > 10 {
+		n = 10
+	}
+	var sent int32
+	for _, u := range s.users {
+		if sent >= n {
+			break
+		}
+		if err := stream.Send(u); err != nil {
+			return err
+		}
+		sent++
+	}
+	return nil
+}
+
+func main() {
+	lis, err := net.Listen("tcp", ":50051")
+	if err != nil {
+		log.Fatalf("listen: %v", err)
+	}
+	gs := grpc.NewServer()
+	pb.RegisterUserServiceServer(gs, newServer())
+	fmt.Println("grpc server on :50051")
+	log.Fatal(gs.Serve(lis))
+}
+EOF
+
+go mod tidy 2>&1 | tail -3
+go run ./server &
+sleep 3
+# 预期：grpc server on :50051
 ```
+
+### 第 4 步：客户端（一元 + 流式）
 
 ```bash
-grpc.NewServer(grpc.UnaryInterceptor(authInterceptor))
-# 预期：无 token 被拒；带 token 记录方法与耗时
-```
+cat > client/main.go <<'EOF'
+package main
 
-拦截器链按注册顺序执行；日志只记方法、耗时与错误码。
+import (
+	"context"
+	"fmt"
+	"io"
+	"log"
+	"time"
 
-4. 客户端带 deadline 调用：
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
-客户端用 `context.WithTimeout` 包一层，超时控制覆盖整次往返；下游慢时连接不会一直挂着。
+	pb "example.com/grpcdemo/gen"
+)
 
-```go
-ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-defer cancel()
+func main() {
+	conn, err := grpc.NewClient("127.0.0.1:50051",
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		log.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
 
-resp, err := client.SayHello(ctx, &pb.HelloRequest{Name: "wei"})
-# 预期：2 秒内返回；超时返回 DeadlineExceeded，服务端任务随之中止
-```
+	c := pb.NewUserServiceClient(conn)
 
-```bash
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	resp, err := c.GetUser(ctx, &pb.GetUserRequest{Id: 1})
+	if err != nil {
+		st, _ := status.FromError(err)
+		fmt.Printf("GetUser 失败: code=%v msg=%v\n", st.Code(), st.Message())
+	} else {
+		fmt.Printf("GetUser: %s %d\n", resp.User.Name, resp.User.Age)
+	}
+
+	_, err = c.GetUser(ctx, &pb.GetUserRequest{Id: 99})
+	if err != nil {
+		st, _ := status.FromError(err)
+		fmt.Printf("缺省用户: code=%v msg=%v\n", st.Code(), st.Message())
+	}
+
+	stream, err := c.ListUsers(ctx, &pb.ListUsersRequest{PageSize: 5})
+	if err != nil {
+		log.Fatal(err)
+	}
+	for {
+		u, err := stream.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			log.Fatalf("recv: %v", err)
+		}
+		fmt.Printf("stream: %d %s %d\n", u.Id, u.Name, u.Age)
+	}
+}
+EOF
+
 go run ./client
-# 预期：正常返回问候；超时看到 DeadlineExceeded
+# 预期：GetUser: 水冰月 20 / 缺省用户: code=NotFound msg=user 99 不存在 / 若干 stream 行
 ```
 
-超时按下游 P99 留余量；取消的 context 不能再复用。
+**注意 `grpc.NewClient`**（1.63+ 推荐）；老版本用 `grpc.DialContext`。
 
-5. 为幂等查询加退避重试：
+## 三、动手 B：拦截器、请求 ID、鉴权
 
-只对查询类接口重试，指数退避加抖动，达到最大次数停止；非幂等写操作不进重试循环。
+### 第 1 步：服务端拦截器（日志 + 请求 ID + 恢复）
 
-```go
-var backoff = time.Second
-for attempt := 0; attempt < 3; attempt++ {
-  resp, err := client.GetOrder(ctx, &pb.OrderRequest{Id: id})
-  if err == nil { return resp, nil }
-  if !retriable(err) { return nil, err }
-  time.Sleep(backoff + jitter(backoff))
-  backoff *= 2
+```bash
+cat > server/interceptor.go <<'EOF'
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"log"
+	"runtime/debug"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+type ctxKey string
+
+const ridKey ctxKey = "rid"
+
+func ridFrom(ctx context.Context) string {
+	if v, ok := ctx.Value(ridKey).(string); ok {
+		return v
+	}
+	return ""
 }
+
+func unaryLog() grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+		start := time.Now()
+		resp, err := h(ctx, req)
+		code := status.Code(err)
+		log.Printf("rid=%s method=%s code=%v cost=%v",
+			ridFrom(ctx), info.FullMethod, code, time.Since(start).Round(time.Microsecond))
+		return resp, err
+	}
+}
+
+func unaryRID() grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+		rid := ""
+		if md, ok := metadata.FromIncomingContext(ctx); ok {
+			if v := md.Get("x-request-id"); len(v) > 0 {
+				rid = v[0]
+			}
+		}
+		if rid == "" {
+			b := make([]byte, 6)
+			_, _ = rand.Read(b)
+			rid = hex.EncodeToString(b)
+		}
+		return h(context.WithValue(ctx, ridKey, rid), req)
+	}
+}
+
+func unaryRecover() grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (resp any, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("panic in %s: %v\n%s", info.FullMethod, r, debug.Stack())
+				err = status.Error(codes.Internal, "服务内部错误")
+			}
+		}()
+		return h(ctx, req)
+	}
+}
+
+func unaryAuth() grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+		md, ok := metadata.FromIncomingContext(ctx)
+		if !ok {
+			return nil, status.Error(codes.Unauthenticated, "缺少 metadata")
+		}
+		token := ""
+		if v := md.Get("authorization"); len(v) > 0 {
+			token = v[0]
+		}
+		if token != "Bearer demo-token" {
+			return nil, status.Error(codes.Unauthenticated, "token 无效")
+		}
+		return h(ctx, req)
+	}
+}
+EOF
+
+# 在 server/main.go 的 grpc.NewServer() 处接入拦截器
+sed -i 's|gs := grpc.NewServer()|gs := grpc.NewServer(grpc.ChainUnaryInterceptor(unaryRecover(), unaryRID(), unaryLog()))|' server/main.go
+grep -n "NewServer" server/main.go
+go build ./... && echo "编译通过"
 ```
 
-可重试错误限于连接失败、限流与临时不可用；参数错误、未认证这类永久错误直接返回，不重试。
+**先不加 auth**：让客户端先跑通，再加鉴权，避免"两个变量一起变"。
 
-## 三、判据表
+### 第 2 步：客户端带上 metadata
+
+```bash
+cat > client/meta.go <<'EOF'
+package main
+
+import (
+	"context"
+
+	"google.golang.org/grpc/metadata"
+)
+
+func withToken(ctx context.Context, token string) context.Context {
+	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
+}
+
+func withRID(ctx context.Context, rid string) context.Context {
+	return metadata.AppendToOutgoingContext(ctx, "x-request-id", rid)
+}
+EOF
+
+# 修改 client/main.go 的 ctx 使用
+sed -i 's|ctx, cancel := context.WithTimeout(context.Background(), 2\*time.Second)|ctx, cancel := context.WithTimeout(withRID(context.Background(), "req-demo-1"), 2*time.Second)|' client/main.go
+grep -n "withRID" client/main.go
+# 预期：能看到修改后的行
+```
+
+### 第 3 步：打开鉴权并验证拒绝
+
+```bash
+# 打开 auth（把 auth 加进链）
+sed -i 's|grpc.ChainUnaryInterceptor(unaryRecover(), unaryRID(), unaryLog())|grpc.ChainUnaryInterceptor(unaryRecover(), unaryRID(), unaryLog(), unaryAuth())|' server/main.go
+pkill -f "go-build.*server" 2>/dev/null; pkill -f "/server$" 2>/dev/null
+go run ./server &
+sleep 3
+
+go run ./client 2>&1 | head -4
+# 预期：GetUser 失败: code=Unauthenticated msg=token 无效
+```
+
+```bash
+# 客户端加 token 后再跑
+sed -i 's|ctx, cancel := context.WithTimeout(withRID(context.Background(), "req-demo-1"), 2\*time.Second)|ctx, cancel := context.WithTimeout(withToken(withRID(context.Background(), "req-demo-1"), "demo-token"), 2*time.Second)|' client/main.go
+go run ./client 2>&1 | head -4
+# 预期：GetUser: 水冰月 20
+```
+
+**拦截器顺序**：`ChainUnaryInterceptor` 按书写顺序，外层先执行；recover 必须最外。
+
+## 四、动手 C：超时、重试、错误码与调试
+
+### 第 1 步：客户端超时与重试
+
+```bash
+cat > client/retry.go <<'EOF'
+package main
+
+import (
+	"context"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func retryable(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.ResourceExhausted, codes.Aborted, codes.DeadlineExceeded:
+		return true
+	}
+	return false
+}
+
+func withRetry(ctx context.Context, attempts int, fn func(context.Context) error) error {
+	var last error
+	for i := 0; i < attempts; i++ {
+		if err := fn(ctx); err != nil {
+			last = err
+			if !retryable(err) {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(1<<i) * 100 * time.Millisecond):
+			}
+			continue
+		}
+		return nil
+	}
+	return last
+}
+EOF
+go build ./... && echo "编译通过"
+# 预期：编译通过
+```
+
+**gRPC 官方也支持声明式重试**（service config），但手写更可控、更好观测。
+
+### 第 2 步：错误码映射到 HTTP
+
+```bash
+cat > client/codemap.go <<'EOF'
+package main
+
+import (
+	"net/http"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func grpcToHTTP(err error) int {
+	switch status.Code(err) {
+	case codes.OK:
+		return http.StatusOK
+	case codes.InvalidArgument, codes.FailedPrecondition:
+		return http.StatusBadRequest
+	case codes.Unauthenticated:
+		return http.StatusUnauthorized
+	case codes.PermissionDenied:
+		return http.StatusForbidden
+	case codes.NotFound:
+		return http.StatusNotFound
+	case codes.AlreadyExists, codes.Aborted:
+		return http.StatusConflict
+	case codes.ResourceExhausted:
+		return http.StatusTooManyRequests
+	case codes.Unavailable:
+		return http.StatusServiceUnavailable
+	case codes.DeadlineExceeded:
+		return http.StatusGatewayTimeout
+	default:
+		return http.StatusInternalServerError
+	}
+}
+EOF
+go build ./... && echo ok
+# 预期：ok
+```
+
+**网关层一定要做这个映射**：否则前端只看到 500。
+
+### 第 3 步：用 grpcurl 手工调
+
+```bash
+# 装 grpcurl
+go install github.com/fullstorydev/grpcurl/cmd/grpcurl@latest 2>/dev/null
+export PATH="$PATH:$(go env GOPATH)/bin"
+
+# 有反射才能用 grpcurl 不带 proto（本章未开反射，直接给 proto）
+grpcurl -plaintext \
+  -H 'authorization: Bearer demo-token' \
+  -import-path proto -proto user.proto \
+  -d '{"id":1}' \
+  127.0.0.1:50051 user.v1.UserService/GetUser
+# 预期：{"user": {"id": "1", "name": "水冰月", "age": 20}}
+```
+
+**报 `server does not support the reflection API`**：需在 server 加 `reflection.Register(gs)`；或者像上面一样显式给 proto。
+
+### 第 4 步：压测与指标
+
+```bash
+cat > client/bench.go <<'EOF'
+package main
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	pb "example.com/grpcdemo/gen"
+)
+
+func bench(c pb.UserServiceClient, n, conc int) {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, conc)
+	start := time.Now()
+	errs := 0
+	var mu sync.Mutex
+
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if _, err := c.GetUser(ctx, &pb.GetUserRequest{Id: 1}); err != nil {
+				mu.Lock()
+				errs++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	el := time.Since(start)
+	fmt.Printf("请求=%d 并发=%d 耗时=%v QPS=%.0f 错误=%d\n",
+		n, conc, el.Round(time.Millisecond), float64(n)/el.Seconds(), errs)
+}
+EOF
+# 在 client/main.go 末尾按需调用 bench(c, 500, 20)
+go vet ./... && echo "静态检查通过"
+# 预期：静态检查通过
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 新旧版本解析错位或字段串行 | 删除字段编号被复用，或编号语义被改动 | proto 保留 `reserved`，核对字段编号与历史版本 |
-| 编译报找不到生成桩 | protoc 未生成，或 Go 包路径不符 | 重跑生成命令，核对 `--go_opt` 与目录结构 |
-| 调用长时间挂起不返回 | 未传 deadline，服务端长任务不退出 | 客户端 context 超时，服务端检查 `ctx.Done()` |
-| 无 token 请求进到业务方法 | 鉴权拦截器未注册或顺序靠后 | 检查 `UnaryInterceptor` 注册，拦截器先鉴权再 invoker |
-| 限流/断连被反复重试打成雪崩 | 非幂等接口重试，或无退避无次数上限 | 区分可重试错误，加指数退避、抖动与最大次数 |
-| 流式接口收不到后续消息 | 流未正确收尾，或 context 被提前取消 | 两侧流处理与 ctx 生命周期，断开后是否释放资源 |
-| 字段区分不出空值与默认零 | 用了标量类型表达可空语义 | 需要可空时换 wrapper 类型，核对 proto3 默认值规则 |
+| `protoc-gen-go: program not found` | PATH/GOPROXY | `which`、`go env GOPATH` |
+| `import ... gen` 找不到 | go_package 与模块名不符 | `grep go_package` |
+| `connection refused` | 服务端没起/端口错 | `ss -lntp \| grep 50051` |
+| `Unimplemented` | 没注册或 proto 不匹配 | `Register...Server` |
+| `Unauthenticated` | metadata 缺/错 | 客户端 `AppendToOutgoingContext` |
+| `DeadlineExceeded` | 超时太短/服务慢 | 提高超时 + 看服务端耗时 |
+| 流式卡住 | 忘记 `Recv` 到 EOF | 循环直到 `io.EOF` |
+| grpcurl 报无反射 | 没注册 reflection | `reflection.Register(gs)` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **复用已删除字段的编号**
-   现象：老版本读出错位数据，消息内容对不上。
-   原因：删字段后编号被新字段占用，二进制位置语义改变。
-   怎么避免：删除字段用 `reserved` 保留编号，新字段一律取新编号。
+1. **改 proto 字段编号**
+   现象：老客户端解析错乱。
+   怎么避免：只加不改，删字段用 `reserved`。
 
-2. **给非幂等写操作配自动重试**
-   现象：超时后重试导致订单重复、扣款重复。
-   原因：把所有错误都当作可重试，没有区分操作是否幂等。
-   怎么避免：只有查询与按主键更新进重试，写操作靠业务幂等键保护。
+2. **不加 recover 拦截器**
+   现象：一个 panic 让整个服务端退出。
+   怎么避免：最外层 recover。
 
-3. **不传 deadline，靠连接自然断开**
-   现象：下游变慢，上游连接与 goroutine 堆积，逐步拖垮自己。
-   原因：调用没有超时边界，服务端长任务不感知取消。
-   怎么避免：每次调用带 context 与超时，服务端定期检查 `ctx.Done()`。
+3. **客户端不设超时**
+   现象：慢调用堆积、连接耗尽。
+   怎么避免：每个调用都有 `WithTimeout`。
 
-4. **在拦截器里打印完整请求体**
-   现象：日志被敏感信息撑大，排查时反而看不清关键错误。
-   原因：横切逻辑混入业务内容，且没有做字段裁剪。
-   怎么避免：拦截器只记方法名、耗时与错误码，敏感字段不落地。
+4. **把业务错误都返回 Unknown**
+   现象：上层无法区分。
+   怎么避免：用 `codes.*` 语义化 + 网关映射。
 
-5. **简单查询套流式调用**
-   现象：接口复杂度上升，流生命周期管理出问题，收益有限。
-   原因：为了技术偏好给一元场景硬套流。
-   怎么避免：按推送、订阅、分块传输等真实需要选流模式，普通查询用一元。
+5. **误以为浏览器能直连 gRPC**
+   现象：前端调不通。
+   怎么避免：用 grpc-web + 代理，或加 REST 网关。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] proto 字段编号稳定，新增用新编号，删除字段保留 reserved
-[ ] protoc 或 buf 生成桩代码纳入构建，服务端客户端共用同一份契约
-[ ] 说清单一元、服务端流、客户端流、双向流的适用场景
-[ ] 服务端/客户端拦截器职责清晰，鉴权失败不进业务方法
-[ ] 拦截器日志只记方法、耗时与错误码，不打印完整请求体
-[ ] 每次调用都带 context 与 deadline，超时按下游 P99 留余量
-[ ] 服务端长任务检查 ctx.Done()，连接断开后及时释放资源
-[ ] 重试只覆盖幂等操作，区分可重试与永久性错误
-[ ] 重试配指数退避、抖动与最大次数，避免限流打成雪崩
-[ ] 可空语义用 wrapper 类型，清楚 proto3 标量默认值规则
-```
+**要点**
+
+- `.proto` 是契约，字段编号不可改；
+- 四种模式按需选，流式要循环 `Recv` 到 `io.EOF`；
+- 拦截器链：recover → RID → log → auth；
+- 超时必设，重试只针对可重试码；
+- 错误码要语义化并映射到 HTTP。
+
+**练习**
+
+1. 写 proto 并生成代码，跑通 `GetUser`。
+2. 实现 `ListUsers` 服务端流，客户端收到 3 条后退出。
+3. 加日志拦截器，确认服务端打印 rid 与耗时。
+4. 打开 auth 拦截器，验证无 token 返回 `Unauthenticated`。
+5. 用 grpcurl 调一次 `GetUser`，再用 bench 打 500 次记录 QPS。

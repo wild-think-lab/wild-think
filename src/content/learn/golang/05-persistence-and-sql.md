@@ -1,87 +1,109 @@
 ---
-title: 数据持久化与 SQL：连接池、事务与超时控制
-module: 进阶篇
-summary: 讲清 database/sql 连接池参数、事务超时语义与 context 取消传导，避免连接泄漏与悬空事务。
-minutes: 55
+title: 数据持久化与 SQL：连接池、事务与超时控制（手把手）
+module: 核心篇
+summary: 从"数据库连接数莫名打满"讲起，先讲 database/sql 的连接池参数含义，再动手连 MySQL/SQLite 跑通 CRUD、参数化查询、事务与回滚、context 超时与重试，最后用连接池指标与慢查询日志定位一次真实性能问题。
+minutes: 130
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum` 装 MySQL（需换源），Rocky 用 `dnf install mysql-server`，Ubuntu 用 `apt install mysql-server`；**`go-sql-driver/mysql` 需要网络或 GOPROXY**。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「golang」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-`database/sql` 给你的从来不是一条连接，而是一个连接池。sql.Open 只是登记驱动与 DSN，并不立刻建连；真正的连接在第一次查询时按需建立，用完归还池里复用。理解这一点，后面所有参数、泄漏和超时问题才有着落。请求 goroutine 从池里借出一条连接执行查询，用完归还；池里同时有空闲连接队列和在用连接集合，服务端还有自己的 max_connections 约束。本章讲连接池三参数、context 超时贯穿查询、事务的回滚与提交顺序、QueryRow 与 ErrNoRows，以及 sqlx/GORM 的边界和什么时候不该用 ORM。
-
-### 三个池参数各自解决什么
-
-MaxOpenConns 是同时在用连接的上限，保护服务端不被打满；不设则无上限，压高并发时先把数据库连接数耗尽。MaxIdleConns 是空闲保留多少连接，避免频繁建连拆连；设得过小，高峰过后连接被回收，下一波流量重新握手。ConnMaxLifetime 是单条连接最长存活时间，对齐服务端与中间件断开策略；连接长期不换，撞上服务端 wait_timeout 后拿到坏连接。两条判据：MaxIdleConns 不应大于 MaxOpenConns；ConnMaxLifetime 必须短于数据库侧或代理、防火墙的空闲断开时间，否则借出对端已关掉的死连接。
-
-### Rows 泄漏：最常见的池耗尽
-
-Query 拿到的是 Rows，必须 defer rows.Close()：读完、出错、提前 return 都要归还连接。忘记 Close，连接留在在用集合里，流量一上来池被耗尽，后续请求全部排队。QueryRow 返回的是 *Row，底层 Rows 在 Scan 成功或失败后会被自动关闭；但调用了 QueryRow 却从不 Scan，内部 Rows 不会关闭，连接同样不归还。遍历结束还要用 rows.Err() 收尾，把遍历过程中的错误带出来。
-
-### 事务：BeginTx 与 ctx 的超时语义
-
-事务吃的是传入的 ctx：ctx 一旦超时或被取消，正在执行的语句会收到取消信号，驱动在支持前提下中止在途查询；此后这条 tx 上再做任何操作（包括再次提交），都会拿到 transaction has already been committed or rolled back 一类错误。ctx 取消之后，事务只能走回滚兜底，不能再向它发写语句。写法上 BeginTx 后先 defer Rollback（幂等，Commit 后 Rollback 返回已提交错误可忽略），再按顺序执行语句、Commit；事务内不夹 RPC、缓存、发消息等外部调用，持锁路径保持最短。
-
-### 隔离级别与乐观、悲观控制
-
-隔离级别从 ReadUncommitted 到 Serializable，一致性越强、并发越低；LevelDefault 跟随驱动与服务端默认值，不要假设一定是可重复读。悲观锁用 SELECT ... FOR UPDATE 占住行，适合冲突激烈、同一行被频繁争抢；乐观控制用版本号或条件更新 WHERE version = ?，影响行数为 0 即重试，适合读多写少、不想长时间持锁。事务互相堵、行锁等待超时，先查事务内是否夹了网络调用或循环。
-
-### context 取消如何传导到驱动层
-
-ctx 取消或超时分三种路径：已在池里排队等连接，取连接的等待被打断，直接返回 ctx.Err()；已借出连接在执行，驱动按支持程度中止在途查询；事务进入不可再用状态，只能 Rollback 兜底。database/sql 本身不会替你兜底——没传 ctx 的语句，进程内取消不会传到服务端；长事务卡住时，外部超时到了也只能等语句自然返回。SQL 调用要走 *Context 版本，超时沿 ctx 传到驱动层。
-
-### sqlx、GORM 的边界与什么时候不该用 ORM
-
-sqlx 在 database/sql 之上补了结构体扫描，减少 Scan 样板，仍是显式 SQL。GORM 这类 ORM 用方法链拼查询，适合标准 CRUD 与模型映射；但复杂联表、聚合、性能敏感查询被 ORM 包住后容易生成意料之外的 SQL，排障要看实际语句。不该用 ORM：多表复杂关联与窗口函数、需要精确控制索引命中与执行计划、对慢查询逐条优化的场景。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| sql.DB | 连接池对象，不是单连接，全应用复用同一个 |
-| MaxOpenConns | 同时在用连接上限，保护服务端不被打满 |
-| MaxIdleConns | 空闲保留连接数，避免频繁建连拆连 |
-| ConnMaxLifetime | 单连接最长存活时间，短于服务端断开策略 |
-| ErrNoRows | QueryRow 未命中行时返回的哨兵错误，需单独判断 |
-| BeginTx | 带 ctx 与隔离级别的事务入口，取消后只能回滚兜底 |
-| ORM | 模型映射与查询封装，复杂查询仍要回看生成 SQL |
-
-合格持久化代码与连接乱放的差别在池复用、归还及时、超时贯穿、事务最短：
-
-- 合格：复用同一池，Rows 与句柄都 Close，事务内无外部调用，SQL 走 Context 版本，取消只回滚兜底。
-- 不合格：每请求新建 sql.DB，忘 rows.Close，事务夹 RPC，ctx 取消后继续 Commit，池上限凭直觉拍。
-
-**底线：sql.DB 是池要复用；连接用完必须归还；事务持锁路径最短；超时沿 ctx 传到驱动；取消后只回滚不提交；池参数对照服务端容量；复杂查询不被 ORM 包住。**
-
-## 二、动手：把池压到 1 个连接，观察排队与超时
-
-1. 准备测试表与项目：
-
-下面代码需要一个可连接的 MySQL 实例与 go-sql-driver/mysql 驱动；DSN 地址用文档保留段，本地跑前换成自己的测试库。
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| Go | 1.21+ | |
+| 数据库 | MySQL 8 / MariaDB 10.6+ | 已有第 2 章环境 |
+| 或者 | SQLite（纯本地，零依赖） | 备选路线 |
+| 驱动 | `go-sql-driver/mysql` 或 `mattn/go-sqlite3` | |
 
 ```bash
-# 在自己的测试库上执行
-# CREATE TABLE accounts (id INT PRIMARY KEY, balance INT);
-# INSERT INTO accounts VALUES (1, 100);
-go mod init labsql
-go get github.com/go-sql-driver/mysql
+go version
+mkdir -p ~/go-lab/db && cd ~/go-lab/db && go mod init example.com/db
+mysql --version 2>/dev/null || echo "无 MySQL，走 SQLite 路线"
+# 预期：go1.21+；MySQL 版本或提示
 ```
 
-2. 写压到单连接的程序观察排队：
+### 第 0 步：准备库与账号
 
-故意只开 1 条连接，第二个请求开始排队；再用短超时触发 ctx 取消。
+```bash
+mysql -uroot -p <<'SQL'
+CREATE DATABASE IF NOT EXISTS golab DEFAULT CHARSET utf8mb4;
+CREATE USER IF NOT EXISTS 'gouser'@'%' IDENTIFIED BY 'GoPass-2026';
+GRANT ALL PRIVILEGES ON golab.* TO 'gouser'@'%';
+FLUSH PRIVILEGES;
+SQL
+# 预期：无输出即成功
+```
+
+**没有 MySQL**：改用 SQLite
+
+```bash
+sudo dnf install -y gcc sqlite-devel 2>/dev/null || sudo apt install -y gcc libsqlite3-dev
+go get github.com/mattn/go-sqlite3
+# 后面把 driver 换成 "sqlite3"，DSN 换成 "./demo.db"
+```
+
+## 一、先弄懂：database/sql 是"池"，不是"连接"
+
+| 概念 | 说明 | 常见误解 |
+| --- | --- | --- |
+| `*sql.DB` | 连接池句柄，并发安全 | 以为是一个连接 |
+| `MaxOpenConns` | 最大打开连接数（含使用中+空闲） | 设 0 = 无限制（危险） |
+| `MaxIdleConns` | 最大空闲连接数 | 设太小会频繁建连 |
+| `ConnMaxLifetime` | 连接最长存活（防被中间设备掐断） | 设太长会用到死连接 |
+| `ConnMaxIdleTime` | 空闲多久回收 | |
+
+### 三条必须设的参数
 
 ```go
-// main.go
+db.SetMaxOpenConns(20)
+db.SetMaxIdleConns(20)          // 与 MaxOpen 相等，避免频繁创建
+db.SetConnMaxLifetime(30 * time.Minute)
+```
+
+**MySQL 默认 `wait_timeout=28800`（8 小时）**，但如果中间有 LB/NAT，实际掐断可能只有几分钟——所以 `ConnMaxLifetime` 要小于它。
+
+### 参数化查询为什么必须
+
+```go
+// 错：拼接 SQL，注入
+q := "SELECT * FROM users WHERE name = '" + name + "'"
+
+// 对：占位符
+db.Query("SELECT id FROM users WHERE name = ?", name)
+```
+
+**`?` 由驱动做转义**，永远不要把用户输入拼进 SQL。
+
+## 二、动手 A：连上并跑通 CRUD
+
+### 第 1 步：建表
+
+```bash
+cat > schema.sql <<'EOF'
+CREATE TABLE IF NOT EXISTS users (
+  id         BIGINT AUTO_INCREMENT PRIMARY KEY,
+  name       VARCHAR(64) NOT NULL,
+  age        INT NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_name (name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+EOF
+
+mysql -ugouser -pGoPass-2026 golab < schema.sql
+mysql -ugouser -pGoPass-2026 golab -e "SHOW TABLES;"
+# 预期：users
+```
+
+### 第 2 步：连接与 Ping
+
+```bash
+go get github.com/go-sql-driver/mysql
+
+cat > main.go <<'EOF'
 package main
 
 import (
@@ -89,122 +111,556 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 )
 
-func main() {
-	db, err := sql.Open("mysql", "app:secret@tcp(192.0.2.10:3306)/lab")
-	if err != nil {
-		log.Fatal(err)
+func openDB() (*sql.DB, error) {
+	dsn := os.Getenv("DSN")
+	if dsn == "" {
+		dsn = "gouser:GoPass-2026@tcp(127.0.0.1:3306)/golab?parseTime=true&charset=utf8mb4&loc=Local"
 	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	db.SetConnMaxLifetime(time.Minute)
-	defer db.Close()
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(20)
+	db.SetMaxIdleConns(20)
+	db.SetConnMaxLifetime(30 * time.Minute)
+	db.SetConnMaxIdleTime(5 * time.Minute)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		log.Fatalf("begin: %v", err)
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("ping: %w", err)
 	}
-	defer tx.Rollback()
-
-	time.Sleep(300 * time.Millisecond)
-
-	_, execErr := tx.ExecContext(ctx,
-		"UPDATE accounts SET balance = balance + 1 WHERE id = 1")
-	if execErr != nil {
-		log.Printf("exec 失败：%v", execErr)
-		return
-	}
-	if commitErr := tx.Commit(); commitErr != nil {
-		log.Printf("commit 失败：%v", commitErr)
-		return
-	}
-	fmt.Println("done")
+	return db, nil
 }
+
+func main() {
+	db, err := openDB()
+	if err != nil {
+		log.Fatalf("连接失败: %v", err)
+	}
+	defer db.Close()
+	fmt.Println("连接成功")
+}
+EOF
+
+go run .
+# 预期：连接成功
 ```
 
-3. 运行并观察报错上下文：
+**`parseTime=true` 必须加**：否则 `DATETIME` 扫进 `time.Time` 会失败。
 
-盯报错区分是等待执行超时，还是事务被终结后又被触碰。
+### 第 3 步：插入（三种方式）
 
 ```bash
-go run main.go
-```
+cat > crud.go <<'EOF'
+package main
 
-报错若是 context deadline exceeded，说明语句没按时返回；若是 transaction has already been committed or rolled back，说明取消后仍在继续用这条 tx。
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+)
 
-4. 判断 QueryRow 未命中与连接归还：
+func insertDemo(ctx context.Context, db *sql.DB) error {
+	// ① 单行，拿自增 ID
+	res, err := db.ExecContext(ctx, "INSERT INTO users(name, age) VALUES(?, ?)", "水冰月", 20)
+	if err != nil {
+		return fmt.Errorf("insert: %w", err)
+	}
+	id, _ := res.LastInsertId()
+	affected, _ := res.RowsAffected()
+	fmt.Printf("插入 id=%d affected=%d\n", id, affected)
 
-单行查询用 QueryRow，未命中返回 ErrNoRows，要单独判断，不要当成致命错误。
+	// ② 冲突忽略
+	res2, err := db.ExecContext(ctx,
+		"INSERT IGNORE INTO users(name, age) VALUES(?, ?)", "水冰月", 21)
+	if err != nil {
+		return err
+	}
+	n2, _ := res2.RowsAffected()
+	fmt.Printf("重复插入 affected=%d（应为 0）\n", n2)
 
-```go
-var balance int
-err := db.QueryRowContext(ctx, "SELECT balance FROM accounts WHERE id = ?", 1).Scan(&balance)
-if err == sql.ErrNoRows {
-	// 未命中：按业务补建或返回空，不当错误上抛
-} else if err != nil {
-	return err
+	// ③ 冲突则更新
+	res3, err := db.ExecContext(ctx,
+		"INSERT INTO users(name, age) VALUES(?, ?) ON DUPLICATE KEY UPDATE age = VALUES(age)",
+		"水冰月", 22)
+	if err != nil {
+		return err
+	}
+	n3, _ := res3.RowsAffected()
+	fmt.Printf("upsert affected=%d（2 表示更新）\n", n3)
+
+	// ④ 批量：一个事务里多行
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, "INSERT INTO users(name, age) VALUES(?, ?)")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, u := range [][2]any{{"水野亚美", 21}, {"火野丽", 19}, {"木野真琴", 23}} {
+		if _, err := stmt.ExecContext(ctx, u[0], u[1]); err != nil {
+			return fmt.Errorf("batch: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	fmt.Println("批量插入完成")
+	_ = time.Now()
+	return nil
 }
+EOF
+
+cat > main.go <<'EOF'
+package main
+
+import (
+	"context"
+	"log"
+	"time"
+)
+
+func main() {
+	db, err := openDB()
+	if err != nil {
+		log.Fatalf("连接失败: %v", err)
+	}
+	defer db.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := insertDemo(ctx, db); err != nil {
+		log.Fatalf("写入失败: %v", err)
+	}
+}
+EOF
+
+go run .
+# 预期：插入 id=1 affected=1 / 重复插入 affected=0 / upsert affected=2 / 批量插入完成
 ```
 
-QueryRow 只要调用了 Scan，底层 Rows 会自动关闭；从不 Scan 的 QueryRow 同样不归还连接。
+### 第 4 步：查询（单行、多行、NULL）
 
-## 三、判据表
+```bash
+cat > query.go <<'EOF'
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+)
+
+func queryDemo(ctx context.Context, db *sql.DB) error {
+	// 单行
+	var name string
+	var age int
+	err := db.QueryRowContext(ctx, "SELECT name, age FROM users WHERE id = ?", 1).Scan(&name, &age)
+	if errors.Is(err, sql.ErrNoRows) {
+		fmt.Println("id=1 不存在")
+	} else if err != nil {
+		return err
+	} else {
+		fmt.Printf("单行: %s %d\n", name, age)
+	}
+
+	// 多行
+	rows, err := db.QueryContext(ctx,
+		"SELECT id, name, age FROM users WHERE age >= ? ORDER BY age DESC", 20)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, a int
+		var n string
+		if err := rows.Scan(&id, &n, &a); err != nil {
+			return err
+		}
+		fmt.Printf("行: id=%d name=%s age=%d\n", id, n, a)
+	}
+	if err := rows.Err(); err != nil { // 别忘了检查
+		return err
+	}
+
+	// NULL 处理
+	var cnt sql.NullInt64
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM users WHERE age > ?", 100).Scan(&cnt); err != nil {
+		return err
+	}
+	fmt.Printf("age>100 数量 valid=%v value=%d\n", cnt.Valid, cnt.Int64)
+	return nil
+}
+EOF
+
+sed -i 's|if err := insertDemo(ctx, db); err != nil {|if err := queryDemo(ctx, db); err != nil {|' main.go
+go run .
+# 预期：单行 / 若干行 / age>100 数量 valid=true value=0
+```
+
+**`rows.Err()` 必须检查**：循环中途出错时 `Next()` 返回 false，错误只在 `Err()` 里。
+
+## 三、动手 B：事务、隔离与回滚
+
+### 第 1 步：转账（经典事务场景）
+
+```bash
+cat > schema2.sql <<'EOF'
+CREATE TABLE IF NOT EXISTS accounts (
+  id      BIGINT PRIMARY KEY,
+  owner   VARCHAR(64) NOT NULL,
+  balance BIGINT NOT NULL,
+  CHECK (balance >= 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+INSERT IGNORE INTO accounts(id, owner, balance) VALUES
+ (1,'水冰月',1000),(2,'水野亚美',1000);
+EOF
+mysql -ugouser -pGoPass-2026 golab < schema2.sql
+
+cat > transfer.go <<'EOF'
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+)
+
+var ErrInsufficient = errors.New("余额不足")
+
+func transfer(ctx context.Context, db *sql.DB, from, to int64, amount int64) error {
+	if amount <= 0 {
+		return errors.New("金额必须为正")
+	}
+
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // 已 Commit 后再 Rollback 是安全的（返回 ErrTxDone）
+
+	// ① 扣款（条件更新防超扣）
+	res, err := tx.ExecContext(ctx,
+		"UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?",
+		amount, from, amount)
+	if err != nil {
+		return fmt.Errorf("扣款: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrInsufficient
+	}
+
+	// ② 入账
+	if _, err := tx.ExecContext(ctx,
+		"UPDATE accounts SET balance = balance + ? WHERE id = ?", amount, to); err != nil {
+		return fmt.Errorf("入账: %w", err)
+	}
+
+	return tx.Commit()
+}
+
+func showBalances(ctx context.Context, db *sql.DB) {
+	rows, _ := db.QueryContext(ctx, "SELECT id, owner, balance FROM accounts ORDER BY id")
+	defer rows.Close()
+	for rows.Next() {
+		var id, bal int64
+		var owner string
+		_ = rows.Scan(&id, &owner, &bal)
+		fmt.Printf("  #%d %s = %d\n", id, owner, bal)
+	}
+}
+
+func transferDemo(ctx context.Context, db *sql.DB) {
+	fmt.Println("转账前:")
+	showBalances(ctx, db)
+
+	if err := transfer(ctx, db, 1, 2, 300); err != nil {
+		fmt.Println("转账失败:", err)
+	} else {
+		fmt.Println("转账 300 成功")
+	}
+	fmt.Println("转账后:")
+	showBalances(ctx, db)
+
+	if err := transfer(ctx, db, 1, 2, 999999); err != nil {
+		fmt.Println("大额转账失败:", err)
+	} else {
+		fmt.Println("大额转账成功（不应该）")
+	}
+	fmt.Println("大额失败后（余额应未变）:")
+	showBalances(ctx, db)
+}
+EOF
+
+sed -i 's|if err := queryDemo(ctx, db); err != nil {|if err := transferDemo(ctx, db); err != nil {|' main.go
+go run .
+# 预期：转账前后余额变化正确；大额失败: 余额不足；第三次余额未变
+```
+
+### 第 2 步：验证回滚真的回滚
+
+```bash
+cat > rollback.go <<'EOF'
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+)
+
+func rollbackDemo(ctx context.Context, db *sql.DB) {
+	tx, _ := db.BeginTx(ctx, nil)
+	_, _ = tx.ExecContext(ctx, "UPDATE accounts SET balance = balance + 500 WHERE id = 1")
+	fmt.Println("事务内加了 500（未提交）")
+	_ = tx.Rollback()
+
+	var bal int64
+	_ = db.QueryRowContext(ctx, "SELECT balance FROM accounts WHERE id = 1").Scan(&bal)
+	fmt.Printf("回滚后 #1 余额 = %d\n", bal)
+
+	// 用 panic 模拟中途崩溃：defer Rollback 会兜住
+	func() {
+		tx2, _ := db.BeginTx(ctx, nil)
+		defer func() {
+			if r := recover(); r != nil {
+				_ = tx2.Rollback()
+				fmt.Println("panic 后已回滚:", r)
+			}
+		}()
+		_, _ = tx2.ExecContext(ctx, "UPDATE accounts SET balance = balance - 100 WHERE id = 1")
+		panic(errors.New("业务校验失败"))
+	}()
+	_ = db.QueryRowContext(ctx, "SELECT balance FROM accounts WHERE id = 1").Scan(&bal)
+	fmt.Printf("panic 回滚后 #1 余额 = %d\n", bal)
+}
+EOF
+# 把 main 里的 transferDemo 调用改为 rollbackDemo（手改一行即可）
+sed -i 's|transferDemo(ctx, db)|rollbackDemo(ctx, db)|' main.go
+go run . 2>&1 | tail -6
+# 预期：事务内加了 500（未提交）/ 回滚后余额不变 / panic 后已回滚 / 余额仍不变
+```
+
+**`defer tx.Rollback()` 是标准兜底**：无论正常返回还是 panic，未提交的事务都会被回滚。
+
+## 四、动手 C：超时、重试与连接池观测
+
+### 第 1 步：超时（context 是唯一正解）
+
+```bash
+cat > timeout.go <<'EOF'
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+)
+
+func timeoutDemo(db *sql.DB) {
+	// 查询超时 100ms（用 SLEEP 模拟慢查询）
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := db.ExecContext(ctx, "SELECT SLEEP(1)")
+	fmt.Printf("耗时=%v err=%v\n", time.Since(start).Round(time.Millisecond), err)
+
+	// 对照：足够长的超时
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	start = time.Now()
+	_, err = db.ExecContext(ctx2, "SELECT SLEEP(1)")
+	fmt.Printf("耗时=%v err=%v\n", time.Since(start).Round(time.Millisecond), err)
+}
+EOF
+# 手动把 main 的调用改成 timeoutDemo(db)
+go run . 2>&1 | tail -3
+# 预期：约 100ms 后 context deadline exceeded；第二次约 1s 成功
+```
+
+**注意**：MySQL 侧查询可能仍在跑（`context` 取消会让驱动断开，服务端随之终止），但连接可能被标记为坏连接而丢弃——这也是为什么要设 `ConnMaxLifetime`。
+
+### 第 2 步：观测连接池
+
+```bash
+cat > pool.go <<'EOF'
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"sync"
+	"time"
+)
+
+func poolDemo(ctx context.Context, db *sql.DB) {
+	db.SetMaxOpenConns(5)
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx2, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			var n int
+			_ = db.QueryRowContext(ctx2, "SELECT 1").Scan(&n)
+		}()
+	}
+	time.Sleep(200 * time.Millisecond)
+	s := db.Stats()
+	fmt.Printf("Open=%d InUse=%d Idle=%d WaitCount=%d WaitDuration=%v MaxOpen=%d\n",
+		s.OpenConnections, s.InUse, s.Idle, s.WaitCount, s.WaitDuration.Round(time.Millisecond), s.MaxOpenConnections)
+	wg.Wait()
+
+	s = db.Stats()
+	fmt.Printf("结束后 Open=%d InUse=%d Idle=%d\n", s.OpenConnections, s.InUse, s.Idle)
+}
+EOF
+go run . 2>&1 | tail -3
+# 预期：MaxOpen=5、InUse 接近 5、WaitCount > 0；结束后 InUse=0
+```
+
+| 指标 | 含义 | 异常信号 |
+| --- | --- | --- |
+| `OpenConnections` | 已打开总数 | 长期等于 MaxOpen 且 InUse 满 |
+| `InUse` | 使用中 | 持续 = MaxOpen |
+| `WaitCount` | 等待次数 | 持续增长 → 池太小或查询太慢 |
+| `WaitDuration` | 等待总时长 | 增长快 → 同上 |
+
+### 第 3 步：带退避的重试（只重试可重试错误）
+
+```bash
+cat > retry.go <<'EOF'
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"math/rand"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+)
+
+func isRetryable(err error) bool {
+	var me *mysql.MySQLError
+	if errors.As(err, &me) {
+		switch me.Number {
+		case 1213, 1205: // 死锁、锁等待超时
+			return true
+		}
+	}
+	return false
+}
+
+func withRetry(ctx context.Context, db *sql.DB, fn func(context.Context) error) error {
+	const maxAttempts = 4
+	var lastErr error
+	for i := 0; i < maxAttempts; i++ {
+		if err := fn(ctx); err != nil {
+			lastErr = err
+			if !isRetryable(err) {
+				return err
+			}
+			backoff := time.Duration(1<<i) * 100 * time.Millisecond
+			jitter := time.Duration(rand.Intn(50)) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(backoff + jitter):
+			}
+			continue
+		}
+		return nil
+	}
+	return fmt.Errorf("重试 %d 次仍失败: %w", maxAttempts, lastErr)
+}
+
+func retryDemo(ctx context.Context, db *sql.DB) {
+	err := withRetry(ctx, db, func(c context.Context) error {
+		var n int
+		return db.QueryRowContext(c, "SELECT 1").Scan(&n)
+	})
+	fmt.Println("带重试查询:", err)
+}
+EOF
+go run . 2>&1 | tail -2
+# 预期：带重试查询: <nil>
+```
+
+**只重试"确定可重试"的错误**（死锁、锁超时、连接被掐）；业务错误重试只会更糟。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 高并发时请求卡在等连接，数据库空闲 | MaxOpenConns 过小或连接被泄漏未归还 | Rows.Close、语句句柄 Close 是否齐全 |
-| 日志出现 invalid connection 坏连接报错 | ConnMaxLifetime 长于服务端空闲断开时间 | 服务端 wait_timeout 与池参数谁更短 |
-| 偶发 transaction already committed or rolled back | ctx 超时后仍在同一事务上提交或执行 | 取消分支是否只做 Rollback 兜底 |
-| 压测建连开销高、CPU 浪费在握手 | MaxIdleConns 设过小，空闲连接被反复回收 | 空闲上限与在用上限是否匹配 |
-| 查询偶发等很久，期间取消无效 | 语句没传 ctx，取消传不到驱动层 | 调用链 QueryContext/ExecContext 是否带 ctx |
-| 事务互相堵、行锁等待超时 | 隔离级别过高或持锁跨网络调用 | 事务内是否夹了 RPC、循环、外部 IO |
-| 单行查询把未命中当致命错误 | 未判断 sql.ErrNoRows | Scan 返回值是否先比对 ErrNoRows |
+| `dial tcp ... connect: refused` | 库没起/端口错 | `ss -lntp \| grep 3306` |
+| `Access denied` | 账号/密码/host 不匹配 | `SELECT user,host FROM mysql.user` |
+| `invalid connection` | 连接被中间设备掐断 | `ConnMaxLifetime` 调小 |
+| `sql: Scan error ... []uint8 into time.Time` | 缺 `parseTime=true` | DSN |
+| `too many connections` | 池上限 > 库上限 | 两边一起算 |
+| 事务未生效 | 没 `Commit`/`Rollback` | 看 `defer tx.Rollback()` |
+| 查询卡死 | 没传 ctx | 全链 `Context` 方法 |
+| 死锁 `1213` | 事务加锁顺序不一致 | 统一顺序 + 重试 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把 sql.DB 当成单连接到处拷贝**
-   现象：每次请求新建 sql.DB，连接无法复用，握手开销高。
-   原因：没理解 sql.DB 本来就是池，应全应用复用同一个。
-   怎么避免：复用同一个 *sql.DB，按服务端容量配池参数。
+1. **`sql.Open` 不 Ping**
+   现象：直到第一次查询才发现连不上。
+   怎么避免：启动时 `PingContext` 带超时。
 
-2. **忘记 rows.Close()**
-   现象：流量一上来池被耗尽，后续请求全部排队。
-   原因：连接留在在用集合里没归还。
-   怎么避免：每处 Query 都 defer rows.Close()，提前 return 也不遗漏。
+2. **`MaxOpenConns` 不设**
+   现象：高并发时把数据库连接打满。
+   怎么避免：显式设，并与 DBA 侧 `max_connections` 对齐。
 
-3. **事务里夹外部调用**
-   现象：行锁等待超时，事务之间互相堵。
-   原因：RPC、缓存、发消息都在持锁占连接，拖长锁持有时间。
-   怎么避免：事务内只放必要数据库写，外部调用挪到事务外。
+3. **`rows` 不关**
+   现象：连接泄漏，池耗尽。
+   怎么避免：`defer rows.Close()`。
 
-4. **ctx 取消后继续提交事务**
-   现象：Commit 拿到二次错误，事务状态混乱。
-   原因：取消后事务已终结，再 Commit 只会报错。
-   怎么避免：取消分支只做 Rollback 兜底并记录，不再触碰已终结事务。
+4. **拼接 SQL**
+   现象：注入 + 无法复用执行计划。
+   怎么避免：一律占位符。
 
-5. **池上限按直觉拍脑袋**
-   现象：要么把数据库打满，要么自己排队到超时。
-   原因：不对照服务端 max_connections 与上游并发量。
-   怎么避免：上线前压测观察等待连接时长与错误率，池大小留余量。
+5. **重试一切错误**
+   现象：把业务错误重试成重复扣款。
+   怎么避免：只重试可重试错误码 + 幂等键。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 池参数四项按服务端容量与超时策略配置，空闲上限不大于在用上限
-[ ] 每处 Query/QueryRow 都确认 Rows 会被关闭，提前 return 也不遗漏
-[ ] 事务内不夹 RPC、IO、循环等待，持锁路径保持最短
-[ ] 所有 SQL 调用走 *Context 版本，超时沿 ctx 传到驱动层
-[ ] ctx 取消分支只做 Rollback 兜底，不再触碰已终结事务
-[ ] QueryRow 未命中先判断 sql.ErrNoRows，不当致命错误上抛
-[ ] 预处理语句在 defer 中关闭，连接换绑行为对照驱动文档确认
-[ ] 复杂联表与聚合能判断何时不该用 ORM，回看实际生成 SQL
-[ ] 上线前压测观察等待连接时长与错误率，确认池大小留余量
-[ ] 练习目录保留 main.go，敢把池调到 1 复现排队与超时现象
-```
+**要点**
+
+- `*sql.DB` 是连接池，三参数必须显式设；
+- 一律占位符，禁止拼接；
+- `QueryRow.Scan` 要处理 `sql.ErrNoRows`，`rows` 要检查 `Err()`；
+- 事务要 `defer Rollback` + 条件更新防超扣；
+- 超时靠 `context`，重试只针对可重试错误。
+
+**练习**
+
+1. 连上 MySQL，插入 5 个用户并查询 age>=20。
+2. 用 `INSERT ... ON DUPLICATE KEY UPDATE` 做一次 upsert，观察 affected 为 2。
+3. 写一个转账函数，验证余额不足时整体回滚。
+4. 用 100ms 超时跑 `SELECT SLEEP(1)`，记录耗时与错误。
+5. 打印 `db.Stats()`，把 `MaxOpenConns` 设为 5 造并发，观察 `WaitCount` 增长。
