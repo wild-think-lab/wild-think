@@ -1,176 +1,373 @@
 ---
-title: 第 20 章 · 集群排障案例集：十个高频故障
-module: 进阶篇
-summary: 按十个不重复故障维度，逐案走现象、查什么、根因与修法，建立可复用的排障路径。
-minutes: 50
+title: 第 20 章 · 集群排障案例集：十个高频故障（手把手）
+module: 高阶篇
+summary: 十个真实高频故障，每个都按"现象 → 一分钟定位命令 → 根因 → 处置 → 防复发"走一遍，并给出可复现的造故障步骤，练完能独立处理 pod 起不来、Service 不通、节点 NotReady、PVC 挂不上等场景。
+minutes: 130
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky 用 `dnf`，Ubuntu/Debian 用 `apt`；**crictl/ctr 的安装包名也不同**，CentOS 7 老源可能没有。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
-- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
-- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
-
-**还没有集群？** 两种方式：
-
-- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
-- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
-
-> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
-
-## 一、先弄懂它是什么
-
-把集群故障想成门诊分诊：先看病人挂在哪一科（工作负载、网络、存储、节点、证书），再取一项关键证据（事件、状态、退出码、端点），最后对因处置，而不是上来就重启、删 Pod。本章是十张案例卡，每张按「现象 → 一条关键取证命令 → 根因 → 处置」写，覆盖调度、镜像、崩溃、内存、探针、服务发现、入口、存储、节点与证书十类高频故障。分层诊断路径与验证方法另有章节，本篇只做可对照的案例卡：遇到同类现象先翻到对应条目，取证命令跑一遍，再按根因处置。案例里的命令在自己集群替换命名空间、Pod 名与服务名使用。
-
-### 排障先分层取证
-
-故障先归到层：Pod 调度与运行、镜像与启动、资源限额、探针、服务与网络、存储、节点、证书准入。每层取证对象不同，跨层乱查会漏掉真因。先确定报错停在哪一层，再集中取该层证据；不要一看到 Pod 异常就删，删除会丢掉退出码与事件。记录现象出现的时间、最近变更（镜像、配置、节点、证书），多数故障与最近一次发布或节点变动相关。
-
-### 状态与事件优先
-
-`kubectl get` 看整体状态与重启次数，`describe` 读 Events 是最直接的线索：调度失败、拉镜像失败、探针失败、卷挂载失败都会在事件里写明原因。事件有时间顺序，最新的一条往往就是当前卡点。事件被清除后再看 Pod 状态、容器状态与日志。先读事件再进容器，能少走很多弯路；反复重启时重点看上一个容器的退出原因，而不是只看当前还在跑的实例。
-
-### 资源与退出码
-
-容器退出码区分故障类型：0 正常退出，非零多为应用错误，137 多为被 OOM 杀掉或强杀，139 段错误，143 是收到终止信号。CrashLoopBackOff 说明反复崩溃，要看上一个容器的日志与退出码。内存超 limits 会被内核回收，CPU 限额导致的是限流变慢，不一定退出。资源问题先看 requests、limits 与实际占用，再回到应用查泄漏。
-
-### 网络与端点
-
-Service 选不到 Pod，先看标签选择器与 Pod 标签是否匹配，再看端点列表是否就绪。探针未通过的 Pod 不会进入端点。ClusterIP 不通还要查 CNI 是否正常、节点间网络是否打通。Ingress 404 区分是入口控制器没路由、后端服务没端点，还是路径与 IngressClass 不匹配。逐段从入口、Service、端点到 Pod 内端口验证。
-
-### 存储与节点
-
-PVC Pending 查绑定事件、存储类与容量；节点 NotReady 看节点条件、运行时与网络插件状态。本地盘与节点亲和会限制 Pod 可调度的节点。存储故障先确认卷是否绑定、是否可挂载，再看后端存储与节点状态。节点异常先隔离再处理，避免新 Pod 继续落到坏节点。
-
-### 证书与准入
-
-证书过期或不被信任时，Webhook、API 访问、镜像拉取会接连报错；准入 Webhook 故障会卡住 Pod 创建。核对证书有效期、CA 信任链与 Webhook 配置，证书问题按轮换流程处理，不要靠跳过校验长期掩盖。入口与内部链路的证书要分别检查。
-
-## 二、动手：十个案例逐个定位与处置
-
-1. **Pod 一直 Pending，没有可用节点**
-   取证：`kubectl describe pod <pod>` 看 Events 的调度失败原因。
-   根因：资源 requests 超出节点余量、节点亲和或污点不匹配，或可调度节点不足。
-   处置：核对 requests 与节点可分配量，调小请求或扩节点，修正亲和与污点容忍，再观察重新调度。
-
-2. **拉镜像报 401 / 403**
-   取证：`kubectl describe pod <pod>` 看拉取事件的认证错误。
-   根因：私有仓库未配 imagePullSecret，账号无拉取权限，或镜像地址 tag 写错。
-   处置：在命名空间创建对应仓库的拉取凭据并挂到 Pod 模板，核对地址 tag 与账号权限。
-
-3. **CrashLoopBackOff，反复重启**
-   取证：`kubectl logs <pod> --previous` 看上一个容器日志与退出码。
-   根因：启动配置错误、依赖连不上、应用启动即抛异常，或命令参数不对。
-   处置：按上一容器日志定位异常点，修正配置或依赖连通性，修复前不要只靠重启掩盖。
-
-4. **容器状态 OOMKilled，退出码 137**
-   取证：`kubectl describe pod <pod>` 看 Last State 与 OOMKilled 标记，结合监控看内存峰值。
-   根因：内存超过 limits 被内核回收，或存在内存泄漏、堆外预留不足。
-   处置：核对 limits 与实际占用，排查泄漏，按需要调大限额并给堆外预留余量。
-
-5. **就绪探针失败，Pod 被反复摘流**
-   取证：`kubectl describe pod <pod>` 看探针失败事件，`kubectl logs` 读启动日志。
-   根因：探针端口路径写错、应用启动慢未配 start_period，或依赖未就绪导致健康检查不通过。
-   处置：核对探针端口与路径，调大初始延迟与周期，确认依赖就绪后再判定健康。
-
-6. **Service 有 ClusterIP 但选不到 Pod**
-   取证：先看端点列表是否为空，再核对 Pod 标签与选择器。
+| 项目 | 要求 |
+| --- | --- |
+| 集群 | kind 或 kubeadm 单节点即可 |
+| 工具 | `kubectl`、`crictl`（或 `docker`）、`etcdctl`（可选） |
+| 命名空间 | 统一用 `ts`（troubleshoot） |
 
 ```bash
-kubectl get endpoints <svc>
-kubectl get pods -l app=<x>
+kubectl create ns ts --dry-run=client -o yaml | kubectl apply -f -
+kubectl get ns ts
+# 预期：ts Active
+
+kubectl -n ts create deploy probe --image=nginx:1.25-alpine --replicas=1
+kubectl -n ts rollout status deploy/probe --timeout=120s
+# 预期：successfully rolled out —— 基线正常，后面逐个造故障
 ```
 
-   根因：标签选择器与 Pod 标签不匹配，或后端 Pod 未通过就绪探针。
-   处置：对齐选择器与标签，确认后端就绪进入端点，再从集群内测试连通。
+## 一、先弄懂：排障的固定五问
 
-7. **Ingress 访问返回 404**
-   取证：核对后端与 IngressClass，再读路由事件。
-
-```bash
-kubectl get ingress
-kubectl describe ingress <ing>
-```
-
-   根因：控制器未就绪、IngressClass 不匹配、路径规则错，或后端服务无端点。
-   处置：核对控制器与 class，检查路径与后端 Service、端点，逐段从入口打到 Pod 端口。
-
-8. **PVC 一直 Pending**
-   取证：读绑定 Events，列出可用存储类。
-
-```bash
-kubectl describe pvc <pvc>
-kubectl get storageclass
-```
-
-   根因：存储类名错、容量不足、访问模式不匹配，或没有可用 PV 与动态供给驱动。
-   处置：核对类名与访问模式，确认存储驱动正常供给，容量不足时调整申请或扩容后端。
-
-9. **节点状态 NotReady**
-   取证：`kubectl describe node <node>` 看 Conditions 与未就绪原因。
-   根因：节点运行时异常、kubelet 掉线、CNI 插件故障、资源耗尽或系统磁盘满。
-   处置：先隔离节点，登主机查运行时、容器网络与磁盘，恢复后再取消接纳。
-
-10. **证书过期或 Webhook 拒绝请求**
-    取证：查证书有效期与 Webhook 配置，`kubectl get validatingwebhookconfiguration`。
-    根因：证书到期、CA 信任链不匹配，或准入 Webhook 后端不可用。
-    处置：按流程轮换证书并更新信任链，修复或临时停用故障 Webhook，验证 Pod 能正常创建。
-
-## 三、判据表
-
-| 现象 | 最可能原因 | 先看什么 |
+| 问 | 命令 | 用来排除 |
 | --- | --- | --- |
-| Pending 调度不出去 | 资源不足、亲和污点不匹配 | describe pod 看调度 Events 与 requests |
-| 镜像拉取 401/403 | 缺拉取凭据或权限、地址 tag 错 | describe pod 拉取事件，核对 secret 与地址 |
-| CrashLoopBackOff | 启动异常或依赖不通 | logs --previous 看退出码与上一容器日志 |
-| 退出码 137 | 超内存被回收或被强杀 | describe 看 OOMKilled，对照内存峰值 |
-| Pod 反复被摘流 | 探针配置错或启动慢 | 探针事件与端口路径，start_period 设置 |
-| Service 无端点 | 选择器不符或后端未就绪 | get endpoints，对齐标签与就绪状态 |
-| Ingress 404 | class/路径错或后端无端点 | describe ingress，逐段验后端与控制器 |
-| PVC Pending | 类名、容量、模式或驱动问题 | describe pvc 事件，get storageclass |
-| 节点 NotReady | kubelet/CNI/磁盘/运行时故障 | describe node Conditions，登主机核查 |
-| Webhook 卡住创建 | 证书过期或后端不可用 | 证书有效期与 Webhook 配置、后端状态 |
+| 对象存在吗？ | `kubectl -n ts get <kind>` | 建错 ns/名字 |
+| 调度了吗？ | `kubectl -n ts describe pod` 看 Events | 资源/污点/亲和 |
+| 容器起了吗？ | `get pod` STATUS/RESTARTS | 镜像/配置/退出码 |
+| 网络通吗？ | `get endpoints`、`exec curl` | Service/CNI/DNS |
+| 存储挂上了吗？ | `describe pvc`、`get pv` | StorageClass/权限 |
 
-## 四、五个坑
+**先看 Events，再看日志**：Events 告诉你"系统做了什么"，日志告诉你"应用做了什么"。
 
-1. **不看事件直接删 Pod**
-   现象：退出码与崩溃日志随旧容器消失，真因无从查起。
-   原因：把重启当成处置，没先取事件与上一容器日志。
-   怎么避免：先 describe 读事件、logs --previous 取证据，确认根因再处置。
+## 二、动手 A：Pod 层五个故障
 
-2. **把 137 一律当应用崩溃**
-   现象：反复调应用代码，内存问题仍在复发。
-   原因：没区分 OOM 回收与普通异常退出。
-   怎么避免：按退出码与 OOMKilled 标记归类，先核限额与内存峰值再查泄漏。
+### 案例 1：ImagePullBackOff
 
-3. **只看 Service 有 IP 不看端点**
-   现象：ClusterIP 存在但请求打不到后端。
-   原因：忽略端点是否就绪，选择器或探针问题没暴露。
-   怎么避免：排网络先查 endpoints，标签与就绪状态逐项对齐。
+**造故障**
 
-4. **坏节点不隔离继续落新 Pod**
-   现象：新调度上来的 Pod 接连异常，故障扩散。
-   原因：NotReady 节点未先驱逐与隔离。
-   怎么避免：节点异常先 cordon 并排空，修好后再恢复接纳。
+```bash
+kubectl -n ts run bad --image=nginx:no-such-tag
+sleep 20
+kubectl -n ts get pod bad
+# 预期：STATUS=ImagePullBackOff 或 ErrImagePull
+```
 
-5. **用跳过校验掩盖证书问题**
-   现象：链路暂时通了，到期后故障集中爆发。
-   原因：不信任链未修复，临时关闭校验长期保留。
-   怎么避免：按轮换流程更新证书与 CA，保留到期监控，不长期禁用校验。
+**定位**
 
-## 五、检查清单
+```bash
+kubectl -n ts describe pod bad | tail -12
+# 预期：Failed to pull image ... manifest unknown / unauthorized
+```
 
-1. [ ] 能把故障先分层到调度、运行、资源、网络、存储、节点、证书某一类
-2. [ ] 习惯先 get 看状态、describe 读事件，再进容器取日志
-3. [ ] 认识常见退出码：0、137、139、143 各自含义
-4. [ ] 会用 logs --previous 取崩溃前一容器日志与退出码
-5. [ ] 能区分 OOM 回收与 CPU 限流，限额内存峰值一起看
-6. [ ] 排 Service 先查 endpoints，再核对标签选择器与就绪状态
-7. [ ] 排 Ingress 会核对控制器、IngressClass、路径与后端端点
-8. [ ] 排 PVC 会读绑定事件，核对存储类、容量与访问模式
-9. [ ] 节点 NotReady 会先隔离驱逐，再登主机查运行时、网络与磁盘
-10. [ ] 能按有效期与信任链排查证书，按流程轮换而非跳过校验
+**根因与处置**
+
+| Event 关键词 | 根因 | 处置 |
+| --- | --- | --- |
+| `manifest unknown` | tag 错 | 换正确 tag |
+| `unauthorized` | 私仓无凭据 | 建 `imagePullSecret` |
+| `no such host` | DNS/网络 | 检查节点 DNS |
+| `i/o timeout` | 拉不到外网 | 配镜像加速或离线导入 |
+
+**防复发**：CI 里校验镜像 tag 存在；私仓统一 Secret。
+
+### 案例 2：CrashLoopBackOff 与退出码
+
+**造故障**
+
+```bash
+kubectl -n ts run crash --image=busybox:1.36 --restart=Always -- sh -c 'echo boom; exit 1'
+sleep 20
+kubectl -n ts get pod crash
+# 预期：CrashLoopBackOff，RESTARTS 递增
+```
+
+```bash
+kubectl -n ts logs crash --previous
+# 预期：boom
+kubectl -n ts get pod crash -o jsonpath='{.status.containerStatuses[0].lastState.terminated.exitCode}{"\n"}'
+# 预期：1
+```
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 正常退出（长驻服务算异常） |
+| 1 | 应用自身错误 |
+| 126 | 命令不可执行（权限） |
+| 127 | 命令不存在 |
+| 137 | 被 SIGKILL（OOM 或超时） |
+| 143 | 被 SIGTERM（优雅停止） |
+
+**137 先查 OOM**：`kubectl describe pod` 里看 `OOMKilled`，再看 limits 是否过小。
+
+### 案例 3：Pending —— 调度不上去
+
+**造故障**
+
+```bash
+kubectl -n ts run huge --image=nginx:1.25-alpine \
+  --overrides='{"spec":{"containers":[{"name":"huge","image":"nginx:1.25-alpine","resources":{"requests":{"cpu":"64","memory":"64Gi"}}}]}}'
+sleep 15
+kubectl -n ts get pod huge
+# 预期：Pending
+```
+
+```bash
+kubectl -n ts describe pod huge | grep -A3 Events
+# 预期：0/N nodes are available: Insufficient cpu/memory
+kubectl describe node | grep -A5 "Allocated resources" | head -8
+```
+
+| Events 关键词 | 根因 |
+| --- | --- |
+| `Insufficient cpu/memory` | 请求过大 |
+| `node(s) had taint` | 污点未容忍 |
+| `didn't match Pod's node affinity` | 亲和写错 |
+| `persistentvolumeclaim not found` | PVC 不存在 |
+| `exceeded quota` | 命名空间配额 |
+
+### 案例 4：Running 但 0/1 READY
+
+**造故障（探针指向不存在的路径）**
+
+```bash
+kubectl -n ts apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: { name: notready, namespace: ts }
+spec:
+  containers:
+    - name: c
+      image: nginx:1.25-alpine
+      readinessProbe:
+        httpGet: { path: /nope, port: 80 }
+        periodSeconds: 3
+EOF
+sleep 15
+kubectl -n ts get pod notready
+# 预期：Running 但 READY 0/1
+```
+
+```bash
+kubectl -n ts describe pod notready | grep -A5 "Readiness probe failed"
+# 预期：HTTP probe failed with statuscode: 404
+```
+
+**处置**：改探针路径或加一个健康检查端点。**readiness 失败不会重启容器，只会摘流量**，这点要分清。
+
+### 案例 5：节点 NotReady
+
+**定位（kind 环境看容器状态）**
+
+```bash
+kubectl get nodes
+kubectl describe node $(kubectl get nodes -o name | head -1 | cut -d/ -f2) | grep -A5 Conditions
+# 预期：Ready=True 时正常；NotReady 时看 Message
+
+docker ps -a | grep kind-control-plane
+# 预期：容器 Up；若 Exited 说明节点容器挂了
+```
+
+| 检查项 | 命令 |
+| --- | --- |
+| kubelet 状态 | `systemctl status kubelet`（kubeadm 环境） |
+| 容器运行时 | `systemctl status containerd` |
+| 磁盘压力 | `df -h /var/lib/kubelet` |
+| 压力条件 | `describe node` 里 DiskPressure/MemoryPressure |
+
+**DiskPressure 常见**：镜像与日志堆积，`crictl rmi --prune` + 清理 `/var/log/pods`。
+
+## 三、动手 B：网络与存储五个故障
+
+### 案例 6：Service 不通（selector 不匹配）
+
+**造故障**
+
+```bash
+kubectl -n ts expose deploy probe --name=svc-bad --port=80 --target-port=80
+kubectl -n ts patch svc svc-bad -p '{"spec":{"selector":{"app":"wrong"}}}'
+kubectl -n ts get endpoints svc-bad
+# 预期：ENDPOINTS 为空
+```
+
+```bash
+kubectl -n ts get pod -l app=wrong
+# 预期：No resources found —— 确认是标签错
+kubectl -n ts patch svc svc-bad -p '{"spec":{"selector":{"app":"probe"}}}'
+kubectl -n ts get endpoints svc-bad
+# 预期：出现 pod IP:80
+```
+
+**判据**：Endpoints 为空 = 标签/端口选不中；Endpoints 有值但不通 = 网络策略或 CNI。
+
+### 案例 7：DNS 解析失败
+
+```bash
+kubectl -n ts run dnstest --rm -it --image=busybox:1.36 --restart=Never -- \
+  nslookup probe.ts.svc.cluster.local
+# 预期：正常时返回 pod IP；失败时 "can't resolve"
+```
+
+| 现象 | 根因 | 处置 |
+| --- | --- | --- |
+| `can't resolve` | CoreDNS 挂了 | `kubectl -n kube-system get pod -l k8s-app=kube-dns` |
+| 解析到错 IP | Service 重建后缓存 | 重启客户端 |
+| 只有跨 ns 失败 | 用了短名 | 用 `svc.ns.svc.cluster.local` |
+| 全部超时 | 节点 iptables/conntrack 满 | `conntrack -S`、调大 nf_conntrack |
+
+### 案例 8：跨节点不通（CNI）
+
+```bash
+kubectl get pod -A -o wide | awk '{print $1,$2,$4,$7}' | head -12
+# 预期：同节点能通、跨节点不通 → CNI 路由问题
+
+kubectl -n ts exec probe-xxx -- ping -c2 <另一节点pod IP>
+# 预期：跨节点 100% loss 时查 CNI pod 日志
+kubectl -n kube-system logs -l k8s-app=calico-node --tail=20 2>/dev/null | tail -20
+```
+
+**kind 环境常见**：`docker network` 或宿主机防火墙拦了封装包（VXLAN/IPIP）。
+
+### 案例 9：PVC 一直 Pending
+
+**造故障（用一个不存在的 StorageClass）**
+
+```bash
+kubectl -n ts apply -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: pvc-bad, namespace: ts }
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: no-such-sc
+  resources: { requests: { storage: 1Gi } }
+EOF
+sleep 10
+kubectl -n ts get pvc pvc-bad
+# 预期：Pending
+```
+
+```bash
+kubectl -n ts describe pvc pvc-bad | tail -6
+# 预期：storageclass.storage.k8s.io "no-such-sc" not found
+kubectl get sc
+# 预期：列出可用 StorageClass（kind 默认 standard）
+```
+
+| 现象 | 根因 |
+| --- | --- |
+| `not found` | StorageClass 名错 |
+| `no persistent volumes available` | 无动态供给且无 PV |
+| `WaitForFirstConsumer` | 等 pod 调度后才绑定（正常） |
+| `FailedMount`/`Multi-Attach` | RWO 卷被别处占用 |
+
+### 案例 10：节点磁盘/资源耗尽引发连锁
+
+```bash
+kubectl describe node | grep -E "DiskPressure|MemoryPressure"
+docker system df 2>/dev/null || crictl images | wc -l
+# 预期：能看到镜像与容器占用
+
+# 清理（谨慎，先确认无用镜像）
+# docker image prune -a -f
+# crictl rmi --prune
+```
+
+| 资源 | 典型占用 | 清理 |
+| --- | --- | --- |
+| 镜像 | 历史 tag 堆积 | `crictl rmi --prune` |
+| 容器日志 | `/var/log/pods` | 配 logrotate 或 `--container-log-max-size` |
+| emptyDir | 临时文件 | 删 pod 或配 sizeLimit |
+| etcd | 事件过多 | `kubectl delete events --all` |
+
+## 四、动手 C：把排障变成一页流程
+
+### 第 1 步：写一个巡检脚本
+
+```bash
+cat > k8scheck.sh <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+NS=${1:-default}
+echo "== 节点 =="
+kubectl get nodes -o wide | sed 's/^/  /'
+echo "== 非 Running pod =="
+kubectl -n "$NS" get pod --field-selector=status.phase!=Running -o wide 2>/dev/null | sed 's/^/  /'
+echo "== 高重启 pod =="
+kubectl -n "$NS" get pod -o json | awk -F'"' '/"restartCount"/{print $0}' | head -5
+echo "== 空 endpoints =="
+kubectl -n "$NS" get endpoints -o wide | awk 'NR==1 || $2=="<none>"' | sed 's/^/  /'
+echo "== Pending PVC =="
+kubectl -n "$NS" get pvc --field-selector=status.phase!=Bound 2>/dev/null | sed 's/^/  /'
+echo "== 最近异常事件 =="
+kubectl -n "$NS" get events --sort-by=.lastTimestamp 2>/dev/null | tail -8 | sed 's/^/  /'
+EOF
+chmod +x k8scheck.sh
+./k8scheck.sh ts
+# 预期：六段输出，把刚才造的故障都列出来
+```
+
+### 第 2 步：对照故障清单清理现场
+
+```bash
+kubectl -n ts delete pod bad crash huge notready --ignore-not-found
+kubectl -n ts delete svc svc-bad --ignore-not-found
+kubectl -n ts delete pvc pvc-bad --ignore-not-found
+./k8scheck.sh ts
+# 预期：非 Running pod 与空 endpoints 基本清空
+```
+
+## 五、判据表
+
+| 现象 | 第一命令 | 关键线索 |
+| --- | --- | --- |
+| ImagePullBackOff | `describe pod` | Failed to pull image 后原因 |
+| CrashLoopBackOff | `logs --previous` | 退出码与最后一行 |
+| Pending | `describe pod` Events | Insufficient / taint / affinity |
+| 0/1 READY | `describe pod` | probe failed 状态码 |
+| NotReady 节点 | `describe node` | Conditions Message |
+| Service 502 | `get endpoints` | 空 = 选不中 |
+| DNS 失败 | `nslookup` in pod | 能否解析 svc 全名 |
+| 跨节点不通 | ping 对比同节点 | CNI 日志 |
+| PVC Pending | `describe pvc` | StorageClass / 供给模式 |
+| 节点压力 | `describe node` | DiskPressure/MemoryPressure |
+
+## 六、五个坑
+
+1. **只看 STATUS 不看 Events**
+   现象：猜半天不知道为啥。
+   怎么避免：describe 的 Events 永远第一个看。
+
+2. **把 readiness 失败当崩溃**
+   现象：以为要重启，实际只是没流量。
+   怎么避免：分清 liveness（杀）与 readiness（摘）。
+
+3. **Endpoints 空着就去查网络**
+   现象：白折腾 CNI。
+   怎么避免：先确认 selector 与 targetPort。
+
+4. **exit 137 直接当 OOM**
+   现象：其实可能是被驱赶或超时。
+   怎么避免：看 `lastState` 与 `reason`。
+
+5. **磁盘满了只删 pod**
+   现象：删了又满。
+   怎么避免：清镜像、限日志、查 emptyDir。
+
+## 七、本章要点与练习
+
+**要点**
+
+- 五问顺序：对象 → 调度 → 容器 → 网络 → 存储；
+- Events 说系统做了什么，日志说应用做了什么；
+- 退出码是定位 CrashLoop 的钥匙（126/127/137/143）；
+- Endpoints 为空是从 Service 出发的第一判据；
+- 排障要沉淀成脚本和判据表。
+
+**练习**
+
+1. 复现 ImagePullBackOff 三种原因（tag 错、无凭据、DNS 不通）。
+2. 造一个 exit 137 的 OOM，用 `describe` 与 `lastState` 证明。
+3. 造 Pending 的两种原因（资源不足、污点），各写出对应 Event。
+4. 让 Service 的 Endpoints 为空再修好，记录两步命令。
+5. 用 `k8scheck.sh` 对真实命名空间做一次巡检并截图存档。

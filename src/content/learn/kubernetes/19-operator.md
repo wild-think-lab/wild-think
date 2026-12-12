@@ -1,213 +1,369 @@
 ---
-title: 第 19 章 · Operator：把运维知识写成控制器代码
-module: 进阶篇
-summary: 读懂 CRD、reconcile 循环与删除保护，判断何时才值得自研控制器。
-minutes: 50
+title: 第 19 章 · Operator：把运维知识写成控制器代码（手把手）
+module: 高阶篇
+summary: 从"人肉扩缩容、人肉备份"讲起，先弄清声明式与调谐循环，再用 kubebuilder 从零写一个最小 Operator（CRD + 控制器），本地跑起来、部署进集群、验证"改 CR 就改现实"，最后讲生产要补的四件事。
+minutes: 130
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky 用 `dnf`，Ubuntu/Debian 用 `apt`；**Go 官方包在 CentOS 7 老源里没有**，需从官网下 tar.gz 或换源。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
-- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
-- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+| 项目 | 版本 | 说明 |
+| --- | --- | --- |
+| Kubernetes | 1.26+ | kind 即可 |
+| Go | 1.21+ | Operator 用 Go 写 |
+| `kubebuilder` | 3.14+ | 脚手架 |
+| `controller-gen` | 随 kubebuilder | 生成 CRD/代码 |
+| `docker` | 可用 | 构建镜像 |
 
-**还没有集群？** 两种方式：
+### 第 0 步：环境自检
 
-- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
-- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
+```bash
+go version
+# 预期：go1.21 或更高
 
-> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
+kubectl version --client 2>/dev/null | head -1
 
-## 一、先弄懂它是什么
+# 装 kubebuilder（二进制方式，最稳）
+curl -L -o /tmp/kb.tar.gz https://go.kubebuilder.io/dl/latest/$(go env GOOS)/$(go env GOARCH)
+sudo tar -xzf /tmp/kb.tar.gz -C /usr/local/bin --strip-components=2 kubebuilder/bin/kubebuilder 2>/dev/null \
+  || (mkdir -p /tmp/kb && tar -xzf /tmp/kb.tar.gz -C /tmp/kb && sudo install -m0755 /tmp/kb/kubebuilder/bin/* /usr/local/bin/)
+kubebuilder version
+# 预期：Version: 3.x
+```
 
-Operator 像把老师傅的运维经验写成一个一直值班的学徒：你只交代一句要三个数据库副本、每天备份，学徒就不断对照现状和要求，自动补齐副本、做备份、处理主从切换；下线时先把收尾做完再离场。Operator 是 CRD（声明一种自定义对象）加 Controller（监听这类对象，把实际状态持续收敛到期望状态）再加领域运维知识的组合。本章聚焦控制器模型、reconcile 原则、finalizer 与选型边界；普通无状态应用用 Deployment 就够，并不是什么服务都要套 Operator。
+**拉不到**：直接用 kind 自带镜像里的工具，或先 `go install sigs.k8s.io/kubebuilder/v4/cmd@latest`（v4 与 v3 命令略有差异，本章按 v3/v4 通用写法）。
 
-### 声明式 API 与 Operator 模型
+## 一、先弄懂：Operator = CRD + 控制器
 
-声明式 API 让使用者在 spec 写期望状态，而不是下发命令步骤；控制器持续把实际状态拉回期望状态。Operator 在这套模型上叠加领域知识：主从切换、备份策略、故障转移顺序这些人工判断被编码进控制器逻辑。和一次性脚本的差别是，控制器长期驻留、响应事件、反复对账，而不是跑完就退出。
+| 组件 | 作用 | 类比 |
+| --- | --- | --- |
+| CRD | 定义一种新资源（如 `WebApp`） | 给 k8s 加一张新表 |
+| CR | 这张表的一行数据 | 一条"我要 3 副本"的声明 |
+| 控制器 | 反复对比"期望"与"现实"并修正 | 一个不会累的运维 |
+| Reconcile | 一次对比-修正 | 一个心跳 |
 
-### CRD 与 CR 的关系
+### 调谐循环（必须理解的图）
 
-CRD 把一种新对象类型（如 WebApp）登记进集群，决定对象种类与字段类型约束；CR 是按 CRD 创建的具体实例，spec 写期望状态。openAPIV3Schema 定义字段类型与取值范围，apply CR 时校验不通过会被拦下。unknown kind 说明 CRD 还没注册成功。
+```
+watch 事件 → 取 CR → 读现实 → 不一致？ → 修正 → 更新 status → 结束
+                     ↑                                    │
+                     └──────── 下次事件/定时重排 ──────────┘
+```
 
-### reconcile 循环与期望实际收敛
+**三条铁律**：
 
-Controller 是常驻进程，监听所管对象，对比期望与实际并修正差距。Reconcile 主循环：取对象、比对、修正、返回结果，可反复触发。期望写在 CR spec，实际是集群当前对象状态，控制器抹平差距。服务不就绪时，结果回写 CR status 的 Condition 段，Ready 与否和原因可用 kubectl 查看。
+1. Reconcile 必须**幂等**（跑一百遍结果一样）；
+2. 不假设事件顺序，**每次从集群真实状态出发**；
+3. **修改对象后返回**，不要在一次循环里改两次同一对象。
 
-### 幂等与事件驱动
+### CRD 与 RBAC 的关系
 
-循环必须幂等——先查再建，已存在则更新，重复执行结果一致。出错返回 error，由框架按退避重试，不在代码里 sleep 轮询；非幂等动作每次新建一条资源，对象越攒越多。事件驱动指控制器关心对象增删改与下层资源变化，触发一次对账；状态在两次对账间漂移，下次事件到来再收敛。
+控制器要读写 Deployment，就必须有对应 RBAC；否则日志里是 `forbidden`。
 
-### finalizer 删除保护与 status 回写
+## 二、动手 A：脚手架与 CRD
 
-finalizer 是挂在 CR 上的删除标记，存在期间对象不真正删除，留给控制器做外部清理。CR 删除前可能还要摘流量、备份数据、解绑云资源；没有 finalizer，对象被直接删除，外围资源和残留引用泄漏。清理完成再移除 finalizer，对象才消失；一直 Terminating 说明清理没成功，查控制器日志。
+### 第 1 步：初始化项目
 
-### 什么时候不该写 Operator
+```bash
+mkdir -p ~/op-lab && cd ~/op-lab
+kubebuilder init --domain demo.local --repo example.com/webapp-operator
+# 预期：生成 go.mod、config/、Makefile、cmd/main.go
+```
 
-Operator 开发维护成本不低；只有重复发生、有顺序、要判断的运维知识才值得编码。值得写：扩缩、备份、主从切换、故障转移按顺序执行并判断条件；状态被持续守护，异常后自动回到期望；知识稀缺、反复发生，靠人工值班不可持续。不必写：无状态、部署一次后无需专属编排；Deployment/StatefulSet 加模板就能满足；团队还没摸清套路。现成 Operator 能覆盖时优先选用。
+### 第 2 步：创建 API（CRD + 控制器骨架）
 
-这张表是本节字典：
+```bash
+kubebuilder create api --group apps --version v1 --kind WebApp --resource --controller
+# 预期：生成 api/v1/webapp_types.go 与 internal/controller/webapp_controller.go
+```
 
-| 词 | 一句话解释 |
-| --- | --- |
-| CRD | 自定义资源定义，把新对象类型登记进 Kubernetes |
-| CR | 按 CRD 创建的具体实例，spec 写期望状态 |
-| Controller | 常驻进程，监听对象，对比期望与实际并修正差距 |
-| Reconcile | 主循环：取对象、比对、修正、返回结果，可反复触发 |
-| finalizer | 删除标记，存在期间对象不真正删除，留控制器清理 |
-| Status/Condition | 回写 CR status 的就绪状态与原因，kubectl 可查 |
-| kubebuilder/operator-sdk | 生成控制器骨架、CRD 与校验代码的脚手架 |
+### 第 3 步：定义 Spec 与 Status
 
-合格设计与套壳写脚本的差别在声明式模型、幂等循环、删除保护、状态可见与选型边界：
+```bash
+# 编辑 api/v1/webapp_types.go 的结构体部分
+```
 
-- 合格：spec 写期望，reconcile 先查再建幂等收敛，finalizer 做外部清理，status 回写原因，先判据再决定是否自研。
-- 不合格：一次性脚本逻辑进 reconcile，不写 finalizer 允许删除，多控制器争抢资源，权限给到 cluster-admin，为流行而上 Operator。
+```go
+type WebAppSpec struct {
+	// 副本数，1~10
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10
+	Replicas int32 `json:"replicas"`
 
-**底线：CRD 登记类型 CR 写期望；reconcile 幂等、出错交框架重试；外部清理走 finalizer；状态回写 status；先列值得写与不必写的信号再选型。**
+	// 容器镜像
+	// +kubebuilder:validation:Required
+	Image string `json:"image"`
 
-## 二、动手：读懂 CRD、reconcile 与 finalizer 的最小骨架
+	// 容器端口
+	// +kubebuilder:default=80
+	Port int32 `json:"port,omitempty"`
+}
 
-1. 先看清一份 CRD 定义了什么：
-
-CRD 决定能出现哪种对象、字段有哪些类型约束；先读懂 group、scope、names 与 versions。
-
-```yaml
-# webapp-crd.yaml
-apiVersion: apiextensions.k8s.io/v1
-kind: CustomResourceDefinition
-metadata: {name: webapps.example.com}
-spec:
-  group: example.com
-  scope: Namespaced
-  names: {kind: WebApp, plural: webapps, singular: webapp}
-  versions:
-  - name: v1
-    served: true
-    storage: true
-    schema:
-      openAPIV3Schema:
-        type: object
-        properties:
-          spec:
-            type: object
-            properties:
-              replicas: {type: integer, minimum: 1}
-              image: {type: string}
+type WebAppStatus struct {
+	// 当前可用副本
+	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
+	// 条件列表
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+	// 观测到的 generation
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+}
 ```
 
 ```bash
-kubectl apply -f webapp-crd.yaml
-# 预期：CRD 注册成功，kubectl get webapps 能识别这一新类型
-kubectl get crd webapps.example.com
-# 预期：列出该 CRD，显示名称、分组与版本
+make generate && make manifests
+ls config/crd/bases/
+# 预期：apps.demo.local_webapps.yaml
 ```
 
-unknown kind 说明 CRD 还没注册成功，回查 schema 是否合法。
+**`+kubebuilder:` 注释会变成 OpenAPI 校验**，这是 CRD 免费送的"参数校验"。
 
-2. 读懂 reconcile 循环：取对象、比对、幂等修正：
+### 第 4 步：把 CRD 装进集群
 
-循环必须幂等，出错返回 error 让框架重试。
+```bash
+make install
+kubectl get crd | grep webapps
+# 预期：webapps.apps.demo.local
+
+kubectl explain webapp.spec | head -20
+# 预期：能列出 replicas/image/port 及约束
+```
+
+## 三、动手 B：写 Reconcile
+
+### 第 1 步：看清骨架里的 TODO
+
+```bash
+grep -n "TODO" internal/controller/webapp_controller.go | head
+# 预期：Reconcile 里有两处 TODO（找不到资源时返回、写业务逻辑）
+```
+
+### 第 2 步：实现"CR → Deployment + Service"
 
 ```go
 func (r *WebAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-    var app examplev1.WebApp
-    if err := r.Get(ctx, req.NamespacedName, &app); err != nil {
-        return ctrl.Result{}, client.IgnoreNotFound(err)
-    }
-    // 期望：Deployment 存在且副本数等于 spec.replicas；先查再建，重复执行结果一致
-    return ctrl.Result{}, nil
+	log := logf.FromContext(ctx)
+
+	var app appsv1.WebApp
+	if err := r.Get(ctx, req.NamespacedName, &app); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// 期望的 Deployment
+	desired := desiredDeployment(&app)
+	if err := controllerutil.SetControllerReference(&app, desired, r.Scheme); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	var existing appsv1.Deployment
+	err := r.Get(ctx, types.NamespacedName{Name: desired.Name, Namespace: desired.Namespace}, &existing)
+	switch {
+	case apierrors.IsNotFound(err):
+		if err := r.Create(ctx, desired); err != nil {
+			return ctrl.Result{}, err
+		}
+		log.Info("created deployment", "name", desired.Name)
+	case err != nil:
+		return ctrl.Result{}, err
+	default:
+		if *existing.Spec.Replicas != app.Spec.Replicas || existing.Spec.Template.Spec.Containers[0].Image != app.Spec.Image {
+			existing.Spec.Replicas = &app.Spec.Replicas
+			existing.Spec.Template.Spec.Containers[0].Image = app.Spec.Image
+			if err := r.Update(ctx, &existing); err != nil {
+				return ctrl.Result{}, err
+			}
+			log.Info("updated deployment")
+		}
+	}
+
+	// 回写 status
+	app.Status.AvailableReplicas = existing.Status.AvailableReplicas
+	app.Status.ObservedGeneration = app.Generation
+	if err := r.Status().Update(ctx, &app); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
 }
 ```
 
-非幂等动作对象会越变越多；修法是先查再建，已存在则更新。框架可用 kubebuilder 或 operator-sdk 生成骨架与接口代码。
+> 注意：上面引用了 `desiredDeployment`，需要自己写一个构造 Deployment 的函数（含 labels、container、resources）。完整项目里通常放在 `internal/controller/deployment.go`。
 
-3. 加 finalizer：删除前先做外部清理：
-
-没有 finalizer，对象被直接删除，外围资源和残留引用泄漏。
+### 第 3 步：把 RBAC 标在代码上
 
 ```go
+// +kubebuilder:rbac:groups=apps.demo.local,resources=webapps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps.demo.local,resources=webapps/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
+```
+
+```bash
+make manifests
+grep -A3 "deployments" config/rbac/role.yaml | head -8
+# 预期：出现 deployments 的 verbs
+```
+
+**忘写 RBAC 的典型日志**：`deployments.apps is forbidden: User "system:serviceaccount:..."`。
+
+### 第 4 步：本地跑起来（不进集群）
+
+```bash
+kubectl create ns demo 2>/dev/null || true
+make run
+# 预期：日志出现 Starting Controller / Starting workers
+```
+
+另开一个终端：
+
+```bash
+cat > /tmp/webapp.yaml <<'EOF'
+apiVersion: apps.demo.local/v1
+kind: WebApp
+metadata:
+  name: shop
+  namespace: demo
+spec:
+  replicas: 2
+  image: nginx:1.25-alpine
+  port: 80
+EOF
+kubectl apply -f /tmp/webapp.yaml
+kubectl -n demo get deploy,rs,pod
+# 预期：出现 shop 的 Deployment，2 个 pod
+```
+
+### 第 5 步：验证"改 CR 就改现实"
+
+```bash
+kubectl -n demo patch webapp shop --type merge -p '{"spec":{"replicas":4}}'
+sleep 15
+kubectl -n demo get pod --no-headers | wc -l
+# 预期：4
+
+kubectl -n demo get webapp shop -o jsonpath='{.status.availableReplicas}{"\n"}'
+# 预期：最终为 4
+```
+
+```bash
+# 删掉一个 pod，看是否被拉回
+pod=$(kubectl -n demo get pod -o name | head -1); kubectl -n demo delete "$pod"
+sleep 20; kubectl -n demo get pod --no-headers | wc -l
+# 预期：仍为 4（由 Deployment 负责，Operator 无需干预）
+```
+
+## 四、动手 C：打包部署与生产补齐
+
+### 第 1 步：构建镜像并部署
+
+```bash
+make docker-build docker-push IMG=demo.local/webapp-operator:v1
+kind load docker-image demo.local/webapp-operator:v1 2>/dev/null || \
+  docker save demo.local/webapp-operator:v1 | kind load image-archive /dev/stdin
+make deploy IMG=demo.local/webapp-operator:v1
+kubectl -n webapp-operator-system get pod
+# 预期：controller-manager pod Running
+```
+
+### 第 2 步：验证集群内也能调谐
+
+```bash
+kubectl -n demo patch webapp shop --type merge -p '{"spec":{"image":"nginx:1.27-alpine"}}'
+sleep 20
+kubectl -n demo get deploy shop -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+# 预期：nginx:1.27-alpine
+```
+
+### 第 3 步：看清"生产必须补的四件事"
+
+| 事项 | 为什么 | 怎么做 |
+| --- | --- | --- |
+| 幂等 | 事件会重复 | 每次读现状再决策 |
+| 条件与事件 | 用户要知道进度 | `metav1.Condition` + `r.Recorder.Event` |
+| Finalizer | 删除时要清理外部资源 | 加 finalizer，清理完再移除 |
+| 限速重排 | 失败不要打爆 apiserver | `return ctrl.Result{RequeueAfter: 5*time.Second}` |
+
+### 第 4 步：加一个 finalizer 的小演示
+
+```go
+const finalizer = "apps.demo.local/finalizer"
+
+// Reconcile 开头
 if app.DeletionTimestamp != nil {
-    // 1. 外部清理：摘流量、备份数据、通知关联系统；2. 清理完成后移除 finalizer
-    controllerutil.RemoveFinalizer(&app, "example.com/finalizer")
-    return ctrl.Result{}, r.Update(ctx, &app)
+	if controllerutil.ContainsFinalizer(&app, finalizer) {
+		// 这里做清理：删外部负载均衡、备份等
+		controllerutil.RemoveFinalizer(&app, finalizer)
+		if err := r.Update(ctx, &app); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return ctrl.Result{}, nil
+}
+
+if !controllerutil.ContainsFinalizer(&app, finalizer) {
+	controllerutil.AddFinalizer(&app, finalizer)
+	if err := r.Update(ctx, &app); err != nil {
+		return ctrl.Result{}, err
+	}
 }
 ```
 
-删 CR 后一直 Terminating，说明清理动作没成功；查控制器日志中 finalizer 清理步骤报错，修好后控制器才移除标记。
-
-4. 把状态回写进 status，让人不用翻日志判断：
-
-把 Ready 与否和原因写进 status.conditions，kubectl get 就能读出现状。
-
-```go
-meta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
-    Type: "Ready", Status: metav1.ConditionTrue,
-    Reason: "ReplicasAvailable", Message: "all replicas are ready",
-})
+```bash
+make run   # 重启控制器后用 kubectl delete webapp shop 观察
+kubectl -n demo get webapp
+# 预期：加过 finalizer 的对象删除时会被"拦住"直到清理完成
 ```
 
-describe 看 Status 段的 Ready 条件与原因；status 一直不更新，核对控制器写 status 的权限与 RBAC。
-
-5. 判断这个服务到底值不值得写 Operator：
-
-只有重复发生、有顺序、要判断的运维知识才值得编码。
-
-现成 Operator 能覆盖需求时优先选用；用之前读懂 CR 字段语义，出问题排查的是 CR 配置。
-
-## 三、判据表
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 删除 CR 后对象一直 Terminating | finalizer 清理动作未完成，控制器没移除标记 | 查控制器日志中对应 finalizer 的清理步骤报错 |
-| reconcile 触发后多出一堆重复资源 | 循环非幂等，每次都新建而非先查再建 | 检查创建逻辑前是否先按标签或归属查询现有对象 |
-| 服务不就绪但 kubectl 看不出原因 | 控制器没把条件回写到 status | 读控制器日志与 CR 的 status.conditions 段 |
-| 两个控制器反复改同一批资源 | 多控制器争抢对象，缺少明确归属 | 核对资源 ownerReference 与各控制器选择范围 |
-| CR 字段被接受但行为不符预期 | CRD schema 校验过宽，缺 minimum 或枚举约束 | 回 CRD schema 段补字段类型与取值范围 |
-| Operator 报错权限不足 | 控制器 RBAC 只授了部分资源 | 查对应 Role/ClusterRole 覆盖的 verbs 与 resources |
-| 升级 Operator 后旧 CR 不兼容 | CRD 版本变更，旧 spec 字段被移除或改名 | 比对新旧 CRD 版本字段，先迁移 CR 再升级控制器 |
+| CR 建了但没 Deployment | Reconcile 报错/未触发 | `kubectl -n <ns> logs deploy/controller-manager` |
+| `forbidden` | RBAC 缺权限 | `kubectl auth can-i` |
+| CRD 不认新字段 | 没 `make manifests`+`install` | `kubectl explain` |
+| status 不更新 | 用了 Update 而非 Status().Update | 看代码 + `kubectl get -o yaml` |
+| 反复重建 | 未设 OwnerReference | 看 rs ownerReferences |
+| 删不掉 CR | finalizer 未移除 | `kubectl patch ... -p '{"metadata":{"finalizers":null}}'` |
+| 镜像拉不到 | 未 load 进 kind | `kind load docker-image` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把一次性脚本逻辑写进 reconcile**
-   现象：对象越攒越多，每次对账都新增一份资源。
-   原因：reconcile 由各类事件反复触发，非幂等动作每跑一次就新增。
-   怎么避免：循环里一律先查询再创建或更新，保证重复执行结果一致。
+1. **Reconcile 里写死"创建"逻辑**
+   现象：已存在时反复报 AlreadyExists。
+   怎么避免：先 Get，IsNotFound 才 Create。
 
-2. **不写 finalizer 就允许删除 CR**
-   现象：外部入口、卷、云资源和关联引用不回收，残留留在集群外。
-   原因：对象被直接删除，删除动作不自带外围资源回收。
-   怎么避免：有外部清理需求先加 finalizer，清理完成再移除。
+2. **一次循环改两个对象**
+   现象：resourceVersion 冲突。
+   怎么避免：改一个就返回，下次再改下一个。
 
-3. **多个控制器争抢同一批资源**
-   现象：状态被反复覆盖，对象在两个期望之间振荡。
-   原因：两个控制器都改同一个 Deployment，归属不明确。
-   怎么避免：明确每类资源只归一个控制器，用 ownerReference 标明归属。
+3. **忘 RBAC**
+   现象：日志 forbidden，但代码看着没问题。
+   怎么避免：改代码就 `make manifests` 并 `deploy`。
 
-4. **Operator 权限一步给到 cluster-admin**
-   现象：控制器被攻破或配置出错时，影响范围是整个集群。
-   原因：后台进程也被授了超范围权限。
-   怎么避免：按命名空间和实际需要的资源、verbs 最小授权。
+4. **不写 status**
+   现象：`kubectl get webapp` 全是空的。
+   怎么避免：`Status().Update` + `ObservedGeneration`。
 
-5. **为了流行而上 Operator**
-   现象：多加一个要理解、升级、排障的组件，出问题先读 CR 语义而不是业务进程。
-   原因：无状态服务套一层 Operator 没有对应的运维复杂度。
-   怎么避免：选型先回到判据，Deployment 能解决就不要自研。
+5. **在 Reconcile 里做长耗时操作**
+   现象：队列堆积。
+   怎么避免：交给 Job，控制器只 watch Job 状态。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 能说清 CRD、CR 与 Controller 三者各管什么
-[ ] 理解 reconcile 是持续对账的循环，逻辑必须幂等
-[ ] 知道出错返回 error 交给框架重试，不在循环里 sleep 轮询
-[ ] 会用 finalizer 在删除前完成外部清理并在之后移除标记
-[ ] 明白 status.conditions 要回写就绪状态与原因，供 kubectl 查看
-[ ] 能列出值得写 Operator 的信号和不必写的场景
-[ ] 知道现成 Operator 优先选用，使用前读懂其 CR 字段语义
-[ ] 控制器 RBAC 按资源与 verbs 最小授权，不给 cluster-admin
-[ ] 每类资源归属单一控制器，ownerReference 标明
-[ ] 能照着脚手架生成一个最小控制器骨架并读懂其结构
-```
+**要点**
+
+- Operator = CRD（定义）+ Controller（调谐）；
+- Reconcile 三铁律：幂等、从现状出发、改一个就返回；
+- `+kubebuilder:` 注释同时生成校验与 RBAC；
+- status 用 `Status().Update`，并记录 `ObservedGeneration`；
+- 生产四补：幂等、条件、finalizer、限速重排。
+
+**练习**
+
+1. 用 kubebuilder 建 `WebApp`，让改 replicas 能改现实。
+2. 给 `Port` 加默认值注解，验证不填也能创建。
+3. 故意删掉 RBAC 注释，复现 forbidden 并修好。
+4. 加 finalizer，验证删除被拦住再放行。
+5. 把"创建 Service"也加进 Reconcile，并保证幂等。

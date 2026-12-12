@@ -1,190 +1,343 @@
 ---
-title: 第 18 章 · 多集群管理：上下文、GitOps 与灾备
-module: 进阶篇
-summary: 管理多集群上下文并防误操作，以 Git 为唯一真相做分发，理清跨集群灾备与流量切换顺序。
-minutes: 45
+title: 第 18 章 · 多集群管理：上下文、GitOps 与灾备（手把手）
+module: 高阶篇
+summary: 从"两套集群，kubectl 老打错环境"讲起，先做好 context 隔离与命名规范，再用 kind 起第二个集群做切换演练，然后落地 GitOps 的最小闭环（仓库 → Argo CD → 自动同步），最后做一次真实的跨集群灾备切换演练。
+minutes: 120
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky 用 `dnf`，Ubuntu/Debian 用 `apt`；**Docker/kind 的安装包在 CentOS 7 老源里可能没有**，需先按环境准备页处理 EOL 源。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
-- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
-- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| 本机资源 | 8G 内存以上 | 两套 kind 集群 |
+| 工具 | `docker`、`kind`、`kubectl` | 第 2 章已装 |
+| 可选 | `argocd` CLI | GitOps 部分 |
+| Git 仓库 | 一个能放 YAML 的仓库 | 可先用本地目录 + `file://` 替代 |
 
-**还没有集群？** 两种方式：
+```bash
+docker ps >/dev/null && echo docker-ok
+kind version; kubectl version --client --short 2>/dev/null || kubectl version --client
+# 预期：docker-ok，kind/kubectl 版本正常
+```
 
-- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
-- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
+## 一、先弄懂：多集群真正难的三件事
 
-> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
+| 难点 | 表现 | 应对 |
+| --- | --- | --- |
+| 认错环境 | 在 prod 上执行测试命令 | context 命名 + 只读 kubeconfig |
+| 配置漂移 | 两套集群 YAML 不一致 | Git 单一事实源 + 自动同步 |
+| 故障切换 | 主集群挂了业务不恢复 | 数据/流量/入口三层演练 |
 
-## 一、先弄懂它是什么
+### context 三要素
 
-多集群像手里攥着好几把钥匙：生产一把、测试一把、备区一把。钥匙必须挂牌写清名字，开门前先核对手上这把是哪把；进错房间、删错数据的代价无法挽回。布置房间不靠现场记忆，而是把标准布置图存进唯一的图纸柜，每次开工照着图纸核对，摆歪了就照图纸扳回来。多集群管理是在一套终端里安全地连接、区分和操作多个 Kubernetes 集群，靠 kubeconfig 上下文隔离目标集群，靠 GitOps 把集群状态对齐到 Git 里的声明式清单，并按固定顺序做跨集群灾备切换。集群高可用搭建与 etcd 快照恢复在对应章节，本章聚焦上下文隔离、声明式分发与切换流程。
+```
+kubeconfig = clusters（地址+CA） + users（凭据） + contexts（cluster+user+namespace）
+```
 
-### kubeconfig 与上下文
+**`kubectl config use-context` 只切"用哪套"**，不改集群本身；`--context` 可以临时指定，避免误操作。
 
-kubeconfig 是连接集群所需的地址、证书与凭据集合，通常存在 `~/.kube/config`。context（上下文）把集群地址、账号、命名空间绑成一组命名条目。误操作的根源是不知道自己连着哪；动手做任何写操作前，先把上下文列表和当前上下文核对清楚。context 名含糊时改成环境加用途的形式，便于一眼分辨。
+## 二、动手 A：两套集群与安全切换
 
-### 显式指定目标防串台
+### 第 1 步：起两套 kind 集群
 
-切换默认上下文容易在后续命令里串台；关键命令带上 `--context`，把目标集群写进每条命令本身，是一种防呆。连不上目标集群，先核对 context 里的 API server 地址与证书是否过期。生产与测试资源同名时，先带 `--context` 跑只读命令确认标签和命名空间，再写操作。
+```bash
+cat > kind-a.yaml <<'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: prod-a
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 30080
+EOF
 
-### GitOps 与配置漂移
+cat > kind-b.yaml <<'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: dr-b
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 30081
+EOF
 
-GitOps 以 Git 仓库为集群期望状态的唯一真相，由控制器持续对账并同步。配置漂移是集群里被手工改过、和 Git 清单不一致的状态，同步时会被扳回。多集群各自手工 apply 必然产生漂移；把清单提交到 Git，由 GitOps 控制器按仓库内容对账，集群可随时从仓库重建。Argo CD 是一类运行在集群内的 GitOps 控制器，监听仓库变更并把资源同步到集群。
+kind create cluster --config kind-a.yaml
+kind create cluster --config kind-b.yaml
+# 预期：两次 "Set kubectl context to kind-prod-a / kind-dr-b"
+```
 
-### 分发不靠脚本双写
-
-不要写一个 shell 脚本循环向两个集群同时 apply，双写会互相覆盖，谁后写谁生效，出问题无法回溯。多集群分发走 GitOps 控制器按仓库对账，脚本只负责提交清单，不负责直连推送。同步报仓库地址或路径错误，先核对 repoURL、path 与 targetRevision；控制器没有权限时回查仓库凭据与 RBAC。
-
-### 灾备的四层齐备
-
-灾备不是多起一个集群，而是数据、配置、镜像、入口四层都在备区齐备。数据确认主备复制延迟归零；配置让备集群可由 GitOps 仓库重建，清单与密钥齐备；镜像把生产用到的标签复制到备区仓库；入口在切流前完成解析与负载均衡准备。备区 Pod 起得来却拉不到镜像，说明镜像只在主区仓库；缺清单或密钥，说明配置没走 Git 统一管理。
-
-### 切换顺序与 RTO/RPO
-
-切换有严格先后，顺序颠倒会把流量带进没准备好的备区。先确认备区数据追上且应用就绪，再把入口解析 TTL 调低到便于快速生效，然后把 DNS 或负载均衡入口切到备集群，最后隔离主集群做修复；主集群恢复前不要重新双写。RTO 是故障后恢复对外服务允许花费的目标时间，由能否快速重建集群决定；RPO 是可容忍丢失的数据时间窗口，由数据复制方式决定。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| kubeconfig | 连接集群的地址、证书与凭据集合 |
-| context | 集群地址、账号、命名空间绑成一组的条目 |
-| GitOps | 以 Git 为唯一真相，控制器对账同步 |
-| 配置漂移 | 手工改动与 Git 清单不一致的状态 |
-| Argo CD | 集群内监听仓库并同步资源的控制器 |
-| RTO | 故障后恢复服务的目标时间 |
-| RPO | 可容忍丢失的数据时间窗口 |
-| 灾备 | 数据配置镜像入口在备区保留一份 |
-
-合格多集群管理与凭记忆操作的差别在上下文显式隔离、Git 单一真相、漂移可扳回、灾备四层齐备、切换按顺序：
-
-- 合格：关键命令带 --context，清单提交 Git 由控制器对账，手工改动回写仓库，灾备按数据配置镜像入口核对，就绪后再切流量。
-- 不合格：不看当前上下文连敲命令，脚本双写互覆盖，热修不回写 Git，灾备只备数据，先切流量再准备备区。
-
-**底线：上下文隔离目标集群，关键命令显式 --context；Git 是唯一真相，控制器对账自愈；手工改动必须回写 Git；灾备四层齐备；切换先就绪备区、低 TTL、再切入口，主区隔离修复后再决定回切。**
-
-## 二、动手：区分集群、走 GitOps 分发并走一遍切换顺序
-
-1. 看清当前连接的集群：
+### 第 2 步：看 context 列表并改名
 
 ```bash
 kubectl config get-contexts
-kubectl config current-context
-# 预期：列出所有 context 与当前带星号一条，只打印当前 context 名
+# 预期：两行，CURRENT 标记在 kind-dr-b
+
+kubectl config rename-context kind-prod-a prod
+kubectl config rename-context kind-dr-b dr
+kubectl config get-contexts
+# 预期：name 变为 prod / dr
 ```
 
-2. 用 --context 显式指定目标只读核对：
+### 第 3 步：验证"切错就打错"
 
 ```bash
-kubectl --context prod-cn get nodes
-kubectl --context staging get pods -n order
-kubectl config use-context staging
-# 预期：只读核对各集群资源，切完再跑 current-context 确认
+kubectl --context prod create ns app --dry-run=client -o yaml | kubectl --context prod apply -f -
+kubectl --context dr   get ns app 2>&1 | tail -1
+# 预期：prod 有 app；dr 报 NotFound —— 证明隔离有效
+
+kubectl config use-context prod
+kubectl config current-context
+# 预期：prod
 ```
 
-3. 提交清单并注册 GitOps 应用：
+### 第 4 步：把"危险操作"挡在门外
 
-```yaml
+```bash
+# 方案 1：给 prod 用只读凭据（演示用 view 角色）
+kubectl --context prod create clusterrolebinding ro-demo \
+  --clusterrole=view --user=readonly-demo --dry-run=client -o yaml | kubectl --context prod apply -f -
+
+# 方案 2：给 kubectl 加别名，prod 必须显式 --context
+cat >> ~/.bashrc <<'EOF'
+alias kp='kubectl --context prod'
+alias kd='kubectl --context dr'
+EOF
+source ~/.bashrc
+kp get ns | head -3
+# 预期：与 prod 一致
+```
+
+**别名只是方便，真正的护栏是 RBAC**。
+
+## 三、动手 B：GitOps 最小闭环
+
+### 第 1 步：准备"唯一事实源"目录
+
+```bash
+mkdir -p ~/gitops/apps && cd ~/gitops
+cat > apps/deploy.yaml <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: app
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: web }
+  template:
+    metadata:
+      labels: { app: web }
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.25-alpine
+          ports: [{ containerPort: 80 }]
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: app
+spec:
+  type: NodePort
+  selector: { app: web }
+  ports:
+    - port: 80
+      targetPort: 80
+      nodePort: 30080
+EOF
+
+cd ~/gitops && git init -q && git add -A \
+ && git -c user.name=demo -c user.email=demo@local commit -qm "init app"
+# 预期：本地仓库有 1 个提交
+```
+
+### 第 2 步：装 Argo CD（在线路线）
+
+```bash
+kubectl --context prod create ns argocd
+kubectl --context prod apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+kubectl --context prod -n argocd rollout status deploy/argocd-server --timeout=180s
+# 预期：deployment "argocd-server" successfully rolled out
+```
+
+**离线/拉不到清单**：用 `helm repo add argo https://argoproj.github.io/argo-helm` 后 `helm install argocd argo/argo-cd -n argocd --create-namespace`。
+
+### 第 3 步：注册应用并自动同步
+
+```bash
+kubectl --context prod -n argocd get secret argocd-initial-admin-secret \
+  -o jsonpath='{.data.password}' | base64 -d; echo
+# 预期：打印初始密码（用户名 admin）
+
+kubectl --context prod -n argocd port-forward svc/argocd-server 8443:443 >/dev/null 2>&1 &
+sleep 3
+curl -sk https://127.0.0.1:8443/healthz
+# 预期：ok
+```
+
+```bash
+cat > argo-app.yaml <<'EOF'
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
-  name: order-prod
+  name: web
   namespace: argocd
 spec:
   project: default
   source:
-    repoURL: https://git.example.com/platform.git
-    path: apps/order
-    targetRevision: main
+    repoURL: file:///root/gitops
+    targetRevision: HEAD
+    path: apps
   destination:
-    server: https://192.0.2.10:6443
-    namespace: order
+    server: https://kubernetes.default.svc
+    namespace: app
   syncPolicy:
     automated:
-      selfHeal: true
       prune: true
+      selfHeal: true
+EOF
+
+kubectl --context prod apply -f argo-app.yaml
+kubectl --context prod -n argocd get app web -o wide
+# 预期：SYNC STATUS=Synced  HEALTH=Healthy（首次可能 OutOfSync 数秒）
 ```
+
+**`file://` 只适合本机演练**，真实环境换 HTTPS + 部署密钥，并把 Argo CD 跑在集群里能访问的位置。
+
+### 第 4 步：验证"改 Git 就改集群"
 
 ```bash
-kubectl --context prod-cn apply -f application.yaml
-# 预期：控制器注册应用开始对账，之后改动只提交 Git
+sed -i 's/replicas: 2/replicas: 3/' ~/gitops/apps/deploy.yaml
+cd ~/gitops && git add -A && git -c user.name=demo -c user.email=demo@local commit -qm "scale to 3"
+kubectl --context prod -n argocd patch app web --type merge -p '{"operation":{"sync":{}}}' 2>/dev/null || true
+sleep 20
+kubectl --context prod -n app get deploy web -o jsonpath='{.spec.replicas}{"\n"}'
+# 预期：3
 ```
 
-4. 灾备四层只读核对：
+### 第 5 步：验证 selfHeal（手改会被纠回）
 
 ```bash
-# 数据：确认主备复制延迟归零
-# 配置：备集群可由 GitOps 仓库重建，清单密钥齐备
-# 镜像：备区仓库已复制生产镜像标签
-kubectl --context standby get pods -n order
-# 预期：备集群副本就位、探针通过，这是切流前最后核对
+kubectl --context prod -n app scale deploy web --replicas=1
+sleep 25
+kubectl --context prod -n app get deploy web -o jsonpath='{.spec.replicas}{"\n"}'
+# 预期：回到 3（selfHeal 生效）
 ```
 
-5. 按顺序切换：
+## 四、动手 C：灾备切换演练
 
-```text
-备区数据追上且应用就绪 → 调低入口解析 TTL → DNS 或负载均衡切到备集群 → 隔离主集群修复
-# 预期：流量进入已就绪备区；主集群恢复前不重新双写
+### 第 1 步：明确三层，逐层验证
+
+| 层 | 内容 | 演练方式 |
+| --- | --- | --- |
+| 数据 | PV/PVC、数据库备份 | 恢复备份到 DR |
+| 编排 | Deployment/Config | Git 指向 DR 自动同步 |
+| 流量 | NodePort/Ingress/DNS | 切入口地址 |
+
+### 第 2 步：把同一份 Git 同步到 DR
+
+```bash
+sed 's/server: https:\/\/kubernetes.default.svc/server: https:\/\/172.18.0.4:6443/' argo-app.yaml > argo-app-dr.yaml
+kubectl --context dr get endpoints kubernetes -o jsonpath='{.subsets[0].addresses[0].ip}{"\n"}'
+# 预期：DR 集群 apiserver 的容器 IP，填入上面的 server
+
+kubectl --context dr create ns argocd 2>/dev/null
+kubectl --context prod -n argocd get app web -o yaml | kubectl --context dr apply -f - 2>/dev/null || echo "DR 无 Argo CD，改用手工 apply"
+kubectl --context dr apply -f ~/gitops/apps/deploy.yaml
+kubectl --context dr -n app rollout status deploy/web --timeout=120s
+# 预期：DR 上 web 部署成功
 ```
 
-## 三、判据表
+### 第 3 步：流量切换（NodePort 层）
+
+```bash
+echo "prod: http://127.0.0.1:30080"; echo "dr:   http://127.0.0.1:30081"
+curl -s -o /dev/null -w 'prod=%{http_code}\n' http://127.0.0.1:30080/
+curl -s -o /dev/null -w 'dr=%{http_code}\n'   http://127.0.0.1:30081/
+# 预期：两个都 200 —— 此时"切换"= 改 DNS/LB 指向
+```
+
+### 第 4 步：模拟主集群失效并计时
+
+```bash
+start=$(date +%s)
+kubectl --context prod -n app scale deploy web --replicas=0
+curl -s -o /dev/null -w 'prod=%{http_code}\n' --max-time 3 http://127.0.0.1:30080/ || echo "prod 不可用"
+curl -s -o /dev/null -w 'dr=%{http_code}\n' http://127.0.0.1:30081/
+echo "切换耗时 $(( $(date +%s) - start ))s（此处为手工操作时间）"
+# 预期：prod 失败、dr 200，并得到一个人工耗时基线
+```
+
+### 第 5 步：写下回滚条件（比切换更重要）
+
+| 触发回滚 | 判据 |
+| --- | --- |
+| DR 健康检查失败 | `/healthz` 连续 3 次非 200 |
+| 数据不一致 | 校验和/行数不匹配 |
+| 延迟超阈值 | P95 > 约定值 2 倍 |
+| 只读降级 | 写请求错误率 > 5% |
+
+**没有回滚条件的切换演练不算完成**。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 删错命名空间资源 | 默认上下文停留在生产，提示符未显示集群 | current-context，关键命令补 --context |
-| 两集群同名资源状态对不上 | 各自手工改过未回写 Git | 对比集群对象与 Git 清单找漂移字段 |
-| GitOps 应用一直 OutOfSync | 仓库路径分支写错或控制器凭据失效 | 查 source 段、控制器事件与仓库访问权限 |
-| 备集群能调度但拉不到镜像 | 镜像只在主区仓库，备区缺标签 | 核对备区仓库该镜像 tag 是否存在 |
-| 切流量后备区大面积 502 | 探针未通过就提前切流 | 回备集群看 Pod READY 与探针事件 |
-| 同清单两集群行为不同 | 集群版本差距过大 API 兼容性不一致 | get nodes 比对 kubelet 版本，排升级计划 |
-| 找不到某套集群凭据 | kubeconfig 与权限散落个人手中 | 集中登记 context、账号与凭据来源 |
-| 临时热修后被同步扳回 | 手工改动未回写 Git | 把现场改动补回仓库再由控制器生效 |
+| 命令打到错集群 | context 未切 | `kubectl config current-context` |
+| Argo CD `Unknown` | 集群地址不通 | `kubectl -n argocd logs deploy/argocd-application-controller` |
+| `OutOfSync` 不自动修 | 未开 automated | `get app -o yaml` 看 syncPolicy |
+| selfHeal 不生效 | 手改的是非受管字段 | 看 diff |
+| DR 起不来 pod | 镜像拉不到/资源不足 | `describe pod` |
+| 切换后 502 | Service selector 不匹配 | `get endpoints` |
+| 数据没跟过去 | 只同步了编排，没做数据 | 检查备份恢复流程 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **不显示当前上下文就连续敲命令**
-   现象：下一条命令还以为在测试集群，误操作生产。
-   原因：上下文只存在配置里，提示符不显示就没有提醒。
-   怎么避免：生产测试关键命令一律带 --context，并把当前上下文显示在提示符里。
+1. **同一份 kubeconfig 里 prod 用管理员**
+   现象：误删生产。
+   怎么避免：prod 用只读或限定 namespace 的凭据。
 
-2. **写脚本循环向两个集群同时 apply**
-   现象：字段互相覆盖，谁后写谁生效，无法回溯。
-   原因：脚本直连双写并发推送。
-   怎么避免：分发走 GitOps 控制器对账，脚本只提交清单，不直连推送。
+2. **靠人记"现在在哪套"**
+   现象：切来切去切错。
+   怎么避免：别名 + 提示符里显示 context（`kube-ps1`）。
 
-3. **手工改集群却不回写 Git**
-   现象：下次同步或重建时手工改动被扳回，问题复发。
-   原因：现场热修只存在集群里，Git 清单仍是旧的。
-   怎么避免：临时改动先记录，事后补回仓库再由控制器生效。
+3. **GitOps 只管 YAML 不管密钥**
+   现象：Secret 不同步，DR 起不来。
+   怎么避免：Sealed Secrets / External Secrets。
 
-4. **灾备只备了数据**
-   现象：备集群能调度却拉不起可用副本。
-   原因：镜像、清单、密钥没复制到备区。
-   怎么避免：按数据、配置、镜像、入口四层逐项核对，缺一层不算备好。
+4. **只看 Sync 不看 Health**
+   现象：显示 Synced 但 pod CrashLoop。
+   怎么避免：两个状态一起看。
 
-5. **切换时先切流量再准备备区**
-   现象：探针没通过的实例接不住流量，全站不可用。
-   原因：顺序颠倒，流量先进未就绪备集群。
-   怎么避免：先就绪备区、调低 TTL、再切入口，主区隔离修复后再决定回切。
+5. **演练只做"能切过去"，不做"能切回来"**
+   现象：真故障时回不去。
+   怎么避免：双向演练 + 回滚判据。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 能列出全部 context 并说清每个对应哪个集群和用途
-[ ] 知道用 --context 显式指定目标，不依赖记忆中的默认上下文
-[ ] 能识别配置漂移，明白手工改动必须回写 Git 才算落库
-[ ] 理解 GitOps 以 Git 为唯一真相，控制器负责对账与自愈
-[ ] 会读 Application 的 source、destination 与同步策略段
-[ ] 能按数据、配置、镜像、入口四层列出灾备齐备项
-[ ] 记得切换顺序：先就绪备区，再低 TTL，最后切流量
-[ ] 有上下文命名规范，并在提示符里显示当前集群
-[ ] 理解脚本不双写集群，只负责提交清单
-[ ] 在练习环境走过一次备区就绪核对与切换顺序推演
-```
+**要点**
+
+- kubeconfig = clusters + users + contexts，`--context` 是防呆关键；
+- 多集群第一道护栏是 RBAC，不是别名；
+- GitOps 闭环 = Git 单一事实源 + 自动同步 + selfHeal；
+- 灾备三层：数据、编排、流量，缺一层都不算可用；
+- 演练必须包含回滚判据与耗时基线。
+
+**练习**
+
+1. 起两套 kind，改名 prod/dr，用 `--context` 各建一个 ns 验证隔离。
+2. 用 `file://` 仓库跑通 Argo CD 自动同步，并让 selfHeal 生效。
+3. 改 Git 把副本数从 2 调到 3，记录从提交到集群生效的秒数。
+4. 手工 scale 到 1，验证被 selfHeal 纠回。
+5. 做一次"主集群不可用"演练，写出切换步骤与回滚条件各三条。

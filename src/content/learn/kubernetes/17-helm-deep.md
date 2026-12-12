@@ -1,228 +1,475 @@
 ---
-title: 第 17 章 · Helm 深度定制：从零手写一个 Chart
-module: 进阶篇
-summary: 手写 Chart 模板、复用片段、子依赖与 hooks，会本地验证并打包推送到仓库。
-minutes: 50
+title: 第 17 章 · Helm 深度定制：从零手写一个 Chart（手把手）
+module: 高阶篇
+summary: 从"官方 Chart 一百个参数改不动"讲起，先弄清 Chart 目录结构与模板渲染规则，再手写一个能装能升级能回滚的 Chart：values 分层、模板函数、依赖、hooks、测试，全程每步给 helm 输出与预期。
+minutes: 120
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky 用 `dnf`，Ubuntu/Debian 用 `apt`；**Helm 装法也不同**（二进制 / 包管理器 / 脚本），本章给三种。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **集群**：有一个能用的集群（本地 kind / minikube，或云上托管 K8s），`kubectl get nodes` 能看到 `Ready`
-- **kubectl**：已配置好 context，`kubectl config current-context` 有输出
-- **前置章节**：[第 1 章](/wild-think/learn/kubernetes/01-what-is-kubernetes/) 已用 kind 起过集群
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| Kubernetes 集群 | 1.26+ | 用第 2 章的 kind 即可 |
+| `kubectl` | 能连集群 | `kubectl get nodes` 正常 |
+| `helm` | 3.x | 不需要 Tiller |
+| 命名空间 | 本章用 `demo` | 别用 default 练习 |
 
-**还没有集群？** 两种方式：
-
-- **本机（推荐练习）**：装 Docker 后 `kind create cluster --name lab`，5 分钟起一个。
-- **云上**：用云厂商托管 K8s，把 kubeconfig 放到 `~/.kube/config`。
-
-> 本章命令在 kind 单节点集群上验证；多节点集群的差异会在小节里注明。
-
-## 一、先弄懂它是什么
-
-把 Helm Chart 想成一份可参数化的部署图纸：values 填参数，templates 是渲染模板，helpers 放复用片段，Chart.yaml 记版本与依赖。同一份 Chart 传不同 values 产出开发、测试、生产三套清单，升级与回滚围绕 release 展开。本章讲手写 Chart 的模板技巧与本地验证，Chart/release/values 的基础分工与 upgrade/rollback 流程另有章节。
-
-一句话定义：本章讲 `Chart.yaml`/`values.yaml`/`templates` 骨架、`_helpers.tpl` 的 `define`/`include` 与命名模板、`range`/`with`/`toYaml | nindent` 渲染坑、`values.schema.json` 校验、`helm template --debug` 离线渲染、hooks 与 `helm test`、子 chart 的 `condition`/`tags` 控制。边界：不重复基础概念与升级回滚流程。
-
-### Chart 目录骨架与文件分工
-
-一个 Chart 根目录下：`Chart.yaml` 写 apiVersion、名称、版本与依赖；`values.yaml` 存默认参数；`templates` 放清单模板；`_helpers.tpl`（下划线开头不渲染）放复用片段；`charts` 放子 chart；`values.schema.json` 约束参数类型与取值。`templates/NOTES.txt` 是安装后提示文本。新增资源就是在 templates 加模板、在 values 补默认值。
-
-### values 分层与模板取值
-
-values 分三层：Chart 默认 `values.yaml`、父 chart 传下的值、安装时 `--set`/`-f` 覆盖，优先级从低到高。模板用 `.Values.xxx` 取值，缺省给默认：`.Values.replicaCount | default 1`。嵌套值用点路径，列表对象按结构遍历。values 不放密钥明文，敏感值走 Secret 模板或外部注入。
-
-### 命名模板 define/include 与 helpers
-
-`define` 在 helpers 定义可复用片段，`include` 在模板里引用并传入上下文。命名模板用于资源名、标签、选择器等重复片段；标签与选择器必须用同一模板生成，避免手写不一致选不到 Pod。`include` 可套 `trim`、`quote` 处理输出。helpers 下划线开头不被渲染，复用片段集中放这里。
-
-### 流程函数与渲染坑
-
-`range` 遍历列表或对象，`with` 改变当前上下文 `.`，离开块后恢复；`toYaml` 把对象转 YAML 片段，常配 `nindent` 补缩进。常见坑：`with` 块内取不到外层 `.Values`，需先存变量；`toYaml` 缩进不对，用 `nindent` 指定相对缩进。渲染前先 `helm template` 看最终清单，缩进与空值问题在离线阶段暴露。
-
-### schema 校验与离线渲染
-
-`values.schema.json` 用 JSON Schema 约束参数类型、范围与必填项，install/upgrade 前校验，不合规则报错。`helm template` 本地渲染清单不连集群，`--debug` 打印取值与模板过程。离线渲染是主要验证手段：先 template 核对结构，再装测试 release 验证行为，最后打包推送。
-
-### hooks、test 与子 chart 控制
-
-Helm hooks 在 release 生命周期特定节点执行（安装前、升级后、删除前），用注解标注，适合初始化迁移。`helm test` 跑 Chart 定义的测试 Pod 验证部署后行为。子 chart 经父 chart `dependencies` 引入，用 `condition` 或 `tags` 控制启用；父 values 可覆盖子 chart 默认值。子 chart 暴露参数要在文档写清。
-
-## 二、动手：从零写出并发布自己的 Chart
-
-1. 建 Chart 骨架并填 Chart.yaml：
-
-用 `helm create` 起骨架，再按需要删改模板与默认值。
+### 第 0 步：确认环境
 
 ```bash
-helm create myapp   # 生成 values.yaml、templates、_helpers.tpl 等标准结构
-helm lint myapp     # 检查 Chart 结构与 values 无报错
+kubectl get nodes
+# 预期：至少 1 个节点 Ready
+
+kubectl create namespace demo --dry-run=client -o yaml | kubectl apply -f -
+kubectl get ns demo
+# 预期：demo Active
 ```
 
-```yaml
-# Chart.yaml 片段
+### 第 1 步：装 Helm（三种路线，选一条）
+
+**路线 A：脚本（最快）**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+helm version --short
+# 预期：v3.x.x+g...
+```
+
+**路线 B：dnf（Rocky/Alma）**
+
+```bash
+sudo dnf install -y helm || echo "仓里没有，改用路线 A"
+```
+
+**路线 C：apt（Ubuntu/Debian）**
+
+```bash
+curl https://baltocdn.com/helm/signing.asc | sudo gpg --dearmor -o /usr/share/keyrings/helm.gpg
+echo "deb [signed-by=/usr/share/keyrings/helm.gpg] https://baltocdn.com/helm/stable/debian/ all main" \
+  | sudo tee /etc/apt/sources.list.d/helm-stable-debian.list >/dev/null
+sudo apt update && sudo apt install -y helm
+```
+
+**三种都不通（离线）**：下载对应架构 tar.gz，解压后 `sudo install -m0755 linux-amd64/helm /usr/local/bin/helm`。
+
+## 一、先弄懂：Chart 是什么，模板怎么变成 YAML
+
+```
+mychart/
+├── Chart.yaml          # 元信息：名字、版本、apiVersion
+├── values.yaml         # 默认值（用户可覆盖）
+├── templates/          # 模板：Go template + Sprig 函数
+│   ├── _helpers.tpl     # 命名模板（define/include）
+│   ├── deployment.yaml
+│   ├── service.yaml
+│   ├── NOTES.txt        # 安装后提示
+│   └── tests/
+│       └── test-connection.yaml
+├── charts/             # 依赖子 Chart
+└── .helmignore
+```
+
+| 概念 | 说明 |
+| --- | --- |
+| Release | 一次安装实例，同名可多份 |
+| Revision | 每次 upgrade 递增，回滚靠它 |
+| `.Values` | 来自 values.yaml 与 `--set` |
+| `.Release.Name` | 发布名，用来做资源名前缀 |
+| `.Chart.Version` | Chart.yaml 里的 version |
+| `.Capabilities` | 集群能力，如 K8s 版本 |
+
+### 渲染规则三条（必须记）
+
+1. `{{ }}` 里的输出**不会自动加引号**，YAML 里数字/布尔要自己 `| quote`；
+2. 缩进用 `nindent`/`indent`，不要手打空格；
+3. 模板里的值是**字符串还是数字**影响很大，`replicas: "2"` 会报错。
+
+### 版本演进要点
+
+| 时间点 | 变化 | 影响 |
+| --- | --- | --- |
+| Helm 3 | 去掉 Tiller | 权限交给 kubeconfig |
+| K8s 1.22+ | 弃用 `extensions/v1beta1` | Chart 里必须用 `apps/v1` |
+| K8s 1.25+ | 移除 PSP | `PodSecurityPolicy` 模板要删 |
+
+## 二、动手 A：从脚手架到第一次安装
+
+### 第 1 步：创建骨架
+
+```bash
+cd ~
+helm create mychart
+tree mychart -L 2 2>/dev/null || find mychart -maxdepth 2 -type f
+# 预期：出现 Chart.yaml、values.yaml、templates/ 下若干 yaml
+```
+
+### 第 2 步：先看它渲染成什么
+
+```bash
+helm template demo ./mychart -n demo | head -40
+# 预期：一大段 YAML，含 Deployment 与 Service
+
+helm template demo ./mychart -n demo --show-only templates/deployment.yaml | head -20
+# 预期：只输出 Deployment
+```
+
+**`helm template` 不碰集群**，是调试第一工具。
+
+### 第 3 步：安装并观察 release
+
+```bash
+helm install demo ./mychart -n demo --wait --timeout 120s
+# 预期：STATUS: deployed
+
+helm list -n demo
+# 预期：NAME=demo  REVISION=1  STATUS=deployed  CHART=mychart-0.1.0
+
+kubectl get deploy,svc,pod -n demo
+# 预期：1 个 Deployment、1 个 Service、pod Running
+```
+
+### 第 4 步：改值升级与回滚
+
+```bash
+helm upgrade demo ./mychart -n demo --set replicaCount=3
+kubectl get deploy -n demo mychart -o jsonpath='{.spec.replicas}{"\n"}'
+# 预期：3
+
+helm history demo -n demo
+# 预期：REVISION 1、2，DESCRIPTION 分别 install/upgrade
+
+helm rollback demo 1 -n demo
+kubectl get deploy -n demo mychart -o jsonpath='{.spec.replicas}{"\n"}'
+# 预期：1
+```
+
+## 三、动手 B：手写自己的模板（不用脚手架）
+
+### 第 1 步：写 Chart.yaml 与 values.yaml
+
+```bash
+mkdir -p ~/handmade/templates && cd ~/handmade
+cat > Chart.yaml <<'EOF'
 apiVersion: v2
-name: myapp
-version: 0.1.0
+name: handmade
+description: 手写最小 Chart
 type: application
-```
+version: 0.1.0
+appVersion: "1.0"
+EOF
 
-2. 写 values 与 Deployment 模板：
-
-默认参数放 values，模板用 `.Values` 取值并给默认。
-
-```yaml
-# values.yaml
+cat > values.yaml <<'EOF'
 replicaCount: 2
+
 image:
-  repository: registry.example.com/myapp
-  tag: "1.0"
+  repository: nginx
+  tag: "1.25-alpine"
   pullPolicy: IfNotPresent
+
 service:
-  port: 8080
+  type: ClusterIP
+  port: 80
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+
+env:
+  APP_MODE: demo
+EOF
 ```
 
-```yaml
-# templates/deployment.yaml
+### 第 2 步：写 helpers 命名模板
+
+```bash
+cat > templates/_helpers.tpl <<'EOF'
+{{- define "handmade.name" -}}
+{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "handmade.fullname" -}}
+{{- if .Values.fullnameOverride -}}
+{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s-%s" .Release.Name (include "handmade.name" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "handmade.labels" -}}
+app.kubernetes.io/name: {{ include "handmade.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
+{{- end -}}
+EOF
+```
+
+**`include` 返回字符串可继续加工，`template` 不能** —— 所以拼标签都用 `include`。
+
+### 第 3 步：写 Deployment 模板
+
+```bash
+cat > templates/deployment.yaml <<'EOF'
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "myapp.fullname" . }}
+  name: {{ include "handmade.fullname" . }}
+  labels:
+    {{- include "handmade.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
-      app: {{ include "myapp.name" . }}
+      app.kubernetes.io/name: {{ include "handmade.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
   template:
     metadata:
       labels:
-        app: {{ include "myapp.name" . }}
+        app.kubernetes.io/name: {{ include "handmade.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations:
+        checksum/config: {{ .Values.env | toYaml | sha256sum }}
     spec:
       containers:
-      - name: app
-        image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-        ports:
-        - containerPort: {{ .Values.service.port }}
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 80
+          env:
+            {{- range $k, $v := .Values.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          readinessProbe:
+            httpGet: { path: /, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 5
+EOF
 ```
 
-3. 在 helpers 里定义命名模板：
+**`checksum/config` 注解**是"配置变了自动滚动"的常用手法。
 
-资源名与标签用同一模板生成，保证选择器一致。
+### 第 4 步：写 Service 与 NOTES
 
-```yaml
-# templates/_helpers.tpl
-{{- define "myapp.name" -}}
-{{- .Chart.Name | trunc 63 | trimSuffix "-" }}
-{{- end }}
+```bash
+cat > templates/service.yaml <<'EOF'
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "handmade.fullname" . }}
+  labels:
+    {{- include "handmade.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    app.kubernetes.io/name: {{ include "handmade.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+EOF
 
-{{- define "myapp.fullname" -}}
-{{- include "myapp.name" . }}-{{ .Values.replicaCount | quote | trim }}
-{{- end }}
+cat > templates/NOTES.txt <<'EOF'
+Chart {{ .Chart.Name }}-{{ .Chart.Version }} 已安装，发布名 {{ .Release.Name }}。
+
+访问方式：
+  kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "handmade.fullname" . }} 8080:{{ .Values.service.port }}
+然后打开 http://127.0.0.1:8080
+EOF
+```
+
+### 第 5 步：校验并安装
+
+```bash
+helm lint ./handmade
+# 预期：1 chart(s) linted, 0 chart(s) failed
+
+helm template demo ./handmade -n demo | grep -E 'replicas|image:' | head -3
+# 预期：replicas: 2 与 image: "nginx:1.25-alpine"
+
+helm install hand ./handmade -n demo
+kubectl rollout status deploy/hand-handmade -n demo --timeout=90s
+# 预期：successfully rolled out
+```
+
+## 四、动手 C：依赖、hooks 与测试
+
+### 第 1 步：加一个子 Chart 依赖
+
+```bash
+cd ~/handmade
+cat > Chart.yaml <<'EOF'
+apiVersion: v2
+name: handmade
+version: 0.1.0
+appVersion: "1.0"
+dependencies:
+  - name: redis
+    version: "18.x.x"
+    repository: https://charts.bitnami.com/bitnami
+    condition: redis.enabled
+EOF
+
+helm dependency update ./handmade
+ls charts/
+# 预期：charts/redis-18.x.x.tgz
 ```
 
 ```bash
-helm template myapp ./myapp --debug   # 本地渲染清单，核对名称、标签与缩进
+helm upgrade hand ./handmade -n demo --set redis.enabled=false
+# 预期：不装 redis
+helm upgrade hand ./handmade -n demo --set redis.enabled=true --timeout 180s
+kubectl get pod -n demo | grep redis
+# 预期：出现 redis pod
 ```
 
-4. 加 schema 校验与离线渲染：
+**`condition:` 让子 Chart 可开关**，比注释掉依赖更干净。
 
-用 JSON Schema 约束参数，template 离线核对最终清单。
-
-```json
-{
-  "type": "object",
-  "required": ["replicaCount"],
-  "properties": {
-    "replicaCount": { "type": "integer", "minimum": 1, "maximum": 20 }
-  }
-}
-```
+### 第 2 步：pre-install hook（建 schema 之类的一次性任务）
 
 ```bash
-helm template myapp ./myapp -f values-prod.yaml
-# 预期：覆盖值渲染出生产清单；类型不符被 schema 拦下
+cat > templates/hook-job.yaml <<'EOF'
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "handmade.fullname" . }}-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: init
+          image: busybox:1.36
+          command: ["sh","-c","echo init ok; sleep 2"]
+EOF
+
+helm upgrade hand ./handmade -n demo
+kubectl get job -n demo
+# 预期：hook job 执行后按策略被删除，或短暂存在
 ```
 
-5. 配 hooks、test 与子 chart：
+| hook 时机 | 用途 |
+| --- | --- |
+| pre-install | 装前建库 |
+| post-install | 装后初始化数据 |
+| pre-upgrade | 升级前备份 |
+| pre-rollback | 回滚前检查 |
+| test | `helm test` 触发 |
 
-hooks 做初始化，test 验证行为，子 chart 用 condition/tags 开关。
+### 第 3 步：加 helm test
 
-```yaml
-# templates/test-connection.yaml（helm test 用）
+```bash
+mkdir -p templates/tests
+cat > templates/tests/test-conn.yaml <<'EOF'
 apiVersion: v1
 kind: Pod
 metadata:
-  name: "{{ include "myapp.fullname" . }}-test"
+  name: {{ include "handmade.fullname" . }}-test
   annotations:
     "helm.sh/hook": test
 spec:
-  containers:
-  - name: test
-    image: busybox
-    command: ["wget", "-qO-", "http://myapp:8080/healthz"]
   restartPolicy: Never
+  containers:
+    - name: wget
+      image: busybox:1.36
+      command: ["wget","-qO-","http://{{ include "handmade.fullname" . }}:{{ .Values.service.port }}/"]
+EOF
+
+helm test hand -n demo
+# 预期：PASSED 或 Phase: Succeeded
 ```
+
+### 第 4 步：values 分层与环境化
 
 ```bash
-helm install demo ./myapp
-helm test demo
-# 预期：test Pod 跑通；子 chart 在 dependencies 里按 condition 或 tags 启用
+cat > values-prod.yaml <<'EOF'
+replicaCount: 3
+service:
+  type: NodePort
+resources:
+  requests: { cpu: 100m, memory: 128Mi }
+  limits:   { cpu: 500m, memory: 256Mi }
+EOF
+
+helm upgrade hand ./handmade -n demo -f values-prod.yaml
+helm get values hand -n demo
+# 预期：只显示用户覆盖的值（不含默认值）
+
+helm get values hand -n demo --all | head -20
+# 预期：合并后的完整值
 ```
 
-## 三、判据表
+**`-f` 可多次叠加，后者覆盖前者**：`-f base.yaml -f prod.yaml`。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 渲染出的清单缺字段或缩进乱 | `with` 丢外层上下文，或 `toYaml` 缺 nindent | template --debug 看取值，核对上下文与缩进函数 |
-| 选择器选不到 Pod | 标签与选择器模板不一致 | 核对 helpers 命名模板，两边用同一 include 生成 |
-| values 类型错误没被拦 | 缺 values.schema.json 或规则过松 | 补 schema 类型与取值范围，lint 复核 |
-| 装到集群才发现清单错误 | 没先做离线渲染 | 先 helm template 核对结构，再 install 测试 release |
-| 子 chart 未按预期启用 | condition/tags 未配或值不匹配 | 查 dependencies 开关与父 values 覆盖 |
-| hook 一直不退出卡住发布 | hook 容器缺退出条件或命令错 | 看 hook Pod 日志与注解类型，修正命令 |
-| 同名资源被 Chart 覆盖 | fullname 模板未含区分信息 | 核对命名模板包含 release/Chart 信息 |
+| `Error: parse error ... unexpected` | 模板语法/缩进错 | `helm template` 定位行号 |
+| `cannot unmarshal string into int` | 缺 `\| int` 或多余引号 | 看 render 出的值 |
+| `rendered manifest is empty` | 模板全被 `{{- if }}` 排除 | `--debug` 看条件 |
+| `another operation in progress` | 上次失败未清 | `helm status`、`helm rollback` |
+| pod 一直 `ImagePullBackOff` | 镜像名/私仓凭据 | `kubectl describe pod` |
+| upgrade 后配置没生效 | 缺 checksum 注解 | 看 pod 是否重建 |
+| `dependency ... not found` | 没 `helm dependency update` | `ls charts/` |
+| release 卡 `pending-upgrade` | hook 失败 | `kubectl get job`、`helm history` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **模板里硬编码环境差异**
-   现象：同一 Chart 换环境要改模板，参数散落在清单里。
-   原因：没把差异抽进 values，模板与配置混写。
-   怎么避免：环境参数进 values 与覆盖文件，模板只取参数不写死。
+1. **不 `helm template` 就直接 install**
+   现象：语法错误在集群里才暴露。
+   怎么避免：先 template，再 `--dry-run`，最后 install。
 
-2. **with 块内引用外层 Values**
-   现象：块内取值为空，渲染出默认或缺失字段。
-   原因：`with` 改变当前上下文，外层 `.Values` 取不到。
-   怎么避免：进入 with 前把外层值存入变量，块内引用变量。
+2. **手打缩进代替 nindent**
+   现象：多一层少一层导致 YAML 错。
+   怎么避免：`include ... | nindent 4`。
 
-3. **标签和选择器手写两份**
-   现象：Deployment 起了 Pod 但 Service 选不到。
-   原因：标签与选择器字符串不一致，没有共用模板。
-   怎么避免：标签与选择器都走 helpers 命名模板，一处定义两处引用。
+3. **值类型混用**
+   现象：`replicas: "2"` 被拒。
+   怎么避免：`| int`、`| quote` 显式转换。
 
-4. **跳过离线渲染直接装集群**
-   现象：缩进、空值、函数错误在集群上才暴露。
-   原因：把 install 当成第一步验证。
-   怎么避免：先 `helm template` 核对清单，再装测试 release 跑 helm test。
+4. **改 ConfigMap 不触发重启**
+   现象：配置改了 pod 还用旧的。
+   怎么避免：加 `checksum/config` 注解。
 
-5. **子 chart 配置不透明**
-   现象：父级不知道能覆盖哪些参数，默认值改不动。
-   原因：子 chart 暴露项未文档化，依赖开关未说明。
-   怎么避免：写清子 chart 可调参数，condition/tags 开关在 Chart 注释说明。
+5. **在生产直接 `helm upgrade --force`**
+   现象：资源被重建，短暂不可用。
+   怎么避免：先 `--dry-run`，必要时才 force。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] Chart 骨架含 Chart.yaml、values.yaml、templates 与 _helpers.tpl
-[ ] 默认参数集中在 values，模板取值带 default，密钥不明文入 values
-[ ] 复用片段用 define/include 定义在 helpers，下划线文件不被渲染成清单
-[ ] 资源名、标签、选择器由同一命名模板生成，避免手写不一致
-[ ] range/with/toYaml 用法清楚，with 外层值先存变量，YAML 片段带 nindent
-[ ] 配了 values.schema.json 约束类型、范围与必填，lint 通过
-[ ] 手写 Chart 先 helm template --debug 离线核对清单结构
-[ ] hooks 注解类型正确，hook 容器能正常退出不卡发布
-[ ] helm test 定义测试 Pod，安装后能跑通行为验证
-[ ] 子 chart 通过 condition/tags 控制启用，暴露参数写清文档
-```
+**要点**
+
+- Chart 五件套：Chart.yaml、values.yaml、templates、charts、NOTES；
+- `helm template` / `lint` / `--dry-run` 是三道闸门；
+- `include` 可继续加工，`template` 不能；
+- values 分层用多个 `-f`，后者覆盖前者；
+- hook 管一次性任务，`condition` 管依赖开关。
+
+**练习**
+
+1. 用 `helm create` 生成骨架，装一遍、升级一遍、回滚一遍，记录 `helm history`。
+2. 手写一个只有 Deployment+Service 的 Chart，要求改 values 能改副本数与镜像。
+3. 给 ConfigMap 加 checksum 注解，验证改配置后 pod 自动滚动。
+4. 加一个 pre-upgrade hook 做"备份"（echo 即可），验证执行顺序。
+5. 写 `helm test` 验证服务可访问，并让它失败一次看输出。
