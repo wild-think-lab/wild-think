@@ -1,194 +1,323 @@
 ---
-title: 第 6 章 · 观测与容量：让集群看得见、算得清
+title: 观测与容量：让集群看得见、算得清（手把手）
 module: 熟练篇
-summary: 分清三层观测各看什么，按峰值、单副本承载、冗余与增长估算容量，看懂碎片超卖代价并组织评审。
-minutes: 40
+summary: 从"集群卡了三天才发现，业务说早就变慢了"讲起，先讲清指标/日志/追踪三层各回答什么问题、容量该用哪四个数算，再动手装上 metrics-server、查出真实的资源水位、按峰值与冗余算出该加几台机器，并识别"碎片与超卖"这两种隐形浪费。
+minutes: 140
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：k3s 自带 metrics-server；kind 需要单独装。
 
+| 系统 | k3s | kind |
+| --- | --- | --- |
+| Rocky / Alma / CentOS 7 / Ubuntu / Debian | 自带 metrics-server | 需 `kubectl apply -f components.yaml` |
 
-- 本章属于「cloud-native」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
-
-把集群想成一支运营中的车队：要看每辆车的油量、轮胎与发动机（节点层），要看每趟班次有没有反复掉头、准不准点发车（工作负载层），还要看客人等多久、投诉多不多（业务层）。只盯着仪表盘转速，看不出乘客体验；只看订单量，也不知道车辆还剩多少余力。观测解决看得见，容量解决算得清，两者合起来才知道现有集群能不能扛住下一拨峰值。本章讲三层观测各自看什么信号，按峰值 QPS、单副本承载、冗余系数与业务增长四个输入估算副本与资源，识别资源碎片与 requests 超卖的代价，并按固定议程组织一次容量评审。监控平台安装与指标采集配置不在本章，扩缩容算法与抖动调优在弹性章节讲。
-
-### 三层观测各看什么
-
-指标看数值趋势，日志看细节事件，链路看一次请求经过的哪一段慢。节点层看 CPU、内存、磁盘、网络的利用率与饱和度；工作负载层看副本重启次数、就绪状态、资源用量与退出原因；业务层看 QPS、错误率、延迟与饱和度。某一层缺数据，先补该层采集，不要用另外两层的指标猜业务状态。节点指标平稳但用户反馈慢，瓶颈往往在下游依赖或业务逻辑，应转到业务层与链路层定位，而不是继续盯节点 CPU。
-
-### 工作负载层最有价值的信号
-
-重启次数持续增长是最直接的异常信号，配合退出原因能区分 OOM、探针失败还是崩溃循环。常用工作负载指标：重启次数、是否就绪、实际内存占用、CPU 用量、上次终止原因。退出原因对应方向：OOMKilled 先查内存 limits 与泄漏；探针失败回到探针配置；Error 循环回到应用日志与启动配置。describe 看不到上次状态时，用日志前一个副本的记录继续查；不要只凭 RESTARTS 数字下结论，先读退出原因。
-
-### 容量估算的四个输入
-
-拍脑袋定副本数，不知道三副本能扛多少 QPS；容量要基于压测数据与余量计算。输入一：峰值 QPS，业务预估的最高每秒请求数。输入二：单副本承载 QPS，由压测得出的单副本稳定吞吐。输入三：冗余系数，用于故障顶替与峰值缓冲，常见取 1.3 或 N+1。输入四：业务增长，按周期预估的流量与副本增长幅度。副本数等于向上取整（峰值 QPS 除单副本承载 QPS）乘冗余系数，再叠加增长预留；再乘每副本 CPU、内存 requests 得到总资源需求。
-
-### 资源碎片与 requests 超卖
-
-节点看起来有空可能是碎片，调度得上去也可能是超卖；两种情况都要从节点分配记录里看出来。碎片表现：节点剩余总量够，但分散在不够大的块里，一个 requests 较大的副本调度不上去。超卖表现：requests 总和超过节点可分配量，调度全部通过，真实用量上来后 CPU 争抢、整体变慢。判断依据是 requests 占用与实际用量两套数字，不要用实际使用率代替 requests 装箱判断。节点 CPU 使用率不高但服务普遍变慢，先查是否超卖导致争抢；副本 Pending 而节点看似空闲，先查碎片、DaemonSet 占用与节点可分配上限。
-
-### 资源账本与容量评审
-
-容量不能靠口头说应该够；评审要把服务清单、资源账本、节点账本、峰值演练和缺口清单摆到同一张表里。服务清单：每个服务的峰值 QPS 目标与延迟目标。资源账本：每个服务的副本数乘 requests CPU/内存。节点账本：每节点可分配资源，已扣除系统组件与预留。峰值演练：模拟峰值时哪些节点超卖、哪些副本顶到上限。缺口清单：哪些服务没有地方放，扩副本还是扩节点。账本要随版本更新，服务上下线后及时回收对应 requests。
-
-### 扩容顺序与 HPA 信号
-
-扩容顺序：先扩副本，再扩节点，最后才考虑换更大规格的机器；扩节点有生效延迟，要提前按峰值预留。HPA 按指标自动增减副本，其扩缩频率是容量与阈值是否合理的信号：扩容后压力下降、缩容后压力又上来，说明单副本能力不足或缩容过快，需要回看压测数据与伸缩阈值。压测只测空载或单接口，单副本承载被高估，上线后小流量就打满；压测要覆盖真实混合请求与依赖下游。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 说明 |
 | --- | --- |
-| 指标/日志/链路 | 指标看数值趋势，日志看细节事件，链路看哪一段慢 |
-| USE | 利用率、饱和度、错误三个角度，节点层排查框架 |
-| QPS | 每秒请求数，业务层衡量吞吐与压力基本单位 |
-| 冗余系数 | 计算结果上留的余量倍数，用于故障顶替与峰值缓冲 |
-| 资源碎片 | 节点剩余资源零散到放不下新副本，表面有空却调度不上 |
-| requests 超卖 | 各副本 requests 总和超过节点可分配量，运行时争抢变慢 |
-| 资源账本 | 按服务、副本数、requests 记录的资源占用表，评审依据 |
-| HPA | 按指标自动增减副本的控制器，扩缩频率是容量信号 |
-
-合格容量管理与凭感觉扩容的差别在三层印证、压测承载、装箱判断与账本留痕：
-
-- 合格：三层数据互相印证，单副本承载来自混合压测，碎片超卖读 requests 列，账本随版本更新，扩容先副本再节点后规格。
-- 不合格：只盯节点指标，承载凭经验填，用实际使用率代替装箱判断，requests 写小超卖，评审只有口头结论没有账本。
-
-**底线：三层观测缺一不可；副本数来自压测与公式；装箱判断读 requests 不看实际使用率；预留按实测留余量；评审落账本随版本更新；扩容先副本、再节点、后规格。**
-
-## 二、动手：把观测补齐并算清一次容量
-
-1. 确认三层观测都能取到数：
-
-只看节点层会漏掉 Pod 反复重启但节点正常、业务变慢但资源没打满两类问题。
+| 单节点集群 | 见第 1 章 |
+| metrics-server | 看资源用量 |
+| 一点压测 | 造出真实水位 |
 
 ```bash
-kubectl top node
-# 预期：列出各节点 CPU、内存实际用量；取不到数说明节点层指标链路未通
-kubectl top pod -n prod
-# 预期：列出各副本实际用量，这是工作负载层运行时实测值
+kubectl get nodes
+kubectl top nodes 2>/dev/null || echo "metrics-server 未就绪"
+mkdir -p ~/cn-lab/obs && cd ~/cn-lab/obs
+# 预期：能拿到节点资源用量
 ```
 
-节点指标平稳但用户反馈慢，瓶颈在下游依赖或业务逻辑，转到业务层与链路层定位。
+## 一、先弄懂：三层观测各回答什么
 
-2. 读重启次数与退出原因：
+### 三层分工
 
-重启次数持续增长是最直接异常信号，配合退出原因区分 OOM、探针失败还是崩溃循环。
+| 层 | 回答 | 数据形态 | 成本 |
+| --- | --- | --- | --- |
+| 指标 Metrics | 有多少/多快 | 时间序列（数字） | 低 |
+| 日志 Logs | 发生了什么 | 文本事件 | 中 |
+| 追踪 Traces | 慢在哪一跳 | 调用链 | 高 |
 
-```bash
-kubectl get pods -n prod
-# 预期：RESTARTS 列稳定不增长；持续上涨说明存在反复重启
-kubectl describe pod 实际副本名 -n prod
-# 预期：Last State 段写出 Reason，如 OOMKilled、Error 或 Completed
-```
+**顺序**：先用指标发现异常，再用日志定位原因，最后用追踪找出跨服务瓶颈。
 
-退出原因对应方向：OOMKilled 查内存 limits 与泄漏；探针失败回探针配置；Error 循环回应用日志与启动配置。
+### 观测的四个黄金信号
 
-3. 按四个输入估算副本与资源：
+| 信号 | 指标 | 告警示例 |
+| --- | --- | --- |
+| 延迟 | P95/P99 | P99 > 500ms 持续 5min |
+| 流量 | QPS | 突降 50% |
+| 错误 | 5xx 率 | > 0.5% |
+| 饱和度 | CPU/内存/连接数 | > 80% 持续 10min |
 
-容量基于压测数据与余量计算，而不是凭感觉。
+### 容量的四个数
 
 ```text
-输入一：峰值 QPS，业务预估最高每秒请求数
-输入二：单副本承载 QPS，压测得出的单副本稳定吞吐
-输入三：冗余系数，故障顶替与峰值缓冲，常见 1.3 或 N+1
-输入四：业务增长，按周期预估流量与副本增长幅度
+1. 峰值（不是平均）：过去 30 天的 P95 峰值
+2. 单副本承载：压测得出的每副本 QPS
+3. 冗余系数：至少 N+1（关键服务 N+2）
+4. 增长：按月增长率预留
+所需副本 = 峰值QPS / 单副本QPS × 冗余系数 × (1 + 增长率)
 ```
+
+### 两种隐形浪费
+
+| 浪费 | 表现 | 量化 |
+| --- | --- | --- |
+| 碎片 | 每台都剩一点，但放不下新 Pod | 节点可分配 - 已分配 |
+| 超卖 | requests 之和 > 实际需求 | requests vs 实际使用 |
+
+## 二、动手 A：让集群"看得见"
+
+### 第 1 步：装/确认 metrics-server
 
 ```bash
-python -c "import math; print(math.ceil(500/120)*1.3)"
-# 预期：峰值 500 QPS、单副本 120 QPS、冗余 1.3，算出余量后副本数
+kubectl top nodes 2>/dev/null || {
+  kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+  # kind 需要加 --kubelet-insecure-tls
+  kubectl -n kube-system patch deploy metrics-server --type=json \
+    -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]' 2>/dev/null || true
+  kubectl -n kube-system rollout status deploy/metrics-server --timeout=180s
+}
+kubectl top nodes
+kubectl top pods -A --sort-by=cpu | head -5
+# 预期：节点 CPU/内存百分比 + 最吃 CPU 的 5 个 Pod
 ```
 
-先压测拿到单副本在目标延迟内的稳定 QPS 再套公式；增长预留按评估周期留扩容空间，不是一次写到顶。
-
-4. 核对资源碎片与 requests 超卖：
-
-节点看起来有空可能是碎片，调度得上去也可能是超卖。
+### 第 2 步：造一个可观测的应用
 
 ```bash
-kubectl describe node 192.0.2.10
-# 预期：Allocated resources 段列出各 Pod requests、limits 与节点 Capacity
+kubectl create deployment stress --image=polinux/stress --replicas=1 -- \
+  stress --cpu 1 --vm 1 --vm-bytes 100M --timeout 300s
+kubectl wait --for=condition=Available deploy/stress --timeout=120s
+sleep 30
+kubectl top pod -l app=stress
+# 预期：该 Pod CPU 接近 1 核，内存约 100Mi
 ```
 
-碎片看剩余量是否零散放不下大 requests；超卖看 requests 总和是否超过可分配量；用 requests 占用与实际用量两套数字判断。
-
-5. 组织容量评审落成资源账本：
-
-评审把服务清单、资源账本、节点账本、峰值演练和缺口清单摆到同一张表。
-
-```text
-服务清单：每个服务峰值 QPS 目标与延迟目标
-资源账本：每个服务副本数 × requests CPU / 内存
-节点账本：每节点可分配资源，已扣除系统组件与预留
-峰值演练：模拟峰值时哪些节点超卖、哪些副本顶到上限
-缺口清单：哪些服务没地方放，扩副本还是扩节点
-```
+### 第 3 步：用 describe 与事件做"第二层"
 
 ```bash
-kubectl get pods -A -o custom-columns="NS:.metadata.namespace,POD:.metadata.name,CPU:.spec.containers[0].resources.requests.cpu,MEM:.spec.containers[0].resources.requests.memory"
-# 预期：逐行列出各副本 requests，作为资源账本初始数据
+kubectl describe node $(kubectl get nodes -o jsonpath='{.items[0].metadata.name}') | \
+  sed -n '/Allocated resources/,/Events/p' | head -12
+kubectl get events --sort-by=.lastTimestamp | tail -5
+# 预期：节点已分配 requests/limits 汇总 + 最近事件
 ```
 
-扩容先扩副本再扩节点最后换规格；HPA 反复扩缩回看压测承载与伸缩阈值。
+| 命令 | 看什么 |
+| --- | --- |
+| `kubectl top` | 实际用量（近实时） |
+| `describe node` | 已分配 requests（调度视角） |
+| `get events` | 调度/驱逐/拉镜像失败 |
+| `kubectl get pod -o yaml` | 探针与状态细节 |
 
-## 三、判据表
+## 三、动手 B：算清容量
+
+### 第 1 步：采集四个数（用脚本算，不靠感觉）
+
+```bash
+cat > capacity.py <<'PY'
+import json, subprocess
+
+def sh(cmd):
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout
+
+nodes = json.loads(sh("kubectl get nodes -o json"))
+pods = json.loads(sh("kubectl get pods -A -o json"))
+
+alloc_cpu = alloc_mem = 0
+cap_cpu = cap_mem = 0
+for n in nodes['items']:
+    a = n['status']['allocatable']
+    def cpu(v):
+        return float(v[:-1]) if v.endswith('m') else float(v) * 1000
+    def mem(v):
+        unit = v[-2:] if v[-2:] in ('Ki','Mi','Gi') else v[-1:]
+        num = float(v[:-len(unit)])
+        return num * {'Ki':1/1024,'Mi':1,'Gi':1024,'K':1/1024/1024,'M':1/1024,'G':1}[unit]
+    cap_cpu += cpu(a['cpu']); cap_mem += mem(a['memory'])
+
+req_cpu = req_mem = 0
+for p in pods['items']:
+    if p['status'].get('phase') != 'Running':
+        continue
+    for c in p['spec']['containers']:
+        r = (c.get('resources') or {}).get('requests') or {}
+        if 'cpu' in r:
+            v = r['cpu']; req_cpu += float(v[:-1]) if v.endswith('m') else float(v)*1000
+        if 'memory' in r:
+            v = r['memory']
+            unit = v[-2:] if v[-2:] in ('Ki','Mi','Gi') else v[-1:]
+            num = float(v[:-len(unit)])
+            req_mem += num * {'Ki':1/1024,'Mi':1,'Gi':1024,'K':1/1024/1024,'M':1/1024,'G':1}[unit]
+
+print(f'可分配 CPU: {cap_cpu:.0f}m  已请求: {req_cpu:.0f}m  水位: {req_cpu/cap_cpu:.1%}')
+print(f'可分配内存: {cap_mem:.0f}Mi 已请求: {req_mem:.0f}Mi 水位: {req_mem/cap_mem:.1%}')
+print('若水位 > 80% 且实际使用远低于请求 → 超卖/碎片，先调 requests')
+PY
+python3 capacity.py
+# 预期：输出 CPU 与内存的"请求水位"（这是调度视角，不是实际用量）
+```
+
+### 第 2 步：按公式算需要几个副本
+
+```bash
+cat > replicas.py <<'PY'
+peak_qps = 1200          # 过去 30 天 P95 峰值
+per_replica = 150        # 压测得到的单副本 QPS
+redundancy = 1.5         # N+1，保守取 1.5
+growth = 0.2             # 未来 3 个月增长 20%
+
+need = peak_qps / per_replica * redundancy * (1 + growth)
+print(f'需要副本数 ≈ {need:.1f} → 取整 {int(-(-need//1))}')
+print(f'验证：{int(-(-need//1))} × {per_replica} = {int(-(-need//1))*per_replica} QPS 承载')
+PY
+python3 replicas.py
+# 预期：需要副本数 ≈ 14
+```
+
+| 输入 | 怎么拿 |
+| --- | --- |
+| 峰值 QPS | 监控/网关日志 |
+| 单副本 QPS | 压测（wrk/vegeta） |
+| 冗余系数 | 关键 2.0，普通 1.5 |
+| 增长率 | 业务给的预测 |
+
+### 第 3 步：识别碎片
+
+```bash
+kubectl describe node $(kubectl get nodes -o jsonpath='{.items[0].metadata.name}') | \
+  grep -A6 'Allocated resources'
+kubectl get pods -A -o json | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+n=0
+for p in d['items']:
+    if p['status'].get('phase')=='Running' and not (p['spec']['containers'][0].get('resources') or {}).get('requests'):
+        n+=1
+print('未设 requests 的容器数:', n)
+"
+# 预期：能看出"很多容器没设 requests"——这就是碎片与超卖的根源
+```
+
+## 四、动手 C：一次容量评审
+
+### 第 1 步：写下评审四问
+
+| 问题 | 数据来源 | 结论示例 |
+| --- | --- | --- |
+| 峰值多少 | 监控 P95 | 1200 QPS |
+| 单副本能扛多少 | 压测报告 | 150 QPS |
+| 冗余够不够 | 副本数 × 单副本 / 峰值 | 1.75 倍，够 |
+| 三个月后呢 | 增长率 | 需要 +3 副本 |
+
+```bash
+cat > review.md <<'MD'
+# 容量评审（2026-12）
+- 服务：订单查询
+- 峰值：1200 QPS（P95，近 30 天）
+- 单副本：150 QPS（压测，P99 < 300ms）
+- 当前副本：8 → 承载 1200 QPS，冗余 1.0（不足）
+- 建议：副本 12（冗余 1.5），预留 3 个月增长 → 14
+- 触发扩容阈值：CPU 平均 > 60% 持续 10 分钟
+- 复核周期：每月
+MD
+cat review.md
+# 预期：一份可执行的评审结论
+```
+
+### 第 2 步：把告警阈值落到规则
+
+| 信号 | 阈值 | 动作 |
+| --- | --- | --- |
+| CPU 平均 | 60% 持续 10 分钟 | HPA 扩容 |
+| 内存 | 85% 持续 5 分钟 | 告警（内存不能靠 HPA） |
+| 节点 NotReady | 立即 | P0 |
+| P99 延迟 | 基线 1.5 倍 | P1 |
+| 5xx | 0.5% | P1 |
+
+```bash
+cat > hpa.yaml <<'YAML'
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: web}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: web}
+  minReplicas: 2
+  maxReplicas: 10
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+  metrics:
+    - type: Resource
+      resource: {name: cpu, target: {type: Utilization, averageUtilization: 60}}
+YAML
+kubectl apply -f hpa.yaml 2>/dev/null || echo "没有 web Deployment 时先创建"
+# 预期：HPA 创建（scaleDown 有 5 分钟稳定窗口，防抖）
+```
+
+### 第 3 步：观测成本意识
+
+| 项 | 影响 | 优化 |
+| --- | --- | --- |
+| 指标基数 | 高基数标签打爆存储 | 限制 label 取值 |
+| 日志量 | 全量采集很贵 | 分级 + 采样 |
+| 追踪采样率 | 100% 采样成本高 | 1%–10% 头部/尾部采样 |
+| 保留期 | 越长越贵 | 热 7 天 + 冷 90 天 |
+
+```bash
+echo "经验值：指标保留 15 天、日志热 7 天、追踪 1% 采样，能覆盖 90% 的排障场景。"
+# 预期：打印经验值
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 节点指标平稳业务却变慢 | 瓶颈在下游依赖或业务逻辑，不在节点资源 | 查业务层错误率、延迟与链路耗时 |
-| 副本 RESTARTS 持续增长 | OOM、探针失败或应用崩溃循环 | describe 读 Last State 的 Reason，对照内存探针日志 |
-| 三副本能扛多少 QPS 说不清 | 没有压测数据，副本数靠拍脑袋 | 补压测，记录单副本目标延迟内稳定吞吐 |
-| 节点表面有空新副本却 Pending | 资源碎片，剩余量零散放不下大 requests | describe node 看 Allocated resources 与可分配量分布 |
-| 调度都通过运行时普遍变慢 | requests 超卖，真实用量上来后争抢 | 对比 requests 总和与节点可分配量，看 CPU 争抢指标 |
-| HPA 反复扩缩副本上下跳 | 单副本能力不足，或伸缩阈值与稳定窗口不合理 | 回看压测承载、指标口径与扩缩容参数 |
-| 节点磁盘水位持续上涨 | 日志未轮转、旧镜像堆积或 emptyDir 写满 | 查日志轮转、镜像清理策略与临时目录占用 |
+| `kubectl top` 无数据 | metrics-server 未就绪 | `get pods -n kube-system` |
+| Pod 一直 Pending 但节点"看起来空" | 碎片/requests 占满 | `describe node` 已分配 |
+| 实际 CPU 很低但扩容了 | requests 设太小 | requests vs 实际 |
+| HPA 反复震荡 | 没有稳定窗口 | `behavior.scaleDown` |
+| 监控卡顿 | 指标基数爆炸 | label 取值数量 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **只盯节点层指标做判断**
-   现象：业务慢了仍在节点上找问题，排障方向跑偏。
-   原因：节点 CPU、内存正常，不代表副本没反复重启，也不代表下游没成瓶颈。
-   怎么避免：同时接工作负载层与业务层数据，三层信号互相印证。
+1. **用平均值算容量**
+   现象：大促当天直接打满。
+   怎么避免：用 P95/P99 峰值。
 
-2. **容量估算不做压测单副本承载凭经验填**
-   现象：按虚高承载算出来的副本数不够，上线即过载。
-   原因：空载或单接口压出的吞吐偏高，真实混合请求下单副本能力被高估。
-   怎么避免：单副本 QPS 必须来自接近生产的混合压测。
+2. **忘掉冗余**
+   现象：一台节点维护就容量不足。
+   怎么避免：N+1 起步。
 
-3. **用实际使用率代替 requests 装箱判断**
-   现象：以为还有余量，新副本却 Pending。
-   原因：实际用量低不代表节点装得下新副本，调度看的是 requests 预留。
-   怎么避免：装箱与碎片判断读 Allocated resources 的 requests 列。
+3. **内存也用 HPA**
+   现象：扩了反而 OOM 更多（内存是"用量型"指标）。
+   怎么避免：内存靠 Vertical/调参，不靠 HPA。
 
-4. **requests 写小造成超卖**
-   现象：节点看起来没满，服务却整体变慢、延迟抖动。
-   原因：各副本预留之和超过节点可分配量，调度全放行，运行时争抢 CPU。
-   怎么避免：预留按实测用量留余量，不为装箱好看压低 requests。
+4. **日志全量采**
+   现象：观测成本超过机器成本。
+   怎么避免：分级 + 采样 + 保留期。
 
-5. **容量评审没有留下账本**
-   现象：资源缺口与闲置都看不清，下次扩容重新估算。
-   原因：结论停在口头，服务上下线后占用没人回收。
-   怎么避免：评审落服务清单、资源账本、节点账本与缺口清单，并随版本更新。
+5. **只看集群不看业务**
+   现象：CPU 很闲但用户很慢。
+   怎么避免：加业务指标（成功率、P99）。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 确认节点、工作负载、业务三层观测都有数据来源，能说清各层看什么指标
-[ ] 会读副本重启次数与退出原因，能区分 OOM、探针失败与崩溃循环
-[ ] 容量估算用峰值 QPS、单副本承载、冗余系数、业务增长四个输入，副本数来自公式
-[ ] 会用 describe node 的 Allocated resources 判断碎片与 requests 超卖
-[ ] 维护资源账本：服务 × 副本 × requests，节点可分配量扣除系统预留
-[ ] 组织过峰值演练，列出超卖与缺口服务，扩容顺序为先副本、再节点、后规格
-[ ] 关注 HPA 扩缩频率与磁盘水位，反复扩缩与日志镜像堆积有对应排查方向
-[ ] 压测覆盖真实混合请求与依赖下游，不单接口空载估算承载
-[ ] 账本随版本更新，服务上下线后及时回收对应 requests
-[ ] 练习目录保留容量评审模板与当前分配导出，敢按公式重算一次副本需求
-```
+**要点**
+
+- 指标先发现、日志再定位、追踪找瓶颈；
+- 四个黄金信号：延迟、流量、错误、饱和度；
+- 容量 = 峰值 / 单副本 × 冗余 × 增长；
+- 碎片与超卖是两种隐形浪费，根因是 requests 不准；
+- 观测本身有成本，采样与保留期要设计。
+
+**练习**
+
+1. 跑 `capacity.py`，把输出整理成一句话结论。
+2. 把 `stress` 的 requests 从"未设"改成 `cpu: 200m`，重跑水位统计。
+3. 用 `kubectl top pod --containers` 找出最吃内存的容器。
+4. 给 HPA 加 `memory` 指标，解释为什么不推荐。
+5. 写一份 10 行的月度容量评审模板。

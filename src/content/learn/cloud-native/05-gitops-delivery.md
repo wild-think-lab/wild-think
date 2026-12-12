@@ -1,170 +1,360 @@
 ---
-title: 第 5 章 · 交付：从 CI 到 GitOps，以及渐进式发布
+title: 交付：从 CI 到 GitOps，以及渐进式发布（手把手）
 module: 熟练篇
-summary: 理清流水线三段与镜像写回，对比金丝雀与蓝绿的回滚成本、资源占用与观测口径，备好发布退路。
-minutes: 45
+summary: 从"谁能告诉我线上现在跑的是哪个版本"讲起，先讲清 CI 与 CD 的分界、GitOps 的"仓库即真相"怎么工作、金丝雀与蓝绿各自付什么代价，再动手搭一条最小 GitOps 同步环、做一次 20% 金丝雀和一次秒级回滚。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：本章只用 `git` + `kubectl`，**不需要装 ArgoCD**（第 C 节给 ArgoCD 的选做路线）。
 
+| 系统 | git | kubectl |
+| --- | --- | --- |
+| Rocky 9 / Alma 9 | `dnf install -y git` | 已有 |
+| Rocky 8 / Alma 8 | `dnf install -y git` | 已有 |
+| CentOS 7 | `yum install -y git` | 已有 |
+| Ubuntu / Debian | `apt install -y git` | 已有 |
 
-- 本章属于「cloud-native」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
-
-把交付想成仓库发货：CI 负责把原料加工成成品（构建镜像、跑测试），GitOps 把仓库里记录的期望状态推到集群，渐进发布像先放少量顾客试吃再决定是否全量。成品版本要可追溯，线上状态与仓库不一致时要能被发现，出问题有明确退路。
-
-一句话定义：本章讲 CI 只产出构建物、GitOps 以仓库为期望状态、Argo CD/Flux 的同步与漂移检测、镜像 tag 与 digest 固定、金丝雀与蓝绿发布及自动回滚触发。边界：不讲多环境多集群编排，那部分另有章节。
-
-### CI/CD 三段职责划分
-
-交付链路分三段：CI 拉代码、构建、跑单元与集成测试、产出镜像并推到仓库；CD 把镜像部署到环境；GitOps 是 CD 的一种实现方式，以 Git 仓库里的声明式配置为准。CI 不直接改集群状态，只负责产物质量与版本登记；部署决策落在仓库变更与控制器同步上。职责分开后，构建失败不会污染环境，配置变更有提交记录可追溯。CI 产出的版本号、镜像 digest 与配置版本要能对应起来，排障时才能从线上实例反查到哪次构建、哪份配置；产物仓库与配置仓库分开管理，避免构建脚本与环境声明混在一处。
-
-### GitOps 期望状态与漂移检测
-
-GitOps 把集群应有的配置写进仓库，控制器持续把线上状态对齐仓库记录。漂移指线上被手工改动、与仓库不一致；控制器定期比对，发现漂移可告警或自动纠回。期望状态唯一来源是仓库，集群里的手工修改只是临时状态，下次同步会被覆盖。这样谁改了什么、什么时候改的，都能从提交历史查到，而不是靠登机器回忆。漂移分两种：预期外的误改需要纠回，预期内的紧急修复应补提交回仓库再让同步承认；只纠回不留记录，等于把同一问题反复踩一遍。
-
-### Argo CD 与 Flux 的同步模型
-
-Argo CD 以应用为单位管理，有 Web 界面看每个应用的同步状态、资源差异与历史版本；Flux 以控制器在集群内监听仓库变更，自动应用配置。两者都做周期比对与同步：仓库更新触发对齐，线上漂移被检测。同步策略可设自动或手动，生产环境常保留人工确认窗口；同步失败保留上一版本，不把坏配置继续扩散。选工具看团队习惯：需要可视化审批与历史回看用 Argo CD，偏好集群内控制器自动收敛用 Flux；两者理念一致，切换不改变 GitOps 的仓库即真相原则。
-
-### 镜像 tag 与 digest 固定
-
-镜像 tag 可变，同一个 `latest` 或版本号可能被覆盖；digest 是镜像内容的哈希，内容变 digest 就变。部署配置里固定 digest，才能保证跑的就是验收过的那份镜像。CI 产出镜像后把 digest 写回仓库配置，GitOps 据此部署；只写可变 tag，重发或覆盖后线上版本与预期不符。滚动回滚时按 digest 指回上一个已验证版本。镜像仓库要保留历史 digest 对应制品，只留最新 tag 会让回滚找不到旧镜像；tag 用于人读版本号，digest 用于机器锁定内容，两者在清单里并存。
-
-### 金丝雀与蓝绿渐进发布
-
-金丝雀先把少量流量切到新版本，观察指标无异常再逐步放大比例；蓝绿同时跑新旧两套环境，切流量在两套之间切换，回滚就是切回旧环境。金丝雀省资源但分批过程长，蓝绿切换快、回滚干净但要双份资源。两种方式都要求版本可并存、流量可按规则分流；灰度期间错误率、延迟、业务指标要单独采集，不能只看 Pod 是否 Running。选择看业务容忍度：能接受分批观察、资源紧张用金丝雀；要求快速切换与干净回滚、能承担双份副本用蓝绿。灰度比例与观察窗口按业务峰值与故障代价设定，不要在大促窗口做全量直切。
-
-### 自动回滚触发与退路
-
-渐进发布配自动回滚：灰度窗口内错误率、延迟或健康检查超阈值，自动停止放量并回退到上一版本。触发条件基于业务指标而非单纯容器状态；回滚动作要预先演练，确保旧版本镜像与配置仍在。发布前备好退路：上一版本 digest、配置快照、回滚命令或一键流程，避免故障时临时拼方案。观察窗口与告警阈值按业务容忍度设定。回滚后要复盘触发原因，区分是新版本缺陷、下游依赖还是灰度指标误报；自动回滚只止损，不替代根因修复。
-
-## 二、动手：搭一条可回退的交付链路
-
-1. 明确 CI 产出与登记内容：
-
-CI 负责构建与测试，产出镜像并把 digest 登记回仓库，不直接操作集群。
-
-```text
-# CI 流水线步骤
-# 1. 拉代码、跑单元与集成测试
-# 2. 构建镜像，推到镜像仓库，记录 image digest
-# 3. 把 digest 写回部署配置仓库的 values 或清单
-```
-
-CI 失败止于产物阶段；部署由仓库变更触发，链路职责不交叉。构建记录里要能查到镜像 digest 与提交号，后续从线上实例反查构建来源时才有据可依；产物仓库与配置仓库分开，避免流水线脚本和环境声明互相牵连。
-
-2. 用 GitOps 控制器对齐仓库状态：
-
-控制器周期比对仓库与线上，检测漂移并按策略同步。
+| 项目 | 说明 |
+| --- | --- |
+| 单节点集群 | k3s 或 kind |
+| git | 本地仓库即可 |
+| 一个可回滚的应用 | nginx 两版本 |
 
 ```bash
-kubectl get applications -n argocd
-# 预期：应用显示 Sync 状态与健康状态；OutOfSync 表示仓库与线上有差异
-argocd app diff order-api
-# 预期：列出仓库清单与线上资源的具体差异
+git --version && kubectl get nodes
+mkdir -p ~/cn-lab/gitops && cd ~/cn-lab/gitops
+# 预期：git 版本 + 节点 Ready
 ```
 
-漂移先确认是预期变更还是误改；自动纠回前看清差异内容，避免把手工紧急修复冲掉。紧急修复若直接改了线上，应补一条提交把变更写回仓库，让期望状态与实际重新对齐，而不是靠下次同步默默覆盖。
+## 一、先弄懂：CI/CD 与 GitOps 的分工
 
-3. 固定镜像 digest：
+### 三段流水线
 
-部署配置用 digest 锁定内容，不依赖可变 tag。
+| 段 | 做什么 | 产物 |
+| --- | --- | --- |
+| CI | 编译、测试、构建镜像 | 镜像 + tag |
+| CD（推） | 流水线把新版本推到集群 | 集群状态变更 |
+| GitOps（拉） | 集群内的 agent 拉仓库 | 集群状态收敛到仓库 |
 
-```yaml
-# 部署清单片段
-image: registry.example.com/order-api@sha256:9f2c…71ab
+### 推 vs 拉
+
+| 模式 | 谁发起 | 凭据在哪 | 漂移检测 |
+| --- | --- | --- | --- |
+| 推（kubectl apply） | CI | CI 里有集群凭据 | 无 |
+| 拉（GitOps） | 集群内 agent | 集群只读仓库 | 有 |
+
+**GitOps 的核心承诺**：仓库是唯一真相；任何手工改都会被拉回。
+
+### 金丝雀 vs 蓝绿
+
+| 维度 | 金丝雀 | 蓝绿 |
+| --- | --- | --- |
+| 流量切换 | 按比例逐步 | 一次性切 |
+| 资源占用 | +少量 | 双倍 |
+| 回滚速度 | 改权重 | 改 selector |
+| 观察口径 | 新旧对比 | 全量切换后看 |
+| 适合 | 高风险变更 | 需要秒级回滚 |
+
+### 发布的退路
+
+```text
+发布前必须能回答：
+1. 怎么回滚？（一条命令）
+2. 回滚要多久？（秒级/分钟级）
+3. 怎么判断要回滚？（错误率/延迟阈值）
+```
+
+## 二、动手 A：搭一个最小 GitOps 环
+
+### 第 1 步：把期望状态放进仓库
+
+```bash
+git init -q repo && cd repo
+mkdir -p apps
+cat > apps/web.yaml <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, labels: {app: web}}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.27-alpine
+          ports: [{containerPort: 80}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web}
+spec:
+  selector: {app: web}
+  ports: [{port: 80, targetPort: 80}]
+YAML
+git add -A && git -c user.name='lab' -c user.email='lab@local' commit -qm "init web"
+git log --oneline
+# 预期：一条提交记录
+```
+
+### 第 2 步：写一个"拉取并收敛"的同步器
+
+```bash
+cat > sync.sh <<'SH'
+#!/usr/bin/env bash
+# 最小 GitOps agent：拉仓库 → diff → apply
+set -euo pipefail
+REPO_DIR="${1:-.}"
+cd "$REPO_DIR"
+BEFORE=$(git rev-parse HEAD)
+git pull -q --ff-only 2>/dev/null || true
+AFTER=$(git rev-parse HEAD)
+echo "[sync] $BEFORE -> $AFTER"
+kubectl diff -f apps/ >/dev/null 2>&1 && echo "[sync] 无漂移" || {
+  echo "[sync] 发现差异，应用变更"
+  kubectl apply -f apps/
+}
+SH
+chmod +x sync.sh
+cd .. && ./repo/sync.sh repo
+# 预期：第一轮差异被应用，Deployment/Service 创建
 ```
 
 ```bash
-# 回滚时指回上一已验证 digest
-argocd app rollback order-api <历史版本号>
-# 预期：控制器把镜像与配置恢复到该版本
+kubectl get deploy web
+./repo/sync.sh repo
+# 预期：第二轮输出"无漂移"（幂等）
 ```
 
-digest 不可变，回滚版本与验收版本严格对应；只写 tag 无法确认跑的是哪份内容。清单里同时保留人读 tag 与机器 digest，升级时先在测试环境按 digest 验证通过，再把该 digest 写进生产配置。
+### 第 3 步：演示"漂移检测"（GitOps 的价值）
 
-4. 规划灰度分流与观测口径：
-
-金丝雀按比例放量，蓝绿按环境切换；灰度指标单独采集。
-
-```text
-# 金丝雀放量节奏示例
-# 1. 新版本接 5% 流量，观察错误率与延迟
-# 2. 无异常升到 25%、50%，最后全量
-# 3. 任一阶段指标超阈值，停止放量并回退
+```bash
+kubectl scale deploy web --replicas=5
+./repo/sync.sh repo
+kubectl get deploy web -o jsonpath='{.spec.replicas}'; echo
+# 预期：手工改成 5 后，同步器把副本数拉回 2（仓库是真相）
 ```
 
-观测口径含错误率、P99 延迟与业务成功率；Pod Running 不代表版本健康。
+| 能力 | 你刚验证了 |
+| --- | --- |
+| 仓库即真相 | 手改被回滚 |
+| 幂等 | 重复 sync 无变化 |
+| 可审计 | `git log` 就是变更史 |
+| 可回滚 | `git revert` 即回滚 |
 
-5. 配自动回滚条件并演练退路：
+## 三、动手 B：金丝雀与蓝绿
 
-阈值超自动回退，回滚流程预先跑通，保留旧版本镜像与配置快照。
+### 第 1 步：金丝雀（按副本比例）
 
-```text
-# 回滚触发条件示例
-# 错误率 > 2% 持续 2 分钟；P99 延迟超基线 1.5 倍；健康检查连续失败
-# 命中任一条件：停止灰度，流量切回上一版本 digest
+```bash
+cd ~/cn-lab/gitops
+kubectl create deployment web-canary --image=nginx:1.26-alpine --replicas=1
+kubectl label deploy web-canary app=web-canary
+kubectl expose deploy web-canary --port=80 --name=svc-canary
+kubectl get pods -l app=web -o name | wc -l
+kubectl get pods -l app=web-canary -o name | wc -l
+# 预期：稳定版 2 个，金丝雀 1 个（约 33% 流量，取决于负载均衡）
 ```
 
-发布前确认上一版本镜像仍在仓库、配置快照可取，回滚命令可一键执行。
+**真实比例控制**要靠 Ingress 权重，不是靠副本数（副本数只能近似）：
 
-## 三、判据表
+```bash
+cat > canary-ing.yaml <<'YAML'
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web-canary
+  annotations:
+    nginx.ingress.kubernetes.io/canary: "true"
+    nginx.ingress.kubernetes.io/canary-weight: "20"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: web.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: svc-canary, port: {number: 80}}}
+YAML
+kubectl apply -f canary-ing.yaml 2>/dev/null || echo "k3s 用 Traefik 的 weighted IngressRoute，语义等价"
+# 预期：20% 流量进金丝雀
+```
+
+### 第 2 步：观测判据（决定放量还是回滚）
+
+| 指标 | 阈值示例 | 判定 |
+| --- | --- | --- |
+| 5xx 率 | > 0.5% 持续 5 分钟 | 回滚 |
+| P99 延迟 | > 基线 1.5 倍 | 暂停放量 |
+| 业务成功率 | 下降 > 1% | 回滚 |
+| 资源 | 金丝雀 CPU 超限 | 查配置 |
+
+```bash
+cat > judge.sh <<'SH'
+#!/usr/bin/env bash
+# 用 kubectl 拿不到业务指标时，至少看重启与就绪
+BAD=$(kubectl get pods -l app=web-canary -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | awk '{s+=$1} END{print s+0}')
+echo "金丝雀重启次数: $BAD"
+[ "$BAD" -gt 0 ] && echo "判定：回滚" || echo "判定：可继续放量"
+SH
+chmod +x judge.sh && ./judge.sh
+# 预期：重启 0 → 可继续放量
+```
+
+### 第 3 步：蓝绿（改 selector 秒切）
+
+```bash
+kubectl create deployment web-green --image=nginx:1.26-alpine --replicas=2
+kubectl label deploy web-green app=web-green
+kubectl get pods -l app=web-green
+# 预期：green 已就绪（此时没有流量）
+
+kubectl patch svc web -p '{"spec":{"selector":{"app":"web-green"}}}'
+kubectl get ep web
+# 预期：Endpoints 立刻全变成 green 的地址 —— 一次切换
+
+# 回滚：改回
+kubectl patch svc web -p '{"spec":{"selector":{"app":"web"}}}'
+kubectl get ep web
+# 预期：秒级回到 blue
+```
+
+| 步骤 | 蓝绿 | 金丝雀 |
+| --- | --- | --- |
+| 部署新版本 | 全量起一套 | 起少量 |
+| 切流量 | 改 selector | 改权重逐步 |
+| 回滚 | 改 selector | 改权重到 0 |
+| 资源 | 2 倍 | 1.x 倍 |
+
+### 第 4 步：把发布动作固化成脚本
+
+```bash
+cat > release.sh <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+IMG="$1"; KIND="${2:-canary}"
+echo "[release] 目标镜像 $IMG 方式 $KIND"
+if [ "$KIND" = "canary" ]; then
+  kubectl set image deploy/web-canary web="$IMG"
+  kubectl rollout status deploy/web-canary --timeout=120s
+  echo "[release] 金丝雀就绪，观察 10 分钟后决定放量"
+else
+  kubectl set image deploy/web web="$IMG"
+  kubectl rollout status deploy/web --timeout=120s
+fi
+echo "[release] 回滚命令：kubectl rollout undo deploy/web"
+SH
+chmod +x release.sh
+./release.sh nginx:1.27-alpine canary 2>&1 | tail -3
+# 预期：金丝雀镜像被更新，输出回滚命令提示
+```
+
+## 四、动手 C：ArgoCD（选做）
+
+### 第 1 步：安装
+
+```bash
+kubectl create namespace argocd
+kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+kubectl -n argocd wait --for=condition=Available deploy/argocd-server --timeout=300s
+kubectl -n argocd get pods | head -5
+# 预期：argocd-server 等 Running（kind 约 2–3 分钟）
+```
+
+### 第 2 步：暴露并登录
+
+```bash
+kubectl -n argocd port-forward svc/argocd-server 8090:443 > argocd-pf.log 2>&1 &
+sleep 3
+PASS=$(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d)
+echo "admin / $PASS"
+# 预期：打印初始密码，浏览器打开 https://127.0.0.1:8090
+```
+
+### 第 3 步：注册应用（把仓库接进来）
+
+| 字段 | 值 |
+| --- | --- |
+| Repo URL | 你的 git 地址（本地可用 git-server 或内网 gitlab） |
+| Path | `apps` |
+| Cluster | `https://kubernetes.default.svc` |
+| Namespace | `default` |
+| Sync Policy | Automatic + SelfHeal |
+
+```bash
+echo "配置后：任何手工改动都会被 SelfHeal 拉回，等同于我们手写的 sync.sh 的加强版"
+# 预期：打印说明
+```
+
+### 第 4 步：交付检查清单
+
+| 项 | 判据 |
+| --- | --- |
+| 镜像 tag | 不用 latest，带 sha |
+| 回滚 | 一条命令、< 1 分钟 |
+| 观测 | 发布期间有错误率/延迟看板 |
+| 权限 | CI 只有推送镜像权限，不直连集群 |
+| 审计 | 每次变更都能追到 commit |
+
+```bash
+cd ~/cn-lab/gitops/repo && git log --oneline -3
+# 预期：能看到提交历史（这就是审计线索）
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| GitOps 应用一直 OutOfSync | 仓库清单与线上资源有差异 | `app diff` 看具体字段，确认是漂移还是未同步变更 |
-| 线上被手工改过又被覆盖 | 控制器按仓库自动纠回 | 查同步策略与提交历史，手工修改应走仓库流程 |
-| 同 tag 跑出不同版本 | tag 被覆盖，未固定 digest | 核对镜像 digest，部署配置改为内容哈希锁定 |
-| 灰度放量后指标恶化 | 新版本在错误率或延迟上有问题 | 看灰度业务指标，命中阈值先回退再排查 |
-| 蓝绿切换后旧环境未释放 | 双份资源一直占用 | 观察稳定后下线旧环境，释放副本与资源 |
-| 回滚找不到上一版本 | 旧镜像被清理或配置无快照 | 核对镜像仓库保留策略与配置版本历史 |
-| 同步失败坏配置继续扩散 | 缺少失败保留与人工确认 | 检查同步策略，失败停在上一版本并告警 |
+| 手改后又被改回 | GitOps 自愈生效 | `git log` 与 sync 日志 |
+| 同步一直失败 | YAML 不合法/权限 | `kubectl apply --dry-run=server` |
+| 金丝雀比例不对 | 用副本数近似 | 改 Ingress 权重 |
+| 切蓝绿后 502 | green 未就绪就切 | `get ep` + readiness |
+| 回滚后还是新版本 | 回滚了错误的对象 | `rollout history` |
+| ArgoCD 卡在 OutOfSync | 仓库分支/路径写错 | App 详情里的对比 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **CI 直接连集群部署**
-   现象：构建与变更耦合，失败污染环境，配置改动无记录。
-   原因：职责划分不清，流水线越过仓库直接改线上。
-   怎么避免：CI 只产产物与登记 digest，部署走仓库变更与 GitOps 同步。
+1. **GitOps 仓库里放明文密钥**
+   现象：仓库泄露即全泄露。
+   怎么避免：SealedSecret/SOPS/外部 Secret 管理。
 
-2. **部署只写可变镜像 tag**
-   现象：版本被覆盖后线上跑的内容与验收不一致。
-   原因：tag 可重写，不能锁定镜像内容。
-   怎么避免：配置固定 digest，回滚按已验证哈希指回。
+2. **CI 直连集群**
+   现象：CI 被攻破=集群被攻破。
+   怎么避免：改拉模式，CI 只推镜像。
 
-3. **灰度只看 Pod 是否 Running**
-   现象：副本起来了，用户侧错误率与延迟已经变差。
-   原因：容器状态不等于业务健康，缺业务指标观测。
-   怎么避免：灰度采集错误率、延迟与成功率，按业务指标决策放量。
+3. **金丝雀只看"没报错"**
+   现象：慢查询型问题漏过。
+   怎么避免：同时看 P99 与业务指标。
 
-4. **自动纠回不先看漂移内容**
-   现象：紧急手工修复被同步策略冲掉，问题复发。
-   原因：漂移检测直接纠回，没有人工确认环节。
-   怎么避免：生产保留人工确认窗口，先 diff 看清再纠回。
+4. **蓝绿不留旧版本**
+   现象：回滚要重新构建。
+   怎么避免：保留上一版 Deployment 与镜像。
 
-5. **发布前没演练回滚退路**
-   现象：故障时找不到旧版本，回滚命令临时拼凑。
-   原因：只准备了正向发布流程，没验证回滚链路。
-   怎么避免：保留旧镜像与配置快照，预先跑通回滚流程与命令。
+5. **忘了 `git revert` 需要同步器在跑**
+   现象：revert 了但集群没变。
+   怎么避免：确认 agent/ArgoCD 正常。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] CI 只负责构建测试与产物登记，不直接改集群状态
-[ ] 镜像产出后 digest 写回部署配置仓库，版本可追溯
-[ ] GitOps 控制器周期比对仓库与线上，漂移可检测、可告警
-[ ] 说清 Argo CD 应用视图与 Flux 控制器监听两种同步模型
-[ ] 生产同步策略保留人工确认窗口，失败停在上一版本
-[ ] 部署配置固定 digest，不依赖 latest 或可变版本号
-[ ] 区分金丝雀分批放量与蓝绿双环境切换的资源与回滚成本
-[ ] 灰度采集错误率、P99 延迟与业务成功率，不只看 Pod 状态
-[ ] 自动回滚阈值基于业务指标，命中即停止放量并切回上一版本
-[ ] 上一版本镜像、配置快照与回滚命令已预先演练可取
-```
+**要点**
+
+- CI 产出镜像，CD 让集群收敛到期望状态；
+- GitOps 用"拉"替代"推"，带来漂移检测与审计；
+- 金丝雀按比例放量、看指标决策；蓝绿靠 selector 秒切；
+- 发布前先想好回滚路径与时延；
+- 密钥永不进仓库。
+
+**练习**
+
+1. 把 `sync.sh` 改成 cron 每分钟跑一次，验证漂移能在 1 分钟内被修复。
+2. 把 `web-canary` 副本调到 2，观察比例变化并解释为什么不如权重精确。
+3. 用 `kubectl rollout history` 查看并回滚到指定版本。
+4. 给 `release.sh` 加"发布前检查镜像是否可拉取"。
+5. 写一条发布门禁：5xx > 0.5% 持续 5 分钟自动回滚（伪代码即可）。

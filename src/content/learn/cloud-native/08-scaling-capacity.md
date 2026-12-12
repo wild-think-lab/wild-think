@@ -1,180 +1,328 @@
 ---
-title: 第 8 章 · 弹性与容量：HPA、KEDA 与"扩容没用"
+title: 弹性与容量：HPA、KEDA 与"扩容没用"（手把手）
 module: 熟练篇
-summary: 讲清副本扩缩口径与预留分母、防抖窗口和自定义指标，对比事件驱动缩零代价，排查扩容无效。
-minutes: 45
+summary: 从"报警说扩容了，用户还是慢"讲起，先讲清 HPA 的计算公式与分母为什么必须是 requests、防抖窗口怎么定，再动手让 HPA 真实扩起来、用自定义指标驱动扩容，并把"扩了也没用"的六种原因逐个排掉。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：k3s 自带 metrics-server；kind 需另装。KEDA 为选做（第 C 节）。
 
+| 系统 | metrics-server | HPA 版本 |
+| --- | --- | --- |
+| k3s | 自带 | autoscaling/v2 |
+| kind | 需 apply components.yaml | autoscaling/v2 |
+| 其他 | 同上 | k8s ≥1.23 均支持 v2 |
 
-- 本章属于「cloud-native」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
-
-把弹性伸缩想成奶茶店按排队人数调吧台：先测清一个吧台（单副本）能承接多少单，再按高峰排队量算该开几个工位；指标选错、预留失真或下游有瓶颈，加再多工位也排不动。本章从容量模型出发讲指标选型、事件驱动缩零与扩容无效排查，上线十项判定另有章节。
-
-一句话定义：本章讲单副本承载量怎么测、HPA 指标选型（CPU/QPS/队列深度）、KEDA scaler 与缩零代价、扩容没用的五因（requests 失真、就绪慢、节点无余量、下游瓶颈、连接池上限）、容量评审输入清单。边界：不重复上线清单式判定与探针配置细节。
-
-### 容量模型与单副本承载量
-
-容量规划先回答"一个副本扛多少"：在压测中逐步加压，找到单副本 CPU、内存、延迟错误率同时逼近阈值的承载上限。单副本承载量乘以目标副本数，再留冗余得到集群容量基线。承载量要按真实业务混合压，而不是只跑空请求；记录不同并发下的 P99 延迟与错误率，找到拐点。单副本上限测不清，HPA 目标利用率与副本数都缺乏依据。
-
-压测要覆盖读写下比例、接口组合与依赖数据量，单独压一个热门接口得到的上限不能代表整体。拐点之后继续加压，延迟与错误率会非线性恶化，这个边界就是副本承载量的天花板。容量基线还要结合业务高峰曲线与增长预期，留出季度增长余量，而不是只按当前均值拍副本数；基线每季度或大促后回看一次，随业务结构变化修正。
-
-### HPA 指标选型
-
-CPU 指标反映计算密集负载；QPS/请求率反映入口吞吐；队列深度反映积压型消费。等待下游、I/O 密集、排队类服务 CPU 往往空闲，用 CPU 会判错瓶颈，应换业务指标。选型先定位瓶颈类型：CPU 打满用 CPU，接口吞吐受限用 QPS，消息积压用队列长度。指标要能被 HPA 采集到，自定义指标经适配器暴露；目标值按容量基线与可接受延迟设定，不是越低越好。
-
-### KEDA 事件驱动与缩零代价
-
-KEDA 在 HPA 之上接事件源（队列、消息流、定时器等），按积压量触发扩缩，支持缩到零。无负载时副本为零，新消息进来从冷启动拉起，经历拉镜像、起进程、建连接；积压消息不丢，但消费延迟在新副本就绪前升高。缩零省下闲置资源，代价是首请求与积压期延迟。在线延迟敏感服务保留最小副本，离线任务才考虑缩零；KEDA scaler 的阈值与轮询间隔按事件量调。
-
-### 扩容没用的五类原因
-
-一、requests 失真：没写 requests 或预留过大，HPA 算不出利用率，调度也按错误分母预留。二、就绪慢：扩容完成后探针未通过，新副本迟迟不接流量，看起来没扩上去。三、节点无余量：新副本 Pending，节点资源或亲和不满足。四、下游瓶颈：数据库、缓存、下游接口先被压垮，加上游副本只是加压。五、连接池上限：副本增多打满下游连接池，新副本拿不到连接。五类要逐项排除，不能只怪算法保守。每一类对应的症状不同：requests 失真表现为指标列 unknown 或利用率算不出；就绪慢表现为副本数涨了但 Endpoints 后端不增；节点无余量表现为新副本 Pending；下游瓶颈表现为上游 CPU 不高但延迟堆积；连接池上限表现为新副本拿不到连接、报获取连接超时。排查顺序先看 HPA 事件与 Pod 状态，再向下游与节点资源逐层核对。
-
-### 容量评审输入清单
-
-容量评审需要的输入：单副本压测拐点（CPU、内存、P99、错误率）、业务高峰与增长曲线、上下游连接上限与承载、当前 requests/limits 与实际用量、节点可分配余量、事件源积压规模。基于这些定副本区间、指标目标、最小/最大副本与是否允许缩零。评审结论落到 HPA/KEDA 配置与预留参数，而不是凭感觉拍副本数；上线后用实际指标回看基线是否合理。
-
-### 预留分母与防抖口径
-
-HPA 算利用率分母是 requests 不是 limits，requests 按实测预留，写大会让利用率长期偏低、该扩不扩。扩缩决策看一段历史指标，稳定窗口滤掉毛刺；缩容侧窗口一般长于扩容，避免刚缩完又来流量。指标采样周期、目标利用率、稳定窗口三处口径要和容量基线对齐。扩容抖动本身消耗容量，毛刺下反复扩缩比保守决策代价更高。
-
-## 二、动手：配一套口径正确、不抖动的弹性
-
-1. 先测单副本承载量：
-
-压测找到单副本 CPU、延迟与错误率拐点，作为容量基线。
+| 项目 | 说明 |
+| --- | --- |
+| 单节点集群 | 见第 1 章 |
+| metrics-server 可用 | `kubectl top pods` 有输出 |
+| 一个可压测的应用 | 下面用 nginx + stress |
 
 ```bash
-# 压测工具按混合业务请求逐步加压，记录并发、P99、错误率
-# 观察单副本 CPU/内存逼近阈值时的吞吐拐点
+kubectl top pods -A 2>/dev/null | head -3 || echo "metrics-server 未就绪"
+mkdir -p ~/cn-lab/hpa && cd ~/cn-lab/hpa
+# 预期：能看到 Pod 资源用量
 ```
+
+## 一、先弄懂：HPA 的那个公式
+
+### 计算公式
 
 ```text
-# 容量记录示例
-# 单副本上限：X QPS，P99 < 200ms，错误率 < 0.1%，CPU 约 70%
-# 高峰 Y QPS -> 理论副本 ceil(Y/X)，再加冗余
+期望副本数 = ceil( 当前副本数 × 当前指标值 / 目标值 )
+例：3 副本，平均 CPU 80%，目标 50% → ceil(3 × 80/50) = ceil(4.8) = 5
 ```
 
-2. 核对指标链路与 requests：
+**分母陷阱**：CPU 利用率是"实际用量 / requests"。没设 requests，HPA 直接显示 `<unknown>`。
 
-确认指标可取数，容器写了 requests，利用率分母正确。
+### 三个时间参数
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `--horizontal-pod-autoscaler-sync-period` | 15s | 采样频率 |
+| `scaleUp.stabilizationWindowSeconds` | 0 | 扩容防抖（一般 0–60） |
+| `scaleDown.stabilizationWindowSeconds` | 300 | 缩容防抖（建议 300+） |
+
+### 三类指标
+
+| 类型 | 来源 | 例子 |
+| --- | --- | --- |
+| Resource | metrics-server | CPU、内存 |
+| Pods/Object | 自定义指标 adapter | QPS/连接数 |
+| External | 外部系统 | Kafka 堆积、队列长度 |
+
+### 为什么"扩容没用"
+
+| 原因 | 表现 |
+| --- | --- |
+| 瓶颈不在应用（DB/下游） | Pod 扩了，DB 连接打满 |
+| 单请求太重 | 每副本 QPS 上限低 |
+| 扩容太慢 | 镜像拉取 + 启动 2 分钟 |
+| 有状态无法水平扩 | 数据分片限制 |
+| 流量没打散 | 会话粘滞/长连接 |
+| 指标选错 | CPU 低但队列积压 |
+
+## 二、动手 A：让 HPA 真的扩起来
+
+### 第 1 步：准备一个会吃 CPU 的应用
 
 ```bash
-kubectl top pod -n app
-kubectl describe deployment order-api -n app | grep -A4 resources
-# 预期：top 出数；requests 与 limits 都在，requests 按实测预留
+cat > app.yaml <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: burner}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: burner}}
+  template:
+    metadata: {labels: {app: burner}}
+    spec:
+      containers:
+        - name: c
+          image: polinux/stress
+          args: ["stress", "--cpu", "1", "--timeout", "600s"]
+          resources:
+            requests: {cpu: 200m, memory: 64Mi}
+            limits:   {cpu: 1000m, memory: 128Mi}
+YAML
+kubectl apply -f app.yaml
+kubectl rollout status deploy/burner --timeout=180s
+kubectl top pod -l app=burner
+# 预期：每个 Pod CPU 明显高于 200m（超过 requests）
 ```
+
+### 第 2 步：挂 HPA（目标 50%）
 
 ```bash
-kubectl get hpa -n app
-# 预期：TARGETS 不是 unknown；指标名与瓶颈类型匹配
+cat > hpa.yaml <<'YAML'
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: burner}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: burner}
+  minReplicas: 2
+  maxReplicas: 8
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies: [{type: Percent, value: 100, periodSeconds: 60}]
+    scaleDown:
+      stabilizationWindowSeconds: 300
+  metrics:
+    - type: Resource
+      resource: {name: cpu, target: {type: Utilization, averageUtilization: 50}}
+YAML
+kubectl apply -f hpa.yaml
+sleep 60
+kubectl get hpa burner
+# 预期：TARGETS 显示类似 400%/50%；REPLICAS 从 2 逐步涨到 8（受 max 限制）
 ```
 
-3. 按瓶颈类型选指标：
-
-计算密集用 CPU，吞吐受限用 QPS，积压消费用队列深度。
-
-```yaml
-# HPA 自定义指标片段（Pods 类型，队列深度示例）
-metrics:
-- type: Pods
-  pods:
-    metric: { name: queue_depth }
-    target: { type: AverageValue, averageValue: 20 }
-```
+### 第 3 步：用公式核对一次
 
 ```bash
-kubectl describe hpa order-api -n app | grep -A4 "Current Metrics"
-# 预期：当前业务指标与目标值可见
+cat > calc.py <<'PY'
+import math
+cur, usage, target = 2, 400, 50
+print('期望副本 =', math.ceil(cur * usage / target))
+PY
+python3 calc.py
+kubectl get hpa burner -o jsonpath='{.status.currentReplicas}{" / "}{.status.desiredReplicas}'; echo
+# 预期：算出的数与 desiredReplicas 一致或非常接近
 ```
 
-4. 配防抖行为与副本区间：
+| 观察 | 含义 |
+| --- | --- |
+| TARGETS > 100% | 单副本超 requests 数倍 |
+| 涨到 max 就停 | 需要调 max 或加节点 |
+| 一直是 `<unknown>` | 没有 requests 或 metrics 未就绪 |
+| 反复震荡 | 缩容窗口太短 |
 
-稳定窗口压住毛刺，最小最大副本按容量区间定。
-
-```yaml
-behavior:
-  scaleUp:
-    stabilizationWindowSeconds: 30
-    policies:
-    - { type: Percent, value: 100, periodSeconds: 15 }
-  scaleDown:
-    stabilizationWindowSeconds: 300
-    policies:
-    - { type: Pods, value: 1, periodSeconds: 60 }
-```
-
-5. 逐项排查扩容无效：
-
-按 requests、就绪、节点、下游、连接池五因核对。
+### 第 4 步：触发缩容并观察防抖
 
 ```bash
-kubectl describe hpa order-api -n app
-kubectl get pods -n app | grep Pending
-# 预期：Events 写指标缺失、达上限或副本无法落地；Pending 再查节点余量
+kubectl scale deploy burner --replicas=2   # 先收回
+kubectl patch deploy burner --type=json -p='[{"op":"replace","path":"/spec/template/spec/containers/0/args","value":["stress","--cpu","1","--timeout","120s"]}]'
+kubectl rollout status deploy/burner --timeout=180s
+sleep 60
+kubectl get hpa burner
+# 预期：压力结束后 5 分钟内不会立刻缩容（stabilizationWindowSeconds=300）
 ```
 
-下游连接池与接口上限单独核算；瓶颈在下游时先扩或限流下游，再加上游副本。
+## 三、动手 B：自定义指标与"扩容没用"
 
-## 三、判据表
+### 第 1 步：用 Pods 指标（需要 adapter，概念先行）
+
+```bash
+cat > hpa-custom.yaml <<'YAML'
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: web-qps}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: web}
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Pods
+      pods:
+        metric: {name: http_requests_per_second}
+        target: {type: AverageValue, averageValue: "100"}
+YAML
+kubectl apply -f hpa-custom.yaml 2>/dev/null
+kubectl describe hpa web-qps 2>/dev/null | tail -6
+# 预期：若未装 prometheus-adapter，会显示 failed to get pods metric（这是正常的）
+```
+
+| 指标来源 | 需要装什么 |
+| --- | --- |
+| CPU/内存 | metrics-server |
+| 自定义指标 | prometheus-adapter |
+| 外部指标（Kafka/队列） | KEDA 或 external-metrics adapter |
+
+### 第 2 步：六种"扩容没用"的对照排查
+
+```bash
+cat > why-not.sh <<'SH'
+#!/usr/bin/env bash
+echo "1) 应用侧：QPS 是否随副本线性增长？"
+kubectl top pod -l app=web 2>/dev/null | head -4
+echo "2) 下游：DB 连接数是否打满？"
+echo "   （示例）SELECT count(*) FROM pg_stat_activity;"
+echo "3) 启动耗时：镜像拉取 + 就绪时间"
+kubectl get pods -l app=web -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.startTime}{"\n"}{end}'
+echo "4) 流量：Endpoints 是否真的变多"
+kubectl get ep web 2>/dev/null
+echo "5) 长连接：是否会话粘滞"
+kubectl get svc web -o jsonpath='{.spec.sessionAffinity}{"\n"}' 2>/dev/null
+echo "6) 指标：CPU 低但队列高？"
+kubectl get hpa
+SH
+chmod +x why-not.sh && ./why-not.sh
+# 预期：六段检查项，逐条对照
+```
+
+### 第 3 步：把"启动太慢"变成可优化项
+
+| 手段 | 效果 |
+| --- | --- |
+| 镜像预拉取（DaemonSet 或 imagePullPolicy） | 省 30s+ |
+| 减小镜像 | 拉取更快 |
+| startupProbe 合理阈值 | 不被误杀 |
+| 预热（initContainer 建连） | 就绪更快 |
+| minReplicas 抬高 | 不用等扩容 |
+
+```bash
+kubectl get deploy burner -o jsonpath='{.spec.template.spec.containers[0].imagePullPolicy}'; echo
+# 预期：IfNotPresent（本地有就不拉）
+```
+
+## 四、动手 C：KEDA 事件驱动（选做）
+
+### 第 1 步：安装
+
+```bash
+kubectl apply --server-side -f https://github.com/kedacore/keda/releases/download/v2.15.1/keda-2.15.1.yaml
+kubectl -n keda wait --for=condition=Available deploy/keda-operator --timeout=300s
+kubectl -n keda get pods | head -4
+# 预期：keda-operator Running
+```
+
+### 第 2 步：用 Cron 触发器缩到零（最直观的例子）
+
+```bash
+cat > scaledobject.yaml <<'YAML'
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: {name: burner-cron}
+spec:
+  scaleTargetRef: {name: burner}
+  minReplicaCount: 0
+  maxReplicaCount: 3
+  triggers:
+    - type: cron
+      metadata:
+        timezone: Asia/Shanghai
+        start: "0 8 * * *"
+        end: "0 20 * * *"
+        desiredReplicas: "2"
+YAML
+kubectl apply -f scaledobject.yaml
+kubectl get scaledobject burner-cron
+# 预期：ScaledObject READY=True；夜间会被缩到 0（这是 HPA 做不到的）
+```
+
+| 能力 | HPA | KEDA |
+| --- | --- | --- |
+| 缩到 0 | 不支持 | 支持 |
+| 事件源（Kafka/队列/CRON） | 不支持 | 内置几十种 |
+| 与 HPA 关系 | 独立 | 生成 HPA 驱动 |
+
+### 第 3 步：弹性的三条原则
+
+| 原则 | 说明 |
+| --- | --- |
+| 先保证下限 | minReplicas 至少覆盖日常峰值的一半 |
+| 扩容要快、缩容要慢 | 上 0–60s，下 300s+ |
+| 扩容前先找瓶颈 | 瓶颈在 DB 时扩容只会更快打挂 DB |
+
+```bash
+echo "口诀：扩容解决'算不过来'，不解决'等不起'和'下游扛不住'。"
+# 预期：打印口诀
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 指标列一直 unknown | 指标链路不通或缺 requests | `kubectl top pod` 取数，describe 查 resources.requests |
-| 利用率偏高却不扩容 | 分母错把 limits 当 requests，或已达上限 | 核对 requests，get hpa 看副本是否贴 maxReplicas |
-| CPU 空闲但用户喊慢 | 瓶颈在等待下游或排队，CPU 指标对不上 | 查下游连接池、延迟与队列，换业务指标 |
-| 副本涨了但 Pod Pending | 节点不足、亲和不满足或配额打满 | describe pod Events，describe node 看分配余量 |
-| 新副本长时间不接流量 | 就绪慢或探针未通过 | 看就绪条件与探针输出，核对启动时长 |
-| 加副本后下游先垮 | 下游连接池/接口承载不足 | 核算下游上限，先扩或限流下游再加副本 |
-| 缩零后首批请求很慢 | 从 0 拉起的冷启动 | 评估保留最小副本或预热实例 |
+| HPA `<unknown>` | 无 requests/无 metrics | `describe hpa` 事件 |
+| 扩到 max 仍慢 | max 太小或下游瓶颈 | `top pod` + DB 指标 |
+| 扩了立刻缩 | 缩容窗口太短 | `behavior.scaleDown` |
+| 扩容期间 502 | 新 Pod 未就绪就接流量 | readiness |
+| 副本数不变 | 指标未超阈值 | `TARGETS` |
+| 缩到 0 后请求失败 | 有状态/冷启动慢 | 别对这类服务缩零 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **不测单副本上限就定副本数**
-   现象：容量基线凭感觉，扩容目标与利用率缺少依据。
-   原因：没在压测中找到单副本拐点。
-   怎么避免：先压测记录 CPU、延迟、错误率拐点，再算副本区间。
+1. **requests 设得离谱（1m）**
+   现象：利用率永远 1000%，一路扩到 max。
+   怎么避免：requests ≈ 实际 P95。
 
-2. **用 CPU 治理 CPU 不高的慢服务**
-   现象：CPU 正常不扩容，用户侧延迟持续恶化。
-   原因：等待类、排队类瓶颈与 CPU 不相关。
-   怎么避免：按瓶颈换 QPS、积压长度等业务指标。
+2. **只按 CPU 扩容**
+   现象：I/O 型服务扩了没用。
+   怎么避免：用 QPS/队列长度等业务指标。
 
-3. **requests 写得过大**
-   现象：利用率长期偏低，该扩不扩，调度预留虚高。
-   原因：预留未按实测，分母失真。
-   怎么避免：requests 按历史用量留余量，定期对照实际用量调整。
+3. **缩容同扩容一样快**
+   现象：流量抖动导致反复扩缩。
+   怎么避免：`scaleDown` ≥ 300s。
 
-4. **扩容不评估下游容量**
-   现象：上游副本越多，下游连接池与接口越早被压垮。
-   原因：HPA 只加上游副本，下游不会跟着扩。
-   怎么避免：扩容前算下游连接与承载，必要时同步扩下游或限流。
+4. **对有状态服务用 HPA**
+   现象：数据分片错乱。
+   怎么避免：状态服务用垂直扩容或分片方案。
 
-5. **盲目缩零省资源**
-   现象：在线接口首请求超时，大促瞬间积压。
-   原因：忽略冷启动代价，缩到零无预热。
-   怎么避免：延迟敏感服务留最小副本，离线任务才考虑缩零。
+5. **忘了节点容量**
+   现象：HPA 要 20 副本，节点只能放 8 个。
+   怎么避免：配合 cluster-autoscaler 或提前扩容节点。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 压测得到单副本 CPU、内存、P99 与错误率拐点
-[ ] 容量基线按高峰业务量与冗余推算副本区间
-[ ] HPA 指标类型匹配瓶颈：CPU/QPS/队列深度选型正确
-[ ] 自定义指标能被采集，describe 可见当前值与目标值
-[ ] requests 按实测预留，利用率分母不是 limits
-[ ] 扩缩稳定窗口配好，缩容侧窗口长于扩容，压住毛刺
-[ ] KEDA 事件源阈值与轮询间隔明确，缩零代价已评估
-[ ] 扩容无效按 requests、就绪、节点、下游、连接池逐项排除
-[ ] 容量评审输入含上下游承载、节点余量与积压规模
-[ ] 上线后用实际指标回看容量基线与目标利用率是否合理
-```
+**要点**
+
+- HPA 公式的分母是 requests，requests 不准则弹性失真；
+- 扩容快、缩容慢是防抖的基本策略；
+- 指标要选"真正代表瓶颈"的那个；
+- "扩容没用"多数是下游或有状态限制；
+- KEDA 补上了事件驱动与缩零。
+
+**练习**
+
+1. 把 `hpa.yaml` 的 target 改成 30%，观察副本数变化。
+2. 把 `requests.cpu` 改成 `1`，看 TARGETS 与扩容行为的差别。
+3. 用 `kubectl describe hpa` 找出一次扩容决策的原始信息。
+4. 给 `burner` 加 `minReplicas: 0`（KEDA）并解释风险。
+5. 写出"扩容无效"的六步排查清单。
