@@ -1,178 +1,379 @@
 ---
-title: 第 14 章 · 数据处理与报表：pandas 的实用姿势
+title: 第 14 章 · 数据处理与报表：pandas 的实用姿势（手把手）
 module: 进阶篇
-summary: 以 pandas 报表为场景，踩稳编码、路径、时区、可变默认参数与浅拷贝这些工程化常见坑。
-minutes: 40
+summary: 从"用 Excel 拉了一下午报表"讲起，先讲清 DataFrame 的结构与"向量化"思维，再用手把手流程做一份销售报表：读 CSV → 清洗缺失与类型 → 分组聚合 → 透视表 → 排名 → 导出 Excel 多 sheet，最后讲八个最常见的 pandas 陷阱。
+minutes: 130
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 装 Python 3 用 `yum install python3`（3.6，**pandas 只能用 1.x 老版本，`pandas 2.x` 需要 3.8+**），Rocky 9 为 3.9，Ubuntu 22.04 为 3.10；**`openpyxl` 是写 Excel 必需**，pandas 不再自带。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
-- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
-- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| Python | 3.8+ | CentOS 7 用 pandas 1.3 |
+| 包 | `pandas`、`openpyxl` | 2.x 与 1.x 写法本章兼容 |
 
-**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
+```bash
+mkdir -p ~/py-lab/ch14 && cd ~/py-lab/ch14
+python3 -m venv .venv && source .venv/bin/activate
+pip install --quiet pandas openpyxl
+python -c "import pandas as pd; print(pd.__version__)"
+# 预期：1.3.x（CentOS 7）或 2.x
+```
 
-> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
+## 一、先弄懂：DataFrame 是"带标签的二维表"
 
-## 一、先弄懂它是什么
+| 概念 | 说明 | 类比 |
+| --- | --- | --- |
+| `DataFrame` | 二维表，有行索引与列名 | 一张 sheet |
+| `Series` | 一列（带索引） | 一列 |
+| 索引 index | 行的标识 | 行号/主键 |
+| dtype | 每列类型 | 单元格格式 |
+| 向量化 | 对整列同时运算 | 不用 for 循环 |
 
-报表类工作大半是读数据、按维度汇总、再导出成表。pandas 提供 DataFrame 处理表格数据，日常姿势集中在读入、分组聚合、合并连接与导出。这一章讲每个环节容易踩的类型、缺失值、连接语义与内存坑；Python 语言基础与标准库在前面章节。
-
-### read_csv 的类型与缺失值陷阱
-
-读入时 pandas 会推断列类型：数字列混入文本会整体变成字符串；空串、占位符可能被当成普通值而非缺失。读入后先看各列 `dtypes` 与缺失数量。需要指定类型用 `dtype`，解析时间用 `parse_dates`；缺失值统一识别后再填充或丢弃，不要混用空串与 NaN。
-
-### groupby 聚合
-
-按维度列分组后对数值列聚合：计数、求和、均值、最值。`groupby(...)[列].agg(...)` 一次可传多个聚合函数。分组键为空或类型不一致会把本应同组的值拆开；聚合前先确认分组键的类型与空值处理。
-
-### merge 的连接语义
-
-`merge` 按键合并两张表，`how` 决定连接方式：inner 只留两边都有，left 保留左表全部，right 保留右表，outer 全留。两表键名不同用 `left_on`、`right_on`。连接后行数变多，多半是一侧键有重复导致一对多膨胀；先核对键唯一性。
-
-### 导出 Excel 与 CSV 的格式问题
-
-导出 CSV 注意编码（中文用 utf-8 或带 BOM 供表格软件识别）、分隔符与换行；导出 Excel 注意列宽、日期格式与中文乱码。导出前先打印首尾几行核对；数字被读成文本、日期格式错位，常在导出环节才暴露。
-
-### 大数据量下的内存控制
-
-全量读进内存撑爆时，分块读取、只选需要的列、指定类别类型替代字符串。处理中间结果及时释放不用的 DataFrame；聚合能在分组内做完就不保留全量明细。报表先估算行数与列宽，再决定是否全量加载。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| DataFrame | 二维表格数据结构，行列带标签 |
-| 类型推断 | 读入时自动判断列类型，混文本会变字符串 |
-| 缺失值 | NaN、空串等空表示，需统一识别 |
-| groupby | 按维度列分组后聚合 |
-| merge | 按键合并两表，how 决定连接方式 |
-| inner/left/outer | 内连接、左连接、全外连接 |
-| 分块读取 | 大块数据分批加载控制内存 |
-| 类别类型 | 用枚举类别替代长字符串节省内存 |
-
-合格报表处理与凑出来的，差别在读入核对类型缺失、分组键先归一、连接核对行数、导出先抽样、内存按规模控制：
-
-- 合格：读入看 dtypes 与缺失，聚合前确认分组键，merge 核对键唯一与连接方式，导出前抽样，大表分块选列。
-- 不合格：不看类型直接算，分组键空值乱拆，merge 行数膨胀不查重复，中文导出乱码，全量硬塞内存。
-
-**底线：读入先核对类型与缺失；分组前归一分组键；merge 先查键唯一与 how；导出先抽样核对格式；大表分块选列降内存。**
-
-## 二、动手：跑通一份报表样本，再踩两个经典坑
-
-1. 读入并核对类型与缺失：
+### 向量化 vs 循环（最关键的观念）
 
 ```python
+# 慢：逐行
+for i in range(len(df)):
+    df.loc[i, "total"] = df.loc[i, "price"] * df.loc[i, "qty"]
+
+# 快：整列运算（快 10~100 倍）
+df["total"] = df["price"] * df["qty"]
+```
+
+**pandas 里出现 `for` 遍历行，几乎总是写错了**（除非确实要逐行 IO）。
+
+### 常用对象一览
+
+| 操作 | 代码 |
+| --- | --- |
+| 选列 | `df["col"]`、`df[["a","b"]]` |
+| 按条件筛 | `df[df["x"] > 0]` |
+| 排序 | `df.sort_values("x", ascending=False)` |
+| 分组聚合 | `df.groupby("k")["v"].sum()` |
+| 透视 | `df.pivot_table(...)` |
+| 合并 | `df.merge(other, on="k")` |
+| 缺失 | `df.isna()`、`df.fillna()` |
+
+## 二、动手 A：造数据并读进来
+
+### 第 1 步：造一份"脏"CSV
+
+```bash
+cat > sales.csv <<'EOF'
+date,region,rep,product,qty,price
+2026-12-01,东京,水冰月,A,3,120.5
+2026-12-01,东京,水野亚美,B,2,80
+2026-12-02,大阪,火野丽,A,5,120.5
+2026-12-02,大阪,火野丽,C,,45
+2026-12-03,京都,木野真琴,B,1,80
+2026-12-03,东京,水冰月,C,4,45
+2026-12-04,东京,爱野美奈子,A,2,120.5
+2026-12-04,大阪,火野丽,B,-1,80
+2026-12-05,京都,木野真琴,A,6,120.5
+2026-12-05,,水冰月,B,3,80
+EOF
+
+wc -l sales.csv
+# 预期：11 sales.csv（含表头）
+```
+
+### 第 2 步：读进来并做第一眼体检
+
+```bash
+python3 - <<'PY'
 import pandas as pd
 
-df = pd.read_csv("orders.csv", parse_dates=["created_at"])
+df = pd.read_csv("sales.csv")
+print(df.shape)          # (10, 6)
 print(df.dtypes)
+print(df.head(3).to_string(index=False))
 print(df.isna().sum())
-# 预期：先看各列类型与缺失数量，再决定填充或丢弃
+PY
+# 预期：形状、每列类型、前 3 行、每列缺失数（qty 1 个、region 1 个）
 ```
 
-数字列混了文本会变成 object；确认无误后再做数值聚合。
+**`df.head()` 与 `df.dtypes` 是每次读数据必看的两个**：先确认列名对不对、类型对不对。
 
-2. 按维度分组聚合：
+### 第 3 步：类型与日期转换
 
-```python
-summary = (
-    df.groupby("region")["amount"]
-      .agg(["count", "sum", "mean"])
-      .reset_index()
-)
-print(summary.head())
-# 预期：按地区聚合计数、求和、均值，先打印前几行核对
+```bash
+python3 - <<'PY'
+import pandas as pd
+
+df = pd.read_csv("sales.csv", parse_dates=["date"])
+print(df.dtypes["date"])
+print(df["date"].min(), df["date"].max())
+
+# 数值列显式转换（脏数据变 NaN）
+df["qty"] = pd.to_numeric(df["qty"], errors="coerce")
+print(df["qty"].isna().sum())
+PY
+# 预期：datetime64[ns] / 2026-12-01 00:00:00 2026-12-05 00:00:00 / 1
 ```
 
-分组键有空值或类型不一致会拆出多余组；聚合前先看分组键取值。
+**`parse_dates` 在读取时就转好**，比读进来再 `to_datetime` 更省事。
 
-3. 合并两张表并核对行数：
+## 三、动手 B：清洗
 
-```python
-merged = orders.merge(users, left_on="uid", right_on="id", how="left")
-print(len(orders), len(merged))
-# 预期：左连接保留订单全部；合并后行数变多，查 users 侧 uid 是否重复
+### 第 1 步：处理缺失与异常
+
+```bash
+python3 - <<'PY'
+import pandas as pd
+
+df = pd.read_csv("sales.csv", parse_dates=["date"])
+df["qty"] = pd.to_numeric(df["qty"], errors="coerce")
+
+print("清洗前:", len(df))
+print(df[df["qty"].isna() | (df["qty"] < 0) | df["region"].isna()].to_string(index=False))
+
+# 规则：qty 缺失按 0 计（视为未成交），负数视为录入错误 → 丢弃，region 缺失 → 归为"未知"
+df["qty"] = df["qty"].fillna(0)
+df = df[df["qty"] >= 0].copy()
+df["region"] = df["region"].fillna("未知")
+
+print("清洗后:", len(df))
+print(df.isna().sum().to_string())
+PY
+# 预期：清洗前 10；列出 3 条异常；清洗后 9；各列缺失均为 0
 ```
 
-一对多会膨胀行数；连接前确认被合并表的键唯一。
+**`df[...] .copy()` 必须加**：否则后面赋值会触发 `SettingWithCopyWarning`。
 
-4. 导出 CSV 与 Excel：
+### 第 2 步：加派生列
 
-```python
-summary.to_csv("report.csv", index=False, encoding="utf-8-sig")
-summary.to_excel("report.xlsx", index=False)
-# 预期：CSV 带 BOM 供表格软件识别中文；导出后打开核对日期与数字格式
+```bash
+python3 - <<'PY'
+import pandas as pd
+
+df = pd.read_csv("sales.csv", parse_dates=["date"])
+df["qty"] = pd.to_numeric(df["qty"], errors="coerce").fillna(0)
+df = df[df["qty"] >= 0].copy()
+df["region"] = df["region"].fillna("未知")
+
+df["amount"] = df["qty"] * df["price"]
+df["weekday"] = df["date"].dt.day_name()
+df["is_big"] = df["amount"] >= 300
+
+print(df[["date","region","rep","amount","weekday","is_big"]].head(5).to_string(index=False))
+PY
+# 预期：5 行，含金额、星期、是否大单
 ```
 
-导出乱码先查编码；数字显示成文本回到读入环节核对类型。
+**`df["date"].dt` 访问日期属性**：`dt.day`、`dt.month`、`dt.day_name()`。
 
-5. 大表分块选列读取：
+### 第 3 步：去重与重复值检查
 
-```python
-cols = ["uid", "amount", "created_at"]
-chunk = pd.read_csv("big.csv", usecols=cols, chunksize=10000)
-# 预期：只取需要的列，分批加载，避免全量占满内存
+```bash
+python3 - <<'PY'
+import pandas as pd
+
+df = pd.read_csv("sales.csv", parse_dates=["date"])
+print("重复行数:", df.duplicated().sum())
+
+# 造一条重复
+df2 = pd.concat([df, df.iloc[[0]]], ignore_index=True)
+print("加一条后:", len(df2), "重复:", df2.duplicated().sum())
+
+dedup = df2.drop_duplicates(subset=["date","region","rep","product"], keep="first")
+print("按业务键去重后:", len(dedup))
+PY
+# 预期：0 / 11 重复:1 / 10
 ```
 
-先估行数与列宽；聚合在块内或分组阶段完成，不保留多余明细。
+## 四、动手 C：聚合、透视与导出
 
-## 三、判据表
+### 第 1 步：分组聚合
+
+```bash
+python3 - <<'PY'
+import pandas as pd
+
+df = pd.read_csv("sales.csv", parse_dates=["date"])
+df["qty"] = pd.to_numeric(df["qty"], errors="coerce").fillna(0)
+df = df[df["qty"] >= 0].copy()
+df["region"] = df["region"].fillna("未知")
+df["amount"] = df["qty"] * df["price"]
+
+by_region = (df.groupby("region")
+               .agg(orders=("product", "count"),
+                    qty=("qty", "sum"),
+                    amount=("amount", "sum"),
+                    avg_amount=("amount", "mean"))
+               .sort_values("amount", ascending=False))
+print(by_region.round(1).to_string())
+PY
+# 预期：4 行区域汇总，金额降序
+```
+
+**`agg` 用"新列名=(源列, 函数)"**，比 `agg({"col": "sum"})` 更清晰。
+
+### 第 2 步：多级分组与占比
+
+```bash
+python3 - <<'PY'
+import pandas as pd
+
+df = pd.read_csv("sales.csv", parse_dates=["date"])
+df["qty"] = pd.to_numeric(df["qty"], errors="coerce").fillna(0)
+df = df[df["qty"] >= 0].copy()
+df["region"] = df["region"].fillna("未知")
+df["amount"] = df["qty"] * df["price"]
+
+total = df["amount"].sum()
+by_rep = df.groupby(["region","rep"])["amount"].sum().reset_index()
+by_rep["pct"] = (by_rep["amount"] / total * 100).round(1)
+print(by_rep.sort_values("amount", ascending=False).to_string(index=False))
+print("总计:", round(total, 1))
+PY
+# 预期：按（区域,销售）列出金额与占比，总计
+```
+
+### 第 3 步：透视表（二维汇总）
+
+```bash
+python3 - <<'PY'
+import pandas as pd
+
+df = pd.read_csv("sales.csv", parse_dates=["date"])
+df["qty"] = pd.to_numeric(df["qty"], errors="coerce").fillna(0)
+df = df[df["qty"] >= 0].copy()
+df["region"] = df["region"].fillna("未知")
+df["amount"] = df["qty"] * df["price"]
+
+pivot = df.pivot_table(index="region", columns="product",
+                       values="amount", aggfunc="sum", fill_value=0)
+print(pivot.round(1).to_string())
+print()
+print("行合计:", pivot.sum(axis=1).round(1).to_dict())
+PY
+# 预期：区域×产品的金额矩阵，缺的填 0
+```
+
+**`pivot_table` = `groupby` 的二维版**，`fill_value=0` 必加，否则到处 NaN。
+
+### 第 4 步：导出 Excel 多 sheet
+
+```bash
+python3 - <<'PY'
+import pandas as pd
+
+df = pd.read_csv("sales.csv", parse_dates=["date"])
+df["qty"] = pd.to_numeric(df["qty"], errors="coerce").fillna(0)
+df = df[df["qty"] >= 0].copy()
+df["region"] = df["region"].fillna("未知")
+df["amount"] = (df["qty"] * df["price"]).round(2)
+
+detail = df[["date","region","rep","product","qty","price","amount"]]
+by_region = (df.groupby("region", as_index=False)
+               .agg(orders=("product","count"), amount=("amount","sum"))
+               .sort_values("amount", ascending=False))
+pivot = df.pivot_table(index="region", columns="product",
+                       values="amount", aggfunc="sum", fill_value=0).round(2)
+
+with pd.ExcelWriter("report.xlsx", engine="openpyxl") as w:
+    detail.to_excel(w, sheet_name="明细", index=False)
+    by_region.to_excel(w, sheet_name="区域汇总", index=False)
+    pivot.to_excel(w, sheet_name="区域x产品")
+
+print("已生成 report.xlsx")
+print(by_region.to_string(index=False))
+PY
+
+ls -lh report.xlsx
+python3 -c "
+import pandas as pd
+x = pd.ExcelFile('report.xlsx')
+print('sheets:', x.sheet_names)
+print(pd.read_excel(x, '区域汇总').to_string(index=False))
+"
+# 预期：文件存在；sheets 三个；区域汇总能读回
+```
+
+**验证导出的正确方式**：读回来检查 sheet 名与行数，不要只看文件存在。
+
+### 第 5 步：TOP N 与阈值标记
+
+```bash
+python3 - <<'PY'
+import pandas as pd
+
+df = pd.read_csv("sales.csv", parse_dates=["date"])
+df["qty"] = pd.to_numeric(df["qty"], errors="coerce").fillna(0)
+df = df[df["qty"] >= 0].copy()
+df["region"] = df["region"].fillna("未知")
+df["amount"] = df["qty"] * df["price"]
+
+top2 = df.nlargest(2, "amount")[["date","rep","product","amount"]]
+print("TOP2 单笔:")
+print(top2.to_string(index=False))
+
+# 用条件列标记，不用 apply
+df["level"] = "普通"
+df.loc[df["amount"] >= 300, "level"] = "大单"
+df.loc[df["amount"] == 0, "level"] = "未成交"
+print(df["level"].value_counts().to_string())
+PY
+# 预期：TOP2 两行；等级计数
+```
+
+**`np.select` 或 `loc` 分层赋值**，比 `apply(lambda)` 快得多。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 数值列不能求和 | 混入文本被推断成字符串类型 | 看 dtypes，清洗非数字字符后转类型 |
-| 分组多出一组空键 | 分组键含缺失值未处理 | 查看分组键空值，先填充或丢弃 |
-| merge 后行数明显增多 | 一侧键重复造成一对多膨胀 | 核对被合并表键唯一性 |
-| 连接后部分键丢失 | how 用了 inner 而非 left | 核对连接方式，保留主表选 left |
-| 导出中文乱码 | CSV 编码与表格软件不匹配 | 用 utf-8-sig 导出，核对分隔符 |
-| 日期导出变成数字或文本 | 日期列类型未解析 | 读入 parse_dates，导出前确认日期 dtype |
-| 大表读入内存不足 | 全量加载且未选列 | usecols 选列、chunksize 分块读取 |
-| 聚合结果对不上源数据 | 缺失值填充或分组键归一不一致 | 对照源表缺失处理与分组键取值 |
+| 数字列变 object | 有脏字符串 | `dtypes`、`pd.to_numeric(errors="coerce")` |
+| 日期当字符串比大小 | 没 parse | `parse_dates` 或 `to_datetime` |
+| `SettingWithCopyWarning` | 切片上赋值 | `.copy()` |
+| 分组后列不见了 | 用了 `as_index` / 多层索引 | `reset_index()` |
+| 透视表一堆 NaN | 没 `fill_value` | 加 `fill_value=0` |
+| 导 Excel 报错 | 缺 `openpyxl` | `pip install openpyxl` |
+| 内存爆 | 读全量/循环拼接 | `usecols`、`chunksize` |
+| 求和结果怪 | 有负数/重复 | 先看 `describe()` 与 `duplicated()` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **不看类型直接做数值计算**
-   现象：求和报类型错误或结果变成字符串拼接。
-   原因：混文本导致列被推断为 object。
-   怎么避免：读入先看 dtypes，清洗后转数值类型再聚合。
+1. **用 for 遍历行做计算**
+   现象：10 万行跑几分钟。
+   怎么避免：整列运算，必要时 `np.where`/`loc`。
 
-2. **分组键未归一导致拆错组**
-   现象：同一地区被分成多组。
-   原因：分组键有空格、大小写或空值差异。
-   怎么避免：聚合前清洗分组键，统一大小写与去空格，处理空值。
+2. **在切片上赋值**
+   现象：改动丢失或警告。
+   怎么避免：`.copy()` 后再改。
 
-3. **merge 不查键唯一性**
-   现象：合并后行数翻倍，统计被放大。
-   原因：被合并表键重复形成一对多。
-   怎么避免：连接前检查键重复，确认 how 与预期保留范围。
+3. **不检查类型**
+   现象：`"1,234"` 当字符串求和变拼接。
+   怎么避免：读入后立刻看 `dtypes`。
 
-4. **导出格式问题到最后才发现**
-   现象：打开报表中文乱码、日期错位。
-   原因：编码、日期格式未在导出前核对。
-   怎么避免：导出前打印首尾样本，CSV 选兼容编码，日期列先解析。
+4. **`fillna(0)` 用在所有列**
+   现象：把本该缺失的字符串也填成 0。
+   怎么避免：按列指定 `df["qty"].fillna(0)`。
 
-5. **大表全量硬塞内存**
-   现象：读入即内存溢出。
-   原因：未选列、未分块，全量明细加载。
-   怎么避免：usecols 取需要列，chunksize 分批，中间结果及时释放。
+5. **只导出不验证**
+   现象：交付的 Excel 表头错行。
+   怎么避免：读回 `read_excel` 检查。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 读入后会查看 dtypes 与各列缺失数量
-[ ] 知道混文本会把数字列推断成字符串，需清洗转型
-[ ] 会用 groupby 做多列聚合 count、sum、mean
-[ ] 聚合前会清洗分组键的空值与格式差异
-[ ] 分得清 inner、left、right、outer 的保留范围
-[ ] merge 前会核对键唯一性，发现行数膨胀排查重复
-[ ] 导出 CSV 会选兼容编码，抽样核对中文与日期格式
-[ ] 知道大表可用 usecols 选列、chunksize 分块
-[ ] 会及时释放不用的中间 DataFrame 控制内存
-[ ] 有练习目录，敢拿一份样例 CSV 走读入、聚合、合并、导出全流程
-```
+**要点**
+
+- DataFrame 是带标签的二维表，索引与列名都可操作；
+- 向量化代替 for，速度差一个数量级；
+- 读入就看 `shape/dtypes/head/isna`；
+- 分组用 `agg(新名=(列, 函数))`，透视用 `pivot_table(fill_value=0)`；
+- 导出后读回验证。
+
+**练习**
+
+1. 把 `sales.csv` 读进来，打印形状、类型、缺失统计。
+2. 清洗规则改为"qty 缺失按 1 计"，对比总金额变化。
+3. 按 `rep` 分组，输出每人订单数、总额、客单价。
+4. 做一张"区域×产品"透视表并导出到 Excel 第三个 sheet。
+5. 用 `nlargest` 找出金额 TOP3，并给 >=300 的订单打"大单"标记。

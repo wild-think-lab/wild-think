@@ -1,52 +1,61 @@
 ---
 title: 第 4 章 · 流程控制：if、for、while（手把手，缩进就是语法）
-module: 入门篇
-summary: 从"缩进错了就报错"讲起，一步步写条件、三类循环、break/continue/else，最后用嵌套循环打出九九乘法表并解释边界为什么差一。
-minutes: 70
+module: 基础篇
+summary: 从"缩进错了程序就跑不了"讲起，先把 if/elif/else、for、while、break/continue 逐个跑通，再讲 Python 特有的 for-else、range 边界、遍历时改列表的坑，最后用一个小型报表程序把四种结构合在一起用。
+minutes: 105
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 装 Python 3 是 `yum install python3`（3.6），**没有海象运算符 `:=`（3.8+）也没 match（3.10+）**；Rocky 9 为 3.9，Ubuntu 22.04 为 3.10。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
-- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
-- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
-
-**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
-
-> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
-
-## 一、先弄懂：Python 靠缩进划分代码块
-
-```python
-if score >= 60:
-    print("及格")      # 4 个空格，属于 if
-print("结束")          # 顶格，不属于 if
-```
-
-**两条硬规则**：
-
-1. 冒号 `:` 后面必须换行并缩进；
-2. 同一块内缩进必须一致（**统一 4 个空格，不要混 Tab**）。
-
-缩进错会直接报：
-
-```
-IndentationError: expected an indented block
-IndentationError: unindent does not match any outer indentation level
-```
-
-**这是 Python 新手第一个高频错误**，编辑器里打开"显示空白字符"能立刻看出问题。
-
-## 二、动手 A：if / elif / else
+| 项目 | 要求 |
+| --- | --- |
+| Python | 3.8+（CentOS 7 的 3.6 会标注差异） |
+| 编辑器 | 必须能显式显示 Tab/空格 |
 
 ```bash
-cat > grade.py <<'EOF'
-score = int(input("分数: "))
+python3 -V
+mkdir -p ~/py-lab/ch04 && cd ~/py-lab/ch04
+# 预期：Python 3.x
+```
 
+## 一、先弄懂：缩进是语法，不是排版
+
+```python
+if True:
+    print("在 if 里")      # 4 个空格
+print("在外面")
+```
+
+| 规则 | 说明 |
+| --- | --- |
+| 同一块缩进必须一致 | 4 空格是惯例 |
+| Tab 与空格不能混用 | 混用报 `TabError` |
+| 冒号 `:` 是块开始 | 漏了报 `SyntaxError` |
+| 块内至少一行 | 空块用 `pass` |
+
+**判断语句结束靠缩进，不靠分号或大括号**——所以编辑器必须显示空白字符。
+
+### 三种语句的选择
+
+| 用途 | 用哪个 |
+| --- | --- |
+| 按条件分支 | `if / elif / else` |
+| 遍历已知序列 | `for` |
+| 次数不定、靠条件停 | `while` |
+| 两者都需要计数时 | `for range(n)`（更安全） |
+
+## 二、动手 A：if 的四种写法
+
+### 第 1 步：基础分支
+
+```bash
+python3 - <<'PY'
+score = 87
 if score >= 90:
     level = "A"
 elif score >= 80:
@@ -55,196 +64,347 @@ elif score >= 60:
     level = "C"
 else:
     level = "D"
-
-print(f"{score} 分 → {level}")
-EOF
-python3 grade.py
+print(f"score={score} level={level}")
+PY
+# 预期：score=87 level=B
 ```
 
-**执行顺序是从上到下，命中一个就跳出**。所以 `>= 90` 必须写在 `>= 80` 前面，顺序颠倒会把 95 分判成 B。
+**`elif` 顺序很重要**：条件从上到下短路，把最严的条件放最前。
 
-条件组合：
+### 第 2 步：三元表达式
 
-```python
-age, has_id = 20, True
-if age >= 18 and has_id:
-    print("可入场")
-if not has_id or age < 18:
-    print("不可入场")
+```bash
+python3 - <<'PY'
+n = 7
+parity = "奇数" if n % 2 else "偶数"
+print(parity)
+print("成年" if n >= 18 else "未成年")
+PY
+# 预期：奇数 / 未成年
 ```
 
-`and` / `or` / `not`，不要写成 `&&` / `||` / `!`。
+### 第 3 步：链式比较与 in
 
-## 三、动手 B：for 循环（遍历一切可迭代对象）
-
-```python
-for i in range(5):
-    print(i, end=" ")
-# 预期：0 1 2 3 4
+```bash
+python3 - <<'PY'
+age = 25
+print(18 <= age < 60)               # 链式比较
+print(age in range(18, 60))         # 也可
+cmd = "restart"
+print(cmd in {"start", "stop", "restart"})   # 集合成员判断，O(1)
+PY
+# 预期：True / True / True
 ```
 
-**`range` 的三个形态**（最容易错的地方）：
+### 第 4 步：条件表达式的坑（别写 `if x == True`）
 
-| 写法 | 产生 | 长度 |
-| --- | --- | --- |
-| `range(5)` | 0,1,2,3,4 | 5 |
-| `range(1,6)` | 1,2,3,4,5 | 5 |
-| `range(0,10,2)` | 0,2,4,6,8 | 5 |
-| `range(5,0,-1)` | 5,4,3,2,1 | 5 |
+```bash
+python3 - <<'PY'
+items = []
+if items:                 # 空列表为假
+    print("有元素")
+else:
+    print("空列表")
 
-**`range(a, b)` 不含 b** —— 这条记不住，边界必错。
+flag = "0"
+if flag:                  # 非空字符串为真！
+    print("flag 被当成真：", repr(flag))
 
-遍历容器：
+if not items:
+    print("用 not 表达空判断更清楚")
+PY
+# 预期：空列表 / flag 被当成真： '0' / 用 not 表达空判断更清楚
+```
 
-```python
-names = ["小红", "小刚"]
-for n in names:
-    print(n)
+## 三、动手 B：for 的各种形态
 
-for idx, n in enumerate(names, start=1):
-    print(idx, n)
+### 第 1 步：range 的边界
 
-user = {"name": "小红", "age": 20}
-for k, v in user.items():
+```bash
+python3 - <<'PY'
+print(list(range(5)))          # 0..4
+print(list(range(1, 6)))       # 1..5
+print(list(range(0, 10, 3)))   # 0,3,6,9
+print(list(range(5, 0, -1)))   # 5..1
+print(len(range(1000000)))     # 惰性，不占内存
+PY
+# 预期：[0,1,2,3,4] / [1..5] / [0,3,6,9] / [5,4,3,2,1] / 1000000
+```
+
+**`range(5)` 不含 5**：这是 off-by-one 错误的头号来源。
+
+### 第 2 步：遍历序列与带下标
+
+```bash
+python3 - <<'PY'
+fruits = ["苹果", "香蕉", "橙子"]
+for f in fruits:
+    print(f)
+
+for i, f in enumerate(fruits, start=1):
+    print(f"{i}. {f}")
+
+for a, b in zip([1, 2], ["x", "y"]):
+    print(a, b)
+PY
+# 预期：三行水果 / 1. 苹果 ... / 1 x, 2 y
+```
+
+**`zip` 按最短截断**：长度不等时多余的被丢弃（3.10+ 可 `strict=True` 报错）。
+
+### 第 3 步：遍历字典
+
+```bash
+python3 - <<'PY'
+d = {"a": 1, "b": 2}
+for k in d:                    # 默认遍历键
+    print(k)
+for k, v in d.items():
     print(k, v)
+for v in d.values():
+    print(v)
+PY
+# 预期：a b / a 1 b 2 / 1 2
 ```
 
-## 四、动手 C：while 与"什么时候用哪个"
+### 第 4 步：for-else（Python 特有）
 
-```python
-n = 3
-while n > 0:
-    print(n)
-    n -= 1
-print("发射")
-```
+```bash
+python3 - <<'PY'
+needle = "oracle"
+hay = ["mysql", "redis", "oracle"]
 
-| 循环 | 用在哪 |
-| --- | --- |
-| `for` | 次数确定、遍历集合 |
-| `while` | 条件满足就继续、次数不确定（等状态、重试） |
-
-**while 必写退出条件**，否则死循环（Ctrl+C 停）。
-
-```python
-# 重试三次的典型写法
-attempt = 0
-while attempt < 3:
-    attempt += 1
-    print(f"第 {attempt} 次尝试")
-```
-
-## 五、动手 D：break / continue / else
-
-```python
-for i in range(1, 10):
-    if i == 3:
-        continue        # 跳过本次，继续下一轮
-    if i == 6:
-        break           # 直接结束整个循环
-    print(i, end=" ")
-# 预期：1 2 4 5
-```
-
-`for...else` 很少见但很有用：**循环正常跑完（没被 break）才执行 else**。
-
-```python
-target = 7
-for i in range(1, 6):
-    if i == target:
-        print("找到了")
+for item in hay:
+    if item == needle:
+        print("找到:", item)
         break
 else:
-    print("没找到")
-# 预期：没找到
+    print("没找到")          # 只有没 break 才执行
+
+hay2 = ["mysql", "redis"]
+for item in hay2:
+    if item == needle:
+        break
+else:
+    print("第二批没找到")
+PY
+# 预期：找到: oracle / 第二批没找到
 ```
 
-## 六、动手 E：嵌套循环打九九乘法表
+**`for ... else` 的 else = "循环正常跑完（没有 break）"**，用它代替"设个 flag 再判断"。
 
-```python
-for i in range(1, 10):          # 行
-    for j in range(1, i + 1):   # 列，到 i 为止
-        print(f"{j}×{i}={i*j}", end="\t")
-    print()                     # 每行结束换行
-```
+### 第 5 步：遍历时不要改列表
 
-输出前三行：
-
-```
-1×1=1
-1×2=2   2×2=4
-1×3=3   2×3=6   3×3=9
-```
-
-**为什么是 `range(1, i+1)`**：第 i 行要 j 从 1 到 i，而 `range` 不含右端，所以写 `i+1`。**这个 +1 就是"差一错误"的典型**。
-
-## 七、动手 F：用循环处理真实任务
-
-```python
-# 统计一段文本里每个词出现次数
-text = "a b a c b a"
-counts = {}
-for w in text.split():
-    counts[w] = counts.get(w, 0) + 1
-print(counts)
-# 预期：{'a': 3, 'b': 2, 'c': 1}
-
-# 过滤 + 转换
+```bash
+python3 - <<'PY'
 nums = [1, 2, 3, 4, 5, 6]
-evens_sq = [n*n for n in nums if n % 2 == 0]
-print(evens_sq)
-# 预期：[4, 16, 36]
+for n in nums:
+    if n % 2 == 0:
+        nums.remove(n)         # 错！迭代中被跳过元素
+print("错误结果:", nums)
+
+nums = [1, 2, 3, 4, 5, 6]
+nums = [n for n in nums if n % 2 != 0]
+print("正确结果:", nums)
+
+nums = [1, 2, 3, 4, 5, 6]
+for n in nums[:]:              # 遍历副本
+    if n % 2 == 0:
+        nums.remove(n)
+print("副本遍历:", nums)
+PY
+# 预期：错误结果: [1, 3, 5]（看似对，实际是巧合）／[1,3,5]／[1,3,5]
 ```
 
-列表推导式是 for 的紧凑写法，熟练后优先用。
+**改成更难触发巧合的例子就能看出错**：`[1,2,2,3]` 删偶数会漏掉一个 2。正确做法：列表推导或遍历副本。
 
-## 八、判据表
+## 四、动手 C：while、break/continue 与一个完整程序
 
-| 报错/现象 | 原因 | 修法 |
+### 第 1 步：while 的条件更新
+
+```bash
+python3 - <<'PY'
+n = 27
+steps = 0
+while n != 1:
+    n = n // 2 if n % 2 == 0 else 3 * n + 1
+    steps += 1
+    if steps > 200:
+        print("超步数上限，可能死循环")
+        break
+print(f"steps={steps}")
+PY
+# 预期：steps=111（27 的考拉兹序列）
+```
+
+**while 必须保证条件最终会变假**：否则死循环。加"步数上限"是实用习惯。
+
+### 第 2 步：break 与 continue
+
+```bash
+python3 - <<'PY'
+for i in range(1, 11):
+    if i == 3:
+        continue          # 跳过本次
+    if i == 7:
+        break             # 结束整个循环
+    print(i, end=" ")
+print()
+PY
+# 预期：1 2 4 5 6
+```
+
+**`continue` 只影响本次循环**，`break` 结束整层循环（不会跳出外层，除非用标志或 `else`）。
+
+### 第 3 步：输入校验循环（实战形态）
+
+```bash
+cat > ask.py <<'EOF'
+"""反复询问直到拿到合法整数（最多 3 次）。"""
+import sys
+
+
+def ask_int(prompt: str, tries: int = 3) -> int | None:
+    for attempt in range(1, tries + 1):
+        raw = input(f"{prompt}（第 {attempt}/{tries} 次）: ").strip()
+        if not raw:
+            print("不能为空", file=sys.stderr)
+            continue
+        try:
+            return int(raw)
+        except ValueError:
+            print(f"不是整数: {raw!r}", file=sys.stderr)
+    return None
+
+
+if __name__ == "__main__":
+    v = ask_int("请输入数量")
+    print("拿到:", v)
+EOF
+printf 'abc\n\n42\n' | python3 ask.py
+# 预期：
+# 不能为空 / 不是整数: 'abc' ... 最终 "拿到: 42"
+```
+
+### 第 4 步：把小报表写出来（四种结构合用）
+
+```bash
+cat > report.py <<'EOF'
+"""根据销售记录生成按区域汇总的小报表。"""
+from collections import defaultdict
+
+RECORDS = [
+    ("东京", "水冰月", 1200),
+    ("东京", "水野亚美", 800),
+    ("大阪", "火野丽", 1500),
+    ("京都", "木野真琴", 300),
+    ("东京", "爱野美奈子", 950),
+]
+
+THRESHOLD = 1000
+
+
+def main() -> int:
+    total = 0
+    by_region = defaultdict(int)
+
+    for region, name, amount in RECORDS:
+        if amount <= 0:
+            continue                    # 跳过异常数据
+        total += amount
+        by_region[region] += amount
+        tag = "★大单" if amount >= THRESHOLD else ""
+        print(f"{region:<4}{name:<8}{amount:>7}{tag}")
+
+    print("-" * 30)
+    print(f"总计: {total}")
+
+    for region, amount in sorted(by_region.items(), key=lambda kv: -kv[1]):
+        pct = amount / total * 100
+        print(f"{region:<4}{amount:>7}  {pct:5.1f}%")
+
+    biggest = max(RECORDS, key=lambda r: r[2])
+    print(f"最大单笔: {biggest[0]} {biggest[1]} {biggest[2]}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+EOF
+python3 report.py
+# 预期：5 行明细（含 2 个 ★大单）、总计 4750、按区域降序、最大单笔 大阪 火野丽 1500
+```
+
+**Python 3.9 及以下不支持 `int | None`**：改成 `Optional[int]`。
+
+### 第 5 步：用断言与打印自查循环
+
+```bash
+python3 - <<'PY'
+# 循环里最容易错的是边界，用断言固定预期
+def count_between(vals, lo, hi):
+    c = 0
+    for v in vals:
+        if lo <= v <= hi:
+            c += 1
+    return c
+
+data = [1, 5, 9, 12, 20]
+assert count_between(data, 5, 12) == 3, "边界包含两端应算 3 个"
+print("断言通过")
+PY
+# 预期：断言通过
+```
+
+## 五、判据表
+
+| 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| `IndentationError` | 缩进不一致/缺块 | 统一 4 空格，冒号后必须有块 |
-| `SyntaxError: expected ':'` | 忘了冒号 | 补 `:` |
-| 循环少执行/多执行一次 | `range` 右端不含 | 检查 `+1` |
-| 死循环 | while 没改条件变量 | 循环体内更新变量 |
-| `NameError` 在循环内 | 变量作用域/拼写 | 检查定义 |
-| 修改列表时遍历 | 边遍历边删 | 遍历副本 `list(a)` |
+| `IndentationError` | 缩进不一致 | `cat -A` 看 Tab |
+| `TabError` | Tab/空格混用 | 编辑器转空格 |
+| `SyntaxError: expected ':'` | 漏冒号 | 该行末尾 |
+| 循环少一次/多一次 | `range` 边界 | 打印 `list(range(...))` |
+| 死循环 | 条件不变假 | 加步数上限 |
+| 遍历删元素漏项 | 迭代中改列表 | 列表推导/副本 |
+| `for-else` 不符合预期 | 以为 else 是"否则" | 它表示"没 break" |
+| `NameError` | 变量在分支里才赋值 | 看所有分支是否都赋值 |
 
-## 九、五个坑
+## 六、五个坑
 
 1. **Tab 与空格混用**
-   现象：看着对齐却报 IndentationError。
+   现象：`TabError: inconsistent use of tabs and spaces`。
    怎么避免：编辑器设"Tab 转 4 空格"。
 
-2. **`range(len(x))` 取下标**
-   现象：代码啰嗦易越界。
-   怎么避免：直接 `for x in items` 或 `enumerate`。
+2. **`range(1, n)` 以为包含 n**
+   现象：少处理一个。
+   怎么避免：要包含就 `range(1, n+1)`。
 
-3. **while 里忘了更新条件**
-   现象：CPU 打满。
-   怎么避免：循环体内第一行就写更新。
+3. **`while` 忘记更新条件变量**
+   现象：死循环把机器跑满。
+   怎么避免：循环体开头/结尾固定更新，或加计数上限。
 
-4. **边遍历边删元素**
-   现象：漏删/索引错乱。
-   怎么避免：`for x in list(items):` 或倒序遍历。
+4. **遍历列表时 `remove`**
+   现象：漏删。
+   怎么避免：列表推导重建。
 
-5. **`if x = 1`**
-   现象：SyntaxError。
-   怎么避免：比较用 `==`。
+5. **`if x == True` / `if len(l) > 0`**
+   现象：可读性差且易错。
+   怎么避免：直接 `if x:` / `if l:`。
 
-## 十、本章要点与练习
+## 七、本章要点与练习
 
 **要点**
 
-- 缩进即语法，冒号后必须有块，统一 4 空格。
-- if 从上到下命中即止，范围大的条件放前面。
-- `range(a,b)` 不含 b，这是差一错误的根源。
-- for 用于确定次数/遍历，while 用于条件驱动。
-- `break` 结束循环，`continue` 跳过本轮，`for...else` 处理"没找到"。
+- 缩进即语法，Tab 与空格不能混；
+- `elif` 从上到下短路，严条件在前；
+- `range` 不含右端，`zip` 按最短截断；
+- `for-else` 表示"没 break"；
+- 遍历时改集合要遍历副本或重建。
 
 **练习**
 
-1. 写分数分级程序，覆盖 90/85/60/59 四个边界各测一次。
-2. 用 `for` 打印 1–100 的偶数平方，再用列表推导式重写一遍。
-3. 用 `while` 实现"最多重试 3 次，成功即退出"。
-4. 打出完整九九乘法表，解释 `range(1, i+1)` 的 `+1` 为什么必须有。
-5. 统计一段文本词频，并按次数降序输出前 3。
+1. 用 `if/elif` 把百分制转五级，边界值各测一次。
+2. 用 `for` 打印 1–20 中所有能被 3 整除的数。
+3. 用 `while` 求一个数的数字和，并加上步数上限。
+4. 用 `for-else` 判断某元素是否在列表中，替换掉 flag 写法。
+5. 用 `report.py` 的结构，自己造 8 条数据算出 TOP2 区域。

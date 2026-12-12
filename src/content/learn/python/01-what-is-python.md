@@ -1,205 +1,415 @@
 ---
-title: 第 1 章 · 从第一次运行开始：Python 是什么
-module: 入门篇
-summary: 把"解释型语言"讲成一句人话，带你把第一行代码跑起来、把第一个报错读懂，从此不怕红字。
-minutes: 35
+title: 第 1 章 · 从第一次运行开始：Python 是什么（手把手）
+module: 基础篇
+summary: 从"一行代码都没写过"讲起，先弄清解释器与虚拟环境的关系，再装 Python（三条路线，含 CentOS 7 的特殊处理），跑通 REPL 与脚本两种运行方式，看懂报错信息，最后写一个能读参数、能算数的小工具。
+minutes: 95
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 **自带 Python 2.7，且系统工具依赖它，绝不能卸载或覆盖**，装 3.x 要用 `yum install python3`（或 SCL）；CentOS 8+/Rocky 用 `dnf install python3`；Ubuntu 22.04 自带 3.10，用 `apt install python3 python3-venv python3-pip`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
-- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
-- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
-
-**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
-
-> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
-
-## 一、先弄懂它是什么
-
-想象你在国外点餐：你不会当地语言，于是找了个翻译，你说一句，他翻一句，后厨立刻做一道。**Python 就是这个翻译**——你写的代码不先整体编译成机器码，而是交给解释器（interpreter），它读一行、执行一行。这一章讲 Python 的执行方式、类型模型与两种运行形态；环境安装与依赖在装环境那一章，流程控制在控制流那一章，这里不展开。
-
-### 解释执行与字节码
-
-```
-.py 源码 → 解释器编译成字节码（.pyc，缓存于 __pycache__）→ 虚拟机逐条执行字节码
-```
-
-对比 C：C 先整体编译链接成可执行文件再运行；Python 是边解释边跑。好处是改一行立刻看到结果、报错指出哪一行；代价是少了编译期整体检查，运行速度也慢一些。`.pyc` 只是中间缓存，删了会重新生成，不影响源码。
-
-### 动态类型与对象模型
-
-```
-类型绑定在对象上，不绑定在名字上：a = 1 后 a = "x" 合法，变量只是对象的标签
-一切皆对象：数字、字符串、函数、模块都有属性和方法，能被传递
-```
-
-判据：`"abc".upper()` 能调用方法，说明字符串是对象；变量本身没有固定类型，报错时看的是值的类型而不是名字声明。
-
-### REPL 与脚本的差别
-
-```
-REPL：敲一行立刻算一行，结果顺手打印，适合试小想法、查方法
-脚本：代码存成 .py 文件再交给解释器跑，是正式写法，需要保存文件再运行
-```
-
-REPL 里的变量退出即失；脚本里的逻辑要能重复运行，所以要写进文件而不是在交互模式里堆。
-
-### `python -c` 与 `-m`
-
-```
-python -c '语句'：不写文件，直接执行一段字符串，适合单行验证
-python -m 模块名：以模块方式运行标准库或已装包（如 pip、venv），用当前解释器定位
-```
-
-判据：`python3 -m pip` 比直接敲 `pip` 更稳，能保证用的是当前这个解释器对应的包管理器。
-
-### 什么时候不该用 Python
-
-```
-适合：脚本自动化、数据处理、Web 后端、AI 与脚本胶水、快速原型
-不适合：操作系统内核、极致性能的热路径、需要手工管理内存与硬实时的场景
-```
-
-判断依据：性能瓶颈在计算循环或内存布局时，用 C/Rust 等补足；业务编排与逻辑层用 Python 通常更划算。
-
-几个名词先定义掉：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 解释器 | 真正执行代码的程序，命令名通常是 `python3` |
-| 字节码 | 源码编译后的中间形式，缓存在 `__pycache__` |
-| 动态类型 | 类型挂在对象上，名字可以重新指向不同类型 |
-| 缩进 | 行首空格标记代码块归属，是语法不是排版 |
-| 表达式 / 语句 | 表达式算出结果，语句做一件事 |
-| traceback | 出错时打印的错误清单，从下往上读最有用 |
-| REPL | 敲一行立刻算一行的交互模式 |
-
-一套合格的 Python 入门认知与一套不合格的，差别在懂执行方式、认得对象模型、分得清两种运行形态：
-
-- 合格：知道源码经字节码由虚拟机执行，类型在对象上，REPL 试草稿、脚本跑正式逻辑，能用 `-c`/`-m`，知道性能边界。
-- 不合格：以为 Python 直接翻成机器码，把变量当有类型声明，在 REPL 里堆正式逻辑，把 `pip` 和解释器版本搞混。
-
-**底线：Python 解释执行、先成字节码再由虚拟机跑；类型在对象上；REPL 试草稿、脚本跑逻辑；单行用 `-c`、跑模块用 `-m`；热路径与内核场景另选语言。**
-
-## 二、动手：跑起来，再故意弄错一次
-
-1. 确认解释器版本：
+| 项目 | 要求 | 怎么确认 |
+| --- | --- | --- |
+| 系统 | CentOS 7 / Rocky 9 / Ubuntu 22.04 | `cat /etc/os-release` |
+| Python | 3.8+ | `python3 -V` |
+| pip | 可用 | `python3 -m pip -V` |
+| venv | 可用 | `python3 -m venv --help` |
 
 ```bash
-python3 --version
-# 预期：Python 3.x.y
-# command not found：没装或不在 PATH，见装环境那一章
+cat /etc/os-release | head -2
+python3 -V 2>&1; python2 -V 2>&1 | head -1
+# 预期：发行版信息；python3 版本；CentOS 7 上 python2 是 2.7.x
 ```
 
-Windows 命令是 `python`，macOS 与 Linux 通常是 `python3`，不要用 2.x。
+## 一、先弄懂：解释器、标准库、虚拟环境
 
-2. 进 REPL 敲第一行：
+### Python 程序是怎么跑起来的
+
+```
+你写的 .py  ──►  解释器（CPython）逐行编译成字节码  ──►  Python 虚拟机执行
+                        │
+                        └─ 用到的库：标准库（自带）+ 第三方（pip 装）
+```
+
+| 概念 | 说明 | 类比 |
+| --- | --- | --- |
+| 解释器 | `/usr/bin/python3` | 发动机 |
+| 标准库 | `os`、`json`、`pathlib`… 随解释器自带 | 随车工具 |
+| 第三方包 | `requests`、`pandas`… 用 pip 装 | 外购配件 |
+| 虚拟环境 | 独立的包目录 | 每台车独立的工具箱 |
+| `site-packages` | 包安装位置 | 工具箱放哪 |
+
+### 为什么必须用虚拟环境
+
+| 不用 venv | 用 venv |
+| --- | --- |
+| 所有项目共用一个包版本 | 每项目独立 |
+| A 项目要 requests 2.20，B 要 2.31 → 冲突 | 互不影响 |
+| 装错可能污染系统 Python | 删目录即可重来 |
+
+**CentOS 7 尤其不能在系统 Python 里 pip install**：会破坏 `yum`（它依赖 Python 2.7，且系统工具依赖固定版本）。
+
+### REPL 与脚本的区别
+
+| 方式 | 命令 | 适用 |
+| --- | --- | --- |
+| REPL（交互） | `python3` | 试语法、算数、看对象 |
+| 脚本 | `python3 x.py` | 正式代码 |
+| 模块 | `python3 -m json.tool` | 用标准库工具 |
+| 一行 | `python3 -c "print(1+1)"` | 快速验证 |
+
+## 二、动手 A：装好并跑通
+
+### 第 1 步：装 Python 3（三条路线）
+
+**路线 A：发行版包管理器（推荐，最省事）**
+
+```bash
+# Rocky / CentOS 8+
+sudo dnf install -y python3 python3-pip
+
+# CentOS 7（自带 2.7，额外装 3.6/3.8）
+sudo yum install -y python3 python3-pip     # CentOS 7.7+ 有 python3（3.6）
+# 若源里没有：sudo yum install -y centos-release-scl && sudo yum install -y rh-python38
+#            装完用 scl enable rh-python38 bash 激活
+
+# Ubuntu / Debian
+sudo apt update && sudo apt install -y python3 python3-pip python3-venv
+```
+
+```bash
+python3 -V
+python3 -m pip -V
+# 预期：Python 3.6+（CentOS 7）/ 3.9+（Rocky 9）/ 3.10（Ubuntu 22.04）；pip 版本
+```
+
+**路线 B：官方源码编译（要 3.12 等新版本时）**
+
+```bash
+sudo dnf install -y gcc make zlib-devel bzip2-devel openssl-devel libffi-devel \
+  readline-devel sqlite-devel xz-devel 2>/dev/null \
+  || sudo apt install -y build-essential zlib1g-dev libbz2-dev libssl-dev libffi-dev \
+     libreadline-dev libsqlite3-dev liblzma-dev
+
+cd /usr/local/src
+sudo curl -fLO https://www.python.org/ftp/python/3.12.7/Python-3.12.7.tgz
+sudo tar -xzf Python-3.12.7.tgz && cd Python-3.12.7
+sudo ./configure --enable-optimizations --with-ensurepip=install
+sudo make -j"$(nproc)" && sudo make altinstall
+python3.12 -V
+# 预期：Python 3.12.7（用 altinstall 避免覆盖系统 python3）
+```
+
+**必须用 `altinstall`**：`make install` 会覆盖 `/usr/bin/python3`，在 CentOS/Rocky 上可能让 `dnf` 出问题。
+
+**路线 C：pyenv（想多版本共存）**
+
+```bash
+curl -fsSL https://pyenv.run | bash
+# 按提示把三行 export 加到 ~/.bashrc，然后
+exec "$SHELL" -l
+pyenv install 3.12.7 && pyenv global 3.12.7
+python -V
+# 预期：Python 3.12.7
+```
+
+### 第 2 步：跑通 REPL
 
 ```bash
 python3
->>> print("hello")
-hello
->>> 1 + 1
-2
->>> name = "小明"
->>> print("你好，" + name)
-你好，小明
->>> exit()
 ```
 
-预期：出现 `>>>` 提示符；`print` 负责输出，`1+1` 是表达式被顺手打印，`name` 把字符串装进变量。
+在 REPL 里依次输入（每行回车）：
 
-3. 写成文件再运行：
+```python
+2 + 3
+"hello" * 3
+import sys; sys.version.split()[0]
+type(3.14)
+exit()
+```
+
+```text
+# 预期输出：
+# 5
+# 'hellohellohello'
+# '3.x.x'
+# <class 'float'>
+```
+
+**`exit()` 或 Ctrl+D 退出**；卡住时 Ctrl+C 中断当前输入。
+
+### 第 3 步：跑通第一个脚本
 
 ```bash
-mkdir -p ~/py-demo && cd ~/py-demo
+mkdir -p ~/py-lab/ch01 && cd ~/py-lab/ch01
 cat > hello.py <<'EOF'
-name = "小明"
-count = 3
-print("你好，" + name)
-print("今天要做", count, "件事")
+#!/usr/bin/env python3
+"""第一个脚本：打印环境信息与自己算一道题。"""
+import platform
+import sys
+
+
+def main() -> int:
+    print(f"Python 版本: {sys.version.split()[0]}")
+    print(f"平台: {platform.system()} {platform.release()}")
+    print(f"解释器路径: {sys.executable}")
+    total = sum(range(1, 101))
+    print(f"1+2+...+100 = {total}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 EOF
+
 python3 hello.py
-# 预期两行：你好，小明 / 今天要做 3 件事
+# 预期：
+# Python 版本: 3.x.x
+# 平台: Linux 5.x
+# 解释器路径: /usr/bin/python3
+# 1+2+...+100 = 5050
 ```
 
-`print` 用逗号分隔多个值会自动补空格；用 `+` 拼接要求两边都是字符串。
-
-4. 用 `-c` 单行验证，再读一个报错：
+**`if __name__ == "__main__":` 的意义**：直接运行才执行 `main()`，被 import 时不执行。这是 Python 的标准骨架。
 
 ```bash
-python3 -c 'print("今天要做" + 3)'
-# 预期：TypeError: can only concatenate str (not "int") to str
+chmod +x hello.py && ./hello.py
+# 预期：输出同上（靠 shebang 找到解释器）
 ```
 
-报错从下往上读：最后一行是错误类型，倒数第二行左右是文件与行号，再往上是调用链。
-
-5. 用 `-m` 以模块方式运行标准库：
+### 第 4 步：看懂报错（最重要的技能）
 
 ```bash
-python3 -m this
-# 预期：打印 Python 之禅，说明 -m 按模块名定位并运行
+cat > boom.py <<'EOF'
+def divide(a, b):
+    return a / b
+
+print(divide(1, 0))
+EOF
+python3 boom.py
+# 预期：
+# Traceback (most recent call last):
+#   File "boom.py", line 4, in <module>
+#     print(divide(1, 0))
+#   File "boom.py", line 2, in divide
+#     return a / b
+# ZeroDivisionError: division by zero
 ```
 
-预期：`-m` 走当前解释器的模块搜索路径；包装到另一版本时，对应模块也会找不到。
+**读报错的顺序：从下往上**——最后一行是异常类型与消息，往上找第一处"你的代码"。
 
-**演练要求**：能确认解释器版本；REPL 里输出、存值、退出；能建 `.py` 文件跑通；读得出报错三层；会用 `-c` 单行验证、`-m` 跑模块；知道 Python 的性能边界。
+| 异常 | 常见原因 |
+| --- | --- |
+| `SyntaxError` | 少括号/引号、缩进错 |
+| `IndentationError` | Tab 与空格混用 |
+| `NameError` | 变量没定义/拼错 |
+| `TypeError` | 类型不匹配（`"1"+1`） |
+| `ValueError` | 值不合法（`int("abc")`） |
+| `FileNotFoundError` | 路径错 |
+| `ModuleNotFoundError` | 没装包/名字错 |
 
-## 三、判据表
+## 三、动手 B：虚拟环境与 pip
+
+### 第 1 步：建 venv
+
+```bash
+cd ~/py-lab/ch01
+python3 -m venv .venv
+ls .venv/bin/ | head -5
+# 预期：activate、pip、python、python3 等
+
+source .venv/bin/activate
+which python; python -V
+# 预期：路径在 ~/py-lab/ch01/.venv/bin/python
+```
+
+**Ubuntu 报 `ensurepip is not available`**：`sudo apt install -y python3-venv`。
+
+**CentOS 7 用 SCL 的 python3 时**：`scl enable rh-python38 bash` 后再 `python3 -m venv`。
+
+### 第 2 步：装一个包并验证隔离
+
+```bash
+pip install --quiet requests
+python -c "import requests; print(requests.__version__)"
+# 预期：2.x.x
+
+deactivate
+python3 -c "import requests" 2>&1 | tail -1
+# 预期：ModuleNotFoundError: No module named 'requests' —— 证明隔离生效
+```
+
+**`pip install` 慢**：加国内源
+
+```bash
+pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
+pip config list
+```
+
+### 第 3 步：锁定依赖
+
+```bash
+source .venv/bin/activate
+pip freeze > requirements.txt
+head -3 requirements.txt
+# 预期：requests==2.x.x 等
+
+# 换台机器/重装时
+# pip install -r requirements.txt
+```
+
+**`pip freeze` 输出精确版本**，这是可复现的必要条件。
+
+## 四、动手 C：写一个能用的命令行小工具
+
+### 第 1 步：需求与代码
+
+> 做一个 `calc.py`：支持 `add/sub/mul/div`，从命令行读两个数，除零要给出人话提示。
+
+```bash
+cat > calc.py <<'EOF'
+#!/usr/bin/env python3
+"""最小命令行计算器：python3 calc.py add 1 2"""
+import argparse
+import sys
+
+
+def add(a: float, b: float) -> float:
+    return a + b
+
+
+def sub(a: float, b: float) -> float:
+    return a - b
+
+
+def mul(a: float, b: float) -> float:
+    return a * b
+
+
+def div(a: float, b: float) -> float:
+    if b == 0:
+        raise ValueError("除数不能为 0")
+    return a / b
+
+
+OPS = {"add": add, "sub": sub, "mul": mul, "div": div}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="四则运算")
+    parser.add_argument("op", choices=OPS.keys(), help="运算类型")
+    parser.add_argument("a", type=float)
+    parser.add_argument("b", type=float)
+    args = parser.parse_args(argv)
+
+    try:
+        result = OPS[args.op](args.a, args.b)
+    except ValueError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+    print(f"{result:g}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+EOF
+
+python3 calc.py add 1 2
+python3 calc.py div 1 0; echo "退出码=$?"
+# 预期：3；错误: 除数不能为 0 / 退出码=2
+```
+
+### 第 2 步：验证参数校验
+
+```bash
+python3 calc.py mod 1 2 2>&1 | tail -2
+# 预期：invalid choice: 'mod'（argparse 自动报错）
+
+python3 calc.py add 1 2>&1 | tail -2
+# 预期：the following arguments are required: b
+
+python3 calc.py --help | head -6
+# 预期：用法说明
+```
+
+### 第 3 步：加一个测试（提前感受第 13 章）
+
+```bash
+cat > test_calc.py <<'EOF'
+import pytest
+from calc import add, div
+
+
+def test_add():
+    assert add(1, 2) == 3
+
+
+def test_div_zero():
+    with pytest.raises(ValueError):
+        div(1, 0)
+EOF
+
+source .venv/bin/activate
+pip install --quiet pytest
+python -m pytest -q
+# 预期：2 passed
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| `IndentationError` | 缩进不一致或混用 Tab 空格 | 报错那一行前后的行首空白 |
-| `TypeError: can only concatenate str` | 字符串和数字用 `+` 直接相加 | 改成逗号传参或 `str(3)` |
-| `NameError: name 'x' is not defined` | 变量没赋值、拼错或定义在另一分支 | 变量名拼写与赋值是否执行到 |
-| `ModuleNotFoundError` | 包没装或装到另一个 Python 版本 | `python3 -m pip list`、解释器路径 |
-| 脚本没输出任何东西 | 文件为空或缩进把 print 归进不执行分支 | 文件内容与 `if` 条件是否成立 |
-| `pip` 装的包脚本里找不到 | pip 与解释器不是同一套环境 | 用 `python3 -m pip` 安装核对路径 |
-| 改完运行还是旧结果 | 文件没保存就运行 | 编辑器保存状态与文件修改时间 |
+| `python3: command not found` | 没装/不在 PATH | `command -v python3` |
+| `No module named X` | 没装或在别的环境 | `which python`、`pip list` |
+| `SyntaxError` | 语法/缩进 | 报错行号上一行 |
+| `IndentationError` | Tab 混空格 | `cat -A file.py` 看 `^I` |
+| `externally-managed-environment`（Ubuntu 23+） | 禁止系统级 pip | 用 venv |
+| `ensurepip is not available` | 缺 python3-venv | `apt install python3-venv` |
+| 装完包重启失效 | 没 source venv | 每次先 `source .venv/bin/activate` |
+| 中文报 `UnicodeEncodeError` | 编码不对 | `PYTHONUTF8=1` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **Tab 与空格混用**
-   现象：看起来一样，Python 认作不同缩进，直接 `IndentationError`。
-   原因：同一层块里空白字符类型不一致。
-   怎么避免：编辑器统一设成 4 个空格，Tab 展开为空格。
+1. **在 CentOS 7 上用 `python` 命令**
+   现象：跑的是 Python 2.7。
+   怎么避免：明确写 `python3`，或 venv 激活后用 `python`。
 
-2. **命令名指向不同版本**
-   现象：装包装到 2.x，运行时用 3.x，明明装了却找不到。
-   原因：`python` 与 `python3` 两个命令指向不同解释器。
-   怎么避免：全程用同一个命令名，排错先核对当前解释器路径。
+2. **`make install` 覆盖系统 python3**
+   现象：`yum`/`dnf` 报错。
+   怎么避免：用 `make altinstall`。
 
-3. **在错误目录下运行**
-   现象：`python3 hello.py` 找不到文件。
-   原因：当前工作目录不在脚本所在位置。
-   怎么避免：跑前先 `pwd` 确认目录，再给相对路径。
+3. **全局 `pip install`**
+   现象：多项目版本冲突、系统工具损坏。
+   怎么避免：一律 venv。
 
-4. **把变量当成有固定类型**
-   现象：以为声明了数字就只能存数字，报错时去找类型声明。
-   原因：不理解动态类型，类型在对象上。
-   怎么避免：报错时检查值的类型，用 `type(x)` 看实际对象。
+4. **不读报错最后一行**
+   现象：改错地方。
+   怎么避免：从下往上读，先看异常类型。
 
-5. **一出错就复制整段报错去搜**
-   现象：忽略本地线索，直接贴整段红字。
-   原因：没读最后一行的错误类型与行号。
-   怎么避免：先读最后一行类型、再看文件行号，多数情况自己能定位。
+5. **不锁依赖版本**
+   现象：换机器就崩。
+   怎么避免：`pip freeze > requirements.txt`。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] python3 --version 能确认解释器版本，知道不用 2.x
-[ ] 知道源码先成字节码、再由虚拟机逐条执行
-[ ] 理解类型绑定在对象上，变量只是对象标签
-[ ] 能在 REPL 输出、存值、用 exit() 退出
-[ ] 能新建 .py 文件运行并看到预期输出
-[ ] 会用 python -c 单行验证小段代码
-[ ] 会用 python -m 跑模块，理解它绑定当前解释器
-[ ] 能读懂报错三层：类型、文件行号、调用链
-[ ] 知道 IndentationError/TypeError/NameError/ModuleNotFoundError 各指什么
-[ ] 说得出 Python 不适合内核与极致性能热路径的场景
-```
+**要点**
+
+- 解释器 + 标准库 + 第三方包，第三方包必须进 venv；
+- CentOS 7 的 python2 不能动，装 3 走 `yum install python3` 或 SCL；
+- 源码安装必须 `altinstall`；
+- 报错从下往上读，最后一行最有用；
+- 项目骨架：shebang + `main()` + `if __name__`。
+
+**练习**
+
+1. 用三种方式（REPL、脚本、`-c`）各算一次 `2**10`。
+2. 装 Python 3.12 到 `/usr/local`（不覆盖系统版本），验证 `python3 -V` 未变。
+3. 建一个 venv，装 `requests`，退出后验证系统环境里没有。
+4. 故意写三个报错（语法、缩进、类型），各读一遍 traceback 说出原因。
+5. 给 `calc.py` 加一个 `pow` 运算，并补一条测试。

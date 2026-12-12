@@ -1,195 +1,480 @@
 ---
-title: 第 13 章 · 测试与质量：pytest 与调试的分工
+title: 第 13 章 · 测试与质量：pytest 与调试的分工（手把手）
 module: 进阶篇
-summary: 用 pytest 写断言、参数化与固件，分清打印调试、断点与自动化测试的分工边界。
-minutes: 35
+summary: 从"改一行代码要手动点十遍"讲起，先分清断言、单测、调试各自干什么，再手把手写第一个 pytest 测试、用 pytest 的断言与异常捕获、用 fixture 造数据、用参数化覆盖边界，最后讲 pdb 与 breakpoint 怎么在测试失败后定位到具体一行。
+minutes: 115
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum install python3`（3.6，**`pytest` 需 ≥7.0 才有部分新特性，老版本仍可跑**），Rocky 9 为 3.9，Ubuntu 22.04 为 3.10；`pytest-cov`、`pdb` 均来自 pip，不需要系统包。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **Python 3.10+**：`python3 -V` 有输出（推荐 3.12）
-- **虚拟环境**：已按 [第 2 章](/wild-think/learn/python/02-install-and-run/) 建好 `.venv` 并会激活
-- **编辑与运行**：任意编辑器 + 终端即可，不需要 IDE
-
-**还没装？** Ubuntu：`sudo apt install -y python3 python3-venv`；Rocky：`sudo dnf install -y python3.12`；Windows：python.org 安装包勾选 Add to PATH。
-
-> 本章所有示例都可在交互式 `python3` 里逐行验证，不需要建项目。
-
-## 一、先弄懂它是什么
-
-出问题时有人加 `print` 刷输出，有人打断点一步步看，有人写成自动化用例反复跑；三者解决的问题不同。测试把可重复的输入与期望固化成用例，调试是临时定位某次具体问题。这一章讲用 pytest 组织用例、固件复用、参数化批量输入、按关键字选择用例，以及断点与覆盖率的边界；函数与类型在前面章节。
-
-### pytest 用例组织
-
-测试文件以 `test_` 开头，函数以 `test_` 开头；`assert` 断言条件成立，失败时 pytest 自动展开左右两边值。用例按文件、目录收集，`pytest` 一条命令跑全部。断言写清期望，失败信息直接能看出差在哪。
-
-### fixture 固件
-
-fixture 是可复用的前置准备：造测试数据、起临时目录、准备客户端。需要它的用例把 fixture 名当参数声明，pytest 按名注入。fixture 可用 `yield` 同时提供后置清理。公共 fixture 放到 `conftest.py`，多个用例共享，不在每个测试里复制准备代码。
-
-### 参数化
-
-`@pytest.mark.parametrize` 把多组输入与期望写进一张表，循环跑同一断言。新增边界值只加一行数据，不必复制测试函数。参数名与值在装饰器里对应，失败时标出是哪一组。
-
-### `-k` 选择与运行范围
-
-`-k 关键字` 按用例名表达式筛选运行；也可以指定文件或目录。调试某一类问题时先筛相关用例，避免每次跑全量。选择条件支持与、或、排除组合。
-
-### 断点调试与 `--pdb`
-
-`breakpoint()` 进入 Python 调试器，可查看变量、单步执行；`pdb` 手动进入交互调试。pytest 加 `--pdb`，用例失败时自动停在断言处。断点用于临时定位，不要把 `breakpoint()` 留在提交的用例里；调试完的问题应沉淀成自动化断言。
-
-### 断言信息与覆盖率盲区
-
-断言失败时尽量让期望值与实际值都出现在信息里；复杂对象可拆成多个断言分别核对。覆盖率报告只说明哪些行被跑到，不代表这些行的分支与异常路径都验证过；高覆盖仍可能漏掉边界与错误返回。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 要求 |
 | --- | --- |
-| 用例 | 固定输入、动作与期望的可重复测试 |
-| 断言 | assert 判断条件成立，失败即用例失败 |
-| fixture | 可复用的前置准备与后置清理 |
-| 参数化 | 一张输入期望表批量跑同一断言 |
-| -k | 按用例名关键字筛选运行 |
-| 调试器 | 断点处查看变量、单步执行的交互工具 |
-| 覆盖率 | 被测试执行到的代码行比例 |
-| 盲区 | 未被验证的分支、边界与错误路径 |
-
-合格测试与凑出来的，差别在用例可重复、准备代码复用、参数化成表、调试沉淀为断言、不迷信覆盖率：
-
-- 合格：前置进 fixture，边界参数化，失败信息可读，临时断点不入库，覆盖率外补异常路径用例。
-- 不合格：测试里复制准备代码，一组输入写一个函数，靠 print 找问题不沉淀断言，覆盖率高就认为无 bug。
-
-**底线：前置准备进 fixture；多组输入参数化；用 -k 筛相关用例；断点只用于临时定位；覆盖率高不等于分支全覆盖。**
-
-## 二、动手：装 pytest，写断言、参数化与固件
-
-1. 安装并跑通首个用例：
+| Python | 3.8+ |
+| pytest | 7.x（pip 安装） |
+| 可选 | pytest-cov、pytest-mock |
 
 ```bash
-python3 -m pip install pytest
-# 预期：装好 pytest；用 python -m pytest 绑定当前解释器环境
+mkdir -p ~/py-lab/ch13 && cd ~/py-lab/ch13
+python3 -m venv .venv && source .venv/bin/activate
+pip install --quiet pytest pytest-cov
+python -m pytest --version
+# 预期：pytest 7.x
 ```
 
-```python
-# test_calc.py
-def add(a, b):
-    return a + b
+## 一、先弄懂：测试、调试、断言不是一回事
 
-def test_add():
-    assert add(1, 2) == 3
-```
+| 名词 | 干什么 | 什么时候用 |
+| --- | --- | --- |
+| `assert` | 在运行时检查一个条件 | 写测试、防御性检查 |
+| 单元测试 | 自动验证一个函数的行为 | 每次改代码后 |
+| 调试器（pdb） | 停下来看变量、单步执行 | 测试失败后找原因 |
+| 覆盖率 | 看哪些代码没被测到 | 提交前评估 |
+
+### pytest 为什么比 `unittest` 好用
+
+| 维度 | unittest | pytest |
+| --- | --- | --- |
+| 断言 | `assertEqual(a, b)` | 原生 `assert a == b` |
+| 失败信息 | 自己拼 | 自动 diff |
+| 前置数据 | setUp/tearDown | fixture（可复用、可作用域） |
+| 参数化 | 手写循环 | `@pytest.mark.parametrize` |
+| 选择执行 | 类名/方法名 | `-k` 表达式 |
+
+### 测试的三条原则
+
+1. **快**：单测不该依赖网络、数据库、真实时间；
+2. **独立**：任一用例单独跑也能过；
+3. **可重复**：跑一百次结果一样（不依赖随机、不依赖顺序）。
+
+## 二、动手 A：第一个测试
+
+### 第 1 步：被测代码
 
 ```bash
-python3 -m pytest test_calc.py
-# 预期：通过则打印 passed；失败时断言处展示实际与期望
+cat > calc.py <<'EOF'
+"""被测试的模块。"""
+
+
+def div(a: float, b: float) -> float:
+    if b == 0:
+        raise ValueError("除数不能为 0")
+    return a / b
+
+
+def parse_percent(text: str) -> float:
+    """'85%' -> 0.85；'85' -> 0.85；非法抛 ValueError。"""
+    t = text.strip().rstrip("%")
+    if not t:
+        raise ValueError(f"空输入: {text!r}")
+    v = float(t)
+    if not 0 <= v <= 100:
+        raise ValueError(f"超出范围: {v}")
+    return v / 100
+EOF
+
+python3 -c "from calc import parse_percent; print(parse_percent('85%'))"
+# 预期：0.85
 ```
 
-2. 用 fixture 准备临时数据：
+### 第 2 步：写测试文件
 
-```python
+```bash
+cat > test_calc.py <<'EOF'
 import pytest
+
+from calc import div, parse_percent
+
+
+def test_div_normal():
+    assert div(6, 3) == 2
+
+
+def test_div_by_zero():
+    with pytest.raises(ValueError, match="除数不能为 0"):
+        div(1, 0)
+
+
+def test_parse_percent_with_sign():
+    assert parse_percent("85%") == pytest.approx(0.85)
+
+
+def test_parse_percent_without_sign():
+    assert parse_percent("85") == pytest.approx(0.85)
+
+
+@pytest.mark.parametrize("bad", ["", "abc", "120", "-1"])
+def test_parse_percent_invalid(bad):
+    with pytest.raises(ValueError):
+        parse_percent(bad)
+EOF
+
+python -m pytest -q
+# 预期：6 passed
+```
+
+**`pytest.approx` 用于浮点比较**：`0.85` 用 `==` 可能失败（二进制表示），appro 按相对误差比。
+
+### 第 3 步：看失败长什么样（关键技能）
+
+```bash
+cat > test_fail.py <<'EOF'
+from calc import div
+
+
+def test_intentional_fail():
+    assert div(1, 3) == 0.33
+EOF
+python -m pytest test_fail.py -q 2>&1 | tail -12
+# 预期：AssertionError，并显示 assert 0.3333... == 0.33 的 diff
+```
+
+**pytest 的失败信息直接给出两侧值**，比 `assertEqual` 强得多。
+
+```bash
+rm test_fail.py
+```
+
+### 第 4 步：常用命令行参数
+
+```bash
+python -m pytest -q                  # 安静模式
+python -m pytest -v                  # 每个用例一行
+python -m pytest -k "percent"        # 只跑名字含 percent 的
+python -m pytest -x                  # 第一个失败就停
+python -m pytest --lf                 # 只跑上次失败的
+python -m pytest -s                  # 显示 print 输出
+python -m pytest --maxfail=2         # 失败 2 个就停
+```
+
+```bash
+python -m pytest -q -k "percent" -v
+# 预期：只跑 5 个 percent 相关用例
+```
+
+## 三、动手 B：fixture 与参数化
+
+### 第 1 步：用 fixture 造数据
+
+```bash
+cat > store.py <<'EOF'
+"""一个极简的内存存储，模拟"需要初始数据"的场景。"""
+from __future__ import annotations
+
+
+class Store:
+    def __init__(self) -> None:
+        self._data: dict[str, int] = {}
+
+    def set(self, k: str, v: int) -> None:
+        self._data[k] = v
+
+    def get(self, k: str) -> int:
+        return self._data[k]
+
+    def add(self, k: str, delta: int) -> None:
+        self._data[k] = self._data.get(k, 0) + delta
+
+    def __len__(self) -> int:
+        return len(self._data)
+EOF
+
+cat > test_store.py <<'EOF'
+import pytest
+
+from store import Store
+
 
 @pytest.fixture
-def sample():
-    return [1, 2, 3]
+def store():
+    s = Store()
+    s.set("a", 1)
+    s.set("b", 2)
+    return s
 
-def test_len(sample):
-    assert len(sample) == 3
+
+def test_get(store):
+    assert store.get("a") == 1
+
+
+def test_add_existing(store):
+    store.add("a", 10)
+    assert store.get("a") == 11
+
+
+def test_add_new(store):
+    store.add("c", 5)
+    assert store.get("c") == 5
+
+
+def test_len(store):
+    assert len(store) == 2
+
+
+def test_independent(store):
+    # 每个用例拿到全新的 store，不受前面用例影响
+    assert len(store) == 2
+EOF
+
+python -m pytest test_store.py -q
+# 预期：5 passed
 ```
 
-fixture 名作为参数注入；需要清理时用 yield，后置代码在 yield 之后。
+**fixture 默认函数级作用域**：每个用例一份新数据，这是"独立"的保证。
 
-3. 参数化多组输入：
+### 第 2 步：fixture 的作用域与清理
 
-```python
+```bash
+cat > test_scope.py <<'EOF'
 import pytest
 
-@pytest.mark.parametrize("a,b,want", [
-    (1, 2, 3),
-    (0, 0, 0),
-    (-1, 1, 0),
-])
-def test_add(a, b, want):
-    assert add(a, b) == want
+
+@pytest.fixture(scope="module")
+def heavy():
+    print("\n[setup] 只执行一次")
+    data = list(range(3))
+    yield data
+    print("[teardown] 清理")
+
+
+def test_one(heavy):
+    assert len(heavy) == 3
+
+
+def test_two(heavy):
+    assert heavy[0] == 0
+EOF
+
+python -m pytest test_scope.py -q -s
+# 预期：只出现一次 [setup]，最后出现 [teardown]
 ```
 
-新增边界值只加一行三元组；失败时标注是哪一组输入出问题。
+| scope | 生命周期 | 适用 |
+| --- | --- | --- |
+| `function`（默认） | 每用例 | 大多数据 |
+| `class` | 每类 | 类内共享 |
+| `module` | 每文件 | 昂贵初始化 |
+| `session` | 全程 | 数据库/容器 |
 
-4. 按关键字选择用例：
+### 第 3 步：参数化把边界写全
 
 ```bash
-python3 -m pytest -k "add and not slow"
-# 预期：只跑名字含 add 且不含 slow 的用例
+cat > test_param.py <<'EOF'
+import pytest
+
+from calc import parse_percent
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("0%", 0.0),
+        ("0", 0.0),
+        ("100%", 1.0),
+        ("100", 1.0),
+        (" 50 % ", 0.5),
+        ("12.5%", 0.125),
+    ],
+)
+def test_valid(raw, expected):
+    assert parse_percent(raw) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["", "   ", "abc", "101", "-0.1", "%"],
+)
+def test_invalid(raw):
+    with pytest.raises(ValueError):
+        parse_percent(raw)
+EOF
+
+python -m pytest test_param.py -q
+# 预期：12 passed（6 + 6）
 ```
 
-改了某模块先筛相关用例，定位后再跑全量。
+**边界值三件套**：最小、最大、刚好越界。
 
-5. 失败时进调试器：
+### 第 4 步：monkeypatch 替换外部依赖
 
 ```bash
-python3 -m pytest --pdb test_calc.py
-# 预期：断言失败自动停在现场，可查看变量；调试完移除临时断点
+cat > fetcher.py <<'EOF'
+import time
+
+
+def now_ts() -> int:
+    return int(time.time())
+
+
+def greet() -> str:
+    return f"hour={time.localtime().tm_hour}"
+EOF
+
+cat > test_fetcher.py <<'EOF'
+import fetcher
+
+
+def test_now_ts(monkeypatch):
+    monkeypatch.setattr(fetcher.time, "time", lambda: 1734000000)
+    assert fetcher.now_ts() == 1734000000
+
+
+def test_greet(monkeypatch):
+    class T:
+        tm_hour = 9
+
+    monkeypatch.setattr(fetcher.time, "localtime", lambda *_: T())
+    assert fetcher.greet() == "hour=9"
+EOF
+
+python -m pytest test_fetcher.py -q
+# 预期：2 passed（不依赖真实时间）
 ```
 
-`breakpoint()` 可在代码内手动进入调试器；提交前确认没有遗留断点语句。
+**依赖真实时间的测试迟早会在别的时间点挂**，用 monkeypatch 固定它。
 
-## 三、判据表
+## 四、动手 C：覆盖率与调试
+
+### 第 1 步：跑覆盖率
+
+```bash
+python -m pytest -q --cov=. --cov-report=term-missing 2>&1 | tail -8
+# 预期：表格显示 Name/Stmts/Miss/Cover，未覆盖行号列在 Missing
+```
+
+| 指标 | 参考线 |
+| --- | --- |
+| 核心逻辑 | ≥ 80% |
+| CLI 参数解析 | 可放宽 |
+| 追求 100% | 通常不划算 |
+
+**覆盖率不等于质量**：测了但没测边界，100% 也会挂。
+
+### 第 2 步：用 pdb 定位失败
+
+```bash
+cat > test_pdb.py <<'EOF'
+from calc import div
+
+
+def test_debug_me():
+    total = 0
+    for i in (1, 2, 3):
+        total += div(10, i)
+    assert total == 18          # 故意写成错的结果
+EOF
+
+python -m pytest test_pdb.py -q 2>&1 | grep -E "assert|Error" | head -3
+# 预期：显示实际值（18.33...），说明断言写错
+```
+
+**主动进入调试**：
+
+```bash
+# 方式一：pytest 内置
+python -m pytest test_pdb.py --pdb 2>&1 | tail -5
+# 预期：进入 (Pdb) 提示符，可输入 p total / p i / c 继续
+
+# 方式二：代码里打断点
+python3 - <<'PY'
+import pdb
+def f(x):
+    y = x * 2
+    pdb.set_trace()      # 或 breakpoint()（3.7+）
+    return y + 1
+print(f(3))
+PY
+# 在 (Pdb) 里输入: p y  → 6 ; n → 下一行 ; c → 继续
+```
+
+**pdb 六个命令够用**：`p 表达式`、`n` 下一行、`s` 进入函数、`c` 继续、`l` 看代码、`q` 退出。
+
+### 第 3 步：把测试接进提交流程
+
+```bash
+cat > .gitignore <<'EOF'
+.venv/
+__pycache__/
+.pytest_cache/
+.coverage
+htmlcov/
+EOF
+
+# 一条命令跑全部检查（脚本化）
+cat > check.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source .venv/bin/activate
+python -m pytest -q --cov=. --cov-report=term-missing --cov-fail-under=60
+echo "全部检查通过"
+EOF
+chmod +x check.sh && ./check.sh 2>&1 | tail -4
+# 预期：passed + 覆盖率表 + "全部检查通过"
+```
+
+**`--cov-fail-under`** 把覆盖率变成硬门槛，防"越写越低"。
+
+### 第 4 步：什么该测、什么不该测
+
+| 该测 | 不该测 |
+| --- | --- |
+| 边界（0、空、越界、None） | 第三方库内部 |
+| 异常分支 | 纯表达式（`a+b`） |
+| 业务规则（折扣、校验） | UI 像素级细节 |
+| 数据转换（parse/format） | 时间相关的"今天" |
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 失败断言看不出差在哪 | 断言信息没带期望值与实际值 | 拆分断言，让两边值都出现在失败信息里 |
-| 多个用例重复造同样数据 | 前置准备没抽成 fixture | 提取公共 fixture，用例按名注入 |
-| 新增边界要复制整个测试函数 | 没用参数化 | 输入期望进 parametrize 表，循环跑断言 |
-| 全量用例跑得慢只想测一处 | 未筛选用例 | 用 -k 按关键字或指定文件目录筛选 |
-| 用例里残留断点导致挂起 | breakpoint 未移除 | 提交前清理调试语句，临时调试不入库 |
-| 覆盖率高仍出 bug | 只看行覆盖，漏了分支与异常路径 | 补边界与错误返回用例，不只追覆盖率数字 |
-| fixture 清理未执行 | 没用 yield 分离前后置 | 准备代码放 yield 前，清理放 yield 后 |
-| 装到别的解释器环境找不到 pytest | 未用当前解释器的模块运行 | 用 python -m pytest 绑定环境核对 |
+| `ModuleNotFoundError` | 路径没加/没装 | `pyproject` 或 `pythonpath` |
+| 测试互相影响 | 共享了可变数据 | fixture 改函数级 |
+| 浮点断言失败 | 二进制表示 | `pytest.approx` |
+| 依赖真实时间的用例偶发失败 | 没用 monkeypatch | 固定 time |
+| `--cov` 报 no data | 没装 cov / 路径不对 | `pip install pytest-cov` |
+| 覆盖率虚高 | 只测了顺利路径 | 看 Missing 行号 |
+| `--pdb` 进不去 | 用了 `-q` 且失败被吞 | 直接 `--pdb` 不加 `-q` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **测试里复制粘贴准备代码**
-   现象：多个用例各造一份相同数据，改一处要改多处。
-   原因：前置逻辑没抽 fixture。
-   怎么避免：公共准备与清理写进 fixture，用例按参数注入复用。
+1. **只测"正常路径"**
+   现象：线上被空值打挂。
+   怎么避免：参数化把边界写全。
 
-2. **一组输入写一个测试函数**
-   现象：边界值增多后测试函数堆成一片。
-   原因：没用参数化收纳多组输入。
-   怎么避免：输入期望进 parametrize 表，同一断言循环覆盖。
+2. **测试之间共享数据**
+   现象：单独跑过，一起跑挂。
+   怎么避免：fixture 函数级 + 不用全局可变。
 
-3. **临时断点留在提交代码里**
-   现象：CI 跑到用例挂在调试器等待输入。
-   原因：调试用的 breakpoint 没移除。
-   怎么避免：断点只用于本地定位，提交前清理，调试问题沉淀成断言。
+3. **断言浮点用 `==`**
+   现象：偶发失败。
+   怎么避免：`pytest.approx`。
 
-4. **靠 print 找问题不写回断言**
-   现象：同一类错误反复靠手动看输出发现。
-   原因：临时调试没有固化成自动化用例。
-   怎么避免：定位到的问题补一条可重复跑的断言。
+4. **测了实现细节**
+   现象：重构就挂一堆测试。
+   怎么避免：测行为与输出，不测内部调用顺序。
 
-5. **把覆盖率当质量保证**
-   现象：覆盖率接近满分，线上仍有边界错误。
-   原因：行覆盖不代表分支、异常路径都被验证。
-   怎么避免：覆盖率之外补边界值与错误返回用例，不追求数字好看。
+5. **不写 `--cov-fail-under`**
+   现象：覆盖率一路下滑没人管。
+   怎么避免：设门槛并进 CI。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 会写 test_ 开头的文件与函数，用 assert 表达期望
-[ ] 会写 fixture 做前置准备，用 yield 做后置清理
-[ ] 公共 fixture 放到 conftest.py 供多例复用
-[ ] 会用 parametrize 参数化多组输入与期望
-[ ] 会用 -k 按关键字筛选用例
-[ ] 知道 breakpoint 与 --pdb 用于临时定位，不遗留入库
-[ ] 失败断言信息带得定期望与实际值
-[ ] 理解覆盖率只代表行被执行，不代表分支全覆盖
-[ ] 会补边界值与错误返回路径的用例
-[ ] 有练习目录，敢给一个函数写参数化用例并故意改错观察失败信息
-```
+**要点**
+
+- 断言、单测、调试三者分工明确；
+- pytest 用原生 `assert`，失败自动给 diff；
+- fixture 保证独立，scope 控制生命周期；
+- 参数化覆盖边界，monkeypatch 隔离外部依赖；
+- pdb 六命令足够，覆盖率不是质量。
+
+**练习**
+
+1. 给 `parse_percent` 写 10 个用例，覆盖 6 个合法与 4 个非法输入。
+2. 用 fixture 造一个带 3 条数据的 Store，写 4 个用例验证独立。
+3. 用 `monkeypatch` 固定时间，测一个依赖"当前小时"的函数。
+4. 跑 `--cov` 找出未覆盖行，补一个用例把它覆盖。
+5. 用 `--pdb` 调试一个故意写错的断言，在调试器里打印中间变量。
