@@ -1,178 +1,336 @@
 ---
-title: Flink 与状态管理：checkpoint 与 exactly-once 的条件
+title: Flink 与流式状态：窗口、Watermark 与恰好一次（手把手）
 module: 进阶篇
-summary: 讲清有状态流处理为什么要管状态、checkpoint 怎么拍快照，以及端到端 exactly-once 成立的三个前提。
-minutes: 55
+summary: 从"实时大屏上的数字比实际订单少了一截"讲起，先讲清流处理为什么会乱序、watermark 在等什么、状态存在哪、checkpoint 怎么做到恰好一次，再动手用 Spark 结构化流复现乱序与去重（无需装 Flink），最后用 Docker 起一个 Flink 跑通带 checkpoint 的作业。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：主路线用 PySpark 讲清语义（Java 11/17 即可）。第 C 节的 Flink 需要 Java 11/17 + Docker 或 tgz。
 
+| 系统 | Java | 说明 |
+| --- | --- | --- |
+| Rocky 9 / Alma 9 | `dnf install -y java-17-openjdk-headless` | 推荐 |
+| Rocky 8 / Alma 8 | `dnf install -y java-11-openjdk-headless` | 可用 |
+| CentOS 7 | `yum install -y java-11-openjdk-headless python3` | 可用（Flink 用 tgz） |
+| Ubuntu / Debian | `apt install -y openjdk-17-jre-headless` | 推荐 |
+| Flink（选做） | Docker `flink:1.19-scala_2.12` | 1.19 支持 Java 11/17 |
 
-- 本章属于「bigdata」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| PySpark 3.5 | 见第 1 章第 0 步 |
+| 3GB 内存 | 流作业 + Docker 同时跑 |
 
-把 Flink 流式作业想成一条一直在运转的加工线：每个工序记住之前见过的计数、窗口与状态；机器重启后要能从记住的快照接着算，而不是从头再来。checkpoint 就是周期性给整条加工线拍一致快照，savepoint 是手工留存的版本镜像。本章讲状态后端、快照配置、barrier 对齐、升级迁移与端到端一致性条件，作业 SQL 与窗口定义另有章节。
+```bash
+source ~/bd-venv/bin/activate 2>/dev/null || true
+python3 -c "import pyspark; print(pyspark.__version__)"
+mkdir -p ~/bd-lab/flink && cd ~/bd-lab/flink
+# 预期：3.5.x
+```
 
-一句话定义：本章讲 state backend（HashMap/RocksDB）与增量 checkpoint、`CheckpointConfig` 间隔/超时/`EXACTLY_ONCE`、barrier 对齐与反压、savepoint 与升级、端到端 exactly-once 需要 source 可重放加 sink 幂等或两阶段提交、checkpoint 失败排查。边界：不重复 DataStream API 与窗口函数写法。
+## 一、先弄懂：流的四个基本问题
 
-### 有状态流处理为什么要管状态
+### 问题一：数据为什么乱序
 
-流式作业持续处理无界数据，聚合、去重、会话窗口都依赖历史信息，这些信息存在状态里。故障重启后若状态丢失，计数与窗口全部重算，结果错误且重复。状态管理解决两件事：状态存在哪、多大；故障时如何从一致快照恢复。状态规模随业务增长，后端选型与快照策略直接影响重启恢复速度与资源占用。
+| 原因 | 说明 |
+| --- | --- |
+| 多分区并行产生 | 分区之间没有全局顺序 |
+| 网络与重试 | 先发的消息后到 |
+| 客户端时钟不准 | 事件时间偏差 |
 
-### state backend 与增量 checkpoint
+**推论**：不能"来一条算一条"，必须按**事件时间**分窗口，并允许等待。
 
-HashMap 后端把状态存在 JVM 堆内存，访问快但受堆大小限制，全量快照复制状态。RocksDB 后端把状态存本地磁盘（可配远端增量），支持大状态，代价是访问经过序列化与本地存储。增量 checkpoint 只拍上次快照以来的变更，大状态下缩短快照时长、减少传输；全量快照每次复制全部状态。状态很大时选 RocksDB 加增量，状态小且追求快选 HashMap。后端类型在作业配置里固定，迁移要走 savepoint。
+### 问题二：watermark 在等什么
 
-### checkpoint 配置与一致性级别
+```text
+watermark = 已见最大事件时间 - 允许迟到时长
+窗口 [10:00, 10:05) 在 watermark >= 10:05 时才触发计算
+```
 
-`CheckpointConfig` 设间隔（多久拍一次）、超时（单次快照最长时长）、最小间隔（两次快照缓冲）与一致性级别。`EXACTLY_ONCE` 保证快照里每条记录只算一次；`AT_LEAST_ONCE` 可能重复但快照更快。间隔权衡：太短增加快照压力与反压，太长故障重算范围大。超时过小会把慢快照判失败；最小间隔避免快照堆叠。外部快照保留策略决定失败与取消后快照是否留存。
+| 概念 | 含义 |
+| --- | --- |
+| 事件时间 | 数据里自带的 `ts` |
+| 处理时间 | 机器当前时间 |
+| 允许迟到 | 窗口关掉后还给多久的宽限 |
+| 迟到数据 | watermark 之后到的，默认丢弃，可侧输出收集 |
 
-### barrier 对齐与反压
+### 问题三：状态存在哪
 
-checkpoint 靠插入流中的 barrier 标记划分快照边界：算子收到所有输入分区的 barrier 后对齐，快照自己状态再向下游转发。某工序处理慢形成反压，barrier 对齐被拖住，快照时长拉长甚至超时。反压来源：下游算子慢、外部写入阻塞、状态访问慢或资源不足。看作业背压指标与各算子忙闲定位卡点；反压不解决，checkpoint 反复失败，作业最终不稳。
+| 类型 | 例子 | 存储 |
+| --- | --- | --- |
+| Keyed State | 每个用户最近一次登录 | 内存 + RocksDB |
+| Operator State | Kafka 消费 offset | 内存 + checkpoint |
+| 窗口状态 | 5 分钟内的累加值 | 内存，窗口结束清理 |
 
-### savepoint 与版本升级
+### 问题四：恰好一次靠什么
 
-savepoint 是手工触发的快照，用于版本升级、迁移后端、调整并行度或备份回滚。从 savepoint 启动作业可恢复对应状态；升级 Flink 版本或改状态结构时，用 savepoint 迁移，避免直接换集群丢状态。改算子并行度、重分区后从 savepoint 恢复，状态按新布局重分配。savepoint 路径与保留策略在部署时规划，升级前先留一份可用镜像。
+```text
+源端可回放（Kafka offset）+ 状态快照（checkpoint）+ 目标端幂等/事务
+= 端到端恰好一次
+```
 
-### 端到端 exactly-once 条件
+| 语义 | 含义 | 代价 |
+| --- | --- | --- |
+| at-most-once | 可能丢 | 最低 |
+| at-least-once | 可能重 | 低 |
+| exactly-once | 不丢不重 | 需 checkpoint + 幂等 |
 
-Flink 内部 checkpoint 保证算子状态一致，但端到端还要求两头：source 可重放（故障后能从快照对应位置重读记录，如带偏移量的消息队列）；sink 要么幂等（重复写不产生重复结果），要么支持两阶段提交（随 checkpoint 事务提交）。只满足内部一致性，下游写入仍可能重复或丢数据。三者齐备：可重放 source、一致状态后端、幂等/事务 sink，端到端 exactly-once 才成立。
+## 二、动手 A：乱序 + watermark + 去重（PySpark）
 
-## 二、动手：带 keyed state 的 WordCount，开 checkpoint 并观察恢复
+### 第 1 步：造带乱序的输入
 
-1. 配置状态后端与 checkpoint：
+```bash
+mkdir -p data/in data/out data/ckpt
+cat > gen_late.py <<'PY'
+import json, os, time, random
 
-大状态选 RocksDB 增量，小状态选 HashMap；间隔超时按规模定。
+os.makedirs('data/in', exist_ok=True)
+random.seed(7)
+base = 1_700_000_000  # 固定基准秒
+rows = []
+for i in range(30):
+    # 事件时间递增，但故意打乱写入顺序
+    rows.append({'uid': f'u{i % 5}', 'order_id': f'o{i}', 'amt': 10 + i,
+                 'event_time': base + i * 10})
 
-```java
-// 环境配置片段
-StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
-env.setStateBackend(new EmbeddedRocksDBBackend(env.getConfiguration()));
-env.getCheckpointConfig().setCheckpointInterval(60_000);
-env.getCheckpointConfig().setCheckpointTimeout(10_000);
-env.getCheckpointConfig().setMinPauseBetweenCheckpoints(30_000);
-env.getCheckpointConfig().setCheckpointingMode(CheckpointingMode.EXACTLY_ONCE);
+for batch in range(3):
+    random.shuffle(rows)
+    path = f'data/in/part-{int(time.time())}-{batch}.json'
+    with open(path, 'w', encoding='utf-8') as f:
+        for r in rows:
+            f.write(json.dumps(r) + '\n')
+    print('写入', path, flush=True)
+    time.sleep(2)
+PY
+python3 gen_late.py > gen.log 2>&1 &
+sleep 3
+head -2 data/in/part-*.json | head -4
+# 预期：能看到 event_time 不连续（乱序）
+```
+
+### 第 2 步：按事件时间开窗 + watermark
+
+```bash
+cat > window_job.py <<'PY'
+from pyspark.sql import SparkSession, functions as F
+
+spark = (SparkSession.builder.appName('wm').master('local[2]')
+         .config('spark.sql.shuffle.partitions', '2').getOrCreate())
+spark.sparkContext.setLogLevel('ERROR')
+
+schema = 'uid STRING, order_id STRING, amt INT, event_time LONG'
+df = (spark.readStream.schema(schema).json('data/in')
+      .withColumn('ts', F.to_timestamp(F.from_unixtime('event_time'))))
+
+# 允许迟到 20 秒；10 秒一个窗口
+agg = (df.withWatermark('ts', '20 seconds')
+        .groupBy(F.window('ts', '10 seconds'), 'uid')
+        .agg(F.count('*').alias('orders'), F.sum('amt').alias('amt')))
+
+q = (agg.writeStream.outputMode('update')
+        .format('console').option('truncate', 'false')
+        .option('checkpointLocation', 'data/ckpt/wm')
+        .trigger(processingTime='2 seconds').start())
+q.awaitTermination(18); q.stop(); spark.stop()
+PY
+rm -rf data/ckpt/wm
+python3 window_job.py 2>&1 | grep -E 'Batch|window|uid' | head -12
+# 预期：出现若干窗口行，window 字段是 [开始, 结束)
+```
+
+### 第 3 步：去重（同一个 order_id 只算一次）
+
+```bash
+cat > dedup.py <<'PY'
+from pyspark.sql import SparkSession, functions as F
+
+spark = (SparkSession.builder.appName('dedup').master('local[2]')
+         .config('spark.sql.shuffle.partitions', '2').getOrCreate())
+spark.sparkContext.setLogLevel('ERROR')
+
+schema = 'uid STRING, order_id STRING, amt INT, event_time LONG'
+df = (spark.readStream.schema(schema).json('data/in')
+      .withColumn('ts', F.to_timestamp(F.from_unixtime('event_time'))))
+
+deduped = df.withWatermark('ts', '20 seconds').dropDuplicates(['order_id'])
+
+q = (deduped.groupBy('uid').agg(F.count('*').alias('n'))
+     .writeStream.outputMode('complete').format('console')
+     .option('checkpointLocation', 'data/ckpt/dedup')
+     .trigger(processingTime='2 seconds').start())
+q.awaitTermination(15); q.stop()
+
+total = 0
+import os
+for name in os.listdir('data/in'):
+    total += sum(1 for _ in open('data/in/' + name, encoding='utf-8'))
+print('输入文件总行数：', total)
+spark.stop()
+PY
+rm -rf data/ckpt/dedup
+python3 dedup.py 2>&1 | grep -E 'uid|Batch|总行数' | tail -10
+# 预期：各 uid 的 n 之和 = 30（输入 90 行，order_id 只有 30 个，去重后 30）
+```
+
+| 手段 | 语义 | 边界 |
+| --- | --- | --- |
+| `dropDuplicates` + watermark | 窗口内去重 | 超出 watermark 的重复无法识别 |
+| 幂等写（主键覆盖） | 端到端去重 | 需要目标端支持 upsert |
+| 布隆/Redis 标记 | 跨窗口去重 | 需外部存储，注意过期 |
+
+## 三、动手 B：状态与 checkpoint 的实证
+
+### 第 1 步：看 checkpoint 目录里到底存了什么
+
+```bash
+ls -R data/ckpt/dedup | head -20
+cat data/ckpt/dedup/commits/* 2>/dev/null | head -3
+# 预期：offsets/、commits/、metadata、state/ 等目录；commits 里是批次号
+```
+
+| 目录 | 作用 |
+| --- | --- |
+| `offsets/` | 每批消费到哪（源端进度） |
+| `commits/` | 哪些批已完成（幂等提交） |
+| `state/` | 算子状态快照 |
+| `metadata` | 版本与作业 id |
+
+### 第 2 步：重启不重复（强杀再起）
+
+```bash
+rm -rf data/ckpt/dedup
+python3 dedup.py > d1.log 2>&1 &
+DPID=$!
+sleep 8
+kill -9 $DPID 2>/dev/null; echo "已强杀"
+sleep 1
+python3 dedup.py > d2.log 2>&1
+grep -c 'Batch' d2.log
+# 预期：重启后继续跑（不报错、不从头重复消费），Batch 从上次之后继续
+```
+
+**对比实验**：删掉 `data/ckpt/dedup` 再跑一次，观察"从头消费"的差异：
+
+```bash
+rm -rf data/ckpt/dedup
+python3 dedup.py 2>&1 | grep -E 'uid|Batch' | head -4
+# 预期：重新从最早数据开始（说明 checkpoint 是进度的唯一凭据）
+```
+
+### 第 3 步：状态大小与 TTL
+
+| 配置 | 作用 | 建议 |
+| --- | --- | --- |
+| watermark | 决定窗口状态何时清理 | 按业务允许迟到设 |
+| `dropDuplicates` 的 watermark | 去重状态保留多久 | 别设太大 |
+| Flink `state.ttl` | 键控状态过期 | 必须设，否则无限增长 |
+| RocksDB 状态后端 | 大状态落盘 | 状态 > 内存时用 |
+
+```bash
+echo "铁律：任何带状态的操作都必须有清理机制，否则跑一周就 OOM。"
+# 预期：打印铁律
+```
+
+## 四、动手 C：真 Flink 跑一个带 checkpoint 的作业（选做）
+
+### 第 1 步：起 Flink
+
+```bash
+docker run -d --name flink-jm -p 8081:8081 flink:1.19-scala_2.12 jobmanager
+docker run -d --name flink-tm --link flink-jm:jobmanager flink:1.19-scala_2.12 taskmanager
+sleep 8
+curl -s http://127.0.0.1:8081/overview | head -c 300; echo
+# 预期：返回 JSON，含 taskmanagers=1、slots-total 等
+```
+
+### 第 2 步：提交一个自带 checkpoint 的示例作业
+
+```bash
+docker exec -it flink-jm bash -lc '
+  cd /opt/flink
+  ./bin/flink run -d \
+    -c org.apache.flink.streaming.examples.socket.SocketWindowWordCount \
+    examples/streaming/SocketWindowWordCount.jar --port 9999
+  sleep 3
+  ./bin/flink list
+'
+# 预期：Running Jobs 里出现 SocketWindowWordCount
 ```
 
 ```bash
-# 查看作业 checkpoint 配置与最近快照
-flink list
-flink info <job>
+docker exec -it flink-jm bash -lc '
+  ./bin/flink savepoint $(./bin/flink list | grep -oE "[0-9a-f]{32}") /tmp/sp
+' 2>/dev/null || echo "job id 提取失败时，手动复制 flink list 里的 id"
+# 预期：触发 savepoint 成功（这就是"状态快照"）
 ```
 
-2. 写带 keyed state 的作业：
+### 第 3 步：Flink 与 Spark 流的分工
 
-按 key 聚合计数，状态由后端托管。
-
-```java
-DataStream<String> text = env.addSource(kafkaSource);
-text.flatMap((line, out) -> ...)
-  .keyBy(word -> word)
-  .process(new CountFunction())
-  .addSink(redisSink);
-```
-
-```text
-# CountFunction 用 ValueState 存每词计数
-# 故障重启后从快照恢复计数，不从头重算
-```
-
-3. 观察 barrier 对齐与反压：
-
-在 Web UI 或指标看各算子忙闲与快照时长。
+| 维度 | Flink | Spark Structured Streaming |
+| --- | --- | --- |
+| 延迟 | 毫秒–秒 | 秒级（微批） |
+| 状态 | 一等公民（TTL、RocksDB） | 支持但较弱 |
+| 事件时间 | 原生 | 支持 |
+| 生态 | 流为主 | 批流统一、SQL/ML 强 |
+| 学习成本 | 高 | 中 |
+| 选型建议 | 低延迟、复杂状态 | 已有 Spark 栈、准实时 |
 
 ```bash
-# 作业指标：背压、busy、checkpoint 持续时间
-flink list -r
+echo "选型口诀：延迟到秒就够 → Spark；要毫秒或复杂状态机 → Flink。"
+# 预期：打印口诀
 ```
 
-```text
-# 排查方向
-# 某算子 busy 高、其他空闲 -> 下游或该算子卡点
-# checkpoint 时长逐次拉长 -> 反压或状态增长，先定位慢算子
-```
-
-4. 留 savepoint 做升级迁移：
-
-升级前触发 savepoint，从镜像恢复。
-
-```bash
-# 触发 savepoint
-flink savepoint <job-id> /flink/savepoints
-# 从 savepoint 启动
-flink run -s /flink/savepoints/<dir> job.jar
-```
-
-升级 Flink 版本或调整并行度后，按新布局从 savepoint 恢复状态。
-
-5. 核对端到端一致性条件：
-
-确认 source 可重放、sink 幂等或两阶段提交。
-
-```text
-# 条件核对
-# source：消息队列记录偏移量，故障后可从快照位置重读
-# sink：幂等写入去重，或开启两阶段提交随 checkpoint 提交
-# 缺任一条件，端到端只能做到至少一次
-```
-
-## 三、判据表
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| checkpoint 反复超时失败 | 反压拖住 barrier 对齐，或状态增长过快 | 看算子 busy/背压与快照时长，定位慢算子 |
-| 大状态下快照很慢 | 用了全量快照或 HashMap 后端 | 评估 RocksDB 增量 checkpoint，核对状态规模 |
-| 重启后计数从头算起 | 快照未生效或 source 偏移未对齐 | 查 checkpoint 配置与 source 可重放位置 |
-| 升级后状态丢或对不上 | 未从 savepoint 迁移，后端/结构变更直接换 | 用升级前 savepoint 恢复，核对状态布局 |
-| 下游出现重复结果 | sink 非幂等且未开两阶段提交 | 核对 sink 写入方式，补幂等或事务提交 |
-| 快照间隔过短堆叠 | 最小间隔与超时配置不合理 | 调大 minPause 与间隔，降低快照压力 |
-| 小状态作业状态受限 | 误用 RocksDB 大状态后端 | 小状态可换 HashMap 后端减访问开销 |
+| 窗口结果一直不出 | watermark 未推进 | 输入事件时间是否停滞 |
+| 迟到数据丢失 | 超出允许迟到 | 加大 watermark 或侧输出 |
+| 重启后重复 | 无 checkpoint/幂等 | `checkpointLocation` |
+| 状态越来越大 | 没设 TTL/水位 | 状态后端指标 |
+| Flink 作业重启丢状态 | 没配 checkpoint 目录 | `state.checkpoints.dir` |
+| 数字比实际少 | 窗口未关 + 只看了 update | 等 watermark 推进后再看 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **只开内部 checkpoint 就宣称端到端精确一次**
-   现象：下游重复写或丢数据，结果对不上。
-   原因：缺可重放 source 与幂等/事务 sink。
-   怎么避免：三个条件齐备再承诺 exactly-once，缺一则按至少一次处理。
+1. **用处理时间当事件时间**
+   现象：补数据/重放时结果全变。
+   怎么避免：用数据里的 `ts`。
 
-2. **大状态用全量快照**
-   现象：快照时长逐次拉长，反压下频繁超时。
-   原因：HashMap 后端或未启用增量 checkpoint。
-   怎么避免：大状态选 RocksDB 增量，只拍变更部分。
+2. **watermark 设成 0**
+   现象：乱序数据全丢。
+   怎么避免：按真实迟到分布设（P99 迟到时长）。
 
-3. **反压不治理任由 checkpoint 失败**
-   现象：快照反复超时，作业稳定性下降。
-   原因：慢算子阻塞 barrier 对齐，未先定位卡点。
-   怎么避免：按 busy/背压指标找到慢算子，先解反压再调快照参数。
+3. **不设状态 TTL**
+   现象：跑几天状态爆内存。
+   怎么避免：所有 keyed state 设过期。
 
-4. **升级不用 savepoint 直接换集群**
-   现象：状态丢失，聚合与窗口从头重算。
-   原因：版本或结构变更未走快照迁移。
-   怎么避免：升级前触发 savepoint，从镜像恢复到新作业。
+4. **把 checkpoint 放本地临时盘**
+   现象：容器重建后进度全丢。
+   怎么避免：放对象存储/HDFS。
 
-5. **快照间隔压得太短**
-   现象：快照互相堆叠，资源被快照占用，业务处理被挤压。
-   原因：间隔与最小间隔没留缓冲。
-   怎么避免：按状态规模设间隔与 minPause，超时给足慢快照余量。
+5. **以为 exactly-once 只靠框架**
+   现象：源可回放但目标重复写。
+   怎么避免：目标端幂等或事务。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 理解有状态流处理为何要状态快照与故障恢复
-[ ] 按状态规模选 HashMap 或 RocksDB 后端，大状态用增量 checkpoint
-[ ] CheckpointConfig 间隔、超时、最小间隔与一致性级别配置合理
-[ ] 作业按 EXACTLY_ONCE 配置，快照边界由 barrier 对齐划分
-[ ] 能通过算子 busy/背压指标定位反压卡点
-[ ] 快照时长拉长先查反压与状态增长，不只调超时
-[ ] 升级、调并行度、迁后端前触发 savepoint 并从镜像恢复
-[ ] source 记录偏移量可重放，故障后能从快照位置重读
-[ ] sink 幂等去重或支持两阶段提交，随 checkpoint 事务落地
-[ ] 端到端 exactly-once 三条件齐备才承诺精确一次
-```
+**要点**
+
+- 乱序是常态，必须按事件时间 + watermark 处理；
+- watermark 是"我愿意等多久"的承诺，超时数据默认丢弃；
+- 状态必须有清理机制（watermark / TTL）；
+- 端到端恰好一次 = 可回放源 + checkpoint + 幂等写；
+- Flink 强在低延迟与复杂状态，Spark 强在批流统一。
+
+**练习**
+
+1. 把 watermark 从 20 秒改成 5 秒，观察窗口结果差异。
+2. 把 `gen_late.py` 的乱序幅度加大（跨 3 个窗口），记录丢了多少条。
+3. 删掉 checkpoint 连跑两次 `dedup.py`，比较两次输出。
+4. 在 Flink 里触发 savepoint 后重启作业，确认状态恢复。
+5. 用一句话说明：为什么"处理时间窗口"在补数据场景下不可靠。

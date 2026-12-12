@@ -1,215 +1,353 @@
 ---
-title: OLAP 选型与调优：ClickHouse、Doris 与物化视图
+title: OLAP 选型与调优：列存、ClickHouse 与物化视图（手把手）
 module: 进阶篇
-summary: 讲清列存与 MPP 为什么快，ClickHouse 与 Doris 模型取舍，以及物化视图加速原理和调优顺序。
-minutes: 55
+summary: 从"报表页转 40 秒，业务天天催"讲起，先讲清列存为什么比行存快、MPP 怎么并行、ClickHouse 与 Doris 各自适合谁，再动手用 DuckDB 亲测行存 vs 列存的差距、用分区与排序键把查询压到 1 秒内，并用物化视图消除重复计算。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：主路线用 **DuckDB**（列存、单文件、无服务），ClickHouse 放第 C 节用 Docker 做对照。
 
+| 系统 | DuckDB | ClickHouse（选做） |
+| --- | --- | --- |
+| Rocky 9 / Alma 9 | `pip install duckdb` | Docker 或 rpm 仓库 |
+| Rocky 8 / Alma 8 | `pip install duckdb` | Docker |
+| CentOS 7 | `pip install duckdb` | 建议 Docker（rpm 源已难用） |
+| Ubuntu / Debian | `pip install duckdb` | `apt install clickhouse-server`（官方仓库） |
 
-- 本章属于「bigdata」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
-
-OLAP 引擎快，不是因为机器更快，而是把按列读、向量化算、分区裁剪做成了默认路径，让查询尽量少碰磁盘上无关的数据。业务库 OLTP 面向单行读写，按行组织数据；分析查询通常只碰少数几列、扫大量行、做聚合。列存把同一列的数据连续存放，查询时只读涉及的列，配合高压缩比降低 IO；MPP 大规模并行处理把数据分片到多节点并行计算，各节点独立扫描本地分片再汇总。本章讲列存与 MPP 原理、ClickHouse 与 Doris 模型取舍、物化视图加速原理和调优顺序；具体建表 DDL 细节以引擎版本文档为准。
-
-### 列存与向量化为什么快
-
-```
-行存：一行所有字段连续，取某一列要跳过整行的其他字段
-列存：同一列连续存放，只读目标列（列裁剪）
-压缩：同列数据类型一致、重复度高，压缩率远高于行存
-向量化：按批 block 处理一列数据，减少逐行函数调用与分支开销
-分区裁剪：查询条件命中分区表达式时，直接跳过无关分区目录
-```
-
-查询只 select 两三列却扫了全表，先检查是否按列存组织；聚合慢到不可接受，先看扫描字节数与分区裁剪是否生效，再谈调参数。
-
-### ClickHouse：MergeTree 家族与排序键、分区键
-
-```
-分区键 PARTITION BY：数据按分区物理切开，是裁剪的第一级单位（常见按天）
-排序键 ORDER BY：分区内数据按排序键有序存放，决定稀疏索引
-稀疏索引：每个数据块记一条排序键边界，定位时先二分索引再进数据块
-跳数索引：在排序键之外为特定列补充过滤能力
-```
-
-排序键决定稀疏索引的可用性。WHERE 条件里出现排序键前缀，才能利用有序性跳过数据块；条件只命中排序键后面的列或完全无关的列，索引帮不上忙，只能扫分区内数据。分区键切得太细会产生大量小部件，反而拖慢合并与查询；切得太粗又失去裁剪收益。MergeTree 家族按场景变体：基础表适用于不可更新的日志明细，带合并语义的家族表用于去重与覆盖更新。
-
-### Doris：三种数据模型与分区分桶
-
-| 模型 | 写入语义 | 适用 | 主要边界 |
-| --- | --- | --- | --- |
-| Duplicate（明细模型） | 追加写入，不去重 | 日志、明细流水 | 重复数据需查询时去重 |
-| Aggregate（聚合模型） | 按 key 预聚合，写入即合并 | 指标汇总、固定维度聚合 | 维度变更不灵活，不支持明细回溯 |
-| Unique（主键模型） | 按主键 upsert，覆盖旧值 | 需要主键更新的业务表 | 高频 upsert 有合并成本 |
-
-Doris 数据先按分区切分，分区内再按分桶键 hash 到 tablet，桶数决定并行度；分桶键要兼顾数据均匀与查询过滤条件。
-
-### 两者适用与不适用的场景
-
-```
-ClickHouse 擅长：大宽表分析、日志埋点扫描、聚合速度快、宽表 join 可接受
-  不擅长：高频点更新、行级 upsert、多表复杂 join、强事务写入
-
-Doris 擅长：主键 upsert 业务报表、实时写入与查询兼顾、多维聚合、join 较复杂
-  不擅长：超宽表极致扫描性能、超大单表纯日志堆叠时的资源占用
-
-共同边界：两者都不是 OLTP，不承担单行事务与强一致在线交易
-```
-
-需求是进来一条更新一条、按主键查最新状态，优先评估 Unique 模型；需求是海量明细扫描后做聚合，优先评估列存扫描型引擎。拿不准时用真实数据规模做基准测试，而不是凭文档对比下结论。
-
-### 物化视图与 Rollup 加速原理
-
-```
-加速原理：按常用聚合维度提前算好结果，查询命中时直接读预聚合数据，避免现场扫描明细
-Rollup（Doris）：基于基表建的上层聚合索引，按指定维度排序聚合
-物化视图（ClickHouse）：从源表计算后落到新表，写入随源表同步
-```
-
-命中条件：查询的分组维度与指标被预聚合覆盖；查询条件能命中视图或 rollup 的排序与分区；引擎查询规划器判定走预聚合比现场算更优。未命中时回退扫基表，视图本身不加速。物化视图不是建得越多越好，每个视图都占用存储并增加写入合并成本。
-
-### 调优顺序：先建模，再索引，最后参数
-
-```
-① 建模：粒度、分区键、排序键或分桶键、表模型是否匹配查询模式
-② 索引：跳数索引、物化视图或 rollup 是否覆盖高频过滤与聚合
-③ 参数：并发、内存、合并策略等参数，前两步没做好时调参数收益有限
-```
-
-先建模再索引最后参数；排序键分区键不合理时，堆内存与并发参数救不回来。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 说明 |
 | --- | --- |
-| 列存 | 同列连续存放，只读目标列，压缩率高 |
-| MPP | 数据分片多节点并行扫描再汇总 |
-| 分区键 | 数据物理切开的第一级裁剪单位 |
-| 排序键 | 分区内有序存放，决定稀疏索引 |
-| 稀疏索引 | 每数据块一条边界，先二分再进块 |
-| 分桶键 | 分区内 hash 到 tablet，决定并行度 |
-| 物化视图 | 预聚合结果落表，命中时免扫明细 |
-| 跳数索引 | 排序键之外为特定列补过滤能力 |
-
-合格 OLAP 选型与把分析引擎当交易库的差别在模型匹配、键设计、索引覆盖、视图命中、调优顺序：
-
-- 合格：表模型匹配写入模式，分区键对应高频时间过滤，排序键前缀覆盖高频维度，跳数索引补过滤列，视图覆盖真实高频查询，建模优先再索引最后参数。
-- 不合格：先调参数再看建模，排序键按直觉长堆，分区按小时切过细，把 OLAP 当 OLTP，物化视图批量乱建。
-
-**底线：列存加向量化加分区裁剪是快的默认路径；排序键前缀决定稀疏索引能否跳过数据块；分区粒度避免过细产生小部件；明细追加、预聚合、主键 upsert 按写入模式选模型；物化视图覆盖高频查询并核对命中；调优先建模再索引最后参数；OLAP 不承担单行事务与强一致交易。**
-
-## 二、动手：ClickHouse 建按天分区、按（城市，时间）排序的表，用 EXPLAIN 观察裁剪
-
-1. 建示意表并灌入演示数据：
-
-```sql
--- ClickHouse 方言：按天分区，分区内按 (city_id, event_time) 排序
-CREATE TABLE lab_city_event (
-    city_id    String,
-    event_time DateTime,
-    user_id    String,
-    event_type String,
-    amount     UInt64
-)
-ENGINE = MergeTree
-PARTITION BY toDate(event_time)
-ORDER BY (city_id, event_time)
-SETTINGS index_granularity = 8192;
-
-INSERT INTO lab_city_event VALUES
-('bj', '2026-11-30 10:00:01', 'u1', 'pay', 120),
-('bj', '2026-11-30 10:05:00', 'u2', 'pay', 80),
-('sjz','2026-11-30 10:02:00', 'u3', 'view', 0),
-('bj', '2026-11-29 09:30:00', 'u4', 'pay', 200);
-```
-
-2. 观察分区裁剪与排序键命中：
-
-```sql
-EXPLAIN PLAN
-SELECT city_id, sum(amount)
-FROM lab_city_event
-WHERE event_time >= '2026-11-30 00:00:00'
-  AND event_time <  '2026-12-01 00:00:00'
-  AND city_id = 'bj'
-GROUP BY city_id;
-```
-
-3. 观察非排序键前缀列的索引局限：
-
-```sql
-EXPLAIN PLAN
-SELECT count()
-FROM lab_city_event
-WHERE event_type = 'view';
-```
-
-4. 客户端连接执行（占位域名）：
+| DuckDB 1.x | 本章主力 |
+| 4GB 内存 / 2GB 磁盘 | 造 500 万行数据 |
+| Docker（选做） | 跑真 ClickHouse |
 
 ```bash
-# clickhouse-client --host ch-1.lab --query "EXPLAIN PLAN SELECT ..."
+source ~/bd-venv/bin/activate 2>/dev/null || true
+python3 -c "import duckdb; print('duckdb', duckdb.__version__)"
+mkdir -p ~/bd-lab/olap && cd ~/bd-lab/olap
+# 预期：duckdb 1.x
 ```
 
-观察点：第一条 plan 出现按 toDate(event_time) 的分区过滤，城市条件利用 ORDER BY 前缀跳过数据块；第二条按 event_type 过滤，排序键不覆盖该列，看不到对应索引裁剪，只能靠扫描判断。
+## 一、先弄懂：为什么列存快
 
-## 三、判据表
+### 行存 vs 列存
+
+| 维度 | 行存（MySQL） | 列存（ClickHouse/DuckDB） |
+| --- | --- | --- |
+| 存储 | 一行连续 | 一列连续 |
+| 适合 | 点查、事务 | 扫描聚合 |
+| 压缩 | 差（类型混杂） | 好（同类型连续） |
+| 读取 | 读整行 | 只读用到的列 |
+
+**一句话**：分析查询只碰几列、要扫几百万行——列存正好只读那几列。
+
+### 为什么列存能压得狠
+
+| 手段 | 效果 |
+| --- | --- |
+| 同类型连续 | 字典编码、RLE |
+| 排序后局部性 | delta 编码、min-max 跳块 |
+| 分区裁剪 | 直接跳过不相关文件/块 |
+| 向量化执行 | 一次算 1024 行，少分支 |
+
+### MPP 与单机的区别
+
+| 形态 | 并行方式 | 代表 |
+| --- | --- | --- |
+| 单机多核 | 线程级并行 | DuckDB、ClickHouse 单节点 |
+| MPP | 多节点分片 + 汇总 | Doris、StarRocks、Greenplum |
+| 湖上查询 | 存算分离 | Trino、Spark SQL |
+
+### 选型的四个问题
+
+| 问题 | 影响选择 |
+| --- | --- |
+| 数据量多大？ | TB 以下单机够用 |
+| 要多快？ | 亚秒级 → ClickHouse/Doris |
+| 要不要更新/删除？ | 频繁更新 → Doris（Unique 模型）/PG |
+| 团队会什么？ | 没人维护就别上 MPP |
+
+## 二、动手 A：亲手测出行存与列存的差距
+
+### 第 1 步：造 500 万行并写两种格式
+
+```bash
+cat > gen_big.py <<'PY'
+import duckdb, time
+con = duckdb.connect('olap.duckdb')
+con.execute("DROP TABLE IF EXISTS events")
+con.execute("""
+CREATE TABLE events AS
+SELECT
+  i AS id,
+  (i % 1000) AS user_id,
+  ['太原','石家庄','北京','上海'][CAST(floor(random()*4) AS INT)+1] AS city,
+  ['click','view','buy','refund'][CAST(floor(random()*4) AS INT)+1] AS action,
+  round(random()*500, 2) AS amount,
+  DATE '2026-01-01' + CAST((i % 300) AS INT) AS dt
+FROM range(0, 5000000) t(i)
+""")
+print('行数:', con.execute("SELECT count(*) FROM events").fetchone()[0])
+t = time.time()
+con.execute("COPY events TO 'events.parquet' (FORMAT PARQUET)")
+print('写 parquet 耗时 %.1fs' % (time.time()-t))
+PY
+python3 gen_big.py
+ls -lh events.parquet
+# 预期：5000000 行；parquet 体积通常几十 MB
+```
+
+### 第 2 步：对比"行存式读取"与"列存式读取"
+
+```bash
+cat > scan_cmp.py <<'PY'
+import duckdb, time
+
+# ① 模拟行存：把所有列都物化出来（相当于 SELECT *）
+con = duckdb.connect('olap.duckdb')
+t = time.time()
+n = con.execute("SELECT count(*) FROM (SELECT * FROM 'events.parquet')").fetchone()[0]
+print(f'读全部列: {n} 行 {time.time()-t:.2f}s')
+
+# ② 列存优势：只读 city + amount
+t = time.time()
+r = con.execute("SELECT city, sum(amount) FROM 'events.parquet' GROUP BY city ORDER BY 2 DESC").fetchall()
+print(f'只读两列: {time.time()-t:.2f}s ->', r)
+
+# ③ 加过滤：分区/排序键的价值
+t = time.time()
+r = con.execute("SELECT count(*), sum(amount) FROM 'events.parquet' WHERE dt >= DATE '2026-10-01'").fetchall()
+print(f'带日期过滤: {time.time()-t:.2f}s ->', r)
+con.close()
+PY
+python3 scan_cmp.py
+# 预期：三者耗时依次下降/接近；只读两列明显快于读全部列
+```
+
+| 观察点 | 结论 |
+| --- | --- |
+| 读全部列 vs 读两列 | 列裁剪真实生效 |
+| 带过滤 vs 全表 | 谓词下推 + 跳块 |
+| 压缩后体积 | 列存通常 3–10 倍压缩 |
+
+### 第 3 步：看执行计划
+
+```bash
+python3 - <<'PY'
+import duckdb
+con = duckdb.connect('olap.duckdb')
+print(con.execute("EXPLAIN SELECT city, sum(amount) FROM 'events.parquet' GROUP BY city").fetchdf().to_string(index=False)[:1200])
+con.close()
+PY
+# 预期：计划里出现 PARQUET_SCAN（带 projection/filters）、HASH_GROUP_BY
+```
+
+## 三、动手 B：分区、排序键与物化视图
+
+### 第 1 步：按日期分区重写（Hive 风格）
+
+```bash
+cat > partition_write.py <<'PY'
+import duckdb, time
+con = duckdb.connect('olap.duckdb')
+t = time.time()
+con.execute("""
+COPY (SELECT * FROM events)
+TO 'events_part' (FORMAT PARQUET, PARTITION_BY (dt), OVERWRITE_OR_IGNORE)
+""")
+print('分区写耗时 %.1fs' % (time.time()-t))
+PY
+python3 partition_write.py
+find events_part -name '*.parquet' | wc -l
+du -sh events_part
+# 预期：约 300 个分区文件；总体积与单文件相近或更小
+```
+
+### 第 2 步：分区裁剪带来的提升
+
+```bash
+cat > partition_scan.py <<'PY'
+import duckdb, time
+con = duckdb.connect('olap.duckdb')
+
+def bench(sql, label):
+    t = time.time()
+    r = con.execute(sql).fetchall()
+    print(f'{label}: {time.time()-t:.3f}s -> {r}')
+
+bench("SELECT count(*) FROM 'events.parquet' WHERE dt = DATE '2026-10-05'", '单文件全扫')
+bench("SELECT count(*) FROM 'events_part/*/*.parquet' WHERE dt = DATE '2026-10-05'", '分区目录裁剪')
+con.close()
+PY
+python3 partition_scan.py
+# 预期：分区裁剪明显更快（只读 1 个文件而不是扫全部）
+```
+
+### 第 3 步：物化视图 / 预聚合物化表
+
+```bash
+cat > mv.py <<'PY'
+import duckdb, time
+con = duckdb.connect('olap.duckdb')
+
+# 预聚合：城市 × 月
+t = time.time()
+con.execute("DROP TABLE IF EXISTS mv_city_month")
+con.execute("""
+CREATE TABLE mv_city_month AS
+SELECT city, date_trunc('month', dt) AS m,
+       count(*) AS cnt, sum(amount) AS amt
+FROM events GROUP BY 1,2
+""")
+print('构建物化表 %.1fs' % (time.time()-t))
+
+t = time.time()
+r1 = con.execute("SELECT city, sum(amount) FROM events WHERE dt >= DATE '2026-09-01' GROUP BY city ORDER BY 2 DESC").fetchall()
+print(f'走明细: {time.time()-t:.3f}s', r1)
+
+t = time.time()
+r2 = con.execute("SELECT city, sum(amt) FROM mv_city_month WHERE m >= DATE '2026-09-01' GROUP BY city ORDER BY 2 DESC").fetchall()
+print(f'走物化: {time.time()-t:.3f}s', r2)
+con.close()
+PY
+python3 mv.py
+# 预期：两者结果一致（允许小数误差），物化表明显更快
+```
+
+| 手段 | 加速原理 | 代价 |
+| --- | --- | --- |
+| 分区 | 少读文件 | 小文件变多 |
+| 排序键/主键 | 跳块、压缩更好 | 写入要排序 |
+| 物化视图 | 直接读结果 | 需刷新、占空间 |
+| 预聚合表 | 同上 | 粒度固定 |
+
+### 第 4 步：调优顺序（不要一上来就加机器）
+
+| 顺序 | 动作 | 典型收益 |
+| --- | --- | --- |
+| 1 | 只查需要的列 | 大 |
+| 2 | 加时间过滤 + 分区 | 大 |
+| 3 | 调排序键/主键 | 中 |
+| 4 | 预聚合/物化视图 | 大（重复查询） |
+| 5 | 加内存/加节点 | 最后考虑 |
+
+## 四、动手 C：真 ClickHouse 对照（选做）
+
+### 第 1 步：起 ClickHouse
+
+```bash
+docker run -d --name ch -p 8123:8123 -p 9000:9000 \
+  -e CLICKHOUSE_PASSWORD='Lab-Pass-2026!' clickhouse/clickhouse-server:24.3
+sleep 10
+curl -s "http://127.0.0.1:8123/ping"
+# 预期：Ok.
+```
+
+### 第 2 步：建表并导入同一份 parquet
+
+```bash
+curl -s "http://127.0.0.1:8123/?user=default&password=Lab-Pass-2026!" --data-binary "
+CREATE TABLE IF NOT EXISTS events (
+  id UInt64, user_id UInt32, city LowCardinality(String),
+  action LowCardinality(String), amount Float64, dt Date
+) ENGINE = MergeTree
+PARTITION BY toYYYYMM(dt)
+ORDER BY (city, dt)
+"
+echo "建表完成"
+
+# 用 clickhouse-client 从 parquet 导入（容器内执行）
+docker exec -i ch clickhouse-client --password 'Lab-Pass-2026!' -q \
+  "INSERT INTO events SELECT * FROM file('events.parquet')" 2>/dev/null \
+  || echo "容器内没有 parquet 文件时，用 clickhouse-client --query 'INSERT ... FORMAT Parquet' 从 stdin 导入"
+# 预期：建表成功；导入方式二选一
+```
+
+### 第 3 步：同一查询对比
+
+```bash
+docker exec -i ch clickhouse-client --password 'Lab-Pass-2026!' -q "
+SELECT city, round(sum(amount),2) AS amt, count() AS cnt
+FROM events WHERE dt >= '2026-09-01'
+GROUP BY city ORDER BY amt DESC FORMAT PrettyCompact
+"
+# 预期：与 DuckDB 结果同量级（导入成功时）
+```
+
+| 维度 | DuckDB | ClickHouse |
+| --- | --- | --- |
+| 部署 | 一个文件/进程内 | 服务端 |
+| 并发 | 单机强，多写弱 | 高并发读强 |
+| 更新删除 | 支持 | 弱（靠 MergeTree 变体） |
+| 适合 | 本地分析、嵌入式 | 日志/行为分析大宽表 |
+| 学习曲线 | 低 | 中 |
+
+### 第 4 步：选型结论表
+
+| 场景 | 首选 | 理由 |
+| --- | --- | --- |
+| 单机分析、数据 < 500GB | DuckDB | 零运维 |
+| 行为日志、亚秒查询、高并发 | ClickHouse | 列存 + 向量化 |
+| 需要频繁 upsert、join 多表 | Doris/StarRocks | Unique 模型 + MPP |
+| 已有湖、要联邦查询 | Trino | 不搬数据 |
+| 预算为零但要 TB 级 | ClickHouse 单机 + 分区 | 性价比 |
+
+```bash
+echo "选型铁律：先量数据量与 QPS，再谈引擎；没有压测的选型都是猜。"
+# 预期：打印铁律
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 查询扫描字节数接近全表 | 分区裁剪未生效 | WHERE 是否命中分区表达式、分区粒度 |
-| 按某列过滤仍然全扫 | 该列不在排序键前缀，稀疏索引帮不上 | 排序键定义、是否需要跳数索引 |
-| 小部件数量长期居高不下 | 分区过细或写入批次太碎 | 分区粒度、导入频率、合并情况 |
-| upsert 后旧值仍被读到 | 主键模型未生效或合并滞后 | 表模型、主键定义、合并进度 |
-| 物化视图未被使用 | 查询维度指标未被视图覆盖 | 视图定义与查询分组维度、命中日志 |
-| 多表 join 慢且内存吃紧 | join 复杂度超出引擎擅长范围 | 表大小、join 键分布、是否先聚合再 join |
-| 写入频繁触发合并瓶颈 | 高频小批次写入 | 导入批次大小、合并策略、写入并发 |
+| 查询扫全表 | 没时间过滤/没分区 | `EXPLAIN` 的 scan 节点 |
+| 分区很多但没变快 | 过滤列不是分区列 | 分区键是否匹配查询 |
+| 写入越来越慢 | 小文件/分区过多 | 文件数与分区数 |
+| 物化表与明细不一致 | 刷新失败或延迟 | 刷新任务日志 |
+| ClickHouse 内存爆 | 大 group by / 高基数 | `max_memory_usage` |
+| Join 很慢 | 右表太大 | 改预聚合或广播 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **先调参数再看建模**
-   现象：堆内存与并发参数救不回慢查询。
-   原因：排序键分区键不合理，建模没做好。
-   怎么避免：调优顺序建模优先，再索引最后参数。
+1. **`SELECT *` 做聚合**
+   现象：读全部列，慢 10 倍。
+   怎么避免：只选需要的列。
 
-2. **排序键按直觉列长堆**
-   现象：索引跳过效果被削弱。
-   原因：排序键过长，前缀未覆盖高频过滤维度。
-   怎么避免：排序键前缀覆盖最高频过滤维度，不堆无关列。
+2. **按高基数列分区**
+   现象：分区爆炸、小文件成灾。
+   怎么避免：按日期/月分区。
 
-3. **分区按小时切得过细**
-   现象：部件数爆炸，合并跟不上，元数据开销变大。
-   原因：分区粒度过细，写入批次碎。
-   怎么避免：先按天评估粒度，观察小部件数量再调整。
+3. **把 OLAP 当 OLTP 用**
+   现象：频繁单行更新把引擎打崩。
+   怎么避免：需要更新就用 Doris/PG。
 
-4. **把 OLAP 当 OLTP 用**
-   现象：高频单行更新、强事务交易在分析引擎里表现差。
-   原因：选型前未确认写入模式。
-   怎么避免：先确认是扫描聚合还是单行事务，OLTP 不进分析引擎。
+4. **物化视图不设刷新**
+   现象：报表读到隔夜数据。
+   怎么避免：定时刷新 + 监控延迟。
 
-5. **物化视图批量乱建**
-   现象：视图占存储、拖写入，命中却不高。
-   原因：未按高频查询逐个建立并核对命中。
-   怎么避免：按真实高频查询建少数覆盖性强的视图，观察命中再补充。
+5. **不压测就上 MPP**
+   现象：三节点还不如单机。
+   怎么避免：先单机压测找瓶颈。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 表模型与写入模式匹配：明细追加、预聚合、主键 upsert 选择正确
-[ ] 分区键对应高频时间过滤，粒度避免过细产生小部件
-[ ] 排序键或分桶键前缀覆盖最高频过滤与分组维度
-[ ] 高频过滤列评估跳数索引，多表 join 规模在引擎承受范围内
-[ ] 物化视图或 rollup 覆盖真实高频查询，并确认命中日志
-[ ] 选前用真实数据规模做过基准测试，记录延迟与资源占用
-[ ] 写入批次大小与合并策略有监控，小部件数量在合理范围
-[ ] 能说清 ClickHouse 与 Doris 各自擅长与不擅长的场景
-[ ] 理解列存、向量化、分区裁剪分别降低哪部分 IO 与计算开销
-[ ] 知道未命中视图时回退扫基表，视图本身不加速
-```
+**要点**
+
+- 列存快在"只读需要的列 + 高压缩 + 向量化"；
+- 分区与排序键是最便宜的两个加速手段；
+- 物化视图/预聚合消除重复计算，但要付刷新成本；
+- 调优顺序：列裁剪 → 过滤/分区 → 排序键 → 预聚合 → 加机器；
+- 选型看数据量、QPS、更新需求，不看名气。
+
+**练习**
+
+1. 把 `gen_big.py` 的行数改到 2000 万，重跑 `scan_cmp.py` 记录耗时变化。
+2. 给 `events_part` 换成分区键 `city`，观察文件数爆炸。
+3. 用 `EXPLAIN ANALYZE` 找出 `partition_scan.py` 里最慢的一步。
+4. 给 `mv_city_month` 写一个"每日刷新"的 SQL 并说明幂等性。
+5. 用三句话说明：什么情况下 DuckDB 不够、必须上 ClickHouse。

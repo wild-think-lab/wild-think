@@ -1,197 +1,395 @@
 ---
-title: 数仓建模：维度设计、缓慢变化维与口径一致
+title: 数仓建模：维度设计、缓慢变化维与口径一致（手把手）
 module: 进阶篇
-summary: 讲清数仓分层职责、星型雪花取舍、SCD 缓慢变化维实现思路，以及同一指标只能有一个口径。
-minutes: 55
+summary: 从"运营、财务、老板三个口径的 GMV 全不一样"讲起，先讲清 ODS/DWD/DWS/ADS 各层该干什么、星型与雪花怎么选，再动手用 DuckDB 从原始订单建出三层表、实现 SCD2 历史维度、并用一份指标字典把口径钉死。
+minutes: 140
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：主路线用 **DuckDB**（单文件、免服务、CentOS 7 也能装）。想用 MySQL 的，见第 C 节。
 
+| 系统 | 装 DuckDB | 说明 |
+| --- | --- | --- |
+| Rocky 9 / Alma 9 | `pip install duckdb` | 推荐 |
+| Rocky 8 / Alma 8 | `pip install duckdb` | 可用 |
+| CentOS 7 | `python3 -m pip install duckdb` | 需先装 python3 |
+| Ubuntu / Debian | `apt install -y python3-pip && pip3 install duckdb` | 推荐 |
+| Debian 12 | 注意 PEP 668：`pipx` 或 `python3 -m venv` | 见下 |
 
-- 本章属于「bigdata」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
-
-数仓建模解决的不是怎么存数据，而是同一份业务事实在不同报表里算出来必须是同一个数。业务库按应用事务设计，表结构跟着页面和接口走；直接把业务明细搬到查询层，会出现口径打架：同一个销售额，订单表按下单时间算，支付表按支付时间算，退款是否扣减各报表不一致。建模的核心动作是把事实（可度量的业务事件）和维度（描述事件的上下文）拆开，分层沉淀，让指标在统一口径上被复用。
-
-### 分层与每层职责
-
-ODS 贴源层原样接入业务库、日志、CDC，保留原始字段与时间戳，不做业务清洗。DWD 明细层清洗、规范化、去重、退化维度展开，一行对应一条最细业务事件。DWS 汇总层按主题域加常用维度预聚合，沉淀公共汇总指标。ADS 应用层面向具体报表、大屏、接口，从 DWS/DWD 取数做最终加工。判据：ODS 允许脏数据和重复，只负责接得住；DWD 才做清洗和口径规范化；跨报表复用的聚合放 DWS，只服务单一报表的加工放 ADS。把清洗逻辑堆到 ADS，等于每个报表各洗一遍，口径必然漂移。
-
-### 星型与雪花模型的取舍
-
-星型模型是事实表加反范式维度表，维度字段冗余在一张表，Join 次数少，查询路径短，列存引擎对宽维度表友好；雪花模型把维度拆成多级关联，规范化存储，冗余低、更新一致，但 join 链长，分析场景查询代价高。分析型数仓主流选择星型；雪花化通常只在维度层级确实庞大、冗余更新成本高时才做。选型看查询模式与存储代价：以分析查询为主走星型，维度层级复杂且存储敏感才考虑雪花。
-
-### 事实表粒度与三种类型
-
-事实表一行等于一个业务事件的最细粒度，例如订单明细行粒度（order_id 加 item_id），而不是订单粒度；粒度定粗后续无法向下钻取，定细则可向上聚合。退化维度是直接放在事实表里的维度标识（如订单号、渠道编码），不单独建维度表，用于过滤分组回溯。事实表常见三种类型：事务事实表记录一次性发生的业务事件（下单、支付），随事件追加；周期快照事实表按固定周期记录状态（日库存、账户余额）；累积快照事实表跟踪一个流程跨多节点的状态（订单从下单到发货到签收的各时间点）。度量值分可加、半可加、不可加：金额可跨时间加，库存余额只能按维度加、不能跨时间加。
-
-### 缓慢变化维 SCD：维度属性变了怎么留历史
-
-SCD1 覆盖：直接更新，不保留旧值，适用错误修正、不影响历史分析的属性（如联系人电话），实现代价最低但无历史。SCD2 拉链：保留历史版本，每行带生效/失效时间与当前标记，适用需要按历史状态分析的属性（用户所属渠道、商品类目变更），代价是维表膨胀与关联区间匹配。SCD3 保留：只留旧值与新值两列，不保留完整历史，适用只关心上一版与当前的少数属性。拉链表每行带 start_date、end_date、is_current；新值到来时把旧版本行置为失效，插入新版本行；按事件时间关联时，用事件时间落在生效区间匹配版本。
-
-### 维度一致性与指标口径文档化
-
-原子指标是不可再拆的度量，如支付金额、下单笔数，只有一个定义；派生指标是原子指标加时间周期加维度加修饰词，如近 7 天各城市支付金额。同一指标在全仓只能有一个口径定义：时间锚点（下单/支付/完成）、是否扣退款、币种与汇率、去重规则。口径变更必须走评审，新旧口径并存期明确标注。维度一致性要求同一实体在各主题域用同一套维度表与同一套取值口径，避免用户维表在订单域和流量域各建一份、渠道编码对不上。口径统一靠规范和元数据，不靠每个报表自己写 SQL 时注意；原子指标在 DWS 沉淀一次，ADS 只做组合和展示。发现两个同名指标数值不一致，先查是否各自在明细层重复定义了计算逻辑。
-
-### 事实不可变与重跑幂等
-
-事实表写入后不做原地更新；修正通过追加更正记录或分区重跑实现。重跑某分区时先清旧分区再写新分区，保证结果与跑几次无关。维表拉链可以更新状态行，但更新过程必须可追溯、可重放。判据：重跑一天数据后金额翻倍，说明写入不是幂等（append 重复叠加）；事实表出现手工 update 改历史值，说明更正流程绕过分层规范。
-
-合格建模与按直觉建表的差别在分层、粒度、SCD 选型、口径统一与幂等：
-
-- 合格：清洗下沉 DWD，事实表粒度明确，历史归因走 SCD2，原子指标 DWS 沉淀，分区重跑先清后写。
-- 不合格：ADS 现写清洗，粒度定粗，所有变化用 SCD1，口径散落各报表 SQL，事实表原地更新。
-
-**底线：ODS 贴源 DWD 清洗 DWS 汇总 ADS 展示；事实表先定粒度；历史变化按 SCD 类型选型；原子指标口径唯一并文档化；事实更正追加或重跑分区。**
-
-## 二、动手：订单域 DWD 建表 + SCD2 维表拉链更新
-
-示意：以下 SQL 以 Hive/Spark SQL 方言为基线，具体分区语法与函数名以当前版本文档为准；需要数仓集群执行。
-
-1. 建 DWD 订单明细事实表与 DWS 城市汇总表：
-
-事实表粒度为订单明细行；DWS 按城市加天预聚合公共指标。
-
-```sql
--- DWD 订单明细事实表：粒度 = 订单明细行（order_id + item_id）
-CREATE TABLE dwd_order_item_di (
-    order_id      STRING  COMMENT '订单号（退化维度）',
-    item_id       STRING  COMMENT '商品明细行号',
-    user_id       STRING  COMMENT '用户 id',
-    city_id       STRING  COMMENT '城市 id',
-    pay_amount    DECIMAL(18,2) COMMENT '支付金额，已扣退款',
-    order_status  STRING  COMMENT '订单状态枚举',
-    event_time    TIMESTAMP COMMENT '事件发生时间'
-)
-PARTITIONED BY (dt STRING COMMENT '事件日期')
-STORED AS PARQUET;
-
--- DWS 汇总层：按城市 + 天预聚合支付金额与笔数
-CREATE TABLE dws_city_pay_1d (
-    dt          STRING,
-    city_id     STRING,
-    pay_amount  DECIMAL(18,2),
-    order_cnt   BIGINT
-)
-PARTITIONED BY (dt STRING)
-STORED AS PARQUET;
-```
-
-2. 建 SCD2 用户维表并做拉链更新：
-
-维表带生效、失效时间与当前标记；本次有变更的旧版本闭合，插入新版本。
-
-```sql
-CREATE TABLE dim_user_zip (
-    user_id     STRING,
-    city_id     STRING,
-    channel     STRING,
-    start_date  STRING,
-    end_date    STRING,
-    is_current  TINYINT
-)
-STORED AS PARQUET;
-
-INSERT OVERWRITE TABLE dim_user_zip
-SELECT user_id, city_id, channel, start_date, end_date, is_current FROM (
-    SELECT u.user_id, u.city_id, u.channel, u.start_date,
-           CASE WHEN n.user_id IS NOT NULL
-                THEN DATE_SUB(n.change_date, 1) ELSE u.end_date END AS end_date,
-           CASE WHEN n.user_id IS NOT NULL THEN 0 ELSE u.is_current END AS is_current
-    FROM dim_user_zip u
-    LEFT JOIN (
-        SELECT user_id, MAX(change_date) AS change_date
-        FROM ods_user_change_log WHERE dt = '${biz_date}' GROUP BY user_id
-    ) n ON u.user_id = n.user_id AND u.is_current = 1
-
-    UNION ALL
-    SELECT c.user_id, c.city_id, c.channel,
-           c.change_date AS start_date, '9999-12-31' AS end_date, 1 AS is_current
-    FROM ods_user_change_log c
-    WHERE c.dt = '${biz_date}'
-) t;
-```
-
-3. 按口径核对明细层与汇总层：
-
-明细现算与汇总取数按城市分组后金额、笔数应完全一致；不一致先比对过滤条件，再查汇总是否漏跑分区。
-
-```sql
--- 明细层：过滤已取消订单、按支付时间锚点
-SELECT city_id, SUM(pay_amount) AS pay_amount, COUNT(DISTINCT order_id) AS order_cnt
-FROM dwd_order_item_di
-WHERE dt = '${biz_date}' AND order_status = 'PAID'
-GROUP BY city_id;
-
--- 汇总层：同一口径直接取预聚合结果
-SELECT city_id, pay_amount, order_cnt
-FROM dws_city_pay_1d
-WHERE dt = '${biz_date}';
-```
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 已有 venv 更好 |
+| DuckDB 1.x | 本章唯一依赖 |
 
 ```bash
-# 示意：在集群上按业务日期重跑当天分区（先清后写，保证幂等）
-# spark-sql -f dwd_order_item_di.sql --conf hivevar:biz_date=2026-11-30
+source ~/bd-venv/bin/activate 2>/dev/null || true
+python3 -c "import duckdb; print('duckdb', duckdb.__version__)"
+# 若报 ModuleNotFoundError：
+#   Rocky/Ubuntu: pip install duckdb
+#   Debian 12 报 externally-managed-environment: python3 -m venv ~/dw-venv && ~/dw-venv/bin/pip install duckdb
+mkdir -p ~/bd-lab/dw && cd ~/bd-lab/dw
+# 预期：duckdb 1.x
 ```
 
-观察点：明细 SQL 与 DWS 汇总 SQL 按城市分组后金额、笔数应完全一致；若不一致，先比对订单状态、时间锚点、退款扣减，再查汇总层是否漏跑分区。
+## 一、先弄懂：分层的意义与星的形状
 
-## 三、判据表
+### 四层各干什么
+
+| 层 | 全称 | 存什么 | 谁用 |
+| --- | --- | --- | --- |
+| ODS | 操作数据层 | 原样贴源，不做业务加工 | 排障、回溯 |
+| DWD | 明细数据层 | 一行一事件，清洗+规范化 | 分析师 |
+| DWS | 汇总数据层 | 按主题/维度预聚合 | 报表 |
+| ADS | 应用数据层 | 直接喂给某个看板 | 应用 |
+
+**为什么不能只有一层**：口径散落在各处 SQL 里，谁改谁错；分层是把"口径"收敛到一个地方。
+
+### 星型 vs 雪花
+
+| 模型 | 结构 | 优点 | 缺点 |
+| --- | --- | --- | --- |
+| 星型 | 事实表 + 扁平维度 | Join 少、查询快 | 维度有冗余 |
+| 雪花 | 维度再规范化 | 省空间 | Join 多、难用 |
+| 宽表 | 全打平 | 最快 | 存储大、更新难 |
+
+**结论**：分析型系统优先星型；维度属性高度重复且极大时才拆雪花。
+
+### 事实表的三种粒度
+
+| 类型 | 一行代表 | 例子 |
+| --- | --- | --- |
+| 事务事实 | 一次业务事件 | 一笔订单 |
+| 周期快照 | 某时刻的状态 | 每日库存余额 |
+| 累积快照 | 一个流程的全生命周期 | 订单从下单到签收 |
+
+### SCD2 的核心
+
+```text
+维度表不只存"现在"，还存"历史"：
+user_id | city | start_date | end_date   | is_current
+u1      | 太原 | 2026-01-01 | 2026-06-30 | false
+u1      | 石家庄 | 2026-07-01 | 9999-12-31 | true
+```
+
+**为什么需要**：用户在 3 月下单时在太原，7 月搬到石家庄；按"当前城市"统计 3 月数据就错了。
+
+## 二、动手 A：从 ODS 建到 DWS
+
+### 第 1 步：造源数据（ODS）
+
+```bash
+cat > build_ods.py <<'PY'
+import duckdb, random
+from datetime import date, timedelta
+
+con = duckdb.connect('dw.duckdb')
+con.execute("DROP TABLE IF EXISTS ods_orders")
+con.execute("""
+CREATE TABLE ods_orders (
+  order_id VARCHAR, user_id VARCHAR, city VARCHAR,
+  amount DOUBLE, status VARCHAR, dt DATE
+)""")
+
+random.seed(3)
+cities = ['太原', '石家庄', '北京']
+rows = []
+d0 = date(2026, 11, 1)
+for i in range(500):
+    d = d0 + timedelta(days=i % 30)
+    rows.append((f'o{i}', f'u{i % 50}', random.choice(cities),
+                 round(random.uniform(10, 500), 2),
+                 random.choices(['paid', 'refund', 'created'], [80, 10, 10])[0], d))
+
+con.executemany("INSERT INTO ods_orders VALUES (?,?,?,?,?,?)", rows)
+print('ODS 行数:', con.execute("SELECT count(*) FROM ods_orders").fetchone()[0])
+print(con.execute("SELECT * FROM ods_orders LIMIT 3").fetchdf().to_string(index=False))
+PY
+python3 build_ods.py
+# 预期：ODS 行数 500 + 三行样例
+```
+
+### 第 2 步：建 DWD（清洗 + 只保留有效订单）
+
+```bash
+cat > build_dwd.py <<'PY'
+import duckdb
+con = duckdb.connect('dw.duckdb')
+
+con.execute("DROP TABLE IF EXISTS dwd_order_detail")
+con.execute("""
+CREATE TABLE dwd_order_detail AS
+SELECT
+  order_id,
+  user_id,
+  city,
+  amount,
+  status,
+  dt,
+  date_trunc('month', dt) AS dt_month
+FROM ods_orders
+WHERE amount > 0                       -- 清洗：非法金额
+  AND status IN ('paid', 'refund')     -- 只保留已支付/已退款
+""")
+print('DWD 行数:', con.execute("SELECT count(*) FROM dwd_order_detail").fetchone()[0])
+print('按状态:', con.execute(
+    "SELECT status, count(*) c FROM dwd_order_detail GROUP BY 1 ORDER BY 1").fetchall())
+PY
+python3 build_dwd.py
+# 预期：DWD 行数 < 500（去掉 created 与非法金额）
+```
+
+### 第 3 步：建 DWS 与 ADS（口径只写一次）
+
+```bash
+cat > build_dws.py <<'PY'
+import duckdb
+con = duckdb.connect('dw.duckdb')
+
+# DWS：城市 × 月 的汇总
+con.execute("DROP TABLE IF EXISTS dws_city_month")
+con.execute("""
+CREATE TABLE dws_city_month AS
+SELECT
+  city,
+  dt_month,
+  count(*) FILTER (WHERE status = 'paid')            AS paid_orders,
+  sum(amount) FILTER (WHERE status = 'paid')         AS gmv,
+  sum(amount) FILTER (WHERE status = 'refund')       AS refund_amt,
+  count(DISTINCT user_id)                            AS buyers
+FROM dwd_order_detail
+GROUP BY city, dt_month
+""")
+
+# ADS：给"城市月报"看板的宽表
+con.execute("DROP TABLE IF EXISTS ads_city_month_report")
+con.execute("""
+CREATE TABLE ads_city_month_report AS
+SELECT
+  city, dt_month, paid_orders, round(gmv, 2) AS gmv,
+  round(refund_amt, 2) AS refund_amt,
+  buyers,
+  round(gmv / NULLIF(paid_orders, 0), 2) AS avg_order_value
+FROM dws_city_month
+ORDER BY dt_month, city
+""")
+print(con.execute("SELECT * FROM ads_city_month_report LIMIT 6").fetchdf().to_string(index=False))
+PY
+python3 build_dws.py
+# 预期：城市 × 月 的 GMV、单量、客单价
+```
+
+| 层 | 表 | 行数级 |
+| --- | --- | --- |
+| ODS | `ods_orders` | 原始条数 |
+| DWD | `dwd_order_detail` | 有效事件数 |
+| DWS | `dws_city_month` | 城市 × 月 |
+| ADS | `ads_city_month_report` | 看板一行 |
+
+## 三、动手 B：SCD2 维度与口径字典
+
+### 第 1 步：实现 SCD2（城市变更留历史）
+
+```bash
+cat > scd2.py <<'PY'
+import duckdb
+con = duckdb.connect('dw.duckdb')
+
+con.execute("DROP TABLE IF EXISTS dim_user")
+con.execute("""
+CREATE TABLE dim_user (
+  user_sk INTEGER, user_id VARCHAR, city VARCHAR,
+  start_date DATE, end_date DATE, is_current BOOLEAN
+)""")
+
+# 初始快照（2026-11-01 全部用户都在"太原"或"北京"）
+con.execute("""
+INSERT INTO dim_user
+SELECT row_number() OVER (ORDER BY user_id), user_id,
+       CASE WHEN CAST(substr(user_id,2) AS INT) % 2 = 0 THEN '太原' ELSE '北京' END,
+       DATE '2026-11-01', DATE '9999-12-31', TRUE
+FROM (SELECT DISTINCT user_id FROM ods_orders)
+""")
+
+# 变更：u10 在 2026-11-15 搬到石家庄（关旧开新）
+con.execute("""
+UPDATE dim_user SET end_date = DATE '2026-11-14', is_current = FALSE
+WHERE user_id = 'u10' AND is_current = TRUE
+""")
+con.execute("""
+INSERT INTO dim_user
+SELECT (SELECT max(user_sk)+1 FROM dim_user), 'u10', '石家庄',
+       DATE '2026-11-15', DATE '9999-12-31', TRUE
+""")
+
+print(con.execute("""
+SELECT user_id, city, start_date, end_date, is_current
+FROM dim_user WHERE user_id = 'u10' ORDER BY start_date
+""").fetchdf().to_string(index=False))
+PY
+python3 scd2.py
+# 预期：u10 两行——太原(已关闭) + 石家庄(当前)
+```
+
+### 第 2 步：按"下单当时的城市"统计（SCD2 的价值）
+
+```bash
+cat > asof_join.py <<'PY'
+import duckdb
+con = duckdb.connect('dw.duckdb')
+
+q = """
+SELECT d.city AS city_at_order, count(*) AS orders, round(sum(f.amount),2) AS amt
+FROM dwd_order_detail f
+JOIN dim_user d
+  ON f.user_id = d.user_id
+ AND f.dt BETWEEN d.start_date AND d.end_date
+WHERE f.status = 'paid'
+GROUP BY 1 ORDER BY amt DESC
+"""
+print(con.execute(q).fetchdf().to_string(index=False))
+
+q2 = """
+SELECT d.city AS city_now, count(*) AS orders
+FROM dwd_order_detail f
+JOIN dim_user d ON f.user_id = d.user_id AND d.is_current
+WHERE f.status = 'paid'
+GROUP BY 1 ORDER BY orders DESC
+"""
+print('\n按当前城市口径（会失真）：')
+print(con.execute(q2).fetchdf().to_string(index=False))
+PY
+python3 asof_join.py
+# 预期：两种口径结果不同 —— 这就是"回头看历史会变"的根源
+```
+
+| 口径 | Join 条件 | 适用 |
+| --- | --- | --- |
+| 历史口径 | `dt BETWEEN start_date AND end_date` | 复盘、归因 |
+| 当前口径 | `is_current = TRUE` | 现在的用户画像 |
+
+### 第 3 步：写一份指标字典（口径唯一）
+
+```bash
+cat > metrics_dict.yaml <<'YAML'
+metrics:
+  gmv:
+    name: 成交总额
+    definition: sum(amount) where status='paid'
+    source: dwd_order_detail
+    excludes: [退款单, 未支付单]
+    owner: 数据组
+  paid_orders:
+    name: 支付单量
+    definition: count(*) where status='paid'
+    source: dwd_order_detail
+  avg_order_value:
+    name: 客单价
+    definition: gmv / paid_orders
+    note: 分母为 0 时返回 NULL，不返回 0
+YAML
+python3 -c "import sys;print(open('metrics_dict.yaml',encoding='utf-8').read()[:200])"
+# 预期：打印前 200 字符
+```
+
+**规则**：任何看板/报表引用指标，只能引用字典里的定义，不允许自己写 `sum(amount)`。
+
+## 四、动手 C：换 MySQL 也能做（选做）
+
+### 第 1 步：装库与建表
+
+```bash
+# Rocky/RHEL 系
+# dnf install -y mysql-server && systemctl enable --now mysqld && mysql_secure_installation
+# Ubuntu/Debian
+# apt install -y mysql-server && systemctl enable --now mysql
+
+mysql -uroot -p <<'SQL'
+CREATE DATABASE IF NOT EXISTS dw DEFAULT CHARSET utf8mb4;
+USE dw;
+CREATE TABLE IF NOT EXISTS ods_orders (
+  order_id VARCHAR(32) PRIMARY KEY, user_id VARCHAR(32), city VARCHAR(32),
+  amount DECIMAL(12,2), status VARCHAR(16), dt DATE
+);
+SELECT COUNT(*) FROM ods_orders;
+SQL
+# 预期：能连上并返回 0（空表）
+```
+
+### 第 2 步：方言差异对照
+
+| 能力 | DuckDB | MySQL 8 | Hive/Spark SQL |
+| --- | --- | --- | --- |
+| 条件聚合 | `count(*) FILTER (WHERE ...)` | `SUM(CASE WHEN ...)` | `SUM(CASE WHEN ...)` |
+| 日期截断 | `date_trunc('month', dt)` | `DATE_FORMAT(dt,'%Y-%m-01')` | `trunc(dt,'MM')` |
+| 窗口 | 支持 | 8.0+ 支持 | 支持 |
+| 建表即查 | `CREATE TABLE AS SELECT` | 支持 | 支持 |
+| 半结构化 | 原生 JSON | JSON 函数 | `get_json_object` |
+
+```bash
+echo "口诀：口径写成'业务语言'，落地时按方言翻译；不要反过来用某个引擎的写法定义口径。"
+# 预期：打印口诀
+```
+
+### 第 3 步：慢变维在 MySQL 里的写法要点
+
+| 步骤 | SQL 要点 |
+| --- | --- |
+| 关旧 | `UPDATE dim SET end_date=?, is_current=0 WHERE id=? AND is_current=1` |
+| 开新 | `INSERT INTO dim (...) VALUES (...)` |
+| 幂等 | 加唯一索引 `(user_id, start_date)` 防重复插入 |
+| 事务 | 关旧+开新放同一事务 |
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 同名指标在两张报表数值不同 | 明细层各自定义了计算口径 | 原子指标定义、时间锚点、退款处理规则 |
-| 汇总金额比明细累加偏大 | 事实表粒度重复，一行被聚合多次 | 事实表粒度声明、明细行重复度 |
-| 历史渠道归属随改新值变了 | 维表用 SCD1 覆盖，未留版本 | 维表变更记录、拉链生效区间 |
-| 拉链关联查不到历史版本 | 事件时间未落在生效区间内 | start/end_date 边界、时区与日期格式 |
-| 重跑分区后金额翻倍 | 写入非幂等，旧分区未清理 | 重跑前是否清分区、写入模式 append/overwrite |
-| 汇总层缺某天数据 | DWS 任务失败或迟到未补数 | 调度依赖、分区就绪标记、补数记录 |
-| 事实表出现手工 update | 更正流程绕过分层规范 | 变更审计、更正记录追加机制 |
+| 三个部门 GMV 不同 | 口径散落各处 | 指标字典是否存在 |
+| 历史报表数字变了 | 用了当前维度 join | 是否 as-of join |
+| 维度表越来越大 | SCD2 无关闭逻辑 | `is_current` 唯一性 |
+| 明细表有重复订单 | 上游重复投递 | 主键 + 去重 |
+| 汇总表与明细对不上 | 过滤条件不一致 | 对比 where 子句 |
+| 客单价为 0 或异常 | 分母 0 未处理 | `NULLIF` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **在 ADS 层现写业务清洗逻辑**
-   现象：每个报表各洗一遍，口径必然漂移。
-   原因：清洗没有下沉到 DWD，各报表重复实现不同规则。
-   怎么避免：清洗、去重、规范化统一在 DWD 完成，ADS 只做展示组合。
+1. **只建宽表不分层**
+   现象：改一个口径要改十个 SQL。
+   怎么避免：ODS→DWD→DWS→ADS，口径只写在 DWS。
 
-2. **事实表粒度定粗**
-   现象：后续要拆到商品行只能重建表。
-   原因：定表前没写清一行代表什么，粒度按订单而非明细行。
-   怎么避免：设计前先回答一行代表什么，定细则可向上聚合。
+2. **用当前维度查历史**
+   现象：复盘结论完全相反。
+   怎么避免：as-of join（时间区间 join）。
 
-3. **所有维度变化都用 SCD1**
-   现象：需要历史归因的属性被覆盖，历史分析无法回溯。
-   原因：没按属性是否影响历史决策区分 SCD 类型。
-   怎么避免：影响历史归因的属性走 SCD2 拉链，无需历史的才覆盖。
+3. **SCD2 忘记关旧记录**
+   现象：一个用户两条 `is_current=TRUE`。
+   怎么避免：唯一索引 + 事务。
 
-4. **指标口径散落在各报表 SQL 里**
-   现象：改一处漏一片，同名指标数值不一致。
-   原因：没有公共原子指标层，各报表重复定义计算逻辑。
-   怎么避免：先沉淀 DWS 公共汇总，再被 ADS 引用，口径变更走评审。
+4. **金额用 `DOUBLE`**
+   现象：月度汇总差几分。
+   怎么避免：`DECIMAL(12,2)`。
 
-5. **事实表原地更新修正数据**
-   现象：历史被静默改写且不可追溯。
-   原因：更正绕过追加记录或分区重跑流程。
-   怎么避免：更正追加记录或按分区重跑，事实表不做手工 update。
+5. **指标没有 owner**
+   现象：没人敢改也没人负责。
+   怎么避免：字典里写 owner 与变更记录。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 每个事实表有明确粒度声明，度量值可加性分类清楚
-[ ] DWD 完成清洗去重，ODS 保持贴源不做业务加工
-[ ] 公共聚合沉淀在 DWS，ADS 只做展示组合
-[ ] 需要历史归因的维度走 SCD2 拉链，生效区间与当前标记齐全
-[ ] 原子指标口径唯一，时间锚点、退款规则、去重规则有文档
-[ ] 分区重跑先清后写，写入可重复执行结果不变
-[ ] 明细与汇总同口径核对过，差异有明确解释
-[ ] 能区分事务、周期快照、累积快照三类事实表适用场景
-[ ] 同一实体在各主题域共用一致维度表与取值口径
-[ ] 维度层级与冗余成本评估过，星型为主、雪花按需拆分
-```
+**要点**
+
+- 分层是为了让口径收敛，不是为了好看；
+- 分析场景优先星型，维度冗余换查询简单；
+- 事实表先定粒度，再定维度；
+- SCD2 解决"历史会变"，靠 start/end + is_current；
+- 指标字典是口径唯一的落点。
+
+**练习**
+
+1. 给 `dwd_order_detail` 加一列 `is_refund`，并在 DWS 里算退款率。
+2. 把 `dim_user` 的 SCD2 改成"只留最近 3 个版本"，写出清理 SQL。
+3. 用 MySQL 方言重写 `dws_city_month` 的条件聚合。
+4. 给 `metrics_dict.yaml` 补 `refund_rate`，并说明分母。
+5. 解释：为什么"宽表打平"不适合作为唯一模型。

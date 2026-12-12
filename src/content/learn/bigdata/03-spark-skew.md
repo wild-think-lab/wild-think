@@ -1,196 +1,352 @@
 ---
-title: Spark 与数据倾斜：为什么任务总卡在 99%
+title: Spark 与数据倾斜：为什么任务总卡在 99%（手把手）
 module: 熟练篇
-summary: DAG、宽窄依赖、shuffle 与分区，以及倾斜的四种解法——这一篇直接决定你的作业能不能跑完。
-minutes: 55
+summary: 从"10 个任务 9 个秒完，最后一个跑了 40 分钟"讲起，先讲清 DAG 的宽窄依赖与 shuffle 分区怎么把数据集中到一个 key，再动手造一份真实倾斜数据、用任务耗时与分区大小把倾斜量化出来、用加盐、广播 Join、AQE 三种手段分别修好并对比效果。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：只需 PySpark（Java 11/17 + Python 3.9+）。
 
+| 系统 | Java | 说明 |
+| --- | --- | --- |
+| Rocky 9 / Alma 9 | `dnf install -y java-17-openjdk-headless` | 推荐 |
+| Rocky 8 / Alma 8 | `dnf install -y java-11-openjdk-headless` | 可用 |
+| CentOS 7 | `yum install -y java-11-openjdk-headless python3` | 可用 |
+| Ubuntu / Debian | `apt install -y openjdk-17-jre-headless` | 推荐 |
 
-- 本章属于「bigdata」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| PySpark 3.5 | 见第 1 章第 0 步 |
+| 4GB 内存 | 倾斜实验要真落盘 |
 
-**Spark 的核心是"把计算表达成 DAG，能省的落盘全省，但要 shuffle 的地方省不掉"。**
-
-```
-窄依赖：父分区 → 子分区一对一（map/filter/union）→ 同一 stage 流水线
-宽依赖：父分区 → 子分区多对多（groupBy/join/repartition）→ 必须 shuffle
-DAG 被宽依赖切成 stage，stage 之间才落盘
-```
-
-这解释了两件事：filter 后再 groupBy 快很多，是因为 shuffle 数据量变小；加一个 repartition 反而更慢，是因为多了一次全量 shuffle。
-
-### shuffle 的真实开销
-
-```
-map 端写出：按 key 分区 → 排序 → 落盘（spill）
-reduce 端拉取：网络传输 + 归并排序 + 聚合
+```bash
+source ~/bd-venv/bin/activate 2>/dev/null || true
+python3 -c "import pyspark; print(pyspark.__version__)"
+mkdir -p ~/bd-lab/skew && cd ~/bd-lab/skew
+# 预期：3.5.x
 ```
 
-开销 = 磁盘写 + 网络传 + 排序 CPU，三者都随数据量线性增长。
+## 一、先弄懂：倾斜是怎么形成的
 
-### 数据倾斜是什么
+### 一条数据的旅程
 
-```
-某个 key 数据量远大于其它 key → 对应一个 task 处理绝大部分数据
-其它 task 几十秒结束，它跑几小时，整个 stage 卡在 99%
-```
-
-### 从 Spark UI 定位倾斜 key
-
-```
-Stage 详情看各 task 的 Duration、Shuffle Read/Write 大小
-Max 与 Median 输入大小差一个数量级以上 → 倾斜
-点进倾斜 task，看其处理的 key 分布与来源分区
+```text
+map 输出 (key, value)
+  → 按 key 哈希取模分区：partition = hash(key) % N
+  → 同一个 key 永远进同一个分区
+  → 如果某个 key 占了 80% 数据，它所在分区就是"长尾任务"
 ```
 
-判据：先确认是单 key 倾斜还是分区数过少导致整体慢；两者解法不同。
+### 倾斜的三种形态
 
-### 三种解法对比
+| 形态 | 表现 | 常见来源 |
+| --- | --- | --- |
+| key 倾斜 | 单 key 数据量巨大 | 热门商品、默认值 `null`、测试账号 |
+| 分区键选错 | 某分区无数据/某分区全量 | 按日期分区但数据集中在一天 |
+| Join 倾斜 | 大表 join 小表走了 shuffle | 没走广播 |
 
-| 解法 | 做法 | 适用 | 局限 |
-| --- | --- | --- | --- |
-| 加盐打散 | key 拼随机后缀，两次聚合分摊热点 | 单一大 key（热门商品） | 需二次聚合，代码复杂 |
-| 广播 join | `broadcast(smallDf)` 小表不进 shuffle | join 一侧很小 | 小表装得下 driver 内存 |
-| 两阶段聚合 | 先局部聚合再全局聚合 | 热点 key 聚合类作业 | 不解决 join 倾斜 |
+### 判断"是不是倾斜"的三个证据
 
-过滤热点：业务上空值/异常 key 直接丢弃，是最常见的空 key 倾斜处理。
+| 证据 | 怎么看 |
+| --- | --- |
+| 任务耗时悬殊 | Spark UI → Stage → Summary Metrics 的 Max/Median |
+| shuffle 读写量悬殊 | Shuffle Read Size 最大值远超中位数 |
+| 单 task 处理记录数悬殊 | 同一 stage 内 Records 差距几十倍 |
 
-加盐必须两次聚合，否则结果不完整：
+## 二、动手 A：造倾斜并量化它
 
-```python
-salted = df.withColumn('salt', F.floor(F.rand() * 10))
-partial = salted.groupBy('key', 'salt').agg(F.sum('v').alias('v'))
-final = partial.groupBy('key').agg(F.sum('v').alias('v'))
-```
+### 第 1 步：生成"热门 key 占 80%"的数据
 
-### adaptive 能不能自动救
-
-```
-spark.sql.adaptive.enabled：动态调整并行度、合并小分区
-adaptive.skewJoin.enabled：识别倾斜 join 并拆分倾斜分区
-```
-
-自适应能缓解部分分区不均，但救不了业务上的极端热点 key，也替代不了加盐与广播；开启后仍要看 UI 确认倾斜是否消除。
-
-### 分区数与缓存
-
-分区数据量经验 100~200MB/分区；太少单任务过重 OOM，太多小任务调度开销加小文件。缓存只在中间结果被多次复用时才有价值，用完 `unpersist`。
-
-一套合格的倾斜排查与一套不合格的，差别在 UI 定位到 key、解法对症、自适应不迷信：
-
-- 合格：从 task 时长与 shuffle 量定位倾斜 key，按热点/小表/分区数选解法，开自适应后仍核对指标。
-- 不合格：卡 99% 就加内存或 repartition，空 key 不处理，join 不广播，以为 adaptive 自动解决一切。
-
-**底线：先从 UI 定位倾斜 key；热点加盐两阶段、小表广播、分区过少调并行；自适应只缓解不替代；改完核对 task 分布。**
-
-## 二、动手：制造倾斜并修掉它
-
-1. 造倾斜数据并直接聚合，观察 UI 分布：
-
-```python
-# skew.py
+```bash
+cat > gen.py <<'PY'
 from pyspark.sql import SparkSession
-from pyspark.sql import functions as F
+spark = SparkSession.builder.master('local[4]').appName('gen').getOrCreate()
+spark.sparkContext.setLogLevel('ERROR')
 
-spark = (SparkSession.builder
-         .master('local[8]')
+# 1000 个普通 key + 1 个超热 key（占 80%）
+df = (spark.range(0, 500000, 1, 8)
+      .selectExpr(
+        "CASE WHEN id % 10 < 8 THEN 'hot:999' ELSE concat('k', cast(id % 1000 as string)) END AS key",
+        "id AS val"))
+df.write.mode('overwrite').parquet('data/events')
+print('写入完成')
+spark.stop()
+PY
+python3 gen.py 2>&1 | grep -v WARN | tail -2
+# 预期：写入完成
+```
+
+### 第 2 步：跑一次聚合，观察分区大小
+
+```bash
+cat > skew_job.py <<'PY'
+import time
+from pyspark.sql import SparkSession, functions as F
+
+spark = (SparkSession.builder.master('local[4]').appName('skew')
          .config('spark.sql.shuffle.partitions', '8')
          .getOrCreate())
+spark.sparkContext.setLogLevel('ERROR')
 
-n = 2_000_000
-df = spark.range(n).withColumn(
-    'key', F.when(F.col('id') % 100 == 0, F.lit('hot'))
-            .otherwise(F.concat(F.lit('k'), (F.col('id') % 1000).cast('string'))))
-df.cache()
+df = spark.read.parquet('data/events')
+t = time.time()
+out = df.groupBy('key').count().orderBy(F.desc('count'))
+out.show(5, truncate=False)
 
-agg = df.groupBy('key').count()
-agg.orderBy(F.desc('count')).show(5)
+# 量化：每个分区的记录数
+sizes = out.rdd.mapPartitionsWithIndex(
+    lambda i, it: [(i, sum(1 for _ in it))]).collect()
+print('分区记录数:', sizes)
+print('耗时: %.2fs' % (time.time() - t))
+spark.stop()
+PY
+python3 skew_job.py 2>&1 | grep -v WARN | tail -12
+# 预期：hot:999 的 count 约 40 万；分区记录数里有一个明显偏大；耗时可观
 ```
 
-```
-$ spark-submit --master local[8] skew.py
-+-----+------+
-|  key| count|
-|  hot| 20000|
-|  k1 |  1999|
-```
+### 第 3 步：在 Spark UI 里看"长尾任务"
 
-2. 打开 Spark UI（`http://localhost:4040`）看 Stage 的 task 分布：倾斜 task 的 Shuffle Read 与 Duration 远高于中位数；记下最大与中位输入大小比值。
-
-3. 加盐两阶段打散热点：
-
-```python
-salted = df.withColumn('salt', (F.col('id') % 16).cast('string'))
-p1 = salted.groupBy('key', 'salt').count()
-p2 = p1.groupBy('key').agg(F.sum('count').alias('count'))
-p2.orderBy(F.desc('count')).show(5)
+```bash
+echo "打开 http://127.0.0.1:4040 → Stages → 找到 shuffle 的 stage → 看 Summary Metrics"
+echo "重点看 Max 与 75th percentile 的差距：差 10 倍以上就是倾斜"
+# 预期：打印指引（作业运行期间浏览器打开）
 ```
 
-预期：热点被 16 个分片分摊，最大 task 耗时降到原来约 1/16（二次聚合有上限）；再看 UI，Max/Median 输入大小回到同一量级。
+| 指标 | 正常 | 倾斜 |
+| --- | --- | --- |
+| Max Duration / Median | < 3 倍 | > 10 倍 |
+| Max Shuffle Read Size | 接近均值 | 高出数倍 |
+| Max Records | 接近均值 | 差几十倍 |
 
-4. 验证倾斜消除的指标：各 task Duration 与 Shuffle Read 接近、无长尾 task、stage 不再卡 99%；join 场景用 `explain()` 确认走了 BroadcastHashJoin。
+## 三、动手 B：三种修法逐个验证
 
-**演练要求**：UI 能从 task 时长与 shuffle 量定位倾斜 key；三种解法按场景选；自适应参数开过但仍人工核对；改完 Max/Median 回到同量级；分区数按数据量估；中间结果复用才缓存。
+### 第 1 步：修法一——加盐（给热 key 拆成 N 份）
 
-## 三、判据表
+```bash
+cat > salt.py <<'PY'
+import time
+from pyspark.sql import SparkSession, functions as F
+
+spark = (SparkSession.builder.master('local[4]').appName('salt')
+         .config('spark.sql.shuffle.partitions', '8').getOrCreate())
+spark.sparkContext.setLogLevel('ERROR')
+
+SALT = 8
+df = spark.read.parquet('data/events')
+
+# ① 打散：hot key 加随机后缀，普通 key 不动
+salted = df.withColumn(
+    'salted_key',
+    F.when(F.col('key').startswith('hot:'),
+           F.concat(F.col('key'), F.lit('#'), (F.rand() * SALT).cast('int')))
+     .otherwise(F.col('key')))
+
+t = time.time()
+partial = salted.groupBy('salted_key').count()          # 局部聚合
+
+# ② 还原：去掉后缀再合并一次
+final = (partial
+         .withColumn('key', F.regexp_replace('salted_key', '#\\d+$', ''))
+         .groupBy('key').agg(F.sum('count').alias('count'))
+         .orderBy(F.desc('count')))
+final.show(3, truncate=False)
+print('加盐耗时: %.2fs' % (time.time() - t))
+spark.stop()
+PY
+python3 salt.py 2>&1 | grep -v WARN | tail -8
+# 预期：hot:999 的 count 仍约 40 万（结果正确），耗时明显下降
+```
+
+**加盐的代价**：多一次聚合，代码更复杂；只对确认的热 key 加盐。
+
+### 第 2 步：修法二——广播 Join（小表不进 shuffle）
+
+```bash
+cat > broadcast.py <<'PY'
+import time
+from pyspark.sql import SparkSession, functions as F
+
+spark = (SparkSession.builder.master('local[4]').appName('bc')
+         .config('spark.sql.autoBroadcastJoinThreshold', '10m').getOrCreate())
+spark.sparkContext.setLogLevel('ERROR')
+
+big = spark.read.parquet('data/events')
+dim = spark.createDataFrame([('hot:999', '热门商品'), ('k1', '普通商品'), ('k2', '普通商品')],
+                            ['key', 'name'])
+
+t = time.time()
+joined = big.join(F.broadcast(dim), 'key', 'left')
+print('广播 join 行数:', joined.count())
+print('耗时: %.2fs' % (time.time() - t))
+
+t = time.time()
+joined2 = big.join(dim, 'key', 'left')        # 自动判断是否广播
+print('自动 join 行数:', joined2.count())
+print('耗时: %.2fs' % (time.time() - t))
+print(joined.explain()[:300])
+spark.stop()
+PY
+python3 broadcast.py 2>&1 | grep -v WARN | tail -10
+# 预期：两者行数相同；执行计划里出现 BroadcastHashJoin（无 shuffle 的 join）
+```
+
+| Join 类型 | 触发条件 | 特点 |
+| --- | --- | --- |
+| BroadcastHashJoin | 小表 < 阈值（默认 10MB） | 无 shuffle，最快 |
+| SortMergeJoin | 两表都大 | 要 shuffle + 排序 |
+| ShuffledHashJoin | 一表大但分区后能放下 | 折中 |
+
+### 第 3 步：修法三——AQE 自动处理倾斜
+
+```bash
+cat > aqe.py <<'PY'
+import time
+from pyspark.sql import SparkSession, functions as F
+
+def run(aqe):
+    spark = (SparkSession.builder.master('local[4]').appName('aqe-' + str(aqe))
+             .config('spark.sql.shuffle.partitions', '8')
+             .config('spark.sql.adaptive.enabled', str(aqe).lower())
+             .config('spark.sql.adaptive.skewJoin.enabled', str(aqe).lower())
+             .config('spark.sql.adaptive.coalescePartitions.enabled', str(aqe).lower())
+             .getOrCreate())
+    spark.sparkContext.setLogLevel('ERROR')
+    df = spark.read.parquet('data/events')
+    t = time.time()
+    n = df.groupBy('key').count().count()
+    print(f'AQE={aqe} 结果={n} 耗时={time.time()-t:.2f}s')
+    spark.stop()
+
+run(False)
+run(True)
+PY
+python3 aqe.py 2>&1 | grep -v WARN | tail -3
+# 预期：两行，AQE=True 通常更快（自动合并小分区 + 拆分倾斜分区）
+```
+
+| AQE 子能力 | 作用 |
+| --- | --- |
+| `coalescePartitions` | 合并过小的 shuffle 分区 |
+| `skewJoin` | 自动拆分超大的 join 分区 |
+| `optimizeSkewedJoin` 阈值 | `spark.sql.adaptive.skewJoin.skewedPartitionFactor` |
+
+### 第 4 步：三种修法对比
+
+| 修法 | 适用 | 代价 | 效果 |
+| --- | --- | --- | --- |
+| 加盐 | 聚合类热 key | 代码复杂、多一次聚合 | 显著 |
+| 广播 Join | 一大一小 | 小表必须放得下内存 | 显著 |
+| AQE | 通用兜底 | 需 Spark 3.x | 中等偏好 |
+| 过滤脏 key | `null`/测试账号 | 可能漏数据 | 直接 |
+
+```bash
+cat > null_key.py <<'PY'
+from pyspark.sql import SparkSession, functions as F
+spark = SparkSession.builder.master('local[2]').appName('nullk').getOrCreate()
+spark.sparkContext.setLogLevel('ERROR')
+df = spark.createDataFrame([(None, 1), (None, 1), (None, 1), ('a', 1)], ['k', 'v'])
+print('未处理:', df.groupBy('k').count().collect())
+print('过滤后:', df.filter(F.col('k').isNotNull()).groupBy('k').count().collect())
+spark.stop()
+PY
+python3 null_key.py 2>&1 | grep -v WARN | tail -4
+# 预期：null 聚成一条大记录；过滤后只剩 a（生产中要把 null 单独处理，不能直接丢）
+```
+
+## 四、动手 C：把倾斜排查流程固化成清单
+
+### 第 1 步：四步定位法
+
+| 步骤 | 动作 | 判据 |
+| --- | --- | --- |
+| 1 找 stage | Spark UI 找耗时最长的 stage | 是否含 `Exchange`（shuffle） |
+| 2 比任务 | Summary Metrics 看 Max/Median | > 10 倍即倾斜 |
+| 3 找 key | 对该 stage 的输入抽样 `groupBy(key).count()` 看 Top1 占比 | > 20% 即热 key |
+| 4 选手段 | 聚合→加盐；join→广播；无脑→AQE | 见上表 |
+
+```bash
+cat > profile_keys.py <<'PY'
+from pyspark.sql import SparkSession, functions as F
+spark = SparkSession.builder.master('local[4]').appName('profile').getOrCreate()
+spark.sparkContext.setLogLevel('ERROR')
+df = spark.read.parquet('data/events')
+total = df.count()
+top = df.groupBy('key').count().orderBy(F.desc('count')).limit(3).collect()
+for r in top:
+    print(f'{r["key"]}: {r["count"]} 占 {r["count"]/total:.1%}')
+spark.stop()
+PY
+python3 profile_keys.py 2>&1 | grep -v WARN | tail -4
+# 预期：hot:999 约占 80% —— 这就是"找 key"这一步的产出
+```
+
+### 第 2 步：预防比治疗重要
+
+| 预防手段 | 说明 |
+| --- | --- |
+| 建表时选好分区键 | 避免全量落一个分区 |
+| 写入前过滤脏 key | `null`、`-1`、测试账号 |
+| 默认开 AQE | 3.x 生产必开 |
+| 大表 join 前先 `count` 小表 | 决定是否 `broadcast` |
+| 监控任务耗时分布 | Max/Median 比值入告警 |
+
+```bash
+echo "监控指标建议：stage 的 max_task_duration / median_task_duration > 10 且持续 2 个周期 → 告警"
+# 预期：打印建议
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| Stage 卡 99% | 数据倾斜 | 各 task 输入大小 Max/Median |
-| 作业 OOM | 单分区过大或缓存过多 | 分区数与 executor 内存分布 |
-| shuffle 数据量巨大 | 宽依赖前未裁剪 | filter/select 位置 |
-| join 极慢 | 小表未广播 | explain 是否 BroadcastHashJoin |
-| 大量小文件 | 分区数过多 | 输出前 coalesce |
-| 任务很碎总耗时长 | 分区数过多调度开销 | 分区数与数据量比 |
-| 自适应开了仍有长尾 | 极端热点 key 未打散 | 倾斜 key 分布与加盐方案 |
-| 空 key 集中一个分区 | null 落到同一分区 | groupBy 前过滤空 key |
+| 卡在 99% 不动 | 单 task 数据量过大 | Stage 的 Max Records |
+| 某个 executor OOM | 热 key 全落一台 | Shuffle Read Size |
+| 加盐后结果变多 | 还原逻辑漏了聚合 | 二次 `groupBy` 是否做了 |
+| 广播失败 | 小表超阈值/放不进内存 | `autoBroadcastJoinThreshold` |
+| AQE 开了没效果 | 版本太低或配置没生效 | `spark.sql.adaptive.enabled` |
+| 每次都倾斜在同一 key | 业务本身有超热实体 | 需要业务层拆分 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **无脑 repartition(1000)**
-   现象：多一次全量 shuffle，作业反而更慢。
-   原因：分区数盲目调大，没看数据量。
-   怎么避免：按 100~200MB/分区估算，先确认是分区过少还是单 key 倾斜。
+1. **直接 `repartition(1000)` 想"打散"**
+   现象：同 key 还是同分区，倾斜不变。
+   怎么避免：改 key（加盐），不是改分区数。
 
-2. **对空 key 聚合**
-   现象：null 全落到一个分区，典型倾斜。
-   原因：未过滤空值就 groupBy。
-   怎么避免：聚合前过滤或替换空 key，单独统计空值。
+2. **对所有 key 加盐**
+   现象：多一次全量聚合，整体更慢。
+   怎么避免：只对 Top N 热 key 加盐。
 
-3. **缓存大表却只用一次**
-   现象：白占内存还拖慢 GC。
-   原因：persist 用在单次使用的中间结果。
-   怎么避免：只缓存复用结果，用完 unpersist。
+3. **`collect()` 大结果**
+   现象：Driver OOM。
+   怎么避免：`show(n)`/`take(n)`/写文件。
 
-4. **collect 拉全量到 driver**
-   现象：driver OOM。
-   原因：大结果集被拉到单机。
-   怎么避免：需要全量先聚合/采样，结果写外部存储。
+4. **`count()` 反复调用**
+   现象：每次重算整条 DAG。
+   怎么避免：`cache()` 后复用。
 
-5. **调大 executor 内存解决一切**
-   现象：倾斜不解决，只是延后 OOM。
-   原因：把内存当倾斜解法。
-   怎么避免：先从 UI 定位倾斜 key，加盐/广播/调并行，内存按剩余需求配。
+5. **以为 AQE 万能**
+   现象：join 两端都巨大时仍倾斜。
+   怎么避免：AQE + 业务拆分双管。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] explain 确认小表 join 走广播
-[ ] 宽依赖前先 filter/select 收窄
-[ ] 分区数按 100~200MB/分区估算
-[ ] 空 key 与热点 key 单独处理
-[ ] 热点 key 用加盐两阶段聚合
-[ ] 自适应参数开启后仍人工核对 task 分布
-[ ] 中间结果只在复用时缓存，用完释放
-[ ] 输出前合并小文件
-[ ] 改完 Max/Median 输入回到同一量级
-[ ] 不把大结果集 collect 到 driver
-```
+**要点**
+
+- 倾斜 = 某个 shuffle 分区数据量远超其它，根因是 hash(key) 集中；
+- 先用 Max/Median 证明倾斜，再看 Top1 key 占比；
+- 聚合倾斜用加盐，join 倾斜用广播，通用兜底用 AQE；
+- 脏 key（null/默认值）是隐形热 key；
+- 预防靠分区键设计与监控告警。
+
+**练习**
+
+1. 把 `gen.py` 的热 key 占比从 80% 调到 50%，重跑 `skew_job.py` 比较耗时。
+2. 把 `SALT` 从 8 改成 2 与 32，记录加盐耗时变化。
+3. 给 `broadcast.py` 的 `dim` 加到 200MB，观察广播是否失败并记录报错。
+4. 关掉 AQE 开 `spark.sql.adaptive.skewJoin.enabled=true`，说明为什么没效果。
+5. 写一条监控规则：如何用 Spark 事件日志算出 Max/Median 比值。

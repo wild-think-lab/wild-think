@@ -1,192 +1,363 @@
 ---
-title: 数据质量与调度：校验、对账与任务依赖
+title: 数据质量与调度：校验、对账与任务依赖（手把手）
 module: 进阶篇
-summary: 讲清数据质量规则怎么落地、分层对账怎么做，以及调度 DAG 依赖、失败重跑幂等与告警分级。
-minutes: 55
+summary: 从"老板早上 9 点看到昨天的报表是 0，群里已经炸了"讲起，先讲清质量规则有哪几类、调度 DAG 的依赖怎么画、失败重跑为什么必须幂等，再动手写一套可落地的质量门禁、一份分层对账脚本，以及一个带依赖与重试的最小调度器。
+minutes: 140
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：只依赖 Python 标准库 + DuckDB（质量校验用）。调度用系统 `cron`/`systemd timer` 或 Python 内置调度，**不需要装 Airflow**。
 
+| 系统 | Python | 定时任务 |
+| --- | --- | --- |
+| Rocky 9 / Rocky 8 | 自带 3.9+ | `systemctl` + `systemd timer` 或 `crontab` |
+| CentOS 7 | 需装 `python3` | `crontab`（systemd 版本较老） |
+| Ubuntu / Debian | 自带 3.10+ | `cron` / `systemd timer` |
+| 装 cron | Rocky: `dnf install -y cronie && systemctl enable --now crond`；Ubuntu: `apt install -y cron` | — |
 
-- 本章属于「bigdata」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 已有 venv 更好 |
+| DuckDB | 上一章已装 |
 
-把数据链路想成流水线质检：原料进来先验完整性与合法性，半成品之间对账核对数量与主键，工序之间按完成信号衔接而不是按钟点硬等，出了次品能按批次重跑且不产生重复。质量规则落到可执行校验，调度依赖落到任务关系，告警按影响面分级。
-
-一句话定义：本章讲质量六维（完整性、唯一性、及时性、一致性、准确性、有效性）落成校验规则、行数与主键对账、DAG 依赖与就绪信号、失败重跑与补数幂等、SLA 与告警分级。边界：不讲维度建模与缓慢变化维，那部分另有章节。
-
-### 质量六维与校验规则落地
-
-完整性指该有的字段与记录不缺：非空字段为空、分区缺数据都算不完整。唯一性指主键不重复，同一业务键出现多条要报警。及时性指数据在 SLA 时间内到位。一致性指跨表、跨层口径对得上。准确性指数值与业务事实相符，有效性指取值落在合法范围与格式内。六维各自落成可执行规则：空值率、重复键数、分区到达时间、跨表总量差、枚举越界、格式正则；规则绑定到表与分区，失败阻断下游或进入隔离区。
-
-### 行数与主键对账
-
-对账是分层之间的数量与主键核对。行数对账：上游产出行数与下游期望范围比对，骤增骤减触发告警。主键对账：业务键在源端与目标端集合一致，重复键、丢失键、新增键分别统计。对账不只看总量，总量相等也可能主键错位；关键表做主键差集比对。对账结果留痕，超阈值阻断下游消费，避免脏数据流入报表与模型。对账基线要结合业务波动：大促、活动期行数本就偏高，阈值按历史同期与趋势设定，避免正常波动被误判为质量问题。
-
-### DAG 依赖与就绪信号
-
-调度 DAG 用任务依赖表达工序先后：上游成功产出就绪信号，下游才启动，而不是各任务按固定钟点跑。就绪信号可以是分区落地、文件生成、表分区就绪或上游任务成功状态。依赖关系在 DAG 里显式声明，调度器据此决定是否放行下游。任务失败或未完成时，下游不被触发；补数时沿依赖链重跑受影响的任务，而不是整链盲目重跑。
-
-### 时间触发的风险
-
-只按时间触发（如每天固定几点跑）不判断上游是否就绪，上游延迟时下游读到空表或半成品，产出错误结果。时间触发适合无上游依赖的采集类任务；加工与汇总任务应依赖上游就绪信号。上游重跑、迟到数据、跨时区调度都会让固定钟点与实际产出错位。用依赖信号衔接后，下游启动时间随上游完成情况浮动，而不是被时钟绑死。
-
-### 失败重跑与补数幂等
-
-任务重跑必须幂等：同一分区重跑多次结果一致，不产生重复记录。写入前清理目标分区或用覆盖写，主键 upsert 去重；补数按分区或批次回溯，先补最上游再沿依赖向下。重跑策略区分可重试错误（临时资源、连接抖动）与永久错误（口径错误、脏数据），后者不能靠重试解决。补数范围与批次明确，避免重复加工放大成本。
-
-### SLA 与告警分级
-
-SLA 定义每张关键表的到位时间与质量门槛；告警按影响面分级：核心报表与模型数据延迟高优先级，离线辅助表低优先级。告警带任务名、分区、错误类型与影响范围，避免只发"任务失败"无上下文。质量阻断与延迟告警分开：数据不达标进隔离区并通知负责人，任务超时按 SLA 升级。定期复盘告警误报与漏报，校准阈值。
-
-## 二、动手：一组 SQL 质量校验 + Airflow DAG 骨架
-
-1. 写完整性与唯一性校验 SQL：
-
-空值率与重复键按规则统计，超阈值返回失败。
-
-```sql
--- 完整性：非空字段空值数
-SELECT count(*) AS null_cnt
-FROM dwd_order_detail
-WHERE dt = '${dt}' AND order_id IS NULL;
-
--- 唯一性：业务键重复数
-SELECT order_id, count(*) AS cnt
-FROM dwd_order_detail
-WHERE dt = '${dt}'
-GROUP BY order_id
-HAVING count(*) > 1;
+```bash
+source ~/bd-venv/bin/activate 2>/dev/null || true
+python3 -c "import duckdb; print('duckdb', duckdb.__version__)"
+mkdir -p ~/bd-lab/dq && cd ~/bd-lab/dq
+# 预期：duckdb 1.x
 ```
+
+## 一、先弄懂：质量、对账、调度三件事
+
+### 质量规则的六类
+
+| 类别 | 例子 | 失败意味着 |
+| --- | --- | --- |
+| 完整性 | 主键不为空、行数 > 0 | 上游没产出 |
+| 唯一性 | order_id 不重复 | 重复投递 |
+| 有效性 | 金额 > 0、枚举在集合内 | 脏数据 |
+| 一致性 | 明细汇总 = 汇总表 | 口径/漏算 |
+| 及时性 | 9 点前表已就绪 | 任务延迟 |
+| 新鲜度 | 最新分区是昨天 | 任务没跑 |
+
+### 调度的三个必备能力
+
+| 能力 | 说明 |
+| --- | --- |
+| 依赖 | B 必须在 A 成功后跑 |
+| 重试 | 失败自动重试 N 次，退避 |
+| 幂等 | 重跑不产生重复数据 |
+
+### 失败重跑为什么必须幂等
 
 ```text
-# 判定阈值示例
-# null_cnt > 0 阻断；重复键 cnt > 1 进隔离区并告警
+任务写 dt=2026-12-11 分区 → 失败 → 重跑
+若用 append：分区里两份数据 → 报表翻倍
+若用 overwrite 分区：结果正确
 ```
 
-校验绑定到分区；空值与重复键结果留痕，便于回溯。
+## 二、动手 A：写一套质量门禁
 
-2. 做行数与主键对账：
+### 第 1 步：造一份"有毛病"的数据
 
-跨层比对总量与主键差集，总量相等也要核对键集合。
-
-```sql
--- 行数对账：dwd 与 ods 当日订单量
-SELECT
-  (SELECT count(*) FROM ods_order WHERE dt = '${dt}') AS ods_cnt,
-  (SELECT count(*) FROM dwd_order_detail WHERE dt = '${dt}') AS dwd_cnt;
-
--- 主键差集：目标端缺失的源端订单
-SELECT o.order_id
-FROM ods_order o
-LEFT JOIN dwd_order_detail d ON o.order_id = d.order_id
-WHERE o.dt = '${dt}' AND d.order_id IS NULL;
+```bash
+cat > seed.py <<'PY'
+import duckdb
+con = duckdb.connect('dq.duckdb')
+con.execute("DROP TABLE IF EXISTS ods_orders")
+con.execute("""
+CREATE TABLE ods_orders(order_id VARCHAR, user_id VARCHAR, amount DOUBLE, status VARCHAR, dt DATE)
+""")
+rows = [
+    ('o1','u1', 99.0,'paid',  '2026-12-10'),
+    ('o2','u2', 50.0,'paid',  '2026-12-10'),
+    ('o2','u2', 50.0,'paid',  '2026-12-10'),   # 重复主键
+    ('o3','u3', -5.0,'paid',  '2026-12-10'),   # 负金额
+    ('o4',None, 20.0,'paid',  '2026-12-10'),   # user_id 为空
+    ('o5','u5', 10.0,'unknow','2026-12-10'),   # 非法枚举
+    ('o6','u6', 30.0,'paid',  '2026-12-09'),   # 昨天数据
+]
+con.executemany("INSERT INTO ods_orders VALUES (?,?,?,?,?)", rows)
+print('行数:', con.execute("SELECT count(*) FROM ods_orders").fetchone()[0])
+PY
+python3 seed.py
+# 预期：行数 7
 ```
 
-总量差与主键差集分别统计；关键表缺失键超阈值阻断下游消费。
+### 第 2 步：写规则引擎（每条规则一个 SQL）
 
-3. 用 DAG 声明任务依赖：
+```bash
+cat > quality.py <<'PY'
+import duckdb, sys, json
+from datetime import date, timedelta
 
-下游依赖上游就绪信号，而不是固定钟点触发。
+con = duckdb.connect('dq.duckdb')
+TARGET_DT = date(2026, 12, 10)
 
-```python
-# airflow DAG 骨架
-from airflow import DAG
-from airflow.operators.python import PythonOperator
+RULES = [
+    ('完整性:行数>0', "SELECT count(*) FROM ods_orders WHERE dt = ?", lambda v: v > 0),
+    ('唯一性:主键不重', "SELECT count(*) FROM (SELECT order_id FROM ods_orders WHERE dt=? GROUP BY 1 HAVING count(*)>1)", lambda v: v == 0),
+    ('有效性:金额>0', "SELECT count(*) FROM ods_orders WHERE dt=? AND amount <= 0", lambda v: v == 0),
+    ('完整性:user_id非空', "SELECT count(*) FROM ods_orders WHERE dt=? AND user_id IS NULL", lambda v: v == 0),
+    ('有效性:状态枚举', "SELECT count(*) FROM ods_orders WHERE dt=? AND status NOT IN ('paid','refund','created')", lambda v: v == 0),
+]
 
-with DAG('order_daily', schedule='0 2 * * *', catchup=False) as dag:
-    ods = PythonOperator(task_id='ods_extract', python_callable=extract)
-    dwd = PythonOperator(task_id='dwd_clean', python_callable=clean)
-    quality = PythonOperator(task_id='quality_check', python_callable=check)
-    report = PythonOperator(task_id='report_publish', python_callable=publish)
+results = []
+for name, sql, ok in RULES:
+    v = con.execute(sql, [TARGET_DT]).fetchone()[0]
+    passed = ok(v)
+    results.append({'rule': name, 'value': v, 'passed': passed})
+    print(('✔' if passed else '✘'), name, '值=', v)
 
-    ods >> dwd >> quality >> report
+failed = [r for r in results if not r['passed']]
+print('\n汇总:', len(results)-len(failed), '通过 /', len(failed), '失败')
+if failed:
+    print('门禁未通过，阻断下游任务')
+    sys.exit(1)
+print('门禁通过，放行')
+PY
+python3 quality.py; echo "退出码: $?"
+# 预期：唯一性/金额/空值/枚举各报 ✘，退出码 1（这就是"质量门禁"）
 ```
 
-`quality` 通过后 `report` 才启动；上游未就绪，下游不被调度。
+### 第 3 步：拿门禁接进管道（失败就不写下游）
 
-4. 配幂等写入与补数策略：
+```bash
+cat > pipeline.py <<'PY'
+import subprocess, duckdb, sys
 
-目标分区覆盖写或主键 upsert，补数沿依赖链回溯。
+r = subprocess.run([sys.executable, 'quality.py'], capture_output=True, text=True)
+print(r.stdout[-400:])
+if r.returncode != 0:
+    print('质量门禁失败 → 不写 DWS，直接告警')
+    sys.exit(2)
 
-```text
-# 幂等写入要点
-# 重跑前清理目标分区，或按主键 upsert 去重
-# 补数按 dt 批次回溯：先 ods 再 dwd 再质量校验最后报表
-# 可重试错误限次重试；口径与脏数据问题转人工处理
+con = duckdb.connect('dq.duckdb')
+con.execute("""
+CREATE OR REPLACE TABLE dws_daily AS
+SELECT dt, count(*) AS orders, round(sum(amount),2) AS gmv
+FROM ods_orders WHERE status='paid' GROUP BY dt
+""")
+print(con.execute("SELECT * FROM dws_daily ORDER BY dt").fetchdf().to_string(index=False))
+PY
+python3 pipeline.py; echo "退出码: $?"
+# 预期：门禁失败 → 退出码 2，dws_daily 不被写入
 ```
 
-同一分区多次重跑结果一致；补数范围明确，不整链盲目重跑。
+| 门禁级别 | 动作 |
+| --- | --- |
+| 阻断（error） | 主键重复、行数为 0 |
+| 告警（warn） | 空值率升高、枚举新增 |
+| 记录（info） | 数据分布偏移 |
 
-5. 设 SLA 阈值与分级告警：
+## 三、动手 B：分层对账 + 带依赖的调度
 
-关键表定到位时间，告警带上下文并按影响面分级。
+### 第 1 步：分层对账（三个数必须相等）
 
-```text
-# 告警分级示例
-# P1：核心订单/支付数据延迟或质量阻断，立即通知负责人
-# P2：离线辅助表延迟，工作时间内跟进
-# 告警内容：任务名、分区、错误类型、影响范围与阻断状态
+```bash
+cat > reconcile.py <<'PY'
+import duckdb
+con = duckdb.connect('dq.duckdb')
+
+q = """
+WITH
+ods AS (SELECT round(sum(amount),2) amt, count(*) cnt FROM ods_orders WHERE status='paid'),
+dwd AS (SELECT round(sum(amount),2) amt, count(*) cnt FROM ods_orders WHERE status='paid' AND amount>0),
+dws AS (SELECT round(sum(gmv),2) amt, sum(orders) cnt FROM dws_daily)
+SELECT o.amt ods_amt, d.amt dwd_amt, w.amt dws_amt,
+       o.cnt ods_cnt, d.cnt dwd_cnt, w.cnt dws_cnt
+FROM ods o, dwd d, dws w
+"""
+row = con.execute(q).fetchdf().iloc[0]
+print(row.to_string())
+same = row['ods_amt'] == row['dwd_amt'] == row['dws_amt'] and row['ods_cnt'] == row['dwd_cnt'] == row['dws_cnt']
+print('对账结果:', '一致' if same else '不一致（先查清洗条件是否同步）')
+PY
+python3 reconcile.py
+# 预期：因种子数据有负金额，三处不一致 → 暴露"清洗条件没同步"的真实问题
 ```
 
-质量阻断与超时告警分开；定期复盘误报漏报，校准阈值。
+**对齐后再对账**：把 `dws_daily` 的过滤条件与 DWD 对齐，再跑一次即一致。
 
-## 三、判据表
+### 第 2 步：最小调度器（依赖 + 重试 + 幂等）
+
+```bash
+cat > scheduler.py <<'PY'
+import subprocess, sys, time, json, os
+from datetime import datetime
+
+TASKS = [
+    {'name': 'quality',  'cmd': [sys.executable, 'quality.py'],   'deps': [],          'retries': 1},
+    {'name': 'build_dws','cmd': [sys.executable, 'pipeline.py'],  'deps': ['quality'], 'retries': 1},
+    {'name': 'reconcile','cmd': [sys.executable, 'reconcile.py'], 'deps': ['build_dws'],'retries': 0},
+]
+
+state = {}
+def run_task(t):
+    for attempt in range(t['retries'] + 1):
+        print(f"[{datetime.now():%H:%M:%S}] 跑 {t['name']} 第 {attempt+1} 次")
+        r = subprocess.run(t['cmd'], capture_output=True, text=True)
+        tail = (r.stdout or r.stderr).strip().splitlines()[-1:] or ['']
+        print('   ->', tail[0][:120], 'code=', r.returncode)
+        if r.returncode == 0:
+            return True
+        time.sleep(2 ** attempt)     # 退避
+    return False
+
+for t in TASKS:
+    if any(not state.get(d) for d in t['deps']):
+        print(f"跳过 {t['name']}（依赖未成功）")
+        state[t['name']] = False
+        continue
+    state[t['name']] = run_task(t)
+
+print('\n最终状态:', json.dumps(state, ensure_ascii=False))
+# 按依赖顺序执行；任何一个失败，下游自动跳过（这就是 DAG 的最小语义）
+PY
+python3 scheduler.py; echo "退出码: $?"
+# 预期：quality 失败 → build_dws 与 reconcile 被跳过
+```
+
+### 第 3 步：把幂等写进任务里
+
+```bash
+cat > idempotent_write.py <<'PY'
+import duckdb
+con = duckdb.connect('dq.duckdb')
+
+dt = '2026-12-10'
+# 反例：append 会重复
+con.execute("CREATE TABLE IF NOT EXISTS dws_bad(dt DATE, orders INT, gmv DOUBLE)")
+con.execute("DELETE FROM dws_bad WHERE dt = ?", [dt])
+con.execute("INSERT INTO dws_bad SELECT dt, count(*), round(sum(amount),2) FROM ods_orders WHERE dt=? AND status='paid' GROUP BY dt", [dt])
+con.execute("INSERT INTO dws_bad SELECT dt, count(*), round(sum(amount),2) FROM ods_orders WHERE dt=? AND status='paid' GROUP BY dt", [dt])
+print('append 两次后行数:', con.execute("SELECT count(*) FROM dws_bad WHERE dt=?", [dt]).fetchone()[0])
+
+# 正例：先删后插（或 MERGE/overwrite），重跑多少次都只有一份
+con.execute("CREATE TABLE IF NOT EXISTS dws_good(dt DATE, orders INT, gmv DOUBLE)")
+for _ in range(2):
+    con.execute("BEGIN")
+    con.execute("DELETE FROM dws_good WHERE dt=?", [dt])
+    con.execute("INSERT INTO dws_good SELECT dt, count(*), round(sum(amount),2) FROM ods_orders WHERE dt=? AND status='paid' GROUP BY dt", [dt])
+    con.execute("COMMIT")
+print('幂等两次后行数:', con.execute("SELECT count(*) FROM dws_good WHERE dt=?", [dt]).fetchone()[0])
+PY
+python3 idempotent_write.py
+# 预期：append 两次 = 2 行；幂等写 = 1 行
+```
+
+### 第 4 步：用 cron 定时
+
+```bash
+crontab -l 2>/dev/null | head -3
+# 添加（示例）：每天 03:10 跑调度器
+# (crontab -l 2>/dev/null; echo "10 3 * * * cd $HOME/bd-lab/dq && $HOME/bd-venv/bin/python scheduler.py >> sched.log 2>&1") | crontab -
+# 验证：crontab -l | grep scheduler
+echo "提示：Rocky 需 systemctl enable --now crond；系统时区用 timedatectl 确认"
+# 预期：打印提示
+```
+
+| 调度方式 | 适合 |
+| --- | --- |
+| cron | 单机、简单依赖 |
+| systemd timer | 需要日志/依赖管理 |
+| Airflow / DolphinScheduler | 多任务 DAG、可视化 |
+| 云上托管 | 不想运维 |
+
+## 四、动手 C：告警分级与值班手册
+
+### 第 1 步：告警分级
+
+| 级别 | 触发 | 通知方式 | 响应时限 |
+| --- | --- | --- | --- |
+| P0 | 核心表 0 行 / 门禁阻断 | 电话 + 群 | 15 分钟 |
+| P1 | 延迟 > SLA / 对账不一致 | 群 @值班 | 1 小时 |
+| P2 | 空值率上升 / 枚举新增 | 日报 | 次日 |
+| P3 | 分布偏移 | 周报 | 观察 |
+
+### 第 2 步：值班手册模板（可复制）
+
+```bash
+cat > runbook.md <<'MD'
+# 报表 0 行 排查手册
+1. 看调度：任务是否成功 / 是否跳过
+2. 看上游：源表当天是否有分区（SELECT max(dt)）
+3. 看门禁：quality.py 输出哪条规则失败
+4. 看权限：账号是否可读源表
+5. 修完重跑：必须是幂等写（先删分区再插）
+6. 复盘：把这次原因补进规则库
+MD
+cat runbook.md | head -6
+# 预期：打印手册前 6 行
+```
+
+### 第 3 步：把"及时性"也做成规则
+
+```bash
+cat > freshness.py <<'PY'
+import duckdb
+from datetime import date, timedelta
+con = duckdb.connect('dq.duckdb')
+latest = con.execute("SELECT max(dt) FROM ods_orders").fetchone()[0]
+expect = date(2026, 12, 10)
+print('最新分区:', latest, '期望:', expect)
+print('新鲜度:', '正常' if latest >= expect else '过期，触发 P1 告警')
+PY
+python3 freshness.py
+# 预期：正常（种子数据含 12-10）
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 下游读到空表或半成品 | 按时间触发，上游尚未就绪 | 核对 DAG 依赖与就绪信号，下游是否被上游完成状态放行 |
-| 总量相等但数据错位 | 只对行数未对主键集合 | 跑主键差集，比对源端与目标端业务键 |
-| 重跑后出现重复记录 | 写入非幂等，未清分区或未去重 | 检查覆盖写/upsert 策略，重跑目标分区是否重复 |
-| 上游延迟连带报表出错 | 加工任务不依赖上游信号 | 把启动条件从钟点改为分区落地或任务成功状态 |
-| 脏数据流入下游 | 质量校验未阻断或阈值过松 | 查校验规则与隔离区，超阈值是否阻断消费 |
-| 补数整链重跑成本失控 | 未按依赖与批次回溯 | 沿 DAG 依赖定位受影响分区，按批次补数 |
-| 告警只有"任务失败" | 缺上下文与分级 | 补任务名、分区、错误类型与影响面，按 P1/P2 分级 |
+| 报表 0 行 | 上游没产出/任务失败 | 源表 `max(dt)` |
+| 报表翻倍 | 重跑用了 append | 写入模式 |
+| 对账差一点 | 清洗条件不同步 | 两边 where 子句 |
+| 每天都要人手动修 | 缺门禁 | 加规则 |
+| 告警没人管 | 没有分级 | 定 P0–P3 |
+| 任务链断在中间 | 依赖没声明 | DAG 定义 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **加工任务按固定钟点跑**
-   现象：上游延迟时下游读到空表，产出错误汇总。
-   原因：用时间触发替代就绪信号，不判断上游是否完成。
-   怎么避免：加工与汇总任务依赖上游成功/分区落地，下游随上游浮动启动。
+1. **把校验放在下游**
+   现象：脏数据已经进 DWS 才发现。
+   怎么避免：门禁放在 ODS→DWD 之间。
 
-2. **对账只看总量不对主键**
-   现象：行数对得上，业务键却已经错位或丢失。
-   原因：总量相等掩盖了主键集合差异。
-   怎么避免：关键表做主键差集比对，重复、丢失、新增键分别统计。
+2. **重跑不清分区**
+   现象：数据翻倍。
+   怎么避免：先删分区再插，或 `MERGE`。
 
-3. **重跑不做幂等保护**
-   现象：同一分区重跑后记录翻倍，报表口径混乱。
-   原因：追加写入未去重，目标分区未清理。
-   怎么避免：覆盖写或主键 upsert，重跑前清目标分区，结果多次一致。
+3. **所有失败都告警到同一个人**
+   现象：告警疲劳，P0 被淹。
+   怎么避免：分级 + 分路由。
 
-4. **可重试错误与永久错误混在一起**
-   现象：口径错误或脏数据被反复重试，故障拉长。
-   原因：不区分错误类型，统一限次重试。
-   怎么避免：临时资源与连接抖动限次重试，口径脏数据转人工处理。
+4. **只看行数不看业务指标**
+   现象：行数正常但 GMV 少了 30%。
+   怎么避免：加金额/比率类规则。
 
-5. **告警不分级别不带上下文**
-   现象：P2 问题刷屏淹没 P1，收到告警不知影响哪张表。
-   原因：缺分级标准与任务、分区、错误信息。
-   怎么避免：按影响面定 P1/P2，告警带任务名、分区、错误类型与阻断状态。
+5. **cron 环境变量与交互式不同**
+   现象：手动能跑，cron 跑失败。
+   怎么避免：cron 里写绝对路径 + 显式 `cd`。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 完整性、唯一性、及时性、一致性、准确性、有效性各有对应校验规则
-[ ] 空值率、重复键、分区到达、跨表总量、枚举与格式规则绑定到表和分区
-[ ] 关键表做行数对账与主键差集比对，超阈值阻断下游消费
-[ ] DAG 任务依赖显式声明，以下游就绪信号为准而非固定钟点
-[ ] 上游失败或未完成时下游不被触发，补数沿依赖链回溯
-[ ] 写入幂等：覆盖写或 upsert，同一分区重跑结果一致无重复
-[ ] 补数按批次与分区定位，不整链盲目重跑
-[ ] 可重试错误限次重试，口径与脏数据问题转人工处理
-[ ] 关键表定 SLA 到位时间，质量阻断与超时告警分开
-[ ] 告警带任务名、分区、错误类型与影响面，按 P1/P2 分级并复盘阈值
-```
+**要点**
+
+- 质量规则分六类，每条规则一条 SQL，可自动判定；
+- 门禁放在分层交界处，失败就阻断下游；
+- 分层对账是发现"口径不同步"的最快手段；
+- 调度三要素：依赖、重试、幂等；
+- 告警必须分级，否则等于没有告警。
+
+**练习**
+
+1. 给 `quality.py` 加一条"空值率 < 5%"的规则并说明阈值依据。
+2. 把 `build_dws` 改成"先删分区再插"，重跑 `reconcile.py` 验证一致。
+3. 给 `scheduler.py` 加"失败重试 3 次 + 指数退避"，记录日志。
+4. 用 `systemd timer` 替代 cron，写出 unit 文件。
+5. 写一条 P0 告警的判定条件与通知路径。
