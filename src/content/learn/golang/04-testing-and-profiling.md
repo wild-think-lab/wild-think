@@ -1,211 +1,603 @@
 ---
-title: 错误处理、测试与性能观测
-module: 进阶篇
-summary: err 为什么必须逐层包装、表驱动测试怎么写、pprof 怎么看出真凶，这一篇是 Go 上手工程化的分水岭。
-minutes: 55
+title: 错误处理、测试与性能观测（手把手）
+module: 核心篇
+summary: 从"错误到处 if err != nil 却不知道怎么组织"讲起，先讲 error 包装与 errors.Is/As 的正确用法，再写三类测试（单元、表驱动、HTTP 集成）与基准测试，最后用 pprof 抓一次 CPU 与内存热点，把"感觉慢"变成"知道慢在哪一行"。
+minutes: 125
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`（Go 需官方 tar.gz），Rocky 用 `dnf install golang`，Ubuntu 用 `apt install golang-go`；**`graphviz` 不是必需**（pprof 可以用 `-top`/`-list` 看文本结果，装图才需要）。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「golang」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-一个函数写完不代表能上线：调用方会不会传错参数、并发下有没有数据竞争、热点在哪、内存涨在哪，都要靠测试与性能观测回答。这一章讲三件事：怎么用表驱动把多组用例写清楚，怎么跑竞争检测与覆盖率，怎么用基准测试和 pprof 找到真凶；错误包装只讲它和可观测性相关的一面，并发模型在并发那一章，起服务在第一个服务那一章。
-
-### 表驱动测试
-
-表驱动把输入、期望、说明放进一个切片，循环遍历每个用例调被测函数。好处是新增用例只加一行数据，断言集中；用例名用 `t.Run` 分开，失败时能定位到具体哪一组。相比为每种情况写一个函数，表驱动更短、更容易补齐边界值。
-
-### 竞争检测与覆盖率
-
-`-race` 在运行时插桩检查并发访问同一内存而无同步保护，发现数据竞争会打印访问栈与触发位置；`-cover` 统计被测试执行到的代码比例。覆盖率高不代表没有 bug，只说明这些行被跑到；未覆盖的分支与错误路径才是补测重点。
-
-### 基准测试与 benchmem
-
-`testing.B` 写 `BenchmarkXxx(b *testing.B)`，循环次数由框架控制；`-benchmem` 同时报告每次操作的内存分配次数与字节数。先看分配次数再看耗时：热点常常不是 CPU 算不动，而是循环里反复分配导致 GC 压力。基准要排除预热与计时抖动，正式对比前固定机器与版本。
-
-### pprof 抓 CPU 与内存
-
-CPU profile 记录各函数采样到的耗时占比，内存 profile 记录堆分配。`top` 按占比排序看大头，`list 函数名` 看某函数内部哪一行耗时；先抓 CPU，CPU 正常但延迟高再看堆与 GC。profile 是采样，短任务要先让它跑够采样窗口。
-
-### 逃逸分析
-
-`go build -gcflags="-m"` 打印变量是否逃逸到堆。堆分配越多，GC 压力越大；小对象能留在栈上就不必堆上分配。判断性能问题时，逃逸结论与基准分配数对照看。
-
-### 错误逐层包装的观测意义
-
-返回错误时用 `fmt.Errorf("上下文: %w", err)` 保留原始错误链，上层可以 `errors.Is` 判断类型；裸 `err` 直接返回会丢掉出错位置。包装不是为了写长，而是让排障时看得到上下文。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 要求 |
 | --- | --- |
-| 表驱动 | 用切片存输入期望，循环跑多组用例 |
-| 数据竞争 | 并发读写同一内存且无同步保护 |
-| 覆盖率 | 测试执行到的代码行比例，不代表无错 |
-| 基准测试 | 用 testing.B 量化函数耗时与分配 |
-| benchmem | 报告每次操作的分配次数与字节 |
-| pprof | CPU 与堆采样分析工具，top 看占比大头 |
-| 逃逸分析 | 判断变量留在栈上还是逃到堆上 |
-| 错误链 | 包装后保留原始错误，可 errors.Is 判断 |
+| Go | 1.21+ |
+| 工具 | `go test`、`go tool pprof` |
+| 可选 | `graphviz`（可视化） |
 
-合格工程化与凑出来的，差别在用例成表、竞争与覆盖率跑起来、基准看分配、profile 定位到行：
-
-- 合格：边界值进表，`-race` 与 `-cover` 纳入流程，基准对比分配，pprof 找到热点函数。
-- 不合格：每个用例写一个函数，从不跑竞争，基准只看耗时忽略分配，出性能问题凭感觉猜。
-
-**底线：多组用例走表驱动；并发先跑 `-race`；基准同时看耗时与分配；pprof 从 top 下钻到行；栈上能放下就别让变量逃逸。**
-
-## 二、动手：一个可测、可观测的小模块
-
-1. 写被测函数与表驱动测试：
-
-```go
-// calc.go
-package calc
-
-func Sum(a, b int) int {
-    return a + b
-}
+```bash
+go version
+mkdir -p ~/go-lab/quality && cd ~/go-lab/quality && go mod init example.com/quality
+# 预期：模块创建成功
 ```
 
+## 一、先弄懂：error 是值，不是异常
+
+| 语言 | 错误机制 | 后果 |
+| --- | --- | --- |
+| Java/Python | 异常 + try/catch | 调用方可能忘记处理 |
+| Go | 返回值 `error` | 编译器不强制，但惯例强制 |
+
+### 三种"判断错误"的方式
+
+| 方法 | 用途 | 例 |
+| --- | --- | --- |
+| `err != nil` | 只要知道有没有错 | 简单分支 |
+| `errors.Is(err, target)` | 判断是否是某个**哨兵错误**（含包装） | `errors.Is(err, os.ErrNotExist)` |
+| `errors.As(err, &target)` | 取出某个**具体类型** | `errors.As(err, &pe)` |
+
+**绝不要用 `err.Error() == "xxx"` 判断类型**：字符串会变、会被包装。
+
+### 包装的意义
+
 ```go
-// calc_test.go
-package calc
+return fmt.Errorf("读取配置 %s: %w", path, err)   // %w 保留错误链
+```
+
+`%w` 让你能加"上下文"同时又能在上层用 `errors.Is` 认出来；`%v` 只是拼字符串，链断了。
+
+## 二、动手 A：错误处理三层结构
+
+### 第 1 步：哨兵错误 + 自定义类型
+
+```bash
+cat > errs.go <<'EOF'
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+// 哨兵错误：给上层 Is 判断用
+var (
+	ErrNotFound = errors.New("资源不存在")
+	ErrInvalid  = errors.New("参数不合法")
+)
+
+// 自定义错误类型：带额外字段，给上层 As 取
+type ValidationError struct {
+	Field string
+	Value any
+}
+
+func (e *ValidationError) Error() string {
+	return fmt.Sprintf("字段 %s 的值 %v 不合法", e.Field, e.Value)
+}
+
+func (e *ValidationError) Unwrap() error { return ErrInvalid }
+
+func checkAge(age int) error {
+	if age < 0 || age > 150 {
+		return &ValidationError{Field: "age", Value: age}
+	}
+	return nil
+}
+
+func loadUser(id int) (string, error) {
+	if id <= 0 {
+		return "", fmt.Errorf("loadUser id=%d: %w", id, ErrNotFound)
+	}
+	return "水冰月", nil
+}
+EOF
+```
+
+### 第 2 步：三层判断演示
+
+```bash
+cat > errs_demo.go <<'EOF'
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+func demo() {
+	_, err := loadUser(0)
+	fmt.Println("1) 有没有错:", err != nil)
+	fmt.Println("2) 是不是不存在:", errors.Is(err, ErrNotFound))
+	fmt.Println("3) 原始消息:", err)
+
+	err2 := checkAge(200)
+	fmt.Println("4) 是不是参数错:", errors.Is(err2, ErrInvalid))
+
+	var ve *ValidationError
+	if errors.As(err2, &ve) {
+		fmt.Printf("5) 具体字段=%s 值=%v\n", ve.Field, ve.Value)
+	}
+}
+EOF
+
+cat > main.go <<'EOF'
+package main
+
+func main() { demo() }
+EOF
+
+go run .
+# 预期：
+# 1) 有没有错: true
+# 2) 是不是不存在: true
+# 3) 原始消息: loadUser id=0: 资源不存在
+# 4) 是不是参数错: true
+# 5) 具体字段=age 值=200
+```
+
+**注意第 4 行**：`ValidationError` 的 `Unwrap()` 返回 `ErrInvalid`，所以 `errors.Is` 能穿透到哨兵错误——这就是"自定义类型 + 哨兵错误"配合的用法。
+
+### 第 3 步：错误处理的四个坏味道
+
+```bash
+cat > bad.go <<'EOF'
+package main
+
+import (
+	"errors"
+	"fmt"
+	"log"
+)
+
+func bad1() error {
+	_, err := loadUser(-1)
+	if err != nil {
+		return err // 不加任何上下文：上层不知道是哪一步
+	}
+	return nil
+}
+
+func bad2() {
+	_, err := loadUser(-1)
+	if err != nil {
+		log.Println("出错了") // 吞掉 err 本身
+	}
+}
+
+func bad3() {
+	_, err := loadUser(-1)
+	if err != nil {
+		panic(err) // 不该 panic 的地方 panic
+	}
+}
+
+func bad4() error {
+	_, err := loadUser(-1)
+	if err != nil {
+		return fmt.Errorf("失败: %v", err) // %v 断了链
+	}
+	return nil
+}
+
+func demo2() {
+	bad2()
+	fmt.Println("bad1:", bad1())
+	fmt.Println("bad4 是否 Is(ErrNotFound):", errors.Is(bad4(), ErrNotFound)) // false！
+}
+EOF
+
+cat > main.go <<'EOF'
+package main
+
+func main() { demo(); demo2() }
+EOF
+
+go run . 2>&1 | tail -4
+# 预期：bad1 带消息；bad4 的 Is 判断为 false（因为用了 %v）
+```
+
+**`%v` 改 `%w` 是 Go 里最值钱的一次替换**。
+
+## 三、动手 B：三类测试
+
+### 第 1 步：表驱动单元测试
+
+```bash
+mkdir -p pkg
+cat > pkg/calc.go <<'EOF'
+package pkg
+
+import "errors"
+
+var ErrDivZero = errors.New("除数为 0")
+
+func Div(a, b float64) (float64, error) {
+	if b == 0 {
+		return 0, ErrDivZero
+	}
+	return a / b, nil
+}
+
+func ParseLevel(s string) (int, error) {
+	switch s {
+	case "debug":
+		return 0, nil
+	case "info":
+		return 1, nil
+	case "warn":
+		return 2, nil
+	case "error":
+		return 3, nil
+	default:
+		return -1, errors.New("未知级别: " + s)
+	}
+}
+EOF
+
+cat > pkg/calc_test.go <<'EOF'
+package pkg
+
+import (
+	"errors"
+	"testing"
+)
+
+func TestDiv(t *testing.T) {
+	tests := []struct {
+		name    string
+		a, b    float64
+		want    float64
+		wantErr error
+	}{
+		{"正常", 6, 3, 2, nil},
+		{"小数", 1, 4, 0.25, nil},
+		{"除零", 1, 0, 0, ErrDivZero},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Div(tc.a, tc.b)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err=%v want=%v", err, tc.wantErr)
+			}
+			if tc.wantErr == nil && got != tc.want {
+				t.Fatalf("got=%v want=%v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseLevel(t *testing.T) {
+	cases := map[string]int{"debug": 0, "info": 1, "warn": 2, "error": 3}
+	for in, want := range cases {
+		got, err := ParseLevel(in)
+		if err != nil || got != want {
+			t.Fatalf("%s: got=%d err=%v want=%d", in, got, err, want)
+		}
+	}
+	if _, err := ParseLevel("trace"); err == nil {
+		t.Fatal("trace 应该报错")
+	}
+}
+EOF
+
+go test ./pkg/ -v 2>&1 | tail -12
+# 预期：三个子测试 + TestParseLevel 全 PASS
+```
+
+### 第 2 步：HTTP 集成测试（httptest）
+
+```bash
+cat > pkg/handler.go <<'EOF'
+package pkg
+
+import (
+	"encoding/json"
+	"net/http"
+)
+
+func NewMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		if name == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"msg": "name 必填"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"name": name})
+	})
+	return mux
+}
+EOF
+
+cat > pkg/handler_test.go <<'EOF'
+package pkg
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestEcho(t *testing.T) {
+	srv := httptest.NewServer(NewMux())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/echo?name=abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status=%d", resp.StatusCode)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body["name"] != "abc" {
+		t.Fatalf("body=%v", body)
+	}
+
+	resp2, _ := http.Get(srv.URL + "/echo")
+	defer resp2.Body.Close()
+	if resp2.StatusCode != 400 {
+		t.Fatalf("期望 400，得到 %d", resp2.StatusCode)
+	}
+}
+EOF
+
+go test ./pkg/ -run TestEcho -v 2>&1 | tail -5
+# 预期：--- PASS: TestEcho
+```
+
+**`httptest.NewServer` 起真实 TCP 服务器**，能测到中间件、路由、序列化全链路。
+
+### 第 3 步：基准测试与内存分配
+
+```bash
+cat > pkg/bench_test.go <<'EOF'
+package pkg
+
+import (
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func concatPlus(n int) string {
+	s := ""
+	for i := 0; i < n; i++ {
+		s += strconv.Itoa(i)
+	}
+	return s
+}
+
+func concatBuilder(n int) string {
+	var b strings.Builder
+	b.Grow(n * 4)
+	for i := 0; i < n; i++ {
+		b.WriteString(strconv.Itoa(i))
+	}
+	return b.String()
+}
+
+func BenchmarkConcatPlus(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		_ = concatPlus(100)
+	}
+}
+
+func BenchmarkConcatBuilder(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		_ = concatBuilder(100)
+	}
+}
+EOF
+
+go test ./pkg/ -bench . -benchmem -run '^$' 2>&1 | tail -8
+# 预期：两行 Benchmark，Builder 的 ns/op 与 allocs/op 明显更低
+```
+
+| 列 | 含义 |
+| --- | --- |
+| `ns/op` | 单次耗时 |
+| `B/op` | 单次分配字节 |
+| `allocs/op` | 单次分配次数 |
+
+**优化目标先看 `allocs/op`**：减少分配往往比改算法更见效。
+
+### 第 4 步：覆盖率与 race
+
+```bash
+go test ./... -cover -race 2>&1 | tail -4
+# 预期：coverage 百分比 + 无 race 警告
+
+go test ./pkg/ -coverprofile=cover.out >/dev/null && go tool cover -func=cover.out | tail -5
+# 预期：每个函数一行覆盖率
+```
+
+## 四、动手 C：pprof 找热点
+
+### 第 1 步：造一个"慢"的服务
+
+```bash
+mkdir -p ~/go-lab/prof && cd ~/go-lab/prof && go mod init example.com/prof
+cat > main.go <<'EOF'
+package main
+
+import (
+	"fmt"
+	"net/http"
+	_ "net/http/pprof" // 引入后自动注册 /debug/pprof
+	"strings"
+)
+
+// 故意低效：字符串重复拼接
+func slowJoin(n int) string {
+	s := ""
+	for i := 0; i < n; i++ {
+		s += "x"
+	}
+	return s
+}
+
+// 故意分配多：每次请求都建大切片
+func allocHeavy() int {
+	total := 0
+	for i := 0; i < 2000; i++ {
+		b := make([]byte, 4096)
+		total += len(b)
+	}
+	return total
+}
+
+func main() {
+	http.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "len=%d\n", len(slowJoin(200000)))
+	})
+	http.HandleFunc("/alloc", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "total=%d\n", allocHeavy())
+	})
+	http.HandleFunc("/fast", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "len=%d\n", len(strings.Repeat("x", 200000)))
+	})
+	http.ListenAndServe(":6060", nil)
+}
+EOF
+
+go run . &
+sleep 2
+curl -s http://127.0.0.1:6060/fast
+curl -s -o /dev/null http://127.0.0.1:6060/slow
+# 预期：len=200000
+```
+
+### 第 2 步：抓 CPU profile
+
+```bash
+# 压 20 秒，同时采 15 秒 CPU
+( for i in $(seq 1 40); do curl -s -o /dev/null http://127.0.0.1:6060/slow & done; wait ) &
+go tool pprof -top -seconds=15 http://127.0.0.1:6060/debug/pprof/profile 2>/dev/null | head -12
+# 预期：slowJoin 相关行排在最前，flat 占比高
+```
+
+```bash
+# 看具体哪一行
+go tool pprof -list 'slowJoin' -seconds=10 http://127.0.0.1:6060/debug/pprof/profile 2>/dev/null | head -15
+# 预期：定位到 s += "x" 这一行
+```
+
+### 第 3 步：抓内存 profile
+
+```bash
+( for i in $(seq 1 20); do curl -s -o /dev/null http://127.0.0.1:6060/alloc & done; wait ) &
+go tool pprof -top -sample_index=alloc_space http://127.0.0.1:6060/debug/pprof/heap 2>/dev/null | head -10
+# 预期：allocHeavy 的 make([]byte, 4096) 排前面
+```
+
+| 端点 | 采样什么 |
+| --- | --- |
+| `/debug/pprof/profile` | CPU（默认 30s） |
+| `/debug/pprof/heap` | 堆内存（当前/累计） |
+| `/debug/pprof/goroutine` | goroutine 栈（查泄漏） |
+| `/debug/pprof/block` | 阻塞（锁/chan） |
+| `/debug/pprof/trace` | 调度跟踪 |
+
+### 第 4 步：改好再验证
+
+```bash
+cat > fix.go <<'EOF'
+package main
+
+import "strings"
+
+// 优化：一次分配到位
+func fastJoin(n int) string {
+	return strings.Repeat("x", n)
+}
+EOF
+# 用 benchstat 更严谨；这里用基准测试直接对比
+cat > fix_test.go <<'EOF'
+package main
 
 import "testing"
 
-func TestSum(t *testing.T) {
-    cases := []struct {
-        name       string
-        a, b, want int
-    }{
-        {"正数", 1, 2, 3},
-        {"含零", 0, 5, 5},
-        {"负数", -1, -2, -3},
-    }
-    for _, c := range cases {
-        t.Run(c.name, func(t *testing.T) {
-            if got := Sum(c.a, c.b); got != c.want {
-                t.Errorf("Sum(%d,%d)=%d, want %d", c.a, c.b, got, c.want)
-            }
-        })
-    }
+func BenchmarkSlow(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		_ = slowJoin(20000)
+	}
 }
-```
 
-新增边界值只需往切片里加一行；失败时 `t.Run` 的名字告诉是哪一组没通过。
-
-2. 跑测试、竞争检测与覆盖率：
-
-```bash
-go test ./... -race -cover
-# 预期：通过则打印 ok 与覆盖率百分比；有竞争则报告访问栈与触发位置
-```
-
-有竞争先修同步问题再谈性能；覆盖率低的分支补用例，而不是追求数字好看。
-
-3. 写基准并看分配：
-
-```go
-func BenchmarkSum(b *testing.B) {
-    for i := 0; i < b.N; i++ {
-        _ = Sum(1, 2)
-    }
+func BenchmarkFast(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		_ = fastJoin(20000)
+	}
 }
+EOF
+go test -bench . -benchmem -run '^$' 2>&1 | tail -6
+# 预期：Fast 的 ns/op 与 B/op 大幅下降
 ```
+
+**`strings.Builder` / `strings.Repeat` 是 Go 里替代 `+=` 的标准答案**。
 
 ```bash
-go test -bench=. -benchmem
-# 预期：打印每次操作耗时 ns/op 与分配次数 B/op、allocs/op
+pkill -f "exe/main" 2>/dev/null; pkill -f "go-build" 2>/dev/null; echo "已停止"
 ```
 
-`allocs/op` 大于零说明循环里有分配；热点先消分配，再优化计算。
-
-4. 抓 CPU profile 并读 top：
-
-```bash
-go test -bench=BenchmarkSum -cpuprofile cpu.out
-go tool pprof -top cpu.out
-# 预期：top 按采样占比列出函数；再用 list 下钻到具体行
-```
-
-占比最高的函数先看；如果大头在运行时而非业务代码，再转向 GC 与内存分配。
-
-5. 看逃逸与错误包装：
-
-```bash
-go build -gcflags="-m" ./calc.go
-# 预期：标注哪些变量逃逸到堆；未逃逸的小对象留在栈上
-```
-
-```go
-if err := doThing(); err != nil {
-    return fmt.Errorf("doThing 失败: %w", err)
-}
-// 预期：上层可用 errors.Is 匹配原始错误，上下文不丢
-```
-
-包装保留错误链，排障时能看到出错环节；逃逸多的对象结合基准分配数一起判断。
-
-## 三、判据表
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| `-race` 报告数据竞争 | 并发读写同一变量无锁或无通道同步 | 看竞争栈上的两处访问，补互斥或通道保护 |
-| 覆盖率高仍出 bug | 未覆盖错误分支与边界值 | 补异常路径用例，不只看行覆盖 |
-| 基准耗时高且 allocs/op 不为零 | 循环内反复分配，GC 压力大 | 先消除循环内分配，复用对象再测耗时 |
-| CPU top 大头在运行时 | 频繁堆分配触发 GC | 查逃逸与分配次数，减少堆对象 |
-| 基准对比结果抖动 | 机器负载不均或未预热 | 固定环境、多次运行，排除预热干扰 |
-| 上层判断不到错误类型 | 错误被裸返回丢了包装链 | 用 %w 包装，errors.Is 匹配原错误 |
-| 小对象大量堆分配 | 变量逃逸到堆 | 看 gcflags=-m 输出，缩小对象或值传递 |
-| 测试只覆盖正常路径 | 用例只写了输入 happy path | 补零值、边界、错误返回用例 |
+| `errors.Is` 判断失败 | 用了 `%v` 拼错 | 改成 `%w` |
+| 自定义错误取不出字段 | 没用 `errors.As` | `var e *MyErr; errors.As(err,&e)` |
+| 测试因时间/网络失败 | 依赖外部 | 注入 clock/接口 |
+| `httptest` 拿不到中间件效果 | 只测了 handler | 用 `NewMux()` 全链 |
+| bench 数字抖动 | 机器忙/次数少 | `-count=5`、`-benchtime` |
+| pprof 全是 runtime 函数 | 采样太短/负载不足 | 加压 + `-seconds=30` |
+| 内存持续涨 | goroutine/缓存泄漏 | `/debug/pprof/goroutine` |
+| race 只在 CI 出现 | 时序相关 | 本地也加 `-race` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **每个用例单独写测试函数**
-   现象：同类分支写了十几个相似测试，加边界值要复制粘贴。
-   原因：没用表驱动收纳多组输入期望。
-   怎么避免：输入期望进切片循环跑，用例名用 t.Run 区分。
+1. **`%v` 包装错误**
+   现象：上层永远 `Is` 不到。
+   怎么避免：`%w`。
 
-2. **只跑测试从不跑竞争检测**
-   现象：本地单测通过，上线后并发偶发崩溃。
-   原因：无并发触发路径没被执行到，竞争未暴露。
-   怎么避免：`go test -race` 纳入提交流程，并发代码必跑。
+2. **用字符串比较错误**
+   现象：改一句文案就挂。
+   怎么避免：哨兵错误 + `Is`/`As`。
 
-3. **基准只看耗时不看分配**
-   现象：耗时差不多，线上 GC 却很频繁。
-   原因：`-benchmem` 没看，分配次数被忽略。
-   怎么避免：基准同时记录 ns/op 与 allocs/op，先消分配再比耗时。
+3. **测试里 `time.Sleep` 等结果**
+   现象：CI 上偶发失败。
+   怎么避免：channel 等待或轮询 + 超时。
 
-4. **profile 抓错类型**
-   现象：CPU 正常却延迟高，还在反复抓 CPU profile。
-   原因：问题在堆分配或锁等待，不在 CPU 计算。
-   怎么避免：先 CPU，CPU 正常再抓堆与阻塞，按症状选 profile 类型。
+4. **pprof 端口暴露公网**
+   现象：泄露堆栈与内存内容。
+   怎么避免：只监听 127.0.0.1 或用独立管理端口 + 鉴权。
 
-5. **错误裸返回丢上下文**
-   现象：线上只看到底层一句报错，不知道哪一步失败。
-   原因：逐层 return err 没有包装上下文。
-   怎么避免：用 %w 包装保留错误链，排障能沿链定位环节。
+5. **只测 happy path**
+   现象：线上被空值/超长打挂。
+   怎么避免：表驱动把边界写全。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 会用切片组织输入期望，写表驱动测试并用 t.Run 分组命名
-[ ] 知道 -race 查数据竞争、-cover 看覆盖率且覆盖率不等于无错
-[ ] 会写 testing.B 基准，用 -benchmem 看分配次数与字节
-[ ] 会抓 CPU profile 并用 top 按占比找大头，再 list 下钻
-[ ] 能用 gcflags=-m 看变量是否逃逸到堆
-[ ] 分得清 CPU 热点与堆分配、GC 压力各自该抓哪种 profile
-[ ] 会用 %w 包装错误并保留错误链，errors.Is 判断类型
-[ ] 知道基准要固定环境、多次运行排除抖动
-[ ] 会补零值、边界与错误返回路径的用例
-[ ] 有练习目录，敢故意制造一处竞争并用 -race 复现再修掉
-```
+**要点**
+
+- error 是值；`%w` 保链，`Is` 判哨兵，`As` 取类型；
+- 表驱动测试是 Go 的默认姿势；
+- `httptest.NewServer` 测全链路；
+- `-benchmem` 看 `allocs/op`，优化先减分配；
+- pprof 用 `-top` 定函数、`-list` 定行号。
+
+**练习**
+
+1. 给 `Div` 写 4 个表驱动用例，含除零。
+2. 写一个自定义错误类型 + `Unwrap`，用 `Is` 与 `As` 各验一次。
+3. 用 `httptest` 测一个带中间件的接口，断言状态码与 body。
+4. 对 `+=` 与 `strings.Builder` 各写一个 benchmark，比较 `allocs/op`。
+5. 用 pprof 抓 `/slow` 的 CPU profile，定位到具体行后优化并复测。
