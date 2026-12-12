@@ -1,230 +1,385 @@
 ---
 title: 第 3 章 · 增删改查：把 SQL 写对，而不是写多（手把手）
-module: 入门篇
-summary: 先背下 SQL 执行顺序，再逐条练 INSERT/SELECT/UPDATE/DELETE，重点讲"改之前先 SELECT 验证范围"和怎么用 EXPLAIN 看清有没有走索引。
-minutes: 80
+module: 基础篇
+summary: 从一张"学生选课"小表讲起，按建表 → 插入 → 查询 → 更新 → 删除顺序一步步来，每条 SQL 都给预期输出，再讲 WHERE 与 NULL 的坑、事务包裹批量写、以及最容易出事的 UPDATE/DELETE 安全习惯。
+minutes: 110
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 装 MySQL 5.7/8.0 都要先换源（自带 mariadb），CentOS 8+/Rocky 用 `dnf install mysql-server`（实际是 MySQL 8 或 MariaDB），Ubuntu 22.04 用 `apt install mysql-server`。**命令也不同**：CentOS 7 用 `systemctl start mysqld`，Ubuntu 用 `systemctl start mysql`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **MySQL 8.0+**：已按 [第 1 章](/wild-think/learn/mysql/01-what-is-a-database/) 装好，`mysql -uroot -p -e "SELECT VERSION();"` 有输出
-- **库表**：已建 `shop` 库（第 1、2 章）
-- **权限**：能建库建表（root 或有 DDL 权限的账号）
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| MySQL/MariaDB | 5.7 / 8.0 / MariaDB 10.x | 第 2 章已装 |
+| 客户端 | `mysql` 命令行 | |
+| 权限 | root 或建库权限的账号 | |
 
-**还没装？两条路**：
+### 第 0 步：连上并确认版本
 
-- **路线 A（裸机）**：`sudo dnf install -y mysql-server` 或 `sudo apt install -y mysql-server`，然后 `systemctl enable --now mysqld`。
-- **路线 B（Docker）**：`docker run -d --name mysql8 -e MYSQL_ROOT_PASSWORD=*** -p 3306:3306 mysql:8.0`，再用 `docker exec -it mysql8 mysql -uroot -p` 进入。
+```bash
+mysql -uroot -p -e "SELECT VERSION();"
+# 预期：8.0.x 或 5.7.x 或 10.x-MariaDB
 
-> 两种方式 SQL 完全一样，只是"怎么进到客户端"不同。
-
-## 一、先弄懂：SQL 的执行顺序不是书写顺序
-
-你写的：
-
-```sql
-SELECT status, COUNT(*) AS c
-FROM orders
-WHERE created_at >= '2026-12-01'
-GROUP BY status
-HAVING COUNT(*) > 10
-ORDER BY c DESC
-LIMIT 5;
+mysql -uroot -p -e "SHOW DATABASES;"
+# 预期：information_schema / mysql / performance_schema / sys
 ```
 
-数据库实际按这个顺序执行：
+**`mysql -uroot -p` 提示输密码**：如果报 `Access denied`，用 `sudo mysql`（Ubuntu 默认 socket 认证）或查第 2 章初始化密码。
+
+**建一个练习库**
+
+```bash
+mysql -uroot -p <<'SQL'
+CREATE DATABASE IF NOT EXISTS lab DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+SQL
+# 预期：无输出即成功；MySQL 5.7 请把 collate 改为 utf8mb4_general_ci
+
+mysql -uroot -p -e "SHOW CREATE DATABASE lab\G"
+# 预期：能看到 CHARACTER SET utf8mb4
+```
+
+## 一、先弄懂：CRUD 四条命令与"读多写少"的现实
+
+| 命令 | 作用 | 风险等级 |
+| --- | --- | --- |
+| `INSERT` | 写入新行 | 低（但批量写会锁） |
+| `SELECT` | 查询 | 低（但全表扫会拖垮） |
+| `UPDATE` | 改已有行 | **高**（漏 WHERE 改全表） |
+| `DELETE` | 删行 | **高**（漏 WHERE 删全表） |
+
+### SQL 的执行顺序（写 SQL 的人必须知道）
 
 ```
 FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT
 ```
 
-**三个直接后果**：
+**这意味着 `SELECT` 里起的别名不能用在 `WHERE`**，但能用在 `ORDER BY`。
 
-1. `WHERE` 里不能用 `SELECT` 里起的别名（那时还没算）；
-2. `HAVING` 过滤聚合结果，`WHERE` 过滤原始行；
-3. `LIMIT` 最后生效，所以"分页越深越慢"。
+### 关于 NULL 的三条铁律
 
-## 二、动手 A：INSERT（先准备数据）
-
-```sql
-USE shop;
-INSERT INTO users (name,email) VALUES
-  ('小红','hong@example.com'),
-  ('小刚','gang@example.com');
-
-INSERT INTO orders (user_id,amount,status,created_at) VALUES
-  (1, 99.90, 1, '2026-12-01 10:00:00'),
-  (1, 15.00, 0, '2026-12-05 12:30:00'),
-  (2, 240.00, 1, '2026-12-06 09:15:00');
-SELECT * FROM orders;
-# 预期：3 行，id 自增
-```
-
-**批量插入比逐条快一个量级**：一次 `INSERT` 多组值，减少往返与事务开销。
-
-## 三、动手 B：SELECT（五个最常用招式）
-
-```sql
--- 1 选列，不要 SELECT *
-SELECT id, amount, status FROM orders WHERE user_id = 1;
-
--- 2 条件：范围 + 排序
-SELECT id, amount FROM orders
-WHERE created_at >= '2026-12-01' AND amount > 50
-ORDER BY amount DESC;
-
--- 3 聚合 + 分组
-SELECT user_id, COUNT(*) AS cnt, SUM(amount) AS total
-FROM orders GROUP BY user_id;
-
--- 4 连接（JOIN）
-SELECT o.id, u.name, o.amount
-FROM orders o
-JOIN users u ON u.id = o.user_id
-WHERE o.status = 1;
-
--- 5 分页
-SELECT id FROM orders ORDER BY id LIMIT 10 OFFSET 20;
-```
-
-**JOIN 的三种**要分清：
-
-| 类型 | 结果 |
+| 表达式 | 结果 |
 | --- | --- |
-| `INNER JOIN` | 两边都匹配的行 |
-| `LEFT JOIN` | 左表全保留，右表没匹配补 NULL |
-| `RIGHT JOIN` | 反之（可用 LEFT 改写） |
+| `NULL = NULL` | 不是 TRUE，是 UNKNOWN |
+| `col = NULL` | 永远不成立，必须用 `col IS NULL` |
+| `COUNT(col)` | 跳过 NULL；`COUNT(*)` 不跳 |
 
-**`SELECT *` 为什么不好**：多读列、可能带大字段、索引覆盖失效、表结构变了应用会崩。
+## 二、动手 A：建表与插入
 
-## 四、动手 C：UPDATE（改之前先验证）
+### 第 1 步：建三张表
 
-```sql
--- 第 1 步：先 SELECT 同样的 WHERE，确认影响范围
-SELECT id, status FROM orders WHERE status = 0 AND created_at < '2026-12-06';
-# 预期：只有你打算改的那几行
+```bash
+mysql -uroot -p lab <<'SQL'
+CREATE TABLE student (
+  id      INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  name    VARCHAR(32) NOT NULL,
+  age     TINYINT UNSIGNED NULL,
+  city    VARCHAR(32) DEFAULT '未知',
+  created DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- 第 2 步：开事务改
+CREATE TABLE course (
+  id     INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  title  VARCHAR(64) NOT NULL,
+  credit TINYINT UNSIGNED NOT NULL DEFAULT 2
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE enroll (
+  student_id INT UNSIGNED NOT NULL,
+  course_id  INT UNSIGNED NOT NULL,
+  score      DECIMAL(5,2) NULL,
+  PRIMARY KEY (student_id, course_id),
+  KEY idx_course (course_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+SQL
+
+mysql -uroot -p lab -e "SHOW TABLES;"
+# 预期：course enroll student
+```
+
+**`PRIMARY KEY (student_id, course_id)` 是联合主键**：同一人同一课只能有一条，天然防重复选课。
+
+### 第 2 步：单行插入与自增
+
+```bash
+mysql -uroot -p lab <<'SQL'
+INSERT INTO student (name, age, city) VALUES ('水冰月', 20, '东京');
+SELECT LAST_INSERT_ID() AS new_id;
+SQL
+# 预期：new_id = 1
+
+mysql -uroot -p lab -e "SELECT * FROM student\G"
+# 预期：一条记录，created 已自动填充
+```
+
+### 第 3 步：批量插入（一条语句多行）
+
+```bash
+mysql -uroot -p lab <<'SQL'
+INSERT INTO student (name, age, city) VALUES
+  ('水野亚美', 21, '东京'),
+  ('火野丽',   19, '京都'),
+  ('木野真琴', NULL, NULL),
+  ('爱野美奈子', 22, '大阪');
+
+INSERT INTO course (title, credit) VALUES
+  ('Linux 基础', 3), ('数据库原理', 4), ('网络入门', 2);
+
+INSERT INTO enroll (student_id, course_id, score) VALUES
+  (1,1,88.5),(1,2,91.0),
+  (2,1,95.0),(2,3,87.0),
+  (3,1,72.0),
+  (4,2,NULL);
+SQL
+
+mysql -uroot -p lab -e "SELECT COUNT(*) AS students FROM student; SELECT COUNT(*) AS enrolls FROM enroll;"
+# 预期：students=5，enrolls=6
+```
+
+**批量插入比逐条快一个数量级**：减少网络往返与事务开销。
+
+### 第 4 步：插入冲突的三种处理
+
+```bash
+# ① 直接报错（默认）
+mysql -uroot -p lab -e "INSERT INTO enroll VALUES (1,1,60);" 2>&1 | tail -1
+# 预期：ERROR 1062 (23000): Duplicate entry '1-1' for key 'PRIMARY'
+
+# ② 忽略
+mysql -uroot -p lab -e "INSERT IGNORE INTO enroll VALUES (1,1,60); SELECT ROW_COUNT();"
+# 预期：ROW_COUNT()=0
+
+# ③ 冲突则更新
+mysql -uroot -p lab -e "INSERT INTO enroll VALUES (1,1,60) ON DUPLICATE KEY UPDATE score=VALUES(score); SELECT score FROM enroll WHERE student_id=1 AND course_id=1;"
+# 预期：score=60.00
+```
+
+**MySQL 8.0.20+ 推荐 `AS new` 写法**：`ON DUPLICATE KEY UPDATE score=new.score`（`VALUES()` 已标记废弃）。
+
+## 三、动手 B：查询（SELECT 的正确姿势）
+
+### 第 1 步：基本查询与列裁剪
+
+```bash
+mysql -uroot -p lab -e "SELECT id, name FROM student ORDER BY id;"
+# 预期：5 行 id/name
+
+mysql -uroot -p lab -e "SELECT * FROM student LIMIT 2 OFFSET 1;"
+# 预期：第 2、3 行
+```
+
+**生产禁止 `SELECT *`**：多传无用列、破坏覆盖索引。
+
+### 第 2 步：WHERE 的各种条件
+
+```bash
+mysql -uroot -p lab <<'SQL'
+SELECT name FROM student WHERE age > 19;
+SELECT name FROM student WHERE age IS NULL;
+SELECT name FROM student WHERE city IN ('东京','京都') ORDER BY name;
+SELECT name FROM student WHERE name LIKE '水%';
+SELECT name FROM student WHERE age BETWEEN 20 AND 21;
+SQL
+# 预期：分别 3 行 / 1 行 / 3 行 / 2 行 / 2 行
+```
+
+**`LIKE '%水%'` 前导通配符无法用索引**，这是慢查询常见来源。
+
+### 第 3 步：聚合与分组
+
+```bash
+mysql -uroot -p lab <<'SQL'
+SELECT city, COUNT(*) AS cnt, AVG(age) AS avg_age
+FROM student GROUP BY city ORDER BY cnt DESC;
+
+SELECT course_id, COUNT(*) AS people, AVG(score) AS avg_score
+FROM enroll WHERE score IS NOT NULL GROUP BY course_id;
+SQL
+# 预期：第一组 city 分组统计；第二组每课人数与平均分（NULL 被排除）
+```
+
+```bash
+mysql -uroot -p lab -e "
+SELECT course_id, COUNT(*) c FROM enroll GROUP BY course_id HAVING c >= 2;"
+# 预期：课程 1（3 人）、课程 2（2 人）
+```
+
+**`WHERE` 过滤行，`HAVING` 过滤分组**，别混。
+
+### 第 4 步：JOIN 把三张表连起来
+
+```bash
+mysql -uroot -p lab <<'SQL'
+SELECT s.name, c.title, e.score
+FROM enroll e
+JOIN student s ON s.id = e.student_id
+JOIN course  c ON c.id = e.course_id
+ORDER BY s.name, c.title;
+SQL
+# 预期：6 行，含 score 为 NULL 的（INNER JOIN 仍保留，因 enroll 有行）
+```
+
+```bash
+# 反查：谁一门课都没选
+mysql -uroot -p lab -e "
+SELECT s.name FROM student s
+LEFT JOIN enroll e ON e.student_id = s.id
+WHERE e.student_id IS NULL;"
+# 预期：爱野美奈子（学生 5 未选课）
+```
+
+**`LEFT JOIN ... WHERE 右表 IS NULL`** 是标准"找孤儿记录"写法。
+
+### 第 5 步：子查询与去重
+
+```bash
+mysql -uroot -p lab <<'SQL'
+SELECT name FROM student
+WHERE id IN (SELECT student_id FROM enroll WHERE score > 90);
+
+SELECT DISTINCT city FROM student ORDER BY city;
+SQL
+# 预期：水冰月、水野亚美（>90）；城市去重 3 行（含 NULL 的显示为空）
+```
+
+## 四、动手 C：更新、删除与事务安全
+
+### 第 1 步：UPDATE 前先 SELECT 确认范围
+
+```bash
+# ① 先用同条件 SELECT 看会命中谁
+mysql -uroot -p lab -e "SELECT id,name,age FROM student WHERE city='东京';"
+# 预期：2 行
+
+# ② 再更新
+mysql -uroot -p lab -e "UPDATE student SET city='东京都' WHERE city='东京'; SELECT ROW_COUNT();"
+# 预期：ROW_COUNT()=2
+```
+
+**铁律：UPDATE/DELETE 前把 WHERE 拿去做一次 SELECT**，命中条数与预期一致才执行。
+
+### 第 2 步：用 LIMIT 给误操作上保险
+
+```bash
+mysql -uroot -p lab -e "UPDATE student SET age=age+1 WHERE age IS NOT NULL LIMIT 2; SELECT id,age FROM student ORDER BY id;"
+# 预期：只有两行 age 增加
+```
+
+**`LIMIT` 只适合手工修数据**，业务 SQL 不要用它做分页更新。
+
+### 第 3 步：事务包裹多条写
+
+```bash
+mysql -uroot -p lab <<'SQL'
 START TRANSACTION;
-UPDATE orders SET status = 2
-WHERE status = 0 AND created_at < '2026-12-06';
-# 预期：Rows matched: 1  Changed: 1
-SELECT id, status FROM orders WHERE id IN (2);
-COMMIT;   -- 确认无误再提交；不对就 ROLLBACK;
+UPDATE enroll SET score = score + 1 WHERE course_id = 1;
+SELECT ROW_COUNT() AS updated;
+ROLLBACK;
+
+SELECT course_id, score FROM enroll WHERE course_id=1;
+SQL
+# 预期：updated=3，回滚后分数与原值一致
 ```
 
-**红线三条**：
-
-1. `UPDATE` 不带 `WHERE` 会改全表；
-2. 生产必须先 `SELECT` 同条件验证行数；
-3. 大批量改分批做（每批几千行），避免长事务与锁等待。
-
-## 五、动手 D：DELETE 与"软删除"
-
-```sql
+```bash
+mysql -uroot -p lab <<'SQL'
 START TRANSACTION;
-DELETE FROM orders WHERE status = 2 AND created_at < '2026-01-01';
-SELECT ROW_COUNT();   -- 确认删了几行
-ROLLBACK;             -- 先回滚演练，确认后再真正 COMMIT
+UPDATE enroll SET score = score + 1 WHERE course_id = 1;
+COMMIT;
+SELECT course_id, score FROM enroll WHERE course_id=1;
+SQL
+# 预期：分数已 +1
 ```
 
-**生产更推荐软删除**：加 `deleted_at DATETIME NULL`，查询带 `WHERE deleted_at IS NULL`。好处是可恢复、可审计。
+**autocommit=1 时每条语句自带事务**；多条要么显式 `START TRANSACTION`，要么整批失败。
 
-```sql
-ALTER TABLE orders ADD COLUMN deleted_at DATETIME NULL;
-UPDATE orders SET deleted_at = NOW() WHERE id = 2;
-SELECT * FROM orders WHERE deleted_at IS NULL;
+### 第 4 步：DELETE 与"软删除"对比
+
+```bash
+mysql -uroot -p lab <<'SQL'
+DELETE FROM enroll WHERE student_id = 5;
+SELECT ROW_COUNT() AS deleted;
+SQL
+# 预期：deleted=0（该学生本来没选课）
+
+mysql -uroot -p lab <<'SQL'
+DELETE FROM enroll WHERE score IS NULL;
+SELECT ROW_COUNT() AS deleted;
+SQL
+# 预期：deleted=1
 ```
 
-## 六、动手 E：用 EXPLAIN 看有没有走索引
-
-```sql
-EXPLAIN SELECT id, amount FROM orders WHERE user_id = 1 ORDER BY created_at DESC;
-```
-
-看四列就够：
-
-| 列 | 关注点 |
-| --- | --- |
-| `type` | `const`/`ref`/`range` 好；`ALL` 是全表扫 |
-| `key` | 实际用了哪个索引；`NULL` = 没走 |
-| `rows` | 预估扫描行数，越小越好 |
-| `Extra` | `Using index` 好；`Using filesort`/`Using temporary` 要警惕 |
-
-```sql
--- 对比：有索引 (user_id, created_at)
-EXPLAIN SELECT * FROM orders WHERE user_id = 1;
--- 预期：type=ref, key=idx_user_created
-
--- 反例：对索引列做函数运算
-EXPLAIN SELECT * FROM orders WHERE DATE(created_at) = '2026-12-01';
--- 预期：type=ALL —— 索引失效
-```
-
-**索引失效的常见写法**：列上做函数、隐式类型转换（字符串列传数字）、`LIKE '%x'` 前置通配、`OR` 跨不同列。
-
-## 七、动手 F：看会话是在跑还是等锁
-
-```sql
-SHOW PROCESSLIST;
--- 或
-SELECT id,user,time,state,LEFT(info,60) FROM information_schema.processlist
-WHERE command <> 'Sleep' ORDER BY time DESC;
-```
-
-`state` 里出现 `Waiting for ... lock` 就是被锁住了；`time` 很大说明长查询。处置：先 `EXPLAIN` 优化，别一上来 `KILL`。
-
-## 八、判据表
-
-| 现象 | 原因 | 处理 |
+| 方案 | 适用 | 代价 |
 | --- | --- | --- |
-| `UPDATE` 影响 0 行 | WHERE 太严或值不匹配 | 先 `SELECT` 同条件 |
-| 修改后数据没变 | 忘了 `COMMIT` | 检查事务是否提交 |
-| `Lock wait timeout exceeded` | 长事务占锁 | 查 `processlist`，缩短事务 |
-| 查询突然变慢 | 没走索引/数据量涨 | `EXPLAIN` 看 `type`/`rows` |
-| 分页越翻越慢 | 深 `OFFSET` | 用"上次最大 id"游标分页 |
-| `DELETE` 后空间没降 | InnoDB 不归还磁盘 | 属正常，需重建表才回收 |
+| 物理 DELETE | 日志/临时数据 | 不可恢复 |
+| 软删除（`deleted_at`） | 业务数据 | 查询都要带条件 |
+| 归档表 | 历史数据 | 多一张表 |
 
-## 九、五个坑
+### 第 5 步：清空表三种方式
 
-1. **`UPDATE`/`DELETE` 不带 `WHERE`**
-   现象：全表被改/被删。
-   怎么避免：先 `SELECT` 验证，事务里执行，必要时先备份。
+| 语句 | 能否回滚 | 自增是否重置 | 速度 |
+| --- | --- | --- | --- |
+| `DELETE FROM t` | 能 | 否 | 慢（逐行） |
+| `TRUNCATE TABLE t` | **不能** | 是 | 快 |
+| `DROP TABLE t` | 不能 | — | 最快 |
 
-2. **`SELECT *` + 大表**
-   现象：IO 与网络放大。
+```bash
+mysql -uroot -p lab -e "CREATE TABLE tmp_demo(id INT PRIMARY KEY AUTO_INCREMENT, v INT); INSERT INTO tmp_demo(v) VALUES (1),(2); TRUNCATE TABLE tmp_demo; SELECT COUNT(*) FROM tmp_demo;"
+# 预期：0
+```
+
+## 五、判据表
+
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| `Duplicate entry` | 主键/唯一键冲突 | `SHOW CREATE TABLE` |
+| `Cannot add or update a child row` | 外键约束 | 先插主表 |
+| `Data too long for column` | 字段长度不够 | `DESC t` |
+| 中文变问号 | 字符集不是 utf8mb4 | `SHOW VARIABLES LIKE 'character_set%'` |
+| 查询慢 | 无索引/前导通配符/`SELECT *` | `EXPLAIN` |
+| UPDATE 影响 0 行 | WHERE 匹配不到（含 NULL 陷阱） | 用同条件 SELECT |
+| 分组结果缺行 | NULL 被 GROUP BY 单独成组 | `IS NULL` 单独统计 |
+| JOIN 后行数变多 | 一对多未去重 | 加 `DISTINCT` 或先聚合 |
+
+## 六、五个坑
+
+1. **UPDATE/DELETE 不写 WHERE**
+   现象：全表被改。
+   怎么避免：先 SELECT 验证、再开事务、必要时加 LIMIT。
+
+2. **用 `= NULL` 判断空**
+   现象：永远查不到。
+   怎么避免：`IS NULL` / `IS NOT NULL`。
+
+3. **`SELECT *` + 大表**
+   现象：网络与内存被拖爆。
    怎么避免：只取需要的列。
 
-3. **在索引列上做函数**
-   现象：全表扫。
-   怎么避免：改写成范围条件（`>= 当日 00:00 AND < 次日 00:00`）。
+4. **`LIKE '%关键字%'` 走全表**
+   现象：数据一大就慢。
+   怎么避免：前缀匹配 `'关键字%'`，或用全文索引。
 
-4. **长事务不提交**
-   现象：锁堆积、undo 膨胀。
-   怎么避免：事务尽量短，改完立刻提交。
+5. **以为 autocommit=0**
+   现象：以为改了没生效，其实没提交。
+   怎么避免：`SELECT @@autocommit;` 确认。
 
-5. **`LIKE '%关键词'`**
-   现象：索引失效。
-   怎么避免：前置通配改用全文索引或搜索引擎。
-
-## 十、本章要点与练习
+## 七、本章要点与练习
 
 **要点**
 
-- 执行顺序：FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT。
-- `WHERE` 过滤行，`HAVING` 过滤聚合。
-- UPDATE/DELETE 必须先 SELECT 验证范围，事务内执行。
-- 软删除优于物理删除。
-- `EXPLAIN` 看 `type`、`key`、`rows`、`Extra` 四列。
+- CRUD 四条，写操作两高（UPDATE/DELETE）；
+- SQL 执行顺序决定别名能否用于 WHERE；
+- NULL 用 `IS NULL`，`COUNT(col)` 跳 NULL；
+- 批量插入、`INSERT ... ON DUPLICATE KEY UPDATE` 是常用形态；
+- 写操作前先 SELECT、必要时用事务与 LIMIT 兜底。
 
 **练习**
 
-1. 造 10 条订单，用 GROUP BY 统计每个用户的订单数与总金额。
-2. 用 `LEFT JOIN` 找出"没有任何订单的用户"。
-3. 对 `UPDATE` 做一次"SELECT 验证 → 事务 → 检查 ROW_COUNT → COMMIT"的完整流程。
-4. 用 `EXPLAIN` 对比"索引列直接比较"与"索引列套函数"的 `type` 差异。
-5. 用游标分页（`WHERE id > 上次最大 id LIMIT 10`）替代深 OFFSET，比较耗时。
+1. 建本章三张表并插入 5 名学生、3 门课、6 条选课。
+2. 查出每门课的平均分与选课人数，按人数降序。
+3. 查出没有选任何课的学生（LEFT JOIN + IS NULL）。
+4. 用事务做一次批量加分并回滚，证明数据未变。
+5. 用 `EXPLAIN` 对比 `LIKE '水%'` 与 `LIKE '%水%'` 的执行计划差异。

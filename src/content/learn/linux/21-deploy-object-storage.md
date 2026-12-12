@@ -1,224 +1,501 @@
 ---
-title: 第 21 章 · 部署对象存储：MinIO 单机与分布式
-module: 进阶篇
-summary: 起单机 MinIO，走通 mc 建桶上传下载链路，分清扁平 key、纠删码与预签名边界。
-minutes: 55
+title: 第 21 章 · 部署对象存储：MinIO 单机与分布式（手把手）
+module: 实战篇
+summary: 从"图片和备份文件太多了，本地磁盘放不下"讲起，先讲清对象存储与文件系统的差别，再给三条安装路线（二进制 / Docker / 包管理器）任选其一，一步步起单机实例、用 mc 走通建桶上传下载、配 systemd 托管、接 nginx 域名与 HTTPS，最后上四节点分布式集群并验证纠删码。
+minutes: 140
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`（**glibc 2.17，只能用 MinIO 的老版本二进制**，新版需要 glibc 2.28+），CentOS 8+/Rocky 用 `dnf`，Ubuntu 22.04 用 `apt`。**Docker 也不是必装**——下面路线 A 完全不需要 Docker。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 你需要先准备好的（逐项确认，缺哪项先补哪项）
 
-- **系统**：Rocky Linux 9 / Ubuntu 22.04 及以上，能 `sudo`
-- **网络**：能访问软件源（内网源也行）
-- **前置章节**：第 2 章（弄一台能随便折腾的机器）、第 6 章（软件包管理）
-
-**两条路线，任选一条**：
-
-- **路线 A（推荐，本章按这条写）**：裸机或虚拟机，用 `dnf`/`apt` 直接装服务，`systemctl` 管理。
-- **路线 B（用容器练）**：先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker，用 `docker run` 起同样的服务。**注意：容器里没有 systemd**，凡是 `systemctl` 的步骤要改成 `docker run`/`docker restart`，本章会逐处标注。
-
-> 不会 Docker 不影响学习：路线 A 是主线，路线 B 只是给已有 Docker 的人省事。
-
-### 本章专属：minio 与 mc 这两个命令从哪来
-
-**MinIO 不在系统源里**，`dnf install minio` 装不到。必须从官方下载二进制，或者用容器。三种情况对号入座：
-
-**情况 1：裸机 + 二进制（本章主线，推荐）**
+| 项目 | 最低要求 | 怎么确认 | 不满足怎么办 |
+| --- | --- | --- | --- |
+| 操作系统 | Rocky 9 / Ubuntu 22.04 / CentOS 7 | `cat /etc/os-release` | CentOS 7 见下方"版本坑" |
+| 内存 | 2GB（分布式 4GB+） | `free -h` | 加内存或减小测试规模 |
+| 磁盘 | 单机 20GB 空闲，分布式每节点一块数据盘 | `df -h` | 挂新盘或先用目录模拟 |
+| 权限 | root 或 sudo | `sudo -v` | 找管理员开权限 |
+| 端口 | 9000（S3 API）、9001（控制台）空闲 | `ss -lntp \| grep -E '9000\|9001'` | 换端口 |
+| 网络 | 能访问下载源（或已有安装包） | `curl -I https://dl.min.io` | 离线包见路线 A 备注 |
+| 时间同步 | 集群必须一致 | `timedatectl` | 见第 30 章 |
 
 ```bash
-# 服务端
-sudo curl -L -o /usr/local/bin/minio \
-  https://dl.min.io/server/minio/release/linux-amd64/minio
-sudo chmod +x /usr/local/bin/minio
-minio --version
-# 预期：minio version RELEASE.2025-xx-xx...
-
-# 客户端 mc
-sudo curl -L -o /usr/local/bin/mc \
-  https://dl.min.io/client/mc/release/linux-amd64/mc
-sudo chmod +x /usr/local/bin/mc
-mc --version
+cat /etc/os-release | head -2
+free -h | head -2
+df -h / | tail -1
+ss -lntp | grep -E ':(9000|9001)' || echo "端口空闲"
+# 预期：系统名与版本、内存、根分区可用空间、端口空闲
 ```
 
-**内网出不去？** 在能上网的机器上下载，`scp` 到目标机 `/usr/local/bin/`，再 `chmod +x`。
-
-**情况 2：裸机 + systemd 托管（做完实验后想常驻）**
+### CentOS 7 的版本坑（先看，别踩）
 
 ```bash
-sudo useradd -r -s /sbin/nologin minio-user
-sudo mkdir -p /data/minio && sudo chown -R minio-user:minio-user /data/minio
+ldd --version | head -1
+# 预期：ldd (GNU libc) 2.17 (CentOS 7) / 2.34 (Rocky 9) / 2.35 (Ubuntu 22.04)
+```
+
+- glibc ≥ 2.28：可以装最新版 MinIO；
+- glibc 2.17（CentOS 7）：装 `RELEASE.2023-xx` 之前的老版本，或**用 Docker 跑新版**，或**升级系统**（推荐）。
+
+## 一、先弄懂：对象存储和文件系统不是一回事
+
+| 维度 | 文件系统（ext4/NFS） | 对象存储（S3/MinIO） |
+| --- | --- | --- |
+| 访问方式 | 路径、随机读写、可改 | HTTP API、整对象读写、**不可改只能覆盖** |
+| 目录 | 真实层级 | 只是 key 前缀的"假目录" |
+| 适合 | 数据库、频繁改的文件 | 图片、视频、备份、日志归档 |
+| 扩容 | 加盘/加机器复杂 | 加节点水平扩展 |
+| 一致性 | 强 | MinIO 默认强一致（读后写一致） |
+
+**关键认知**：对象存储里"改名"= 复制 + 删除，"追加"= 重写整个对象。所以别拿它当数据库盘用。
+
+### 本章要用的三个名词
+
+| 名词 | 含义 | 类比 |
+| --- | --- | --- |
+| Bucket（桶） | 顶层容器，全局唯一 | 磁盘分区 |
+| Object（对象） | 一个 key + 数据 + 元数据 | 文件 |
+| mc | MinIO 官方客户端 | `aws s3` 的轻量替代 |
+
+### 部署形态怎么选
+
+| 形态 | 节点 | 冗余 | 适用 |
+| --- | --- | --- | --- |
+| 单机单盘 | 1 | 无 | 学习、临时验证 |
+| 单机多盘 | 1 | 纠删码（盘级） | 小生产 |
+| 分布式 | 4+ | 纠删码（跨节点） | 正式生产 |
+
+**本章顺序**：单机单盘验证链路 → systemd 托管 → 域名与 HTTPS → 分布式。
+
+## 二、动手 A：起单机实例（三条路线，选一条）
+
+### 路线 A：二进制（不依赖 Docker，最通用）
+
+**第 1 步：下载**
+
+```bash
+mkdir -p ~/minio-dl && cd ~/minio-dl
+curl -fL -o minio https://dl.min.io/server/minio/release/linux-amd64/minio \
+  || echo "下载失败，见下方离线方案"
+chmod +x minio
+./minio --version | head -2
+# 预期：minio version RELEASE.2024-xx-xx（CentOS 7 若报 GLIBC 错误，见版本坑）
+```
+
+```bash
+# 同时下载客户端 mc
+curl -fL -o mc https://dl.min.io/client/mc/release/linux-amd64/mc && chmod +x mc
+./mc --version | head -1
+```
+
+**离线方案**：在能上网的机器下载同版本 `minio`/`mc`，用 `scp` 传到目标机，后续步骤一样。
+
+**第 2 步：装到系统路径并建数据目录**
+
+```bash
+sudo install -m 0755 minio /usr/local/bin/minio
+sudo install -m 0755 mc /usr/local/bin/mc
+sudo mkdir -p /data/minio
+sudo useradd -r -s /sbin/nologin minio-user 2>/dev/null || true
+sudo chown -R minio-user:minio-user /data/minio
+id minio-user
+# 预期：uid=... (minio-user)
+```
+
+**Ubuntu 上组名可能不同**：`chown minio-user:minio-user` 报 `invalid group` 时用 `sudo chgrp nogroup /data/minio`。
+
+**第 3 步：直接前台起一次（验证能跑）**
+
+```bash
+sudo -u minio-user MINIO_ROOT_USER=admin MINIO_ROOT_PASSWORD='ChangeMe-2026' \
+  /usr/local/bin/minio server /data/minio --address ":9000" --console-address ":9001"
+# 预期：
+#   API: http://...:9000  http://127.0.0.1:9000
+#   WebUI: http://...:9001  http://127.0.0.1:9001
+#   然后开始打印 "Status: 1 Online, 0 Offline"
+```
+
+**密码硬性要求**：`MINIO_ROOT_PASSWORD` 至少 8 位，且不能等于用户名，否则启动直接报错：
+`ERROR Unable to initialize backend: minimum password length is 8`。
+
+按 `Ctrl+C` 停掉，改用 systemd 托管（第 4 步）。
+
+**第 4 步：写成 systemd 服务**
+
+```bash
+sudo tee /etc/default/minio >/dev/null <<'EOF'
+MINIO_ROOT_USER=admin
+MINIO_ROOT_PASSWORD=ChangeMe-2026
+MINIO_VOLUMES="/data/minio"
+MINIO_OPTS="--address :9000 --console-address :9001"
+EOF
+
 sudo tee /etc/systemd/system/minio.service >/dev/null <<'EOF'
 [Unit]
-Description=MinIO
-After=network.target
+Description=MinIO Object Storage
+After=network-online.target
+Wants=network-online.target
+
 [Service]
+Type=notify
 User=minio-user
-Environment="MINIO_ROOT_USER=admin"
-Environment="MINIO_ROOT_PASSWORD=ChangeMe-2026"
-ExecStart=/usr/local/bin/minio server /data/minio --address ":9000" --console-address ":9001"
+Group=minio-user
+EnvironmentFile=/etc/default/minio
+ExecStartPre=/bin/bash -c "test -d ${MINIO_VOLUMES}"
+ExecStart=/usr/local/bin/minio server $MINIO_VOLUMES $MINIO_OPTS
 Restart=always
+RestartSec=5
+LimitNOFILE=65536
+TimeoutStopSec=30
+
 [Install]
 WantedBy=multi-user.target
 EOF
-sudo systemctl daemon-reload && sudo systemctl enable --now minio
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now minio
+systemctl is-active minio; systemctl is-enabled minio
+# 预期：active / enabled
+```
+
+```bash
+sudo journalctl -u minio -n 15 --no-pager | grep -E "API:|WebUI:|Status:"
+# 预期：能看到 9000 与 9001 两行，以及 Status: 1 Online
+```
+
+**Ubuntu 若组名不同**：把 `Group=minio-user` 改为 `Group=nogroup`，或先 `sudo groupadd minio-user` 再 `usermod -aG`。
+
+**第 5 步：健康检查（先 curl，再上客户端）**
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9000/minio/health/live
+# 预期：200
+
+ss -lntp | grep -E ':(9000|9001)'
+# 预期：两行 LISTEN
+
+sudo journalctl -u minio -n 5 --no-pager | tail -3
+# 预期：无 ERROR
+```
+
+**顺序很重要**：服务起来先确认进程在监听、健康端点返回 200，再去连客户端，能省掉一半排查时间。
+
+### 路线 B：Docker（会 Docker 才选这条）
+
+**第 1 步：确认 Docker 可用**
+
+```bash
+docker version --format '{{.Server.Version}}'
+# 预期：24.x / 25.x；报错说明 Docker 没装，先看 Docker 课程第 2 章
+```
+
+**不会 Docker 或没有 Docker**：直接用路线 A，功能完全一样，不影响后续任何实验。
+
+**第 2 步：起容器**
+
+```bash
+docker volume create minio-data
+
+docker run -d --name minio \
+  -p 9000:9000 -p 9001:9001 \
+  -e MINIO_ROOT_USER=admin \
+  -e MINIO_ROOT_PASSWORD='ChangeMe-2026' \
+  -v minio-data:/data \
+  --restart always \
+  quay.io/minio/minio server /data --console-address ":9001"
+# 预期：一串容器 ID
+
+docker ps --filter name=minio --format '{{.Status}}'
+# 预期：Up xx seconds
+
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9000/minio/health/live
+# 预期：200
+```
+
+**拉不到镜像**：换 `minio/minio:latest`（Docker Hub），或配镜像加速，或改路线 A。
+
+### 路线 C：包管理器（部分发行版有）
+
+```bash
+# Rocky / CentOS（需 EPEL 或官方源）
+sudo dnf install -y minio 2>/dev/null || echo "源里没有，改用路线 A"
+# Ubuntu
+sudo apt install -y minio 2>/dev/null || echo "源里没有，改用路线 A"
+
 systemctl status minio --no-pager | head -5
+# 预期：active (running)；没有就回路线 A
 ```
 
-**情况 3：已有 Docker（不装二进制）**
+**包管理器版本通常偏旧**，生产建议路线 A 固定版本。
 
-```bash
-docker run -d --name minio -p 9000:9000 -p 9001:9001 \
-  -v /data/minio:/data \
-  -e MINIO_ROOT_USER=admin -e MINIO_ROOT_PASSWORD='ChangeMe-2026' \
-  minio/minio server /data --console-address ":9001"
-docker logs --tail 10 minio
-# 预期：API: http://...:9000  WebUI: http://...:9001
-```
+## 三、动手 B：用 mc 走通建桶、上传、下载
 
-**mnemonic**：三种情况只是"命令怎么被启动"不同，后面的 `mc` 操作、建桶、上传下载完全一样。
-
-## 一、先弄懂它是什么
-
-把对象存储想成一间只收包裹的收发室：每个包裹（对象）用一个唯一编号（key）投递，里面可以放图片、安装包、日志归档，不关心目录层级，也不支持像文件系统那样随机改写文件内容。MinIO 是兼容 S3 接口的对象存储，既能单机跑在一块盘上做测试与小规模存档，也能多节点多盘组成分布式集群，靠纠删码把数据打散冗余，扛住部分节点或磁盘故障。本章讲单机与分布式的部署差异、客户端建桶与上传下载、版本控制与生命周期、健康检查与自愈，以及反代、大文件分片和 S3 兼容边界。桶的内部路径仍由 key 决定，传统目录式权限模型不要硬套过来。
-
-### 对象存储与扁平 key
-
-对象存储没有文件系统的目录与 inode 概念，数据以对象为单位存放在桶（bucket）里，对象 key 可以带斜杠模拟目录，例如 `photos/2026/a.jpg`，但斜杠只是名字的一部分，不是真实目录层级。上传一次产生一个新对象或覆盖同 key 对象，追加、随机改写字节这类操作要靠整体重传。桶名全局唯一、跨主机可寻址，权限围绕桶与 key 前缀设置，而不是宿主目录属主与属组。
-
-### 单机与分布式纠删码
-
-单机 MinIO 把数据写到本机磁盘，部署简单、占用少，但磁盘或主机损坏时数据随之丢失，适合测试、缓存与非核心存档。分布式模式把多节点的多块盘组成一个池子，按纠删码把对象切成数据块与校验块分散到不同节点，容忍若干块盘或节点失效后仍能读写。`MINIO_VOLUMES` 用一组 `http://节点:端口/盘路径` 声明所有卷，节点数与盘数对称；纠删码冗余度由数据盘与校验盘配置决定，节点越少、盘越少，可容忍的故障数越低。
-
-### mc 客户端与别名
-
-`mc` 是 MinIO 的命令行客户端，用法风格接近 ls、cp、mirror。连接目标前先用 `mc alias set` 给一套端点、AccessKey、SecretKey 起别名，之后命令都用别名指代目标，不在命令行明文写密钥。别名保存于本地配置文件；`mc admin` 用于集群管理，普通读写用 `mc` 本体。换环境或换密钥时先核对别名指向的端点是否正确，再执行建桶、上传等动作。
-
-### 桶策略与访问控制
-
-桶是否允许公开读取、哪些前缀可读可写，由桶策略（policy）控制。策略可以设为私有、公共只读、公共读写，或自定义 JSON 授权规则，绑定到用户或前缀。预签名 URL 由持有密钥一方生成，带过期时间，拿到链接的人在有效期内可直接访问，无需暴露长期密钥。跨域、上传大小限制等另在桶配置与服务端设置里调整；权限收缩时先确认策略没有残留公共只读条目。
-
-### 版本控制与生命周期
-
-开启版本控制后，同 key 对象的每次覆盖或删除都会保留历史版本，误删可回滚到旧版本，代价是占用成倍增长的存储。生命周期规则按前缀或天数自动把对象转冷存储、过期删除或清退旧版本，用来控制堆积的历史版本与归档成本。规则先匹配前缀再执行动作；没配生命周期，历史版本会一直堆积，最终把盘写满。版本控制与删除标记配合：删除对象只是加一个删除标记，旧版本仍在，需要明确清退才释放空间。
-
-### 健康检查与自愈 heal
-
-`mc admin info` 汇总集群节点、磁盘、容量与在线状态，是上线后先看的一眼。`mc admin heal` 扫描并修复因节点掉线、磁盘故障造成的不一致，把缺失或损坏的块按校验块补齐。heal 是后台自愈动作，跑完前后对比 info 里的健康盘数；节点长期离线后重新加入，要先触发或观察 heal 是否把数据补齐。健康状态异常时先看是单盘掉线还是整节点不可达，再决定是否扩盘、换节点。
-
-## 二、动手：单机起 MinIO 并用 mc 走通全链路
-
-1. 起一个单机实例，记下访问密钥与控制台入口：
-
-单机只用于验证链路，数据不具备冗余；生产存档要上分布式集群。
-
-```bash
-mkdir -p /data/minio
-minio server /data/minio \
-  --address ":9000" --console-address ":9001"
-# 预期：9000 提供 S3 API，9001 是控制台；初始密钥在启动日志或环境变量中
-```
-
-```bash
-export MINIO_ROOT_USER=admin
-export MINIO_ROOT_PASSWORD='ChangeMe-2026'
-```
-
-服务起来后先 curl 健康端点，确认进程在监听；再登录控制台核对桶列表，而不是直接拿客户端连。
-
-2. 配置 mc 别名，建桶并完成上传下载：
-
-别名绑定端点与密钥，后续命令只写别名，避免命令行泄露长期凭据。
+### 第 1 步：配别名（不要每次输密钥）
 
 ```bash
 mc alias set local http://127.0.0.1:9000 admin 'ChangeMe-2026'
-mc mb local/demo-bucket
-# 预期：桶创建成功；重复 mb 会报已存在
-mc cp ./photo.jpg local/demo-bucket/photos/photo.jpg
-mc ls local/demo-bucket/photos/
-# 预期：列出对象与大小；mc stat 看对象元数据与版本
+# 预期：Added `local` successfully.
+
+mc alias list local | grep -E "URL|Access"
+# 预期：URL http://127.0.0.1:9000 / AccessKey admin
 ```
 
-上传下载走 S3 API 端口 9000，不要把控制台 9001 当成数据端口；大文件先分片还是直接传，取决于客户端与代理配置。
+**别名的意义**：后续命令只写 `local/bucket`，不在命令行暴露长期密钥（`ps` 里能看到命令行参数）。
 
-3. 配桶策略、版本控制与生命周期：
-
-私有桶默认不可匿名访问；公开只读要明确放策略，误开公共读写会把内部存档暴露出去。
+### 第 2 步：建桶
 
 ```bash
-mc anonymous set download local/demo-bucket
-# 预期：匿名可列前缀读取；mc anonymous set none 收回
-mc version enable local/demo-bucket
-# 预期：同 key 覆盖与删除保留历史版本
-mc ilm rule add --prefix photos/ --expire-days 90 local/demo-bucket
-# 预期：90 天前对象进入过期清理；旧版本另配规则清退
+mc mb local/demo-bucket
+# 预期：Bucket created successfully `local/demo-bucket`.
+
+mc ls local
+# 预期：一行 demo-bucket
+
+mc mb local/demo-bucket 2>&1 | tail -1
+# 预期：mc: <ERROR> Unable to make bucket `local/demo-bucket`. The bucket already exists.
 ```
 
-版本控制开启前已有的对象不补历史；生命周期只作用于规则生效后匹配的对象，上线前核对前缀与天数是否符合留存要求。
+**桶名规则**：3–63 字符、小写字母数字与连字符、不能有下划线、不能以连字符开头结尾。
 
-4. 看集群健康并跑一次 heal，再规划分布式部署：
+### 第 3 步：上传、列、下载、删
 
-单机看磁盘占用即可；分布式先确认所有节点卷在线，再执行自愈。
+```bash
+cd ~/minio-dl
+printf 'hello minio\n' > photo.txt
+mc cp photo.txt local/demo-bucket/photos/photo.txt
+# 预期：.../photo.txt: 12 B / 12 B  ▓▓▓▓▓▓ 100.00%
+
+mc ls local/demo-bucket/photos/
+# 预期：[date]    12B STANDARD photo.txt
+
+mc stat local/demo-bucket/photos/photo.txt | head -8
+# 预期：Name/Size/ETag/Content-Type/LastModified
+
+mc cp local/demo-bucket/photos/photo.txt ./downloaded.txt
+diff photo.txt downloaded.txt && echo "内容一致"
+# 预期：内容一致
+
+mc rm local/demo-bucket/photos/photo.txt
+mc ls local/demo-bucket/photos/
+# 预期：无输出（已删）
+```
+
+**"假目录"的实际表现**：`photos/` 从来没有被创建过，它只是 key 的前缀。`mc ls local/demo-bucket` 会显示 `photos/`。
+
+### 第 4 步：常用运维动作
+
+```bash
+# 递归上传一个目录
+mkdir -p up && echo a > up/a.txt && echo b > up/b.txt
+mc cp --recursive up/ local/demo-bucket/up/
+mc ls -r local/demo-bucket
+# 预期：两行 up/a.txt up/b.txt
+
+# 桶策略：设为可匿名读（谨慎，仅测试）
+mc anonymous set download local/demo-bucket
+curl -s http://127.0.0.1:9000/demo-bucket/up/a.txt
+# 预期：a
+mc anonymous set none local/demo-bucket
+
+# 打镜像到另一个桶
+mc mirror local/demo-bucket local/demo-bucket2 2>/dev/null || (mc mb local/demo-bucket2 && mc mirror local/demo-bucket local/demo-bucket2)
+mc ls -r local/demo-bucket2 | head -3
+# 预期：内容与源桶一致
+```
+
+| 命令 | 用途 |
+| --- | --- |
+| `mc admin info local` | 集群/节点状态 |
+| `mc admin user add` | 建子账号 |
+| `mc admin policy attach` | 授权 |
+| `mc du local/bucket` | 容量统计 |
+| `mc mirror --watch` | 持续同步（备份常用） |
+
+## 四、动手 C：域名、HTTPS 与分布式
+
+### 第 1 步：nginx 反代 + 大文件
+
+```bash
+sudo dnf install -y nginx 2>/dev/null || sudo apt install -y nginx
+sudo tee /etc/nginx/conf.d/minio.conf >/dev/null <<'EOF'
+server {
+    listen 80;
+    server_name s3.demo.local;
+
+    client_max_body_size 0;          # 不限上传大小（对象存储要传大文件）
+    proxy_buffering off;
+    proxy_request_buffering off;
+
+    location / {
+        proxy_pass http://127.0.0.1:9000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+server {
+    listen 80;
+    server_name console.demo.local;
+
+    location / {
+        proxy_pass http://127.0.0.1:9001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+EOF
+
+sudo nginx -t && sudo systemctl reload nginx
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: s3.demo.local' http://127.0.0.1/minio/health/live
+# 预期：200
+```
+
+**控制台必须支持 WebSocket**：少了 `Upgrade` 两行，页面能开但一直转圈。
+
+### 第 2 步：自签证书走 HTTPS
+
+```bash
+sudo mkdir -p /etc/minio/certs && cd /etc/minio/certs
+sudo openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+  -keyout private.key -out public.crt \
+  -subj "/CN=s3.demo.local"
+sudo chown -R minio-user:minio-user /etc/minio/certs
+sudo chmod 600 private.key
+
+# 让 nginx 用这张证书（片段）
+sudo tee /etc/nginx/conf.d/minio-tls.conf >/dev/null <<'EOF'
+server {
+    listen 443 ssl;
+    server_name s3.demo.local;
+    ssl_certificate     /etc/minio/certs/public.crt;
+    ssl_certificate_key /etc/minio/certs/private.key;
+    client_max_body_size 0;
+    location / {
+        proxy_pass http://127.0.0.1:9000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+}
+EOF
+sudo nginx -t && sudo systemctl reload nginx
+curl -sk -o /dev/null -w '%{http_code}\n' https://127.0.0.1/minio/health/live
+# 预期：200（-k 忽略自签校验）
+```
+
+```bash
+mc alias set tls https://s3.demo.local admin 'ChangeMe-2026' --insecure
+mc ls tls
+# 预期：能列出桶（--insecure 仅测试环境）
+```
+
+### 第 3 步：四节点分布式（纠删码）
+
+> 4 个节点，每个节点一块数据盘，节点 IP 用 `10.0.0.11..14`（按你的环境替换）。**分布式要求节点时间一致、磁盘为独立空盘**。
+
+**每个节点都执行**
+
+```bash
+sudo mkdir -p /data/minio
+sudo chown -R minio-user:minio-user /data/minio
+sudo tee /etc/default/minio >/dev/null <<'EOF'
+MINIO_ROOT_USER=admin
+MINIO_ROOT_PASSWORD=ChangeMe-2026
+MINIO_VOLUMES="http://10.0.0.11:9000/data/minio http://10.0.0.12:9000/data/minio http://10.0.0.13:9000/data/minio http://10.0.0.14:9000/data/minio"
+MINIO_OPTS="--address :9000 --console-address :9001"
+EOF
+sudo systemctl restart minio
+```
 
 ```bash
 mc admin info local
-# 预期：列出节点、磁盘与容量；掉线盘会标红
-mc admin heal local/demo-bucket --recursive
-# 预期：扫描修复不一致；跑完再 info 对比健康盘数
+# 预期：4 nodes online，能看每节点容量与状态
+
+mc mb local/prod-bucket
+mc cp photo.txt local/prod-bucket/
+mc admin heal -r local/prod-bucket --dry-run 2>/dev/null | head -5
+# 预期：输出扫描结果，无错误
 ```
 
-四节点分布式用 `MINIO_VOLUMES` 声明每节点盘路径，例如 `http://node1/data http://node2/data http://node3/data http://node4/data`；纠删码容忍度与盘数绑定，扩容要在所有节点同步加盘，不能只给单点加盘。反向代理置于 MinIO 前面时要保留客户端 IP、放行大请求体与分片上传，超时按大文件传输调高。
+**纠删码要点**
 
-## 三、判据表
+| 概念 | 说明 |
+| --- | --- |
+| EC:N | 每对象切成 N 份，其中 M 份校验 |
+| 4 节点 4 盘 | 默认 EC:2，可容忍 2 盘同时坏 |
+| 可用容量 | 约为裸容量的一半（EC:2 时） |
+| 修复 | 换盘后自动 heal，`mc admin heal` 可手动触发 |
+
+**别拿 4 节点当"4 倍容量"**：纠删码是拿空间换冗余。
+
+### 第 4 步：验收清单（一条条打勾）
+
+```bash
+mc admin info local | grep -E "Uptime|Online|Offline"
+curl -s -o /dev/null -w 'health=%{http_code}\n' http://127.0.0.1:9000/minio/health/live
+mc ls local
+systemctl is-active minio
+ls -l /data/minio | head -3
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| mc 连不上端点 | 端口写错、防火墙或别名端点指向错 | mc alias list 核对地址，curl 9000 健康端点 |
-| 上传报 AccessDenied | 密钥无权限或桶策略未授权 | 核对 AccessKey 策略，查桶匿名与自定义策略 |
-| 匿名能列全部对象 | 桶误设公共读写或公共列表 | mc anonymous get 读策略，收紧为 none 或 download |
-| 磁盘被历史版本写满 | 开版本控制但未配生命周期 | mc version info，查 ilm 规则与旧版本堆积 |
-| 分布式节点掉线后对象读失败 | 故障数超过纠删码容忍度 | mc admin info 看离线节点与盘数，评估冗余余量 |
-| heal 后仍有损坏对象 | 校验块也已损坏或副本不足 | 看 heal 报告，核对离线节点是否补齐数据 |
-| 大文件经反代中断 | 代理请求体限制、超时或分片未放开 | 查反代 client_max_body_size 与超时，确认分片开关 |
+| 启动报 `minimum password length is 8` | 密码太短 | 换 ≥8 位密码 |
+| 启动报 `GLIBC_2.28 not found` | CentOS 7 glibc 太旧 | 换老版本 / Docker |
+| `Unable to initialize backend` | 数据目录不存在或无权限 | `ls -ld /data/minio` |
+| 9000 端口连不上 | 没起/防火墙 | `ss -lntp`、`firewall-cmd --list-ports` |
+| 控制台白屏转圈 | nginx 缺 WebSocket 头 | 加 `Upgrade`/`Connection` |
+| `mc` 报 `Access Denied` | 密钥错/别名错 | `mc alias list` |
+| 上传大文件 413 | nginx `client_max_body_size` | 设为 0 |
+| 分布式报 `drive is not empty` | 盘里已有数据 | 清空或用新盘 |
+| 4 节点只显示 1 | VOLUMES 写了本机 | 检查 `/etc/default/minio` |
+| heal 后仍不一致 | 盘离线未回 | `mc admin info` 看 offline |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **单机当生产存档用**
-   现象：主机或磁盘损坏后对象全部丢失，无法找回。
-   原因：单机没有冗余，数据只写本机一块盘。
-   怎么避免：核心存档上分布式纠删码集群，单机只做测试与可重建缓存。
+1. **以为必须装 Docker**
+   现象：卡在装 Docker 上，实验做不下去。
+   怎么避免：路线 A 二进制不需要任何容器。
 
-2. **命令行明文携带长期密钥**
-   现象：历史命令或脚本里留下 SecretKey，被翻到后可直接读写桶。
-   原因：直接在 mc 命令参数里写密钥，没有走别名或环境变量。
-   怎么避免：用 mc alias set 存凭据，密钥放环境变量或受控配置文件，并定期轮换。
+2. **CentOS 7 直接下最新版**
+   现象：`GLIBC_2.28 not found`。
+   怎么避免：先 `ldd --version`，2.17 就用老版本或 Docker。
 
-3. **桶策略放得过松**
-   现象：内部图片与归档被匿名列举、下载。
-   原因：为图方便设了公共读写，或测试策略上线后没收紧。
-   怎么避免：默认私有，公开只读按前缀单独授权，上线前逐条核对匿名策略。
+3. **密码用 `minioadmin` 还短**
+   现象：启动直接失败。
+   怎么避免：≥8 位且不等于用户名。
 
-4. **开版本控制却不管生命周期**
-   现象：覆盖几次后桶容量成倍上涨，旧版本无人清理。
-   原因：版本保留无上限，也没配旧版本过期规则。
-   怎么避免：开启版本控制同时配 ilm 清退旧版本与过期对象，定期看容量增长。
+4. **把对象存储当数据库盘**
+   现象：频繁改一个文件，流量暴涨。
+   怎么避免：只存整对象，改写走"新对象 + 换引用"。
 
-5. **分布式节点与盘数不对称**
-   现象：纠删码冗余计算异常，扩容后部分卷不参与池子。
-   原因：各节点盘数不一致，或只给单个节点加盘。
-   怎么避免：节点与盘数保持对称，扩容在所有节点同步进行，扩容后 info 核对卷数。
+5. **反代漏了 WebSocket**
+   现象：控制台打不开。
+   怎么避免：控制台 server 块加 `Upgrade`/`Connection "upgrade"`。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-1. [ ] 说清对象存储扁平 key 与文件系统目录的差别，知道不支持随机改写
-2. [ ] 能区分单机与分布式纠删码的冗余能力与适用场景
-3. [ ] 会用 mc alias set 绑定端点与密钥，命令里不写明文 SecretKey
-4. [ ] 会建桶、上传下载，核对数据端口与控制台端口不混用
-5. [ ] 会查并设置桶匿名策略，默认私有，公开只读按前缀授权
-6. [ ] 认识版本控制对容量的影响，会为旧版本配生命周期规则
-7. [ ] 会用 mc admin info 看节点磁盘健康，用 heal 扫描修复不一致
-8. [ ] 知道分布式 MINIO_VOLUMES 的声明方式与节点盘数对称要求
-9. [ ] 规划反代时记得放行大请求体、调高超时并保留客户端 IP
-10. [ ] 能列出预签名 URL、分片上传与 S3 兼容边界的注意点
+**要点**
+
+- 对象存储按 key 存整对象，目录是前缀，不是真目录；
+- 三条安装路线，二进制最通用，Docker 是可选不是必须；
+- 服务起来先 `curl /minio/health/live` 再上客户端；
+- systemd 托管要用 `Type=notify` + `EnvironmentFile`；
+- 分布式靠纠删码，4 节点可容 2 盘坏，容量约为一半。
+
+**练习**
+
+1. 用路线 A 起单机，`curl` 健康端点返回 200。
+2. 用 mc 建桶、上传、下载、比对内容一致。
+3. 把桶设为匿名可读，用 `curl` 直接取对象，然后改回来。
+4. 配 nginx 反代，用 Host 头访问 API 与控制台各一次。
+5. 起 4 节点分布式，停掉一个节点后验证仍可读写，再启动并 heal。

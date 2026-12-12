@@ -1,190 +1,345 @@
 ---
-title: 第 11 章 · 远程接入：WireGuard 与 OpenVPN
-module: 进阶篇
-summary: 跑通 WireGuard 配置，理解公私钥与准入规则，用 wg show 查看握手。
-minutes: 45
+title: 第 11 章 · 远程接入：WireGuard 与 OpenVPN（手把手）
+module: 熟练篇
+summary: 从"人在外面要连回内网"讲起，先把 VPN 的三件事（隧道、路由、放行）讲清，再用 WireGuard 十分钟搭通一条点对点隧道并验证，最后给出 OpenVPN 的对比选型、NAT 与多客户端配置，以及"连上却访问不了内网"的四步排查。
+minutes: 115
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`（**内核 3.10 自带 WireGuard? 没有**，需 `ELRepo` 的 `kmod-wireguard`），CentOS 8+/Rocky 8+ 用 `dnf install wireguard-tools`，Ubuntu 22.04 用 `apt install wireguard`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **主机**：一台 Linux（虚拟机即可），能 `sudo`
-- **网络**：至少一块网卡、一个网关；想练双机互通可再开一台虚拟机
-- **工具**：`iproute2`（`ip`/`ss` 自带）、`tcpdump`、`dig`（`bind-utils`/`dnsutils`）、`ipcalc`
-- **前置章节**：[第 1 章](/wild-think/learn/network/01-layers-and-encapsulation/) 已跑过 ping 与抓包
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| 服务端 | 一台有公网 IP（或能被访问）的 Linux | 本章叫 `server` |
+| 客户端 | 另一台 Linux | 本章叫 `client` |
+| 端口 | UDP 51820 放行 | WireGuard 默认 |
+| 权限 | root | 建接口、改路由 |
 
-**装工具**：`sudo dnf install -y tcpdump bind-utils ipcalc` 或 `sudo apt install -y tcpdump dnsutils ipcalc`。
+**没有公网 IP 怎么办**：两台机器在同一内网也能做（把"公网 IP"换成内网 IP），原理完全一样，先跑通再加公网。
 
-> 抓包需要 root；在容器里抓包要加 `--cap-add=NET_ADMIN --net=host`，否则看不到宿主流量。
-
-## 一、先弄懂它是什么
-
-远程接入让外部设备通过加密隧道安全访问内网资源，而不是把内部服务直接暴露公网。这一章以 WireGuard 为主讲配置组成、公私钥与准入规则、握手查看，并对照 OpenVPN 的定位。地址与路由在网络基础章节，这里聚焦 VPN 接入本身。
-
-### VPN 解决什么问题
-
-远程办公或跨网络访问时，明文走公网既不安全也难访问内网。VPN 在两端之间建立加密隧道，接入设备获得内网可达的地址，流量经隧道转发。它解决身份准入、传输加密与内网可达三件事。
-
-### WireGuard 组成
-
-```
-密钥对：每个节点生成公私钥，公钥交换给对端
-接口：虚拟网卡，绑定隧道地址
-对等方：对端公钥、端点地址与允许的网段
-```
-
-WireGuard 配置分本机接口与对等方两段。本机有私钥与隧道地址；每个对等方记录对方公钥、公网端点与允许通过的网段。密钥不直接传输私钥，只交换公钥。
-
-### 公私钥与准入
-
-公钥加密、私钥解密签名；两端用对方公钥识别身份。准入通过对等方列表与允许网段控制：只有配置进来的公钥才能建隧道，允许网段限定该对等方可访问的范围。加入新设备要在服务端登记其公钥与网段，不在列表里的设备无法接入。
-
-### 握手与会话
-
-WireGuard 按需建隧道，有流量时完成握手，空闲后静默。`wg show` 查看当前对等方、最近握手时间、传输字节与允许网段。握手时间过久说明链路或密钥有问题；没有握手记录表示隧道未建立。
-
-### 允许网段与路由
-
-Allowed IPs 既是对端可达地址范围，也决定往隧道转发哪些路由。网段配宽会把不该走隧道的流量也带入；配窄则只能访问特定内网段。路由与允许网段一致，避免流量绕错方向。
-
-### WireGuard 与 OpenVPN 对照
-
-```
-WireGuard：配置精简、性能好、内核级实现，靠密钥与对等方管理
-OpenVPN：成熟灵活，支持更多认证方式与传统场景，配置相对复杂
-```
-
-两者都是加密隧道；WireGuard 思路简洁现代，OpenVPN 在兼容与认证生态上更传统。选型看现有基础设施、认证方式与运维习惯，不展开具体部署差异。
-
-### 接入安全要点
-
-准入按公钥登记，定期审计未使用的对等方；端点与端口受控；内网资源仍要在服务侧做权限校验，VPN 只解决接入通道，不等于信任内部一切。密钥泄露要及时轮换对端公钥。
-
-### 隧道分流与地址规划
-
-接入设备的流量有两种走向：只把内网网段绕进隧道，其余流量仍走本地公网；或把全部流量都经隧道转发。前者适合只访问内网资源的场景，后者让接入设备的出口与服务端一致。分流由 Allowed IPs 与路由决定，配置时要明确哪些网段走隧道。地址规划上，隧道使用的网段不能与本地局域网或内网现有网段重叠，否则路由无法区分，会出现部分地址不通或走错方向。
-
-多设备接入时，每个对等方在隧道网段内分配独立地址，避免地址冲突；服务端按对等方记录其可达范围。新增设备除了登记公钥，还要确认它需要访问的内网网段，再把对应范围写进允许列表。移除设备时，从对等方列表删除其公钥，使其无法再建立隧道；长期未使用的对等方定期清理，缩小准入面。
-
-从排障角度看，接入问题先分两层：隧道本身是否建立成功，隧道内业务是否可达。前者看握手时间与收发字节，后者看内网路由与服务侧权限。握手成功但内网不通，多为允许网段或路由未覆盖；握手都没有，再查公钥登记、端点端口与网络可达性。把通道问题和业务问题分开判断，避免在错误的环节反复尝试配置。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 隧道 | 两端之间加密传输的虚拟通道 |
-| 公私钥对 | 公钥交换、私钥自持的身份凭证 |
-| 对等方 | 配置的对端公钥、端点与网段 |
-| 虚拟接口 | VPN 在内网侧的虚拟网卡 |
-| 握手 | 两端建立会话的认证过程 |
-| Allowed IPs | 对等方可达的网段与转发范围 |
-| 准入 | 控制谁能接入隧道的规则 |
-| 路由 | 流量走隧道还是公网的转发规则 |
-
-合格接入配置与乱填隧道的差别在密钥分清、准入按列表、握手可观测、网段路由一致、安全边界清楚：
-
-- 合格：公私钥各司其职，对等方登记公钥与网段，wg show 核对握手与流量，Allowed IPs 与路由对齐，接入后服务侧再鉴权。
-- 不合格：私钥随意外传，准入不列公钥，握手状态不查，网段配宽导致流量绕错，把 VPN 接入当全权信任。
-
-**底线：VPN 提供加密隧道、准入与内网可达；公私钥只交换公钥；对等方列表控制准入；wg show 看握手与字节；Allowed IPs 对齐路由；隧道接入不等于内部免鉴权。**
-
-## 二、动手：跑通 WireGuard 最小链路并读握手
-
-1. 生成密钥对：
+### 第 0 步：装工具并确认内核支持
 
 ```bash
-wg genkey | tee private.key | wg pubkey > public.key
-# 预期：生成私钥文件与对应公钥；私钥本机保管，公钥交给对端
+# Rocky / Alma / CentOS 8+
+sudo dnf install -y wireguard-tools
+
+# Ubuntu / Debian
+sudo apt update && sudo apt install -y wireguard wireguard-tools
+
+# CentOS 7（内核 3.10 无内置，需 ELRepo）
+# sudo yum install -y https://www.elrepo.org/elrepo-release-7.el7.elrepo.noarch.rpm
+# sudo yum install -y kmod-wireguard wireguard-tools
+
+wg --version
+# 预期：wireguard-tools v1.x
 ```
 
-2. 写本机接口配置：
+```bash
+modprobe wireguard 2>/dev/null; lsmod | grep -w wireguard || echo "模块未加载（内核过老需装 kmod）"
+ip link add wg-test type wireguard 2>&1 && ip link del wg-test && echo "内核支持 wireguard"
+# 预期：内核支持 wireguard
+```
 
-```ini
+## 一、先弄懂：VPN 只做三件事
+
+| 事 | 含义 | 配错的表现 |
+| --- | --- | --- |
+| 隧道 | 两端加密通道 | 握手失败、ping 不通对端隧道 IP |
+| 路由 | 哪些流量走隧道 | 隧道通但访问不了内网 |
+| 放行 | 转发与防火墙 | 隧道通但一个包也过不去 |
+
+### WireGuard 与 OpenVPN 的核心差别
+
+| 维度 | WireGuard | OpenVPN |
+| --- | --- | --- |
+| 实现 | 内核模块，UDP | 用户态，UDP/TCP 443 可选 |
+| 代码量 | 约 4 千行 | 十万行级 |
+| 配置 | 一个 conf 文件 | 证书 + 服务端 conf + 客户端 ovpn |
+| 握手 | NoiseIK，静默无响应 | TLS 握手 |
+| 穿墙 | 纯 UDP，易被限速 | 可走 TCP 443 |
+| 适用 | 点对点、站点互联 | 需要证书体系/审计的老环境 |
+
+**WireGuard 没有"连接"概念**：配好密钥与 AllowedIPs 就通了，靠的是"谁先发包谁触发握手"。
+
+### 密钥对与地址规划
+
+```bash
+# 生成私钥/公钥（每端各一份）
+umask 077
+wg genkey | tee server.key | wg pubkey > server.pub
+wg genkey | tee client.key | wg pubkey > client.pub
+cat server.pub client.pub
+# 预期：两行 base64 公钥
+```
+
+| 角色 | 隧道地址 | 说明 |
+| --- | --- | --- |
+| server | `10.9.0.1/24` | 固定，客户端网关 |
+| client | `10.9.0.2/32` | 每客户端一个 |
+| 内网网段 | 例如 `192.168.56.0/24` | 要走隧道的目标 |
+
+## 二、动手 A：十分钟搭通点对点
+
+### 第 1 步：服务端配置
+
+```bash
+sudo mkdir -p /etc/wireguard && cd /etc/wireguard
+sudo cp ~/server.key ~/server.pub ~/client.pub /etc/wireguard/ 2>/dev/null
+sudo chmod 600 /etc/wireguard/server.key
+
+sudo tee /etc/wireguard/wg0.conf >/dev/null <<EOF
 [Interface]
-PrivateKey = 本机私钥
-Address = 10.0.0.2/24
+Address = 10.9.0.1/24
 ListenPort = 51820
-```
+PrivateKey = $(sudo cat /etc/wireguard/server.key)
 
-3. 配置对等方：
-
-```ini
 [Peer]
-PublicKey = 对端公钥
-Endpoint = 对端公网地址:51820
-AllowedIPs = 10.0.0.0/24
-# 预期：登记对端身份与可达网段；未登记公钥无法接入
+# client
+PublicKey = $(cat /etc/wireguard/client.pub)
+AllowedIPs = 10.9.0.2/32
+EOF
+
+sudo chmod 600 /etc/wireguard/wg0.conf
 ```
 
-4. 查看握手与流量：
+### 第 2 步：客户端配置
 
 ```bash
-wg show
-# 预期：列出对等方、最近握手时间、收发字节与允许网段；无握手说明隧道未建立
+sudo mkdir -p /etc/wireguard
+sudo tee /etc/wireguard/wg0.conf >/dev/null <<EOF
+[Interface]
+Address = 10.9.0.2/32
+PrivateKey = $(cat ~/client.key)
+# 让内网 192.168.56.0/24 与隧道网段都走 VPN
+# 想全局代理就写 0.0.0.0/0
+
+[Peer]
+PublicKey = $(cat ~/server.pub)
+Endpoint = <server的公网或内网IP>:51820
+AllowedIPs = 10.9.0.0/24, 192.168.56.0/24
+PersistentKeepalive = 25
+EOF
+
+sudo chmod 600 /etc/wireguard/wg0.conf
 ```
 
-5. 核对路由与连通：
+**`AllowedIPs` 有三个含义**（最容易混）：
+
+1. 我这个 peer 允许用哪些源地址发包（服务端侧）；
+2. 哪些目标地址的流量要送进这条隧道（客户端侧路由）；
+3. 反向路由查找的依据。
+
+**`PersistentKeepalive = 25`** 只在客户端（NAT 后面那端）需要，用来保活。
+
+### 第 3 步：两端起来
 
 ```bash
-ip route
-ping 10.0.0.1
-# 预期：隧道网段路由走虚拟接口；ping 通说明隧道内可达
+# server
+sudo wg-quick up wg0
+sudo wg show
+# 预期：interface: wg0, listening port 51820, peer 公钥, 无 handshake 时 transfer 为 0
+
+# client
+sudo wg-quick up wg0
+sudo wg show
+# 预期：出现 peer，latest handshake 若干秒前
 ```
 
-## 三、判据表
+**`wg-quick up` 失败常见**：`wg0.conf` 权限不是 600、`Address` 写成了 `/32` 却在服务端、密钥贴错行。
+
+### 第 4 步：验证通了
+
+```bash
+# client
+ping -c 3 10.9.0.1
+# 预期：3 received
+
+sudo wg show
+# 预期：transfer 有 received/sent 字节，latest handshake 几十秒内
+```
+
+**看不到 handshake**：方向反了（客户端 Endpoint 没写对）或端口没放行。
+
+## 三、动手 B：让客户端访问服务端内网
+
+### 第 1 步：开启转发
+
+```bash
+sudo sysctl -w net.ipv4.ip_forward=1
+echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-wg.conf
+sudo sysctl --system
+# 预期：net.ipv4.ip_forward = 1
+```
+
+### 第 2 步：NAT 出站（服务端侧）
+
+```bash
+IF=$(ip route | awk '/default/{print $5; exit}')
+echo "出口网卡: $IF"
+sudo iptables -t nat -A POSTROUTING -s 10.9.0.0/24 -o "$IF" -j MASQUERADE
+sudo iptables -A FORWARD -i wg0 -j ACCEPT
+sudo iptables -A FORWARD -o wg0 -j ACCEPT
+```
+
+**持久化**
+
+```bash
+# Rocky/CentOS（firewalld 环境）
+sudo firewall-cmd --permanent --add-masquerade
+sudo firewall-cmd --permanent --add-port=51820/udp
+sudo firewall-cmd --reload
+
+# Ubuntu（iptables-persistent）
+sudo apt install -y iptables-persistent
+sudo netfilter-persistent save
+```
+
+### 第 3 步：放行 VPN 端口
+
+```bash
+# firewalld
+sudo firewall-cmd --permanent --add-port=51820/udp && sudo firewall-cmd --reload
+# ufw
+sudo ufw allow 51820/udp
+# 云主机还要在安全组放行 UDP 51820
+```
+
+### 第 4 步：从客户端访问服务端内网
+
+```bash
+# client
+ip route | grep -E '10.9.0|192.168.56'
+# 预期：两条都指向 wg0
+
+ping -c 2 192.168.56.20
+# 预期：通（该地址是服务端内网另一台机器）
+```
+
+**通了但很慢/部分不通**：目标机器自己的防火墙没放行来自 `10.9.0.0/24` 的流量。
+
+## 四、动手 C：多客户端与排障四步
+
+### 第 1 步：加第二个客户端（服务端视角）
+
+```bash
+# 生成第二套密钥
+umask 077; cd /etc/wireguard
+wg genkey | tee c2.key | wg pubkey > c2.pub
+
+sudo tee -a /etc/wireguard/wg0.conf >/dev/null <<EOF
+
+[Peer]
+# client2
+PublicKey = $(cat /etc/wireguard/c2.pub)
+AllowedIPs = 10.9.0.3/32
+EOF
+
+sudo wg syncconf wg0 <(wg-quick strip wg0)
+sudo wg show
+# 预期：两个 peer
+```
+
+**`wg syncconf` 热加载**，不断连接；直接 `wg-quick down/up` 会短暂中断所有客户端。
+
+### 第 2 步：排障四步（固定顺序）
+
+```bash
+# ① 本端接口与监听
+sudo wg show
+ss -lunp | grep 51820
+# 预期：监听 0.0.0.0:51820
+
+# ② 对端握手
+sudo wg show wg0 latest-handshakes
+# 预期：非 0 的时间戳
+
+# ③ 路由是否指向 wg0
+ip route get 10.9.0.1
+ip route get 192.168.56.20
+# 预期：均 dev wg0
+
+# ④ 是否真的转发（服务端抓两端）
+sudo tcpdump -ni wg0 icmp -c 4 &
+sudo tcpdump -ni "$IF" icmp -c 4
+# 预期：wg0 有包、出口网卡有 NAT 后包
+```
+
+| 卡在哪 | 判据 | 处置 |
+| --- | --- | --- |
+| ① 无监听 | `ss` 没 51820 | 接口没起/端口被占 |
+| ② 无 handshake | timestamp 为 0 | Endpoint/公钥/防火墙 |
+| ③ 路由不对 | dev 不是 wg0 | AllowedIPs 缺网段 |
+| ④ 只进不出 | 出口无包 | ip_forward 或 FORWARD 规则 |
+
+### 第 3 步：OpenVPN 什么时候选它
+
+| 场景 | 建议 |
+| --- | --- |
+| 点对点、站点互联、性能优先 | WireGuard |
+| 只能开 443/TCP | OpenVPN（`proto tcp`） |
+| 需要证书体系与成熟审计 | OpenVPN |
+| 需要内置 LDAP/OTP 集成 | OpenVPN + 插件 |
+
+```bash
+# OpenVPN 最小验证（服务端已就绪时）
+openvpn --config client.ovpn --verb 3
+# 预期：Initialization Sequence Completed
+```
+
+**注意**：`--verb 3` 能看到 `TLS: Initial packet` 与 `PUSH_REPLY`，前者证明握手，后者证明拿到路由。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 隧道握手不起来 | 公钥未登记或端点端口不通 | 核对对等方公钥、Endpoint 与端口可达性 |
-| 握手时间很久未更新 | 链路中断或空闲超时 | 看 wg show 最近握手与收发字节 |
-| 内网地址不通 | Allowed IPs 或路由未覆盖 | 核对允许网段与隧道路由 |
-| 不该走隧道的流量被带入 | Allowed IPs 配得过宽 | 收窄对等方可达网段 |
-| 新设备接不进来 | 服务端未登记其公钥 | 在服务端对等方列表添加公钥与网段 |
-| 密钥怀疑泄露 | 私钥外泄或设备丢失 | 轮换对端公钥，移除未使用对等方 |
-| 隧道内能通但业务报错 | 接入后服务侧未鉴权 | 核对业务自身权限，不只依赖 VPN |
-| 两端网段冲突 | 隧道地址与内网网段重叠 | 核对隧道地址规划避免路由冲突 |
+| `wg-quick up` 报权限 | conf 非 600 | `ls -l` |
+| 有接口无 handshake | Endpoint 写错/端口未放行 | `wg show`、`ss -lunp` |
+| 隧道 IP 通、内网不通 | 缺 AllowedIPs 或没开转发 | `ip route get`、`sysctl ip_forward` |
+| 单向通 | NAT/防火墙只放一向 | 两侧 tcpdump |
+| 断线重连慢 | 无 Keepalive | 客户端加 `PersistentKeepalive=25` |
+| 多客户端互相串 | AllowedIPs 重叠 | 每客户端 `/32` 唯一 |
+| 手机连上不能上网 | 未配 DNS/未全局路由 | `AllowedIPs=0.0.0.0/0` + DNS |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **私钥随意外传**
-   现象：密钥泄露后可被冒充接入。
-   原因：混淆公私钥用途。
-   怎么避免：私钥本机保管，只交换公钥；泄露后轮换。
+1. **两端 `AllowedIPs` 写反**
+   现象：握手成功但不通。
+   怎么避免：服务端写"对端隧道 IP/32"，客户端写"要走隧道的目标网段"。
 
-2. **准入不按公钥登记**
-   现象：不在列表的设备也能尝试接入。
-   原因：未在对等方列表控制准入。
-   怎么避免：服务端只登记可信公钥与网段，定期清理未使用对等方。
+2. **忘了 `ip_forward`**
+   现象：能连服务端，访问不了服务端背后。
+   怎么避免：`sysctl -w net.ipv4.ip_forward=1` 并持久化。
 
-3. **Allowed IPs 配得过宽**
-   现象：过多流量被绕进隧道。
-   原因：允许网段与实际访问范围不符。
-   怎么避免：按最小需要配网段，与路由保持一致。
+3. **只开 firewalld 不开云安全组**
+   现象：本机 `ss` 有监听，外部连不上。
+   怎么避免：两层都放行 UDP。
 
-4. **不查握手状态判断故障**
-   现象：不知隧道是没建立还是不通业务。
-   原因：未用 wg show 看握手与字节。
-   怎么避免：先看握手是否成功、有无收发，再判断业务层问题。
+4. **`wg-quick down/up` 做日常改动**
+   现象：全体掉线。
+   怎么避免：`wg syncconf` 热加载。
 
-5. **把 VPN 接入当全权信任**
-   现象：接入内网后越权访问其他资源。
-   原因：以为进隧道就无需鉴权。
-   怎么避免：隧道只解决通道，业务侧仍按身份做权限校验。
+5. **生产用 `0.0.0.0/0` 却没配 DNS**
+   现象：全局代理后域名解析失败。
+   怎么避免：`[Interface]` 里加 `DNS = 内网DNS`。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 说得出 VPN 在准入、加密、内网可达上的作用
-[ ] 理解公私钥各自用途与只交换公钥
-[ ] 认得 WireGuard 接口与对等方两段配置
-[ ] 知道对等方记录公钥、端点与允许网段
-[ ] 会用 wg show 查看握手时间与收发字节
-[ ] 理解 Allowed IPs 同时决定可达网段与转发路由
-[ ] 会核对隧道路由与内网网段是否冲突
-[ ] 能对照 WireGuard 与 OpenVPN 的定位差别
-[ ] 知道接入后业务侧仍需独立鉴权
-[ ] 有练习目录，敢写出最小 WireGuard 对等方配置并读握手状态
-```
+**要点**
+
+- VPN 三件事：隧道、路由、放行，缺一不通；
+- WireGuard 靠 `AllowedIPs` 同时表达"谁能来"和"去哪走隧道"；
+- 服务端要 `ip_forward` + NAT + FORWARD 放行；
+- `wg syncconf` 热加载，别用 down/up 改配置；
+- 排障四步：监听 → 握手 → 路由 → 抓包。
+
+**练习**
+
+1. 在同一内网两台机器上搭通 WireGuard，`ping 10.9.0.1` 成功。
+2. 让客户端访问服务端背后的一个内网地址，写出你加的三条规则。
+3. 加第二个客户端，用 `wg syncconf` 热加载且不断开第一个。
+4. 故意把 Endpoint 端口写错，记录 `wg show` 的表现。
+5. 对比同环境下 WireGuard 与 OpenVPN 的握手与传输耗时。

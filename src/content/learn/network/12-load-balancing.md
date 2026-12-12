@@ -1,188 +1,361 @@
 ---
-title: 第 12 章 · 负载均衡与代理：四层与七层分工
-module: 进阶篇
-summary: 分清四层与七层负载场景，看懂健康检查与会话保持，区分 502 与 504，认识单点风险。
-minutes: 45
+title: 第 12 章 · 负载均衡与代理：四层与七层分工（手把手）
+module: 熟练篇
+summary: 从"一台后端扛不住，加一台反而打到一台"讲起，先分清四层与七层、转发模式、健康检查与调度算法，再用 nginx 搭一个七层反代 + upstream 双后端，用 HAProxy 搭四层 TCP 转发，最后做健康检查与故障转移的实测。
+minutes: 115
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky 用 `dnf`，Ubuntu/Debian 用 `apt`；**包名差异**：Rocky 用 `nginx`、`haproxy`（在 EPEL/AppStream 里），Ubuntu 用 `nginx`、`haproxy`；CentOS 7 的 nginx 版本是 1.20，**没有 `proxy_next_upstream_tries` 的新写法**。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- **主机**：一台 Linux（虚拟机即可），能 `sudo`
-- **网络**：至少一块网卡、一个网关；想练双机互通可再开一台虚拟机
-- **工具**：`iproute2`（`ip`/`ss` 自带）、`tcpdump`、`dig`（`bind-utils`/`dnsutils`）、`ipcalc`
-- **前置章节**：[第 1 章](/wild-think/learn/network/01-layers-and-encapsulation/) 已跑过 ping 与抓包
-
-**装工具**：`sudo dnf install -y tcpdump bind-utils ipcalc` 或 `sudo apt install -y tcpdump dnsutils ipcalc`。
-
-> 抓包需要 root；在容器里抓包要加 `--cap-add=NET_ADMIN --net=host`，否则看不到宿主流量。
-
-## 一、先弄懂它是什么
-
-商场门口的分流员有两种：一种只看你要去哪个楼层（IP 加端口），动作快、不翻你手里的单子；另一种会先拆开单子看清写的是哪家店（HTTP 域名、路径、请求头），再决定放给谁，还能顺手改地址、换包装。前者对应**四层负载均衡**，后者对应**七层负载均衡**。分流员再勤快，店里柜台本身关了门，顾客照样进不去——负载均衡只负责把请求分发出去，不替后端兜底可用性。
-
-一句话定义：**负载均衡**把入口流量按规则分散到多台后端节点，并通过健康检查把异常节点从分发名单里摘掉；四层在传输层按 IP 地址与端口转发，七层在应用层按 HTTP 域名、路径与报文头做路由与改写。本章只讲分层分工、调度算法、健康检查、证书与会话保持这些选型与判据，不展开某一款软件的完整安装手册。
-
-### 四层与七层各自能做什么
-
-四层工作在 TCP/UDP 层，拿到的是源目地址、端口与连接方向，解析不到 URL 与 Cookie；它做的是连接级转发，吞吐高、延迟低，适合数据库长连接、游戏、音视频、纯 TCP 大流量。七层工作在 HTTP/HTTPS 等应用层，能读懂 Host、URI、Cookie、Authorization，可以按路径分流、改写响应、压缩缓存、识别攻击；代价是要逐包解析应用协议，单机吞吐低于四层。
-
-一个常见误区：四层也能"按域名"分发，实际上它只能靠源 IP 哈希或端口区分，读不到 Host 头。需要按业务域名或路径拆后端，必须上七层。
-
-### 常见调度算法与适用场景
-
-```
-轮询 round robin：依次派发，假设各节点处理能力与请求耗时相近
-加权轮询：按权重分流，节点配置不同时用
-最少连接 leastconn：新连接分给当前连接数最少的节点，长连接、耗时不一时更稳
-源 IP 哈希：同一 IP 始终落同一后端，只作会话保持兜底
-一致性哈希：节点增减时只迁移少量连接，适合缓存类场景
-```
-
-判据：请求耗时均匀且节点同档，用轮询；长连接或处理时长差异大，用最少连接；必须靠入口粘住某用户，才用源 IP 哈希，且要清楚它在 NAT 后会倾斜。
-
-### 健康检查：主动与被动
-
-主动探测是分发层定时向后端发探测请求（HTTP GET 健康路径、TCP 握手），按连续失败次数摘除、连续成功次数恢复；被动探测是观察真实流量的失败与超时，达到阈值才摘除，不额外发探测包。主动检查能在用户撞上故障前摘节点，但会带来探测流量；被动检查零额外请求，却要等到已有用户踩过故障才动作。生产上一般以主动为主、被动兜底，二者阈值分开配。
-
-### SSL 卸载与透传的取舍
-
-SSL 卸载（终止）在七层入口完成 TLS 握手与解密，后端拿到明文 HTTP，证书只在入口维护、CPU 压力集中在入口；代价是入口到后端这段链路需要内网可信，且七层能解析明文。SSL 透传（不解密）把加密连接原样转给后端，证书与解密都在后端完成，链路端到端加密；代价是七层看不到报文内容，无法按路径路由，证书要逐台后端维护。涉及支付、合规要求端到端加密时倾向透传，追求证书集中管理与七层路由能力时用卸载。
-
-### 会话保持的必要条件
-
-会话保持不是"必须做"，它只在后端暂时存了用户状态时才有意义。判断标准：会话能不能放到外部共享存储（Redis、数据库）？能外置就让后端无状态、随时可替换；只有老应用短期改不动时，才用粘性把同一用户固定到原后端。粘性是过渡手段，不是高可用方案。
-
-这张表是本节字典，卡住时回来查一行：
-
-| 词 | 一句话解释 |
-| --- | --- |
-| 四层负载 | 按 IP 与端口转发，不解析应用内容，吞吐高 |
-| 七层负载 | 解析 HTTP 协议，可按域名路径路由、改写头部 |
-| 后端节点 | 实际处理请求的机器，配置里以 server 列出 |
-| 主动健康检查 | 定时发探测包，按失败次数提前摘除 |
-| 被动健康检查 | 观察真实流量失败，达到阈值才摘除 |
-| SSL 卸载 | 入口终止 TLS，后端收明文 |
-| SSL 透传 | 加密连接原样转交后端，后端自行解密 |
-| 会话保持 | 让同一用户请求落到同一后端的粘性手段 |
-| 502 | 网关收到非法响应或连接被拒 |
-| 504 | 网关等待后端响应超时 |
-
-一套合格的分发方案与一套凑出来的，差别在分层选对、算法贴合业务形状、健康检查有防抖、证书与会话方案说得出取舍：
-
-- 合格：按分发维度选层，长连接用最少连接，主动探测配失败成功阈值，会话优先外置共享。
-- 不合格：把域名路由硬塞给四层，一律轮询，探测压到秒级以内，靠粘性扛有状态应用。
-
-**底线：先按"靠什么分发"选四层还是七层；算法贴合请求形状；健康检查主动为主、阈值防抖；证书卸载还是透传说得出理由；会话能外置就外置，粘性只作过渡。**
-
-## 二、动手：分层选型、读配置、判 502 与 504
-
-1. 先看入口监听与进程，确认流量先进哪一层：
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| 一台 Linux | 装 nginx | 本章全部可在单机完成 |
+| 两个后端 | 用两个端口模拟 | 8081 / 8082 |
+| 工具 | `curl`、`ss`、`ab` 或 `wrk`（可选） | 压测 |
 
 ```bash
-ss -lntp
-# 预期：列出监听端口与对应进程，看清入口服务是四层转发还是七层代理
+sudo dnf install -y nginx curl 2>/dev/null || sudo apt install -y nginx curl
+nginx -v 2>&1
+# 预期：nginx version: nginx/1.2x
 ```
 
-把本应七层做的域名路由硬交给四层，规则写不出来；把大流量长连接塞给七层逐包解析，吞吐白白损失。选型先于配规则。
+```bash
+# 起两个"后端"，用 python 起静态服务模拟
+mkdir -p ~/lb/backend1 ~/lb/backend2
+echo "BACKEND-1" > ~/lb/backend1/index.html
+echo "BACKEND-2" > ~/lb/backend2/index.html
+cd ~/lb/backend1 && (python3 -m http.server 8081 >/dev/null 2>&1 &)
+cd ~/lb/backend2 && (python3 -m http.server 8082 >/dev/null 2>&1 &)
+sleep 1
+curl -s http://127.0.0.1:8081/; curl -s http://127.0.0.1:8082/
+# 预期：BACKEND-1 与 BACKEND-2
+```
 
-2. 读懂一份七层后端配置，重点看探活参数：
+**没有 python3**：用 `dnf install -y python3`，或直接起两个 nginx 站点。
 
-```conf
-backend app
-    balance leastconn
-    option httpchk GET /healthz
+## 一、先弄懂：四层与七层的分工
+
+| 维度 | 四层（L4） | 七层（L7） |
+| --- | --- | --- |
+| 看什么 | IP + 端口 + TCP 标志 | HTTP 方法、路径、Host、Header |
+| 能做 | 转发、NAT、连接复用 | 路由、改写、灰度、限流 |
+| 典型 | LVS、HAProxy tcp、云 SLB | nginx、HAProxy http、Envoy |
+| 代价 | 快、便宜 | 解析开销，慢一些 |
+| 不能做 | 按 URL 分流 | 非 HTTP 协议 |
+
+### 三种转发方式
+
+| 方式 | 谁看到真实客户端 IP | 说明 |
+| --- | --- | --- |
+| 反向代理（L7） | 后端只看到代理 IP（除非 `X-Forwarded-For`） | 最常用 |
+| NAT / DR（L4） | 取决于模式 | 性能最好，配置复杂 |
+| 隧道 | 需要额外封装 | 少用 |
+
+### 四个调度算法
+
+| 算法 | 特点 | 适用 |
+| --- | --- | --- |
+| `round-robin`（默认） | 轮询 | 后端同质 |
+| `least_conn` | 连接最少优先 | 请求耗时差异大 |
+| `ip_hash` | 按源 IP 粘性 | 有会话且不想共享 session |
+| `random two` | 随机两台再选优 | 大规模、低延迟 |
+
+### 健康检查的两种思路
+
+- **被动**（nginx 默认 `max_fails`/`fail_timeout`）：等请求失败才标记；
+- **主动**（HAProxy `option httpchk`）：定期探测。
+
+**只有被动检查时，故障后最多会有一小段请求打到坏节点**——这是"加了机器反而偶发 502"的常见原因。
+
+## 二、动手 A：nginx 七层反代 + upstream
+
+### 第 1 步：最简反代
+
+```bash
+sudo tee /etc/nginx/conf.d/lb.conf >/dev/null <<'EOF'
+server {
+    listen 8080;
+    server_name _;
+    location / {
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+EOF
+
+sudo nginx -t && sudo nginx -s reload
+curl -s http://127.0.0.1:8080/
+# 预期：BACKEND-1
+
+curl -sI http://127.0.0.1:8080/ | head -3
+# 预期：HTTP/1.1 200 OK（server 头为 nginx）
+```
+
+### 第 2 步：改成 upstream 双后端
+
+```bash
+sudo tee /etc/nginx/conf.d/lb.conf >/dev/null <<'EOF'
+upstream demo_pool {
+    least_conn;
+    server 127.0.0.1:8081 max_fails=2 fail_timeout=10s;
+    server 127.0.0.1:8082 max_fails=2 fail_timeout=10s;
+    keepalive 16;
+}
+
+server {
+    listen 8080;
+    server_name _;
+
+    location / {
+        proxy_pass http://demo_pool;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 10s;
+    }
+}
+EOF
+
+sudo nginx -t && sudo nginx -s reload
+
+for i in $(seq 1 6); do curl -s http://127.0.0.1:8080/; done
+# 预期：BACKEND-1 与 BACKEND-2 交替出现
+```
+
+**`keepalive 16` + `Connection ""`** 是复用后端连接的关键，缺了它每个请求都新建 TCP。
+
+### 第 3 步：按路径分流（L7 独有能力）
+
+```bash
+sudo tee /etc/nginx/conf.d/lb.conf >/dev/null <<'EOF'
+upstream b1 { server 127.0.0.1:8081; }
+upstream b2 { server 127.0.0.1:8082; }
+
+server {
+    listen 8080;
+
+    location /api/ {
+        proxy_pass http://b2/;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+    location / {
+        proxy_pass http://b1;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+EOF
+
+sudo nginx -t && sudo nginx -s reload
+curl -s http://127.0.0.1:8080/; curl -s http://127.0.0.1:8080/api/
+# 预期：BACKEND-1 与 BACKEND-2（注意 /api/ 的 proxy_pass 末尾斜杠会剥掉前缀）
+```
+
+**`proxy_pass http://b2/;` 带斜杠 = 替换掉 location 前缀**，不带则原样拼接。这是 nginx 最常见的一处坑。
+
+### 第 4 步：看真实客户端 IP 有没有传过去
+
+```bash
+curl -s -H 'X-Forwarded-For: 1.2.3.4' http://127.0.0.1:8080/
+# 后端日志里应出现 1.2.3.4（本章后端是静态服务，可换成带日志的应用验证）
+```
+
+**如果后端是 nginx 又要记真实 IP**：装 `real_ip` 模块并 `set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For;`。
+
+## 三、动手 B：HAProxy 四层 TCP 转发
+
+### 第 1 步：装并写最小配置
+
+```bash
+sudo dnf install -y haproxy 2>/dev/null || sudo apt install -y haproxy
+haproxy -v | head -1
+# 预期：HAProxy version 2.x
+```
+
+```bash
+sudo tee /etc/haproxy/haproxy.cfg >/dev/null <<'EOF'
+global
+    log stdout format raw local0
+    maxconn 4096
+
+defaults
+    mode tcp
+    timeout connect 3s
+    timeout client  30s
+    timeout server  30s
+
+frontend tcp_in
+    bind *:9090
+    default_backend tcp_pool
+
+backend tcp_pool
+    balance roundrobin
+    server s1 127.0.0.1:8081 check
+    server s2 127.0.0.1:8082 check
+EOF
+
+sudo haproxy -c -f /etc/haproxy/haproxy.cfg
+# 预期：Configuration file is valid
+```
+
+**`mode tcp`** 就是四层：完全不解析 HTTP，只搬字节。`check` 做 TCP 端口探活。
+
+### 第 2 步：起来并验证
+
+```bash
+sudo systemctl restart haproxy 2>/dev/null || sudo haproxy -f /etc/haproxy/haproxy.cfg -D
+ss -lntp | grep 9090
+# 预期：LISTEN 0 4096 0.0.0.0:9090
+
+for i in 1 2 3 4; do curl -s http://127.0.0.1:9090/; done
+# 预期：两个后端交替
+```
+
+**与 nginx 的差别**：HAProxy 四层不做 `X-Forwarded-For`，后端看到的是 HAProxy 的 IP。要走七层就把 `mode tcp` 改 `mode http` 并加 `option forwardfor`。
+
+### 第 3 步：切到七层对比
+
+```bash
+sudo tee -a /etc/haproxy/haproxy.cfg >/dev/null <<'EOF'
+
+frontend http_in
+    bind *:9091
+    default_backend http_pool
+
+backend http_pool
+    mode http
+    option forwardfor
+    option httpchk GET /
     http-check expect status 200
-    server app1 192.0.2.11:8080 check inter 3s fall 2 rise 3
-    server app2 192.0.2.12:8080 check inter 3s fall 2 rise 3
-# 预期：两个后端各监听 8080，每 3 秒探活，2 次失败摘除、3 次成功恢复
+    balance leastconn
+    server s1 127.0.0.1:8081 check inter 2s fall 2 rise 2
+    server s2 127.0.0.1:8082 check inter 2s fall 2 rise 2
+EOF
+
+sudo haproxy -c -f /etc/haproxy/haproxy.cfg && sudo systemctl restart haproxy
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9091/
+# 预期：200
 ```
 
-`fall` 是连续失败几次摘除，`rise` 是连续成功几次恢复，用来避免节点抖动时反复摘挂。健康路径写错时，正常后端也会被当成异常摘除，先核对 `/healthz` 返回 200。
+| 参数 | 含义 |
+| --- | --- |
+| `inter 2s` | 每 2 秒探测一次 |
+| `fall 2` | 连续 2 次失败才摘 |
+| `rise 2` | 连续 2 次成功才加回 |
 
-3. 绕过分发层直连后端，把后端问题与分发层问题分开：
+## 四、动手 C：健康检查与故障转移实测
+
+### 第 1 步：杀掉一个后端，看多久摘除
 
 ```bash
-curl -v http://192.0.2.11:8080/healthz
-# 预期：返回 200；探测失败或超时，说明该后端已不适合承接流量
+# 停掉 8081
+pkill -f "http.server 8081"
+sleep 1
+
+for i in $(seq 1 8); do curl -s -o /dev/null -w '%{http_code} ' --max-time 3 http://127.0.0.1:8080/; done; echo
+# 预期：前两次可能 502（被动检查还没摘），之后稳定 200
 ```
-
-直连后端正常而经过入口异常，问题在分发层配置；直连后端就失败，先修后端，不要在分发规则里打转。
-
-4. 复现两类网关错误，对照后端日志判方向：
 
 ```bash
-curl -v http://example.com
-# 预期：响应行能看到 502 或 504，再对照后端日志判断是拒绝还是超时
+sudo tail -5 /var/log/nginx/error.log 2>/dev/null || sudo journalctl -u nginx -n 5 --no-pager
+# 预期：connect() failed (111: Connection refused) while connecting to upstream
 ```
 
-返回 502：后端进程退出、端口没开，或返回了网关无法解析的内容；返回 504：后端还在排队处理，网关等不到响应。连接被拒查 502 方向，处理超时查 504 方向与耗时。
+### 第 2 步：观察 HAProxy 的摘除更"快"
 
-5. 核对会话方案与后端无状态程度：
-
-```text
-源 IP 哈希：四层七层都能做，NAT 后大量用户共用同一 IP 会倾斜
-Cookie 插入：七层可用，由网关写入粘性标识，相对可靠
-共享会话：会话存外部存储，后端随时可换，是稳妥解法
-# 预期：按能否共享会话取舍，目标是后端节点可随时替换
+```bash
+echo "show stat" | sudo socat stdio /var/run/haproxy/admin.sock 2>/dev/null | grep s1 \
+  || echo "未开 stats socket，用页面或 apt 版默认路径"
 ```
 
-应用有状态、又只靠粘性硬扛，节点扩容或宕机时会话就丢；根本方案是应用无状态加共享存储，粘性只是过渡。
+没开统计口时，用日志看更简单：
 
-## 三、判据表
+```bash
+sudo journalctl -u haproxy -n 10 --no-pager | grep -i "is DOWN\|is UP"
+# 预期：Server tcp_pool/s1 is DOWN
+```
+
+### 第 3 步：恢复并验证
+
+```bash
+cd ~/lb/backend1 && (python3 -m http.server 8081 >/dev/null 2>&1 &)
+sleep 3
+for i in $(seq 1 6); do curl -s http://127.0.0.1:9090/; done
+# 预期：两个后端都出现（HAProxy rise 2 后恢复）
+```
+
+**恢复比摘除慢是正常的**：`rise` 需要连续成功，避免抖动。
+
+### 第 4 步：压测看分发是否均匀
+
+```bash
+command -v ab >/dev/null || sudo dnf install -y httpd-tools 2>/dev/null || sudo apt install -y apache2-utils
+ab -n 2000 -c 50 http://127.0.0.1:8080/ 2>/dev/null | grep -E "Complete requests|Failed requests|Requests per second"
+# 预期：Failed 0，RPS 视机器
+```
+
+```bash
+# 用 upstream 的 access 分布验证（需要 nginx 开着 access log）
+sudo tail -200 /var/log/nginx/access.log | awk '{print $NF}' | sort | uniq -c
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 返回 502，后端进程已退出或拒绝连接 | 后端挂了、端口没开或监听地址不对 | 直连后端 curl，查进程与监听端口 |
-| 返回 504，后端日志显示请求还在排队 | 后端处理慢或连接被打满，网关等超时 | 看后端 P99 与连接数，核对两层超时设置 |
-| 健康检查把正常后端反复摘除 | 探测间隔过短、超时过紧，或检查路径写错 | 调探测间隔与失败成功阈值，核对健康路径返回 200 |
-| 请求始终只落到一台后端 | 源 IP 哈希在 NAT 后倾斜，或粘性配置不当 | 查看后端连接分布，改用共享会话或 Cookie |
-| 按域名分流不生效，四层拿不到 Host | 域名路由需要七层解析，四层读不到应用头 | 把按域名路径的规则迁到七层入口 |
-| 一台后端宕机整站跟着不可用 | 后端无冗余，或健康检查未及时摘除 | 确认多节点与摘除策略，补主动检查 |
-| 只有一台入口分发器，重启时全站中断 | 入口自身成为单点 | 主备加浮动 VIP，或多副本前置冗余 |
-| 后端日志全是解密失败或证书告警 | 透传与卸载配置混用，证书放错层 | 核对 TLS 终止位置，证书与解密放同一层 |
+| 加了后端但全打一台 | 未配 upstream/只有一台命中 | `curl` 多次看返回 |
+| 502 Bad Gateway | 后端挂了/端口错 | `error.log` connect failed |
+| 504 Gateway Timeout | 后端慢/超时太短 | `proxy_read_timeout` |
+| 路径转发 404 | `proxy_pass` 斜杠差异 | 对比两种写法 |
+| 后端拿不到真实 IP | 没传 XFF | `proxy_set_header` |
+| 每请求新建连接 | 缺 keepalive | `keepalive` + `Connection ""` |
+| 故障后长时间不恢复 | 无主动检查/rise 太大 | HAProxy `check inter/rise` |
+| 四层下后端看不到客户端 IP | `mode tcp` 本身不透传 | 改 http 模式 + forwardfor |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **一律轮询不看请求时长**
-   现象：慢请求陆续堆到同一台机器，其他节点空闲。
-   原因：轮询假设各请求耗时相近，不区分长连接与慢接口。
-   怎么避免：请求时长不一、长连接多时改用最少连接；固定算法不区分业务形状，只会把不均衡掩盖得更晚暴露。
+1. **`proxy_pass` 末尾斜杠不理清**
+   现象：`/api/x` 到后端变 `/api/x` 还是 `/x` 说不清。
+   怎么避免：带斜杠=剥前缀，不带=原样，写死并测试。
 
-2. **健康检查配得过密**
-   现象：探测本身把后端打满，节点一多探活流量可观。
-   原因：探测间隔压到几百毫秒，等于给后端叠加一份额外负载。
-   怎么避免：间隔取 3 到 10 秒，配合失败与成功阈值防抖，不追求秒级摘除。
+2. **只用被动健康检查**
+   现象：故障瞬间有 502。
+   怎么避免：加主动检查，或调小 `fail_timeout`。
 
-3. **入口超时比后端处理预期还短**
-   现象：后端处理需要 30 秒，入口 5 秒就断开，前端刷出大量 504。
-   原因：超时链路没有逐层对齐。
-   怎么避免：入口超时不得短于后端处理预期，长接口单独配更长阈值。
+3. **忘了 `keepalive`**
+   现象：高并发下 TIME_WAIT 暴涨。
+   怎么避免：`keepalive N` + `proxy_http_version 1.1` + `Connection ""`。
 
-4. **以为上了负载均衡后端就不会单点挂**
-   现象：后端全挂、数据库单点或共享存储故障时，入口再怎么分发整体仍不可用。
-   原因：负载均衡只做分发，不替后端兜底可用性。
-   怎么避免：后端、数据库、共享存储逐项做冗余，入口自身也主备或多副本，不能把高可用理解成加一台分发器。
+4. **四层模式期待 XFF**
+   现象：后端全是代理 IP。
+   怎么避免：`mode http` + `option forwardfor`。
 
-5. **会话靠粘性硬扛**
-   现象：节点宕机时这批用户会话全丢，扩容时旧节点流量迁不走。
-   原因：粘性把用户固定到某台有状态后端。
-   怎么避免：会话外置共享、应用保持无状态；粘性只作为兼容老应用的临时过渡。
+5. **单机压测就下容量结论**
+   现象：压测机自己先成瓶颈。
+   怎么避免：压测端与被测端分离，看双方 CPU。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 能说清四层按 IP 端口转发、七层按 HTTP 域名路径路由的分工
-[ ] 知道纯 TCP 大流量与长连接选四层，按 URL 或 Host 分流选七层
-[ ] 认得轮询、加权、最少连接、源 IP 哈希、一致性哈希各自适用场景
-[ ] 分得清主动探测与被动探测，知道前者提前摘节点、后者零额外请求
-[ ] 会直连后端健康路径验证节点状态，区分后端问题与分发层问题
-[ ] 能区分 502（拒绝或非法响应）与 504（等待超时）的根因方向
-[ ] 说得出 SSL 卸载与透传在证书位置、链路加密、路由能力上的取舍
-[ ] 认得源 IP 哈希、Cookie 插入、共享会话三种会话保持做法
-[ ] 知道入口与后端超时要逐层对齐，入口不得短于后端处理预期
-[ ] 有练习目录，敢在实验配置里增减一个后端节点并观察摘除与恢复
-```
+**要点**
+
+- 四层看 IP/端口，七层看 HTTP 语义；能做什么决定选型；
+- nginx `upstream` + `least_conn` + `keepalive` 是标准三件套；
+- `proxy_pass` 斜杠决定是否剥前缀；
+- HAProxy `check inter/fall/rise` 决定摘除与恢复速度；
+- 故障转移要实测"多久摘掉、多久回来"。
+
+**练习**
+
+1. 用 nginx 把两个后端轮询起来，`curl` 六次看到交替。
+2. 改成 `ip_hash`，验证同一客户端始终命中同一后端。
+3. 用 `proxy_pass` 两种写法各请求一次 `/api/`，记录后端收到的路径。
+4. 杀掉一个后端，记录 nginx 从 502 到稳定 200 的请求数。
+5. 用 HAProxy 四层与七层各搭一遍，比较后端能否拿到真实 IP。
