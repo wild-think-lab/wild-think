@@ -1,227 +1,361 @@
 ---
-title: 事件循环与异步：Promise 到底排在哪一队
+title: 事件循环与异步：Promise 到底排在哪一队（手把手）
 module: 熟练篇
-summary: 宏任务、微任务、渲染时机三者的顺序决定了一切"诡异"的定时器行为，讲清再看 async/await。
-minutes: 55
+summary: 从一个"输出顺序猜错"的小脚本讲起，先讲清宏任务、微任务、渲染时机三队列的关系，再动手用 Node 逐步验证每一个顺序、把回调地狱改成 Promise、写出带超时与并发的请求、最后排一次真实的"接口偶发超时"。
+minutes: 125
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：需要 Node 18+（自带 `fetch`，省掉装 axios）。Rocky/CentOS 8+：`dnf module install nodejs:20`；Ubuntu 22.04 自带 Node 12（**没有 fetch**），要 `apt` 换 NodeSource 源或 `nvm`；Debian 12 自带 Node 18 可用；CentOS 7 必须 NodeSource。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「javascript」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+| 项目 | 说明 |
+| --- | --- |
+| Node 18+ | `fetch`、`AbortController`、`Promise.allSettled` |
+| 浏览器（可选） | 对比渲染时机 |
 
-## 一、先弄懂它是什么
-
-**JS 是单线程执行，但"单线程"不等于"一次只能做一件事"——它靠事件循环排队。** 这一章讲宏任务/微任务顺序、`await` 的等价改写、并发 API 的错误处理差异，以及 Node 与浏览器的执行顺序区别；作用域、`this` 与原型在语言底座那一章，这里不展开。
-
-```
-调用栈（同步代码）
-   ↓ 空了
-微任务队列（Promise.then、queueMicrotask、MutationObserver）
-   ↓ 清空
-渲染（浏览器每帧一次：样式 → 布局 → 绘制）
-   ↓
-宏任务（setTimeout、setInterval、I/O 回调、消息事件）
+```bash
+node -e "console.log(process.version, typeof fetch)"
+# 预期：v20.x function（若显示 undefined，换 Node 18+）
+mkdir -p ~/js-lab/async && cd ~/js-lab/async
 ```
 
-**关键事实：每轮事件循环先把微任务队列完全清空，才可能进入渲染和下一个宏任务。** 这就是"Promise 永远比 setTimeout 先执行"的原因。
+## 一、先弄懂：一条主线程，三条队列
 
-```js
-setTimeout(() => console.log('timeout'), 0);
-Promise.resolve().then(() => console.log('promise'));
-console.log('sync');
-// 输出：sync → promise → timeout
+### 执行顺序总纲
+
+```text
+同步代码 → 清空所有微任务 → 可能渲染 → 下一个宏任务 → ...
 ```
 
-### 宏任务与微任务各有哪些
+| 队列 | 放什么 | 例子 |
+| --- | --- | --- |
+| 宏任务 | 一轮一个 | `setTimeout`、`setInterval`、I/O、`MessageChannel` |
+| 微任务 | 一轮全清 | `Promise.then`、`queueMicrotask`、`MutationObserver`、`await` 之后的代码 |
+| 渲染 | 浏览器每帧 | 微任务清完才可能渲染 |
 
+**一句话**：`await` 后面的代码是微任务；`setTimeout(0)` 一定晚于所有已就绪的微任务。
+
+### Promise 三状态
+
+| 状态 | 能否再变 |
+| --- | --- |
+| pending | 可以流向 fulfilled / rejected |
+| fulfilled | 不可变 |
+| rejected | 不可变 |
+
+## 二、动手 A：把顺序一条条验证出来
+
+### 第 1 步：经典输出题
+
+```bash
+cat > order1.js <<'EOF'
+console.log('1 同步');
+
+setTimeout(function () { console.log('5 宏任务'); }, 0);
+
+Promise.resolve().then(function () { console.log('3 微任务'); });
+
+queueMicrotask(function () { console.log('4 又一个微任务'); });
+
+console.log('2 同步');
+EOF
+node order1.js
+# 预期：1 同步 / 2 同步 / 3 微任务 / 4 又一个微任务 / 5 宏任务
 ```
-微任务：Promise.then/catch/finally、await 后续、queueMicrotask、MutationObserver
-宏任务：setTimeout、setInterval、setImmediate（Node）、I/O、message、UI 事件
-```
 
-判据：判断一段回调排在哪一队，先看它由谁产生；同一轮同步代码执行完，先清微任务，再取宏任务。
+### 第 2 步：`await` 等价于 then
 
-### await 的等价改写
-
-```
-await x 等价于把后续代码挂到 x 的 then 上：
-  async 函数体在 await 处暂停，后续进入微任务队列
-  x 非 thenable 时，后续照样排队进微任务，不是同步继续
-```
-
-```js
-async function f() {
-  console.log('before');
-  await 1;
-  console.log('after');
+```bash
+cat > order2.js <<'EOF'
+async function a() {
+  console.log('a1');
+  await null;               // 之后的代码进入微任务
+  console.log('a3（await 之后）');
 }
-// 等价于：console.log('before'); Promise.resolve(1).then(() => console.log('after'));
-```
-
-判据："await 之后代码怎么跑到别的请求前面了"——你以为它是同步的，其实让出了控制权，后续在微任务里排队。
-
-### Promise.all 与 allSettled 的错误差异
-
-```
-Promise.all：任一 reject，整体立即 reject，其它结果丢弃
-Promise.allSettled：全部结束后返回每个结果的 fulfilled/rejected 状态
-Promise.any：取第一个 fulfilled，全部失败才 reject
-```
-
-```js
-// all：一个失败全失败
-Promise.all([ok(), fail()]).then(onOk).catch(onErr);
-
-// allSettled：逐个看状态，部分成功也能处理
-Promise.allSettled([ok(), fail()]).then(rs => rs.map(r =>
-  r.status === 'fulfilled' ? r.value : r.reason));
-```
-
-判据：需要"全部成功才算成功"用 all；需要"不管成败都汇总结果"用 allSettled。
-
-### Node 与浏览器的顺序差异
-
-```
-浏览器：宏任务之间夹渲染，微任务清空后可能绘制一帧
-Node：事件循环分阶段（timers / pending / poll / check / close），没有浏览器渲染帧
-setImmediate 在 poll 阶段后执行，与 setTimeout 0 的先后取决于进入时机
-```
-
-判据：浏览器里要在绘制前做事用微任务或 `requestAnimationFrame`；Node 里别依赖 setTimeout 0 与 setImmediate 的先后顺序做逻辑。
-
-### 为什么 setTimeout(fn, 0) 不是 0ms
-
-浏览器有最小间隔限制（嵌套 4 层后 ≥ 4ms），加上渲染与其它宏任务排队，实际延迟远大于 0。需要"尽快但在当前同步代码之后"，用 `queueMicrotask` 或 `Promise.resolve().then`。
-
-一套合格的异步理解与一套不合格的，差别在队列顺序清楚、并发 API 选对、运行环境分清：
-
-- 合格：微任务先于宏任务，await 知道让出控制权，并发按成败要求选 all/allSettled，Node 与浏览器顺序不混。
-- 不合格：forEach 里 await 以为串行完成，all 里一个失败拖垮整批，setTimeout 0 当立即执行，微任务里死循环卡死页面。
-
-**底线：先清微任务再进宏任务；await 后续走微任务；部分成功用 allSettled；重计算切出微任务；Node 与浏览器顺序分别判断。**
-
-## 二、动手：看清执行顺序
-
-1. 写一段混合同步、微任务、宏任务的脚本，在 Node 里跑：
-
-```js
-// loop.js
-console.log('1 sync start');
-
-setTimeout(() => console.log('5 macro timeout'), 0);
-
-Promise.resolve().then(() => console.log('3 micro promise'));
-
-queueMicrotask(() => console.log('4 micro queueMicrotask'));
-
-(async () => {
-  console.log('2 async start');
+async function b() {
+  console.log('b1');
   await null;
-  console.log('6 after await');
+  console.log('b2（await 之后）');
+}
+
+console.log('start');
+a();
+b();
+console.log('end');
+EOF
+node order2.js
+# 预期：start / a1 / b1 / end / a3（await 之后） / b2（await 之后）
+```
+
+### 第 3 步：微任务会"插队"宏任务
+
+```bash
+cat > order3.js <<'EOF'
+setTimeout(function () {
+  console.log('宏 1');
+  queueMicrotask(function () { console.log('宏 1 里的微任务'); });
+}, 0);
+
+setTimeout(function () { console.log('宏 2'); }, 0);
+
+Promise.resolve().then(function () {
+  console.log('微 1');
+  return Promise.resolve();
+}).then(function () { console.log('微 2（链式，仍在同一轮清空）'); });
+EOF
+node order3.js
+# 预期：微 1 / 微 2（链式，仍在同一轮清空） / 宏 1 / 宏 1 里的微任务 / 宏 2
+```
+
+| 你的直觉 | 实际 |
+| --- | --- |
+| setTimeout 0 立刻执行 | 等所有微任务清完 |
+| then 链要跨轮 | 同一轮清空，会一直排 |
+
+## 三、动手 B：从回调地狱到 async/await
+
+### 第 1 步：回调地狱长什么样
+
+```bash
+cat > callback-hell.js <<'EOF'
+function getUser(id, cb) { setTimeout(function () { cb(null, { id: id, name: '水冰月' }); }, 50); }
+function getOrders(user, cb) { setTimeout(function () { cb(null, ['订单A', '订单B']); }, 50); }
+function getDetail(order, cb) { setTimeout(function () { cb(null, order + '-详情'); }, 50); }
+
+getUser(1, function (e1, u) {
+  if (e1) return console.error(e1);
+  getOrders(u, function (e2, os) {
+    if (e2) return console.error(e2);
+    getDetail(os[0], function (e3, d) {
+      if (e3) return console.error(e3);
+      console.log('结果:', u.name, d);
+    });
+  });
+});
+EOF
+time node callback-hell.js
+# 预期：结果: 水冰月 订单A-详情；耗时约 150ms（串行）
+```
+
+### 第 2 步：改写成 Promise + await
+
+```bash
+cat > async-rewrite.js <<'EOF'
+function getUser(id) {
+  return new Promise(function (res) {
+    setTimeout(function () { res({ id: id, name: '水冰月' }); }, 50);
+  });
+}
+function getOrders() { return new Promise(function (res) { setTimeout(function () { res(['订单A', '订单B']); }, 50); }); }
+function getDetail(o) { return new Promise(function (res) { setTimeout(function () { res(o + '-详情'); }, 50); }); }
+
+async function main() {
+  const u = await getUser(1);
+  const os = await getOrders();
+  const d = await getDetail(os[0]);
+  console.log('结果:', u.name, d);
+}
+main();
+EOF
+time node async-rewrite.js
+# 预期：同样的输出，同样约 150ms；代码平铺直下
+```
+
+### 第 3 步：能并行的别串行
+
+```bash
+cat > parallel.js <<'EOF'
+const wait = (ms, v) => new Promise(function (r) { setTimeout(() => r(v), ms); });
+
+async function serial() {
+  const a = await wait(100, 'A');
+  const b = await wait(100, 'B');
+  return a + b;
+}
+async function parallel() {
+  const [a, b] = await Promise.all([wait(100, 'A'), wait(100, 'B')]);
+  return a + b;
+}
+
+(async function () {
+  let t = Date.now(); await serial();   console.log('串行:', Date.now() - t, 'ms');
+  t = Date.now();    await parallel();  console.log('并行:', Date.now() - t, 'ms');
 })();
-
-console.log('1 sync end');
+EOF
+node parallel.js
+# 预期：串行: 约 200 ms / 并行: 约 100 ms
 ```
 
+| 写法 | 何时用 |
+| --- | --- |
+| `await` 逐个 | 后一步依赖前一步结果 |
+| `Promise.all` | 全部成功才算成功，任一失败即失败 |
+| `Promise.allSettled` | 要拿到每个结果（成功/失败都要） |
+| `Promise.race` | 取最快（常用于超时） |
+
+## 四、动手 C：错误处理、超时与并发控制
+
+### 第 1 步：`await` 必须配 try/catch
+
+```bash
+cat > errors.js <<'EOF'
+function fail(msg) { return new Promise(function (_, rej) { setTimeout(() => rej(new Error(msg)), 20); }); }
+
+async function main() {
+  try {
+    await fail('下游 500');
+  } catch (e) {
+    console.log('捕获到:', e.message);
+  }
+
+  // 反例：忘了 catch 会变成 unhandledRejection
+  Promise.reject(new Error('没人接的拒绝'));
+}
+
+process.on('unhandledRejection', function (e) { console.log('unhandledRejection:', e.message); });
+main();
+EOF
+node errors.js
+# 预期：捕获到: 下游 500 / unhandledRejection: 没人接的拒绝
 ```
-$ node loop.js
-1 sync start
-2 async start
-1 sync end
-3 micro promise
-4 micro queueMicrotask
-6 after await
-5 macro timeout
+
+### 第 2 步：给任何 Promise 加超时
+
+```bash
+cat > timeout.js <<'EOF'
+function withTimeout(p, ms, label) {
+  const timeout = new Promise(function (_, rej) {
+    const t = setTimeout(function () { rej(new Error((label || '任务') + ' 超时 ' + ms + 'ms')); }, ms);
+    // 主 promise 结束就清掉定时器，避免句柄泄漏
+    p.finally(function () { clearTimeout(t); });
+  });
+  return Promise.race([p, timeout]);
+}
+
+const slow = new Promise(function (r) { setTimeout(() => r('慢任务完成'), 400); });
+const fast = new Promise(function (r) { setTimeout(() => r('快任务完成'), 50); });
+
+(async function () {
+  console.log(await withTimeout(fast, 200, '快任务'));
+  try { await withTimeout(slow, 200, '慢任务'); }
+  catch (e) { console.log('超时捕获:', e.message); }
+})();
+EOF
+node timeout.js
+# 预期：快任务完成 / 超时捕获: 慢任务 超时 200ms
 ```
 
-预期：同步段先打印 1/2/1，清空微任务队列打印 3/4/6，最后才取宏任务 5；`await` 后续 6 排在微任务里，早于 setTimeout。
+### 第 3 步：限制并发（别一次打 1000 个请求）
 
-2. 对照 all 与 allSettled 的错误行为：
+```bash
+cat > concurrency.js <<'EOF'
+async function runPool(tasks, limit) {
+  const results = new Array(tasks.length);
+  let cursor = 0, running = 0, done = 0;
 
-```js
-// settle.js
-const ok = () => Promise.resolve('v');
-const bad = () => Promise.reject(new Error('x'));
+  return new Promise(function (resolve, reject) {
+    function next() {
+      if (done === tasks.length) return resolve(results);
+      while (running < limit && cursor < tasks.length) {
+        const i = cursor++;
+        running++;
+        tasks[i]()
+          .then(function (v) { results[i] = v; })
+          .catch(reject)
+          .finally(function () { running--; done++; next(); });
+      }
+    }
+    next();
+  });
+}
 
-Promise.all([ok(), bad()]).then(
-  v => console.log('all ok', v),
-  e => console.log('all rejected', e.message));
+const mk = (id) => () => new Promise(function (r) {
+  setTimeout(function () { console.log('完成', id); r(id); }, 50 + Math.random() * 50);
+});
 
-Promise.allSettled([ok(), bad()]).then(rs =>
-  console.log('settled', rs.map(r => r.status)));
+(async function () {
+  const ids = [1, 2, 3, 4, 5, 6, 7, 8];
+  const out = await runPool(ids.map(mk), 3);
+  console.log('结果:', out.join(','));
+})();
+EOF
+node concurrency.js
+# 预期：任意时刻最多 3 个"完成"打印，最终 结果: 1,2,...,8
 ```
 
+### 第 4 步：真实场景——偶发超时怎么排查
+
+| 现象 | 可能原因 | 验证方法 |
+| --- | --- | --- |
+| 偶发 5s 超时 | 没有超时控制，默认无限等 | 加 `withTimeout` |
+| 批量接口全挂 | 一口气并发太多，被限流 | 并发池 `limit=5~10` |
+| 页面白屏但接口成功 | 长任务阻塞主线程 | Performance 火焰图找 >50ms 任务 |
+| 定时器越来越慢 | 每轮都创建新定时器不清 | `clearTimeout` / `clearInterval` |
+
+```bash
+cat > block.js <<'EOF'
+// 演示：同步长任务会卡住定时器与微任务
+const t0 = Date.now();
+setTimeout(function () { console.log('定时器实际延迟:', Date.now() - t0 - 100, 'ms（预期≈0）'); }, 100);
+
+const end = Date.now() + 300;
+while (Date.now() < end) {}     // 阻塞主线程 300ms
+EOF
+node block.js
+# 预期：定时器实际延迟约 200ms 以上，说明主线程被同步代码占住
 ```
-$ node settle.js
-all rejected x
-settled [ 'fulfilled', 'rejected' ]
-```
 
-预期：`all` 遇到 bad 直接 reject，放弃 ok 结果；`allSettled` 返回两条状态，部分成功可保留。
-
-3. 验证微任务不被宏任务插队：把上面脚本里的 `setTimeout` 换成 `queueMicrotask`，观察两者都排在同步段后、宏任务前；再注释掉微任务，确认宏任务在同步代码结束后才执行。
-
-4. 浏览器侧核对渲染顺序：在 DevTools Performance 面板录制一次点击，看任务、微任务与绘制帧的先后；微任务链过长时帧被推迟。
-
-**演练要求**：能口头说出同步→微任务→宏任务顺序；await 后续知道进微任务；all 与 allSettled 按成败要求选；Node 与浏览器顺序差异分得清；重计算不留在微任务里。
-
-## 三、判据表
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| setTimeout 0 延迟很大 | 宏任务排队加最小间隔 | 是否应改用微任务或 rAF |
-| Promise 里抛错没被捕获 | 未 catch 或未 await | 全局 unhandledrejection 事件 |
-| 循环里 await 很慢 | 串行逐个让出 | 是否应并发 Promise.all |
-| 页面卡顿但 CPU 不高 | 微任务无限链饿死渲染 | 是否有递归 then 链 |
-| await 后状态被覆盖 | 竞态，后发先至 | 是否缺请求序号或取消令牌 |
-| all 一个失败丢全部结果 | 误用 all 处理部分成功 | 是否应改用 allSettled |
-| map 里 await 得到 Promise 数组 | 回调未被等待 | 是否漏包 Promise.all |
-| Node 里定时器顺序不符合预期 | 事件循环阶段差异 | setTimeout 与 setImmediate 进入时机 |
+| 输出顺序猜错 | 微任务在宏任务之前清空 | 画队列图 |
+| `await` 之后代码晚于另一个函数的同步部分 | 它就是微任务 | 看 order2 |
+| 请求很慢但 CPU 不高 | 串行等待 | 改 `Promise.all` |
+| 内存持续上涨 | 定时器/监听未清 | `clearTimeout`、`AbortController` |
+| `unhandledRejection` | 忘了 catch | 全局监听 + 逐个 try |
+| 页面卡顿 | 同步长任务 | 拆成多帧 / Worker |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **forEach 里写 async 回调**
-   现象：循环"瞬间结束"，后续代码没等异步完成。
-   原因：forEach 不等待回调返回的 Promise。
-   怎么避免：需要串行用 for...of 加 await，并发用 Promise.all。
+1. **`forEach` 里 `await` 无效**
+   现象：以为串行，其实全并发。
+   怎么避免：`for...of` + `await`，或显式 `Promise.all`。
 
-2. **await 放在 map 里不收口**
-   现象：拿到一堆未 resolve 的 Promise，取值是 undefined。
-   原因：map 返回 Promise 数组，没有再包一层 all。
-   怎么避免：`await Promise.all(arr.map(async x => ...))`。
+2. **`Promise.all` 里一个失败全失败**
+   现象：部分成功的数据也丢了。
+   怎么避免：需要全量结果用 `allSettled`。
 
-3. **用 all 处理允许部分失败的场景**
-   现象：一个请求失败，整批结果全部丢弃。
-   原因：all 任一 reject 即整体 reject。
-   怎么避免：需要逐条汇总状态时用 allSettled，再区分成败。
+3. **不带超时的外部请求**
+   现象：一个慢依赖拖死整个请求。
+   怎么避免：`race` + 超时兜底。
 
-4. **then 里忘了 return**
-   现象：下一个 then 拿到 undefined。
-   原因：回调没有把值或 Promise 返回出去。
-   怎么避免：链式回调显式 return 值或 Promise，复杂逻辑拆成命名函数。
+4. **`setInterval` 不清理**
+   现象：组件卸载后还在跑、内存泄漏。
+   怎么避免：组件销毁时 `clearInterval`。
 
-5. **在微任务里做重计算**
-   现象：页面白屏、定时器也不再触发。
-   原因：微任务队列不清空，渲染与宏任务被饿死。
-   怎么避免：重计算分片到宏任务、rAF 或 Worker，微任务只做轻量收尾。
+5. **`async` 函数里 `return` 忘了 `await` 的错误**
+   现象：错误跑到外层变成 unhandled。
+   怎么避免：`return await` 或外层统一 catch。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 说得出同步→微任务→宏任务→渲染的顺序
-[ ] await 后续被识别为微任务而非同步
-[ ] 并发用 Promise.all / allSettled，不用 forEach+await
-[ ] all 与 allSettled 按成败要求选择
-[ ] 所有 async 调用有 catch 或全局兜底
-[ ] then 回调显式 return 值
-[ ] 长任务切分到宏任务 / rAF / Worker
-[ ] 竞态请求带序号或 AbortController
-[ ] 需要尽快异步用 queueMicrotask
-[ ] Node 与浏览器的事件循环顺序分别判断
-```
+**要点**
+
+- 顺序：同步 → 清空微任务 → 渲染 → 下一个宏任务；
+- `await` 之后就是微任务，`setTimeout(0)` 一定更晚；
+- 能并行别串行，`all` / `allSettled` / `race` 各有用处；
+- 异步必须有超时和并发上限；
+- 同步长任务会拖慢一切定时器。
+
+**练习**
+
+1. 不看答案先猜 `order1.js` 的输出，再运行对照。
+2. 把 `callback-hell.js` 改成 `Promise.all` 并行版本，测耗时。
+3. 用 `withTimeout` 给 `fetch` 加 3 秒超时（Node 18 用 `AbortSignal.timeout`）。
+4. 把 `runPool` 的 `limit` 改成 1 和 8，观察完成打印的节奏。
+5. 用 `AbortController` 取消一个进行中的 `fetch`，打印 `AbortError`。

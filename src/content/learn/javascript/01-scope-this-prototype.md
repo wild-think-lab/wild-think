@@ -1,221 +1,305 @@
 ---
-title: JS 的语言底座：作用域、this 与原型
+title: JS 的语言底座：作用域、this 与原型（手把手）
 module: 入门篇
-summary: 变量到底存在哪、this 由谁决定、原型链怎么查找，这三件事决定你能不能看懂别人的代码。
-minutes: 50
+summary: 从"循环里三个按钮都打印 3"这个经典 bug 讲起，先弄清作用域链与提升、this 的四条绑定规则、原型链怎么查属性，再动手用 Node 逐步验证每一条规则，最后手写一个 bind 把它们串起来。
+minutes: 120
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：本章只需要一个 JS 运行时，二选一——① Node.js（Rocky/CentOS 8+：`dnf module install nodejs:20`；Ubuntu 22.04/Debian 12：`apt install nodejs` 版本偏旧，建议换 NodeSource 源；CentOS 7 必须用 NodeSource，自带源只有 Node 6）；② 浏览器（`F12` → Console，零安装）。`node -v` 没输出就是没装好。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「javascript」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+| 项目 | 说明 |
+| --- | --- |
+| Node 18+ 或浏览器 | 执行 `.js` / 控制台 |
+| 编辑器 | 任意 |
 
-## 一、先弄懂它是什么
-
-**JavaScript 的三个"反直觉"都来自同一件事：它不是按类设计的语言。** 这一章讲三件事：变量存在哪个作用域、`this` 由谁决定、原型链怎么查找；配合能在 Node 里直接跑的片段看实际输出。模块化与打包在工程化那一章，浏览器 DOM 与内存在前端运行时那一章，这里不展开。
-
-```
-① 变量作用域由"函数/块"决定，不是由花括号的视觉缩进决定
-② this 由"调用方式"决定，不是由定义位置决定
-③ 继承靠"原型链查找"，不是靠类的声明
+```bash
+node -v
+# 预期：v18.x 或更高（若无 node，全部实验改用浏览器控制台完成）
+mkdir -p ~/js-lab/scope && cd ~/js-lab/scope
 ```
 
-### 作用域与提升
+## 一、先弄懂：三张图看懂底层
 
-```
-var       → 函数作用域，声明提升，初始值为 undefined
-let/const → 块作用域，存在暂时性死区（TDZ）
-function  → 函数声明整体提升，可提前调用
-```
+### 作用域链
 
-```js
-console.log(a);      // undefined（提升，不报错）
-var a = 1;
-
-// console.log(b);  // ReferenceError：TDZ，声明前访问
-let b = 2;
+```text
+函数内 → 外层函数 → ... → 全局
 ```
 
-这解释了"为什么 for 循环里的 var 全是同一个 i"：var 在函数作用域只有一份；`let` 每轮新建绑定，回调里各取各的。
+查变量**由内向外**逐层找，找到就停；都没找到就 `ReferenceError`（`var` 声明过但未赋值是 `undefined`，不报错）。
 
-### this 的四条规则（按优先级）
+### 提升（hoisting）
 
-```
-① new 调用          → this = 新创建的对象
-② 显式绑定          → fn.call/apply/bind 指定的对象
-③ 方法调用 obj.fn() → this = obj
-④ 独立调用 fn()     → 严格模式 undefined，非严格模式全局对象
-箭头函数例外：this 取定义时外层作用域，无法被 call/apply 改变
-```
+| 声明 | 提升后 |
+| --- | --- |
+| `var a = 1` | `var a`（无值）提到顶部，赋值留在原地 |
+| `function f(){}` | 整个函数提到顶部，可直接调用 |
+| `let` / `const` | 提升但进入"暂时性死区"，赋值前访问报错 |
 
-判据："回调里 this 丢了"，先用调用方式判断是哪条规则命中；需要固定 this 时用箭头函数，或进入时 `const self = this`。
+### this 的四条规则
 
-### 原型链与 new 的四步
+| 调用形式 | this 是谁 | 优先级 |
+| --- | --- | --- |
+| `f()` 裸调用 | 严格模式 `undefined`，非严格 `globalThis` | 最低 |
+| `obj.f()` | `obj` | 更高 |
+| `f.call(x)` / `apply` / `bind` | `x` | 更高 |
+| `new F()` | 新创建的对象 | 最高 |
+| 箭头函数 | **没有自己的 this**，取定义处外层 | 不参与规则 |
 
-`new Person()` 实际做四步：
+### 原型链
 
-```
-① 创建一个空对象
-② 把空对象的 [[Prototype]] 指向构造函数的 prototype
-③ 把构造函数内的 this 指向这个新对象并执行
-④ 构造函数没有返回对象时，返回这个新对象
-```
-
-```js
-function Person(name) { this.name = name; }
-Person.prototype.greet = function () { return `hi ${this.name}`; };
-
-const p = new Person('w');
-p.greet();                                    // 'hi w'
-Object.getPrototypeOf(p) === Person.prototype; // true
+```text
+实例 → 构造函数.prototype → Object.prototype → null
 ```
 
-对象查找属性：自身没有 → 沿 `__proto__` 向上 → 直到 `Object.prototype` → `null` 为止。
+`obj.x` 找不到就沿 `__proto__`（标准写法 `Object.getPrototypeOf`）往上找。
 
-### Object.create 与 class 的等价关系
+## 二、动手 A：作用域与提升
 
-`class` 只是语法糖：类方法仍然挂在 `Person.prototype` 上，`extends` 仍然设置原型链。`Object.create(proto)` 直接以指定对象为原型创建新对象，和构造函数 + `prototype` 是同一条链的两种写法。
+### 第 1 步：复现"三个按钮都打印 3"
 
-```js
-const proto = { greet() { return `hi ${this.name}`; } };
-const q = Object.create(proto);
-q.name = 'w';
-q.greet(); // 'hi w'，链上同样能找到 greet
+```bash
+cat > closure-bug.js <<'EOF'
+// 模拟三个按钮，用 var 声明循环变量
+var fns = [];
+for (var i = 0; i < 3; i++) {
+  fns.push(function () { return '参数=' + i; });
+}
+fns.forEach(function (f) { console.log(f()); });
+EOF
+node closure-bug.js
+# 预期：三行都是 参数=3
 ```
 
-### 值类型与引用类型
+**为什么**：`var i` 只有一个（函数/全局作用域），循环结束时 `i` 已是 3，三个闭包共享它。
 
-原始值（string/number/boolean/null/undefined/symbol/bigint）按值传递；对象/数组/函数按"引用的值"传递，拷贝的是指针不是内容。改副本影响原对象，说明复制的是引用或只做了浅拷贝。
+### 第 2 步：用 `let` 修（每次迭代一个新绑定）
 
-一套合格的 JS 底座理解与一套不合格的，差别在作用域、this、原型三件事能对上实际输出：
+```bash
+cat > closure-let.js <<'EOF'
+var fns = [];
+for (let i = 0; i < 3; i++) {
+  fns.push(function () { return '参数=' + i; });
+}
+fns.forEach(function (f) { console.log(f()); });
+EOF
+node closure-let.js
+# 预期：参数=0 / 参数=1 / 参数=2
+```
 
-- 合格：分清 var/let 绑定，this 按调用规则判断，原型链查找方向清楚，深浅拷贝不混淆。
-- 不合格：循环回调全是最后一个值，方法解构后丢 this，把 class 当继承机制，浅拷贝当成深拷贝。
+### 第 3 步：验证提升与 TDZ
 
-**底线：变量声明用 const/let；this 看调用方式不看定义位置；原型链沿 [[Prototype]] 向上；拷贝前先确认浅还是深。**
+```bash
+cat > hoist.js <<'EOF'
+console.log(typeof f);        // 函数声明整体提升
+function f() { return 1; }
 
-## 二、动手：在 Node 里验证 this、作用域与原型
+console.log(a);               // var 提升成 undefined
+var a = 5;
 
-1. 准备一段可直接运行的脚本，覆盖方法调用、箭头函数、bind 与循环绑定：
+try {
+  console.log(b);             // let 在 TDZ 里
+} catch (e) {
+  console.log('TDZ 报错:', e.constructor.name);
+}
+let b = 6;
+EOF
+node hoist.js
+# 预期：function / undefined / TDZ 报错: ReferenceError
+```
 
-```js
-// scope.js
+| 你以为 | 实际 |
+| --- | --- |
+| `let` 不提升 | 提升但不可访问（TDZ） |
+| `var` 没提升 | 提升为 `undefined` |
+
+## 三、动手 B：this 的四条规则
+
+### 第 1 步：逐个验证
+
+```bash
+cat > this-rules.js <<'EOF'
+'use strict';
+
 const obj = {
-  name: 'outer',
-  regular() { return this.name; },
-  arrow: () => this?.name,
+  name: '水冰月',
+  plain() { return this && this.name; },
+  arrow: () => (this && this.name)     // 箭头取定义处（模块顶层）this
 };
 
-console.log(obj.regular());                 // outer
-console.log(obj.arrow());                   // undefined（外层 this 不是 obj）
+console.log('1 裸调用:', obj.plain.call(undefined));   // 严格模式下 this 是 undefined
+console.log('2 方法调用:', obj.plain());               // obj
+console.log('3 call:', obj.plain.call({ name: '水野亚美' }));
+console.log('4 箭头:', obj.arrow());                   // 外层 this（此处为 undefined）
 
-const detached = obj.regular;
-// console.log(detached());                 // 严格模式下 TypeError
-
-const bound = obj.regular.bind(obj);
-console.log(bound());                        // outer
-
-for (var i = 0; i < 3; i++) setTimeout(() => console.log('var', i));
-for (let j = 0; j < 3; j++) setTimeout(() => console.log('let', j));
-```
-
-2. 在 Node 里运行，对照实际输出：
-
-```
-$ node scope.js
-outer
-undefined
-outer
-var 3
-var 3
-var 3
-let 0
-let 1
-let 2
-```
-
-预期：`var` 三次都打印 3（同一份变量，循环结束后回调才执行），`let` 打印 0/1/2（每轮独立绑定）；箭头函数取定义时外层 this，不是 obj。
-
-3. 验证原型链与 `instanceof` 判断：
-
-```js
-// proto.js
 function Person(name) { this.name = name; }
-Person.prototype.greet = function () { return `hi ${this.name}`; };
-
-const p = new Person('w');
-console.log(Object.getPrototypeOf(p) === Person.prototype); // true
-console.log(p instanceof Person);                           // true
-console.log(p.__proto__.greet === Person.prototype.greet);  // true
+const p = new Person('火野丽');
+console.log('5 new:', p.name);
+EOF
+node this-rules.js
+# 预期：1 裸调用: undefined / 2 方法调用: 水冰月 / 3 call: 水野亚美 / 4 箭头: undefined / 5 new: 火野丽
 ```
 
+### 第 2 步：最常见的丢 this 场景
+
+```bash
+cat > this-lost.js <<'EOF'
+const counter = {
+  n: 0,
+  inc() { this.n++; return this.n; }
+};
+
+const f = counter.inc;      // 取出方法，变成裸调用
+try { f(); } catch (e) { console.log('丢了 this:', e.message); }
+
+console.log('bind 后:', counter.inc.bind(counter)());
+console.log('箭头包一层:', (() => counter.inc())());
+EOF
+node this-lost.js
+# 预期：丢了 this: Cannot read properties of undefined ... / bind 后: 1 / 箭头包一层: 2
 ```
-$ node proto.js
-true
-true
-true
+
+| 场景 | 修法 |
+| --- | --- |
+| 回调里传方法 | `bind(obj)` 或箭头包一层 |
+| 类方法做事件回调 | 构造器里 `this.h = this.h.bind(this)` |
+| 模板/事件回调 | 用箭头函数 |
+
+### 第 3 步：手写一个 bind（考 this 的终极题）
+
+```bash
+cat > my-bind.js <<'EOF'
+Function.prototype.myBind = function (ctx, ...args) {
+  const fn = this;
+  return function (...rest) {
+    return fn.apply(ctx, args.concat(rest));
+  };
+};
+
+function greet(greeting, punct) {
+  return greeting + '，' + this.name + (punct || '');
+}
+
+const bound = greet.myBind({ name: '木野真琴' }, '你好');
+console.log(bound('！'));
+EOF
+node my-bind.js
+# 预期：你好，木野真琴！
 ```
 
-预期：实例的原型指向构造函数的 prototype；类方法挂在 prototype 上，`instanceof` 沿原型链向上匹配。
+## 四、动手 C：原型链
 
-**演练要求**：var/let 行为能用输出解释；this 按四条规则判断；new 四步说得清；Object.create 与 class 原型等价；深浅拷贝边界明确。
+### 第 1 步：查一条链
 
-## 三、判据表
+```bash
+cat > proto.js <<'EOF'
+function Animal(name) { this.name = name; }
+Animal.prototype.speak = function () { return this.name + ' 发出声音'; };
+
+const cat = new Animal('露娜');
+console.log('1:', cat.speak());
+console.log('2 自有属性:', Object.keys(cat));
+console.log('3 原型上有 speak:', 'speak' in Animal.prototype);
+console.log('4 链:', Object.getPrototypeOf(cat) === Animal.prototype);
+console.log('5 顶端:', Object.getPrototypeOf(Object.prototype));
+console.log('6 instanceof:', cat instanceof Animal);
+EOF
+node proto.js
+# 预期：1: 露娜 发出声音 / 2 自有属性: [ 'name' ] / 3 原型上有 speak: true / 4 链: true / 5 顶端: null / 6 instanceof: true
+```
+
+### 第 2 步：用 class 写同样的东西
+
+```bash
+cat > class-proto.js <<'EOF'
+class Animal {
+  constructor(name) { this.name = name; }
+  speak() { return this.name + ' 发出声音'; }
+}
+class Cat extends Animal {
+  speak() { return super.speak() + '（喵）'; }
+}
+
+const c = new Cat('亚提密斯');
+console.log(c.speak());
+console.log('方法在原型上而非实例上:', Object.hasOwn(c, 'speak') === false);
+console.log('两层原型:', Object.getPrototypeOf(Object.getPrototypeOf(c)) === Animal.prototype);
+EOF
+node class-proto.js
+# 预期：亚提密斯 发出声音（喵） / true / true
+```
+
+### 第 3 步：`__proto__` 与 `prototype` 别搞混
+
+| 名字 | 挂在谁身上 | 含义 |
+| --- | --- | --- |
+| `prototype` | 函数 | `new` 出来的实例的原型 |
+| `__proto__` | 任意对象 | 这个对象自己的原型 |
+| `Object.getPrototypeOf(o)` | 推荐写法 | 同上，标准 API |
+
+```bash
+cat > proto-diff.js <<'EOF'
+function F() {}
+const o = new F();
+console.log(F.prototype === Object.getPrototypeOf(o));          // true
+console.log(typeof F.prototype);                                // object
+console.log(Object.getPrototypeOf(F) === Function.prototype);   // true
+EOF
+node proto-diff.js
+# 预期：true / object / true
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| `undefined is not a function` | 方法被解构后失去 this | 调用方式与是否 bind/箭头包装 |
-| 循环回调里全是最后一个值 | var 单绑定 | 是否应改为 let |
-| `Cannot access 'x' before initialization` | TDZ 暂时性死区 | 声明顺序与 let/const 使用 |
-| 修改副本影响原对象 | 浅拷贝 / 引用共享 | 复制方式与嵌套层级 |
-| `instanceof` 判断失败 | 跨 realm（iframe/worker） | 是否用 Array.isArray 等专用判断 |
-| 对象找不到方法却在原型上 | 没沿原型链查找 | getPrototypeOf 与链上定义位置 |
-| 箭头函数方法读不到对象属性 | this 取外层作用域 | 方法是否误用箭头函数定义 |
-| 数字/字符串判断类型出错 | 原始值与对象包装混淆 | typeof 与 instanceof 的适用范围 |
+| 循环回调全打印最后一个值 | `var` 共享绑定 | 改 `let` 或 IIFE |
+| `Cannot read properties of undefined` | this 丢了 | 是否裸调用 |
+| 箭头函数里 this 不对 | 箭头没有自己的 this | 换普通函数 |
+| `x is not a function` | 原型链上没这个方法 | `Object.getPrototypeOf` 逐层看 |
+| 赋值前访问报错 | TDZ | 声明提前 |
+| 实例上多了一堆方法 | 方法写在构造器里 | 移到 `prototype` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **在对象字面量里用箭头函数当方法**
-   现象：方法里读不到对象自身的属性。
-   原因：箭头函数 this 取定义时外层作用域，不是调用对象。
-   怎么避免：对象方法用普通函数，需要固定 this 的回调用箭头函数。
+1. **以为 `var` 有块级作用域**
+   现象：if/for 里声明的变量跑到外面。
+   怎么避免：默认 `const`，需要改再用 `let`。
 
 2. **把方法当回调直接传**
-   现象：`arr.map(obj.fn)` 执行时 this 丢失报错。
-   原因：方法脱离对象后独立调用，命中独立调用规则。
-   怎么避免：传 `obj.fn.bind(obj)` 或包一层箭头函数 `() => obj.fn()`。
+   现象：this 变 undefined。
+   怎么避免：`bind` 或箭头包一层。
 
-3. **循环里用 var 绑定**
-   现象：延时回调里全部拿到循环结束后的最终值。
-   原因：var 只有一份函数作用域绑定。
-   怎么避免：循环计数用 let，每轮独立绑定。
+3. **在对象字面量里用箭头当方法**
+   现象：this 指向外层而不是对象。
+   怎么避免：方法用简写 `foo() {}`。
 
-4. **深拷贝用 JSON.parse(JSON.stringify(x))**
-   现象：Date 变字符串、undefined 丢失、循环引用直接抛错。
-   原因：该方法只支持可 JSON 序列化的子集。
-   怎么避免：复杂对象用 `structuredClone`，或按需手写深拷贝。
+4. **改 `prototype` 上的对象属性**
+   现象：所有实例共享被改。
+   怎么避免：实例数据放构造器，方法放原型。
 
-5. **在 class 里把方法写成箭头函数属性**
-   现象：每个实例各持一份函数，内存翻倍。
-   原因：实例属性函数不挂在 prototype 上，无法共享。
-   怎么避免：方法写在类原型上，需要绑定 this 的场景再单独处理。
+5. **用 `__proto__` 做合并逻辑**
+   现象：原型污染漏洞。
+   怎么避免：只读用 `Object.getPrototypeOf`，拒绝合并不可信对象。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 统一用 const/let，不用 var
-[ ] 比较一律使用 ===
-[ ] 方法用普通函数，回调用箭头函数
-[ ] this 按 new/显式/方法/独立四条规则判断
-[ ] 说得清 new 的四步与原型链查找方向
-[ ] Object.create 与 class 的原型等价关系清楚
-[ ] 拷贝前先确认是浅还是深
-[ ] 复杂对象拷贝用 structuredClone
-[ ] 跨 realm 类型判断用专用方法而非 instanceof
-[ ] 片段能在 Node 里跑出预期输出再下结论
-```
+**要点**
+
+- 作用域链由内向外；`var` 提升为 undefined，`let/const` 有 TDZ；
+- this 看调用形式：裸调用 / 方法 / call-bind / new，箭头没有自己的 this；
+- 原型链：实例 → 构造函数.prototype → Object.prototype → null；
+- `prototype` 属于函数，`__proto__` 属于对象。
+
+**练习**
+
+1. 把 `closure-bug.js` 改用 IIFE 修复，验证输出 0/1/2。
+2. 写一个 `myCall`，只用 `apply` 实现。
+3. 用 `Object.create(null)` 造一个没有原型的字典，验证 `toString` 不存在。
+4. 写三层 `class` 继承（动物→猫→布偶猫），每层用 `super` 打印。
+5. 解释 `Object.hasOwn` 与 `in` 在原型链上的差异，各写一行验证。

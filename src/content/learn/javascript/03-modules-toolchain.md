@@ -1,190 +1,321 @@
 ---
-title: 模块化与工程化：从 ESM 到打包产物
+title: 模块化与工程化：从 ESM 到打包产物（手把手）
 module: 熟练篇
-summary: ESM 与 CJS 到底差在哪、为什么 tree-shaking 常常失效、语义化版本怎么不坑人，讲清再谈构建。
-minutes: 50
+summary: 从"我 import 了 lodash 体积却翻倍、别人却只多 2KB"讲起，先讲清 ESM 与 CJS 的静态/动态差异、tree-shaking 成立的条件、语义化版本与锁文件，再动手用 Node 跑 ESM/CJS 互操作、用 esbuild 观察摇树前后体积、故意破坏摇树条件再修好。
+minutes: 120
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：需要 Node 18+ 和 npm（随 Node 一起装）。Rocky/CentOS 8+：`dnf module install nodejs:20`；Ubuntu 22.04/Debian 11：`apt install nodejs npm` 版本偏旧，建议 NodeSource 或 nvm；Debian 12 自带 Node 18 可用；CentOS 7 必须 NodeSource。国内网络装不下来先配镜像：`npm config set registry https://registry.npmmirror.com`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「javascript」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+| 项目 | 说明 |
+| --- | --- |
+| Node 18+ / npm | 跑 ESM 与打包 |
+| esbuild | 观察 tree-shaking（一条 npx 即可） |
 
-## 一、先弄懂它是什么
+```bash
+node -v && npm -v
+# 预期：v18+ 与 9+ 各一行
+mkdir -p ~/js-lab/modules && cd ~/js-lab/modules
+npm init -y > /dev/null
+npm pkg set type=module
+node -e "console.log('type=module 生效')"
+# 预期：type=module 生效
+```
 
-**模块化的本质是"声明依赖 + 隔离作用域"**，不同的规范只在这两件事的实现上不同。这一章落点：ESM/CJS 互操作的真实坑、`package.json` 的 `type`/`exports` 字段、打包产物分析与 tree-shaking 失效原因；构建配置细节不在此展开。
+## 一、先弄懂：ESM 与 CJS 的根本区别
 
-| 维度 | ESM | CommonJS |
+### 静态 vs 动态
+
+| 维度 | ESM (`import/export`) | CJS (`require/module.exports`) |
 | --- | --- | --- |
-| 加载时机 | 静态（解析时确定依赖） | 运行时（require 是函数） |
-| 绑定方式 | 实时绑定（导出变化可感知） | 值拷贝 |
+| 解析时机 | 编译期（静态） | 运行时（动态） |
+| 是否可条件加载 | 否（顶层） | 是（任意位置） |
+| 导出绑定 | 活绑定（值会跟着变） | 值拷贝 |
 | 顶层 await | 支持 | 不支持 |
-| 循环依赖 | 可部分工作（TDZ 报错） | 返回未完成导出（undefined） |
-| 使用场景 | 浏览器/现代 Node | 老 Node/老工具链 |
+| 能否摇树 | 能（前提见下） | 基本不能 |
 
-**ESM 静态解析这一点，直接决定了 tree-shaking 能不能做**——打包器必须在"不执行代码"的前提下知道哪个导出没被用到。
+**为什么摇树难**：`require('./x')` 里 `x` 可以是拼接字符串、可以写在 if 里，打包器无法静态确定，只能整包打进来。
 
-### ESM 与 CJS 互操作的真实坑
+### tree-shaking 成立的三个条件
 
-```
-① ESM 里 require 不存在，import CJS 时拿到的是 module.exports 的默认导出
-② CJS 里不能直接 import ESM，只能动态 import()
-③ 同一包同时发 mjs/cjs 双格式，靠 exports 字段按条件指向
-④ __dirname / __filename 在 ESM 里没有，用 import.meta.url 拼
-```
+| 条件 | 反例 |
+| --- | --- |
+| 用 ESM 语法 | `require()` / `module.exports` |
+| 产物是 ESM 且标注 `sideEffects: false` | 忘了写，保守全保留 |
+| 导入的成员**真没副作用** | 模块顶层 `window.x = 1`、注册全局 |
 
-互操作出问题时，先确认当前文件被当成哪种模块解析，再看导入方式是否匹配。
+### 语义化版本
 
-### tree-shaking 失效的三种常见原因
-
-```
-① 用了 CJS（require 是运行时，无法静态分析）
-② 有副作用（模块顶层执行了代码，如注册全局、改原型）
-③ 导出是动态的（module.exports = 一个运行时算出来的对象）
+```text
+1.4.2   =  主版本.次版本.修订号
 ```
 
-`package.json` 里的字段决定打包器能不能摇：
+| 变更 | 应升 | `^1.4.2` 允许 | `~1.4.2` 允许 |
+| --- | --- | --- | --- |
+| 破坏性 | 主 | 否 | 否 |
+| 新功能兼容 | 次 | 是 | 否 |
+| 修 bug | 修订 | 是 | 是 |
 
-```json
-{
-  "type": "module",
-  "exports": { ".": { "import": "./dist/index.mjs", "require": "./dist/index.cjs" } },
-  "sideEffects": false
+「锁文件」(`package-lock.json`) 才是真正决定你装到哪一版的东西。
+
+## 二、动手 A：ESM 与 CJS 互操作
+
+### 第 1 步：写一个 ESM 模块
+
+```bash
+mkdir -p src
+cat > src/math.mjs <<'EOF'
+export const PI = 3.14159;
+export function add(a, b) { return a + b; }
+export default function say(name) { return '你好，' + name; }
+EOF
+
+cat > src/use-esm.mjs <<'EOF'
+import say, { PI, add } from './math.mjs';
+console.log('默认导出:', say('水野亚美'));
+console.log('具名导出:', PI, add(2, 3));
+EOF
+node src/use-esm.mjs
+# 预期：默认导出: 你好，水野亚美 / 具名导出: 3.14159 5
+```
+
+### 第 2 步：写一个 CJS 模块并被 ESM 引用
+
+```bash
+cat > src/legacy.cjs <<'EOF'
+module.exports = { platform: process.platform, hello: function () { return '来自 CJS'; } };
+EOF
+
+cat > src/use-cjs.mjs <<'EOF'
+import legacy from './legacy.cjs';          // CJS 整体当成 default
+console.log(legacy.platform.length > 0, legacy.hello());
+EOF
+node src/use-cjs.mjs
+# 预期：true 来自 CJS
+```
+
+### 第 3 步：CJS 引用 ESM 会怎样
+
+```bash
+cat > src/require-esm.cjs <<'EOF'
+try {
+  const m = require('./math.mjs');
+  console.log(m);
+} catch (e) {
+  console.log('require 失败:', e.code || e.message.slice(0, 40));
 }
+EOF
+node src/require-esm.cjs
+# 预期：require 失败: ERR_REQUIRE_ESM（Node 22 起对无顶层 await 的 ESM 已放宽）
 ```
 
-判据：编译体积没变小 → 看 `sideEffects` 声明与是否混入 CJS。
+| 你的写法 | 结论 |
+| --- | --- |
+| ESM 引 CJS | 可以，CJS 变默认导出 |
+| CJS 引 ESM | 老 Node 报 `ERR_REQUIRE_ESM`，用 `import()` 动态加载 |
+| 混用同一文件 | 不行，一个文件只能一种 |
 
-### 依赖分层与版本
+### 第 4 步：活绑定验证
 
-```
-dependencies      运行时要用的
-devDependencies   只在开发/构建时需要（打包器、测试）
-peerDependencies  由使用方提供（如库要求宿主装 react）
-```
+```bash
+cat > src/live.mjs <<'EOF'
+export let counter = 0;
+export function inc() { counter++; }
+EOF
 
-语义化版本：`1.2.3` 主版本.次版本.修订号；`^1.2.3` 允许 1.x.x；`~1.2.3` 允许 1.2.x；`1.2.3` 精确。主版本升 = 破坏性变更，次版本升 = 新增功能，修订 = 修 bug。很多库不守规则，所以必须有 `package-lock.json` 锁死整个依赖树。
-
-一套合格的模块工程化与一套不合格的，差别在格式统一、字段声明清楚、产物可分析：
-
-- 合格：新项目统一 ESM，库声明 exports 与 sideEffects，提交 lock 文件，产物体积可定位。
-- 不合格：ESM/CJS 混用，exports 写错子路径 404，构建工具进 dependencies，体积没降也查不出原因。
-
-**底线：新项目统一 ESM；库声明 exports + sideEffects；提交 lock 文件，CI 用 npm ci；运行时与构建依赖分清。**
-
-## 二、动手：验证模块格式、分析打包产物
-
-1. 用 Node 直接验证 ESM 实时绑定，不落地文件：
-
-```
-$ node --input-type=module -e "export let count=0; export const inc=()=>count++; inc(); console.log(count)"
-1
+cat > src/live-test.mjs <<'EOF'
+import { counter, inc } from './live.mjs';
+console.log('调用前:', counter);
+inc(); inc();
+console.log('调用后:', counter);
+EOF
+node src/live-test.mjs
+# 预期：调用前: 0 / 调用后: 2（ESM 是活绑定，CJS 拷贝会一直是 0）
 ```
 
-预期：输出 1，说明 ESM 是实时绑定，导出变化可感知；CJS 场景下同名值拷贝不会反映后续变化。
+## 三、动手 B：摇树前后体积对比
 
-2. 检查当前包的模块类型与导出声明：
+### 第 1 步：造一个"有副作用"和"纯函数"混合的库
 
-```
-$ node -e "const p=require('./package.json'); console.log('type=',p.type,'sideEffects=',JSON.stringify(p.sideEffects))"
-type= module sideEffects= false
-```
+```bash
+mkdir -p tree/src
+cat > tree/src/lib.mjs <<'EOF'
+export function used() { return '我只会被用到一次'; }
+export function unused() {
+  // 一个体积很大的死代码分支
+  const big = 'x'.repeat(2000);
+  return big;
+}
+console.log('lib 被加载了');          // 顶层副作用，影响摇树判断
+EOF
 
-预期：`type` 决定 `.js` 按 ESM 还是 CJS 解析；`sideEffects` 声明为 false 才允许打包器删除未用导出。
+cat > tree/src/entry.mjs <<'EOF'
+import { used } from './lib.mjs';
+console.log(used());
+EOF
 
-3. 打包并分析产物构成，看体积花在哪：
-
-```
-$ npx esbuild main.js --bundle --format=esm --outfile=out.js --analyze
-
-  out.js  248.1kb  100.0%
-   ├─ node_modules/lodash-es  156.2kb  63.0%
-   ├─ src/utils/date.js        42.1kb  17.0%
-   └─ src/app.js               49.8kb  20.0%
-```
-
-预期：分析表按占比列出各模块；未使用的导出仍在包里，先查是否混入 CJS、有无顶层副作用、`sideEffects` 是否声明。
-
-4. 查重复安装与嵌套版本：
-
-```
-$ npm ls lodash
-order-app@1.0.0
-├─ lodash@4.17.21
-└─┬ stock-utils@2.3.0
-  └─ lodash@4.17.20
+cat > tree/src/entry-noimport.mjs <<'EOF'
+import { used } from './lib.mjs';
+EOF
 ```
 
-预期：同一库出现两个版本，用 `npm why lodash` 看是谁带进来的，再对齐版本范围消除嵌套。
+### 第 2 步：用 esbuild 打包，看保留了什么
 
-5. 对比 CJS 导出的取值行为：
-
-```js
-// counter.cjs
-let count = 0;
-module.exports = { get count() { return count; }, inc: () => count++ };
+```bash
+cd tree
+npx --yes esbuild src/entry.mjs --bundle --format=esm --minify --outfile=out.js 2>&1 | tail -3
+wc -c out.js
+grep -c "我只会被用到一次" out.js || true
+# 预期：能看到字节数；因为 lib 有 console.log 副作用，unused 也可能被保留
 ```
 
-CJS 导出的是值拷贝或 getter 包裹，与 ESM 实时绑定不同；循环依赖在 CJS 里可能拿到未完成导出的 undefined。
+### 第 3 步：去掉副作用再打一次
 
-**演练要求**：新项目统一 ESM；库声明 exports + sideEffects；提交 lock 文件；运行时与构建依赖分清；用 npm ls / npm why 查重；升级依赖小步加测试。
+```bash
+cat > src/lib-pure.mjs <<'EOF'
+export function used() { return '我只会被用到一次'; }
+export function unused() { const big = 'x'.repeat(2000); return big; }
+EOF
 
-## 三、判据表
+cat > src/entry2.mjs <<'EOF'
+import { used } from './lib-pure.mjs';
+console.log(used());
+EOF
+
+npx --yes esbuild src/entry2.mjs --bundle --format=esm --minify --outfile=out2.js 2>&1 | tail -3
+wc -c out2.js
+grep -c "repeat" out2.js || echo "unused 已被摇掉"
+# 预期：out2.js 明显更小；grep 找不到 repeat
+```
+
+| 对比 | 结论 |
+| --- | --- |
+| `out.js` vs `out2.js` 字节数 | 去掉副作用后体积下降 |
+| `grep repeat` | 摇树成功时找不到 |
+
+### 第 4 步：给包加 `sideEffects` 声明
+
+```bash
+cat > tree/package.json <<'EOF'
+{
+  "name": "demo-lib",
+  "version": "1.0.0",
+  "type": "module",
+  "sideEffects": false,
+  "main": "src/lib-pure.mjs"
+}
+EOF
+node -e "console.log(require('./tree/package.json').sideEffects)"
+# 预期：false
+```
+
+**注意**：声明 `sideEffects: false` 意味着"引入这个包但没有用到任何导出时，整个包可以删掉"。如果你的包里有 `import './polyfill.js'` 这种真的需要执行一次的代码，要写成数组排除。
+
+## 四、动手 C：语义化版本与锁文件的实战
+
+### 第 1 步：看 npm 会装到哪一版
+
+```bash
+npm view lodash versions --json 2>/dev/null | tail -5 || echo "网络不通，跳过"
+# 预期：打印若干版本号
+```
+
+### 第 2 步：亲自看一次 `^` 的解析结果
+
+```bash
+npm view "lodash@^4.17.0" version --json 2>/dev/null | tail -4 || echo "网络不通，跳过（结论见下表）"
+# 预期：列出所有满足 ^4.17.0 的版本（4.x 里 >=4.17.0 的全部），不会出现 5.x
+```
+
+| 写法 | 含义 | 1.4.2 → 会装到 |
+| --- | --- | --- |
+| `^1.4.2` | 主版本不变 | `1.x` 最新（如 1.9.0） |
+| `~1.4.2` | 次版本不变 | `1.4.x` 最新（如 1.4.9） |
+| `1.4.2` | 精确 | 只有 1.4.2 |
+| `>=1.4.2 <2` | 区间 | 1.x 最新 |
+
+### 第 3 步：锁文件为什么必须提交
+
+```bash
+cat > .gitignore <<'EOF'
+node_modules/
+EOF
+cat > LOCK-NOTE.md <<'EOF'
+# 锁文件规则
+- package-lock.json / pnpm-lock.yaml 必须提交
+- CI 用 npm ci（严格按锁文件，不解析 ^ 范围）
+- 升级用 npm update + 单独 PR，不要顺手在功能提交里升
+EOF
+cat LOCK-NOTE.md
+# 预期：打印三条规则
+```
+
+### 第 4 步：排查"本地能跑 CI 挂"
+
+| 现象 | 原因 | 处置 |
+| --- | --- | --- |
+| CI 装出不同版本 | 用了 `npm install` 而非 `npm ci` | 改 CI |
+| 出现幽灵依赖 | npm 6 扁平化，代码 import 了没声明的包 | 显式写进 dependencies |
+| Node 版本不一致 | `.nvmrc` / `engines` 没约束 | 加 `.nvmrc` + CI 固定版本 |
+| ESM 报 `Cannot use import` | 文件后缀或 `type` 不对 | `.mjs` 或 `"type":"module"` |
+
+```bash
+node -p "process.version"
+echo "建议在 package.json 加 engines：\"node\": \">=18\""
+# 预期：打印当前版本；提示加约束
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 打包体积没降 | 混入 CJS / 有副作用 | sideEffects 声明与模块格式 |
-| 线上 `require is not defined` | ESM 代码被打进 CJS 环境 | 输出格式与 type 字段 |
-| 循环依赖后拿到 undefined | CJS 未完成导出 | 拆模块或延迟调用 |
-| 同一个库装了两份 | 版本冲突/嵌套依赖 | `npm ls <pkg>` 与 `npm why` |
-| CI 装出不同版本 | 无 lock 文件 | 是否提交 package-lock.json |
-| 子路径导入全 404 | exports 字段写错 | exports 映射与实际产物路径 |
-| 运行时报缺某构建工具包 | devDependencies 被运行时 import | 依赖分层与部署机安装内容 |
-| 本地跑线上挂 | 环境变量未注入 | .env 优先级与构建期替换 |
+| 只引一个函数体积却整包 | CJS 或 `sideEffects` 未声明 | 看打包器是否标 ESM |
+| `ERR_REQUIRE_ESM` | CJS 引 ESM | 改 `import()` |
+| 本地与 CI 依赖不一致 | 没用锁文件 / `npm ci` | 比 lock 文件 |
+| `Cannot find module` | 路径少了后缀或 exports 限制 | 看 `package.json exports` |
+| 打包后代码报 `process is not defined` | 浏览器环境没有 Node 全局 | 用 `import.meta.env` / define |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **在 ESM 里用 `__dirname`**
-   现象：启动即报 `__dirname is not defined`。
-   原因：ESM 没有这个 CommonJS 变量。
-   怎么避免：用 `import.meta.url` 配合 `fileURLToPath` 拼路径。
+1. **混用 `require` 和 `import`**
+   现象：一个报错另一个能跑。
+   怎么避免：整个仓统一一种，老包用 `import()` 桥接。
 
-2. **`exports` 字段写错**
-   现象：子路径导入全 404，主入口却正常。
-   原因：exports 映射路径与产物文件名不符。
-   怎么避免：写完用打包分析与真实导入路径逐项核对。
+2. **`sideEffects: false` 一刀切**
+   现象：polyfill、CSS 引入被删掉。
+   怎么避免：用数组排除真正有副作用的文件。
 
-3. **把 `devDependencies` 里的包在运行时 import**
-   现象：部署机没装构建工具，运行时报模块找不到。
-   原因：依赖分层放错。
-   怎么避免：运行时用到的进 dependencies，构建测试工具进 devDependencies。
+3. **依赖写 `*` 或 `latest`**
+   现象：某天构建突然失败。
+   怎么避免：写范围 + 提交锁文件。
 
-4. **相信 `latest`**
-   现象：一次 `npm i` 就引入破坏性变更。
-   原因：版本范围没锁，主版本被自动抬高。
-   怎么避免：提交 lock 文件，升级走小步加测试，不批量升。
+4. **用 `export default` 导出对象做库**
+   现象：使用者没法只取一个字段，摇树失效。
+   怎么避免：具名导出优先。
 
-5. **循环依赖"能跑"就放着**
-   现象：某天初始化顺序变了就崩。
-   原因：循环依赖靠初始化顺序侥幸工作。
-   怎么避免：抽出共享模块打破环，或延迟到调用时再取值。
+5. **把 `node_modules` 提交进 git**
+   现象：仓库爆炸、跨平台二进制冲突。
+   怎么避免：`.gitignore` + 锁文件。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 新项目统一 ESM（type: module）
-[ ] 库声明 exports + sideEffects
-[ ] ESM/CJS 互操作方式与目标环境匹配
-[ ] 提交 lock 文件，CI 用 npm ci
-[ ] 运行时依赖与构建依赖分清
-[ ] 用 npm ls / npm why 查重与嵌套版本
-[ ] 打包产物跑过 analyze，体积构成可解释
-[ ] tree-shaking 失效时先查 CJS 混入与副作用
-[ ] 升级依赖走"小步 + 测试"而不是批量升
-[ ] 循环依赖已梳理，不靠初始化顺序侥幸工作
-```
+**要点**
+
+- ESM 静态可分析，CJS 动态只能整包；
+- 摇树三条件：ESM 语法、`sideEffects` 声明、无顶层副作用；
+- ESM 是活绑定，CJS 是值拷贝；
+- `^` 放次版本，`~` 只放修订，锁文件才决定实际版本；
+- CI 用 `npm ci`，锁文件必须提交。
+
+**练习**
+
+1. 在 `lib.mjs` 里加一行 `globalThis.__loaded = true`，重打一次，观察 `unused` 是否还被保留。
+2. 用 `import()` 动态加载 `math.mjs`，在 CJS 文件里成功拿到导出。
+3. 把 `entry2.mjs` 改成具名导出再打包，比较与 `export default` 的体积差。
+4. 造一个 `^1.0.0` 依赖，把本地装成 1.9.0，另开目录装成 2.0.0，观察行为差。
+5. 在 CI 配置里把 `npm install` 改成 `npm ci`，说明为什么这样更稳。
