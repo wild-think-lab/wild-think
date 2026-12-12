@@ -1,219 +1,413 @@
 ---
-title: 系统调用与文件 IO：C 与内核的边界
-module: 进阶篇
-summary: 文件描述符是什么、缓冲为什么会丢数据、read 返回 0 意味着什么，讲清这套语义再写一个能上线的日志写入器。
-minutes: 55
+title: 系统调用与文件 IO：C 与内核的边界（手把手）
+module: 基础篇
+summary: 从"printf 为什么比 write 快"讲起，先讲清用户态/内核态切换与缓冲区的代价，再动手用 open/read/write/lseek 完成一次完整文件读写、对比 stdio 与裸 syscall 的 syscall 次数、做一次大文件拷贝的两种实现、用 strace 观察每次系统调用，最后讲 EINTR/EAGAIN 与短读短写的正确重试。
+minutes: 135
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7/8+/Rocky 用 `yum`/`dnf groupinstall "Development Tools"` 并 `install strace`，Ubuntu/Debian 用 `apt install build-essential strace`；**`strace` 在容器里可能因 seccomp 受限**，本机跑最稳。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「c」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+| 工具 | 用途 |
+| --- | --- |
+| gcc | 编译 |
+| strace | 看系统调用 |
+| `dd` | 造测试数据 |
+| 磁盘 | 500MB 空闲（造测试数据用，可调小） |
 
-## 一、先弄懂它是什么
-
-**C 标准库的 `fopen/fread` 是"用户态缓冲层"，`open/read/write` 是"系统调用"。两者不是同一层东西。**
-
-```
-你的程序 → stdio 缓冲（4KB/8KB）→ write() 系统调用 → 内核页缓存 → 磁盘
-```
-
-这解释了"数据没落盘"和"日志丢最后几行"：`printf` 的数据可能还在 stdio 缓冲里，进程被 `kill -9` 就永远丢了；`fflush` 把 stdio 缓冲推给内核，`fsync` 才保证落盘。这一章讲系统调用返回值、短读写循环、缓冲分层与调用序列观测；内存指针对照在内存那一章，编译链接在编译那一章，这里不展开。
-
-### 文件描述符（fd）是什么
-
-```
-fd 是进程内一张表的下标，指向内核的"打开文件描述"
-0/1/2 = stdin/stdout/stderr，进程启动时就有
-同一文件可被打开多次 → 多个 fd、多个偏移
-fork 后子进程共享偏移（指向同一个打开文件描述）
+```bash
+gcc --version | head -1
+strace -V | head -1
+mkdir -p ~/c-lab/io && cd ~/c-lab/io
+# 预期：gcc 与 strace 版本；目录建好
 ```
 
-判据：`open` 返回 `-1` 而不是抛异常；`errno` 才是错误原因（`EACCES`、`ENOENT`、`EMFILE`）。
+## 一、先弄懂：一次 `write` 到底发生了什么
 
-### 系统调用的返回值语义
+### 用户态与内核态的切换
 
-| 调用 | 返回 | 必须注意 |
+```
+你的代码 → 调 write() → 陷入内核（软中断/系统调用指令）→ 内核写页缓存 → 返回用户态
+```
+
+| 层 | 谁提供 | 特点 |
 | --- | --- | --- |
-| `read(fd, buf, n)` | 实际读到字节数；0 表示 EOF；-1 表示错误 | 可能短读，循环读满 |
-| `write(fd, buf, n)` | 实际写入字节数 | 也可能短写，循环写完 |
-| `open(path, flags, mode)` | fd 或 -1 | `O_CREAT` 必须配 `mode` |
-| `close(fd)` | 0/-1 | 关闭后 fd 可能被复用，别再用 |
-| `fsync(fd)` | 0/-1 | 只保证这个文件的数据落盘 |
+| 系统调用 | 内核 | 无缓冲，单位是字节，次数多就慢 |
+| stdio（`fread`/`printf`） | glibc | 有用户态缓冲，攒够 4KB/8KB 再 `write` 一次 |
 
-短读短写是新手最容易忽略的语义：管道、socket、大文件都可能只处理一部分，一次调用返回的字节数小于请求数是正常情况，必须循环到处理完。
+**为什么 `printf` 快**：它在用户态攒数据，一次系统调用写一大块；直接 `write` 每字节一次就是灾难。
 
-### 用户态缓冲与 fsync 时机
+### 五个核心系统调用
 
-```
-应用缓冲：你自己写的 buf
-stdio 缓冲：FILE* 内部缓冲
-内核页缓存：write 返回即进缓存，不代表落盘
-```
+| 调用 | 作用 | 关键参数 |
+| --- | --- | --- |
+| `open` | 打开文件拿 fd | `O_RDONLY`/`O_CREAT`/`O_TRUNC`/`O_APPEND` |
+| `read` | 读 | 返回实际字节数，0 = EOF |
+| `write` | 写 | 返回实际写入字节数，可能小于请求 |
+| `lseek` | 移动偏移 | `SEEK_SET/CUR/END` |
+| `close` | 关 fd | 必须检查返回值（NFS 上会失败） |
 
-```
-fflush(fp)  → 把 stdio 缓冲推到内核
-fsync(fd)   → 要求内核把该文件数据写盘
-O_DIRECT    → 绕过页缓存，数据库自己管缓存时才用
-```
+### 短读短写与 EINTR
 
-判据：普通日志靠批量写入与操作系统回写即可；关键事务记录、计费日志才需要每条或每组 `fsync`，频繁 fsync 会拖慢写入吞吐。
+| 情况 | 表现 | 正确做法 |
+| --- | --- | --- |
+| 短读 | `read` 返回 < 请求 | 循环直到读到 0 |
+| 短写 | `write` 返回 < 请求 | 循环写剩余部分 |
+| `EINTR` | 被信号打断，返回 -1 | 判断 `errno==EINTR` 后重试 |
+| `EAGAIN` | 非阻塞 fd 暂无数据 | 稍后重试（本章不涉及非阻塞） |
 
-### 阻塞、非阻塞与 EINTR
+## 二、动手 A：用裸系统调用读写文件
 
-```
-阻塞 fd：read 没数据就睡，直到有数据
-非阻塞 fd（O_NONBLOCK）：没数据立刻返回 -1/EAGAIN
-EINTR：被信号打断，必须重试，不是错误
-```
+### 第 1 步：写一个文件
 
-正确写法：
-
-```c
-ssize_t n;
-do { n = read(fd, buf, len); } while (n < 0 && errno == EINTR);
-```
-
-### 用 strace 看真实调用序列
-
-`strace` 跟踪进程发出的系统调用与返回值，能看清一次写入到底走了哪些调用、哪一步返回 -1。
-
-```
-strace -f -e trace=open,read,write,close,fsync ./logwriter
-# 预期：按顺序打印 open(...)、write(...) 返回字节数、close(...)；报错行带 errno 名称
-```
-
-判据：程序行为和预期不符时，先看 strace 里调用是否发出、返回值是多少，而不是先猜业务逻辑。
-
-一套合格的系统调用 IO 写法与一套不合格的，差别在返回值都检查、短读写循环、缓冲分层清楚：
-
-- 合格：每个调用查 -1 与 errno，read/write 循环处理短读写，EINTR 重试，关键日志按时机 fsync，strace 能核对调用序列。
-- 不合格：只写一次 write 就当写完，忽略 errno，以为 write 成功就落盘，close 后继续用 fd，不处理 EINTR。
-
-**底线：open/read/write/close 都查返回值与 errno；短读短写必须循环；EINTR 重试；分清 stdio 缓冲、页缓存与 fsync；关键记录按时机落盘；strace 核对真实调用。**
-
-## 二、动手：写一个不丢数据的日志写入器
-
-1. 写带短写循环与错误处理的写入器：
-
-```c
-// logwriter.c
+```bash
+cat > w1.c <<'EOF'
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <fcntl.h>
-#include <errno.h>
-#include <time.h>
 
-static int write_all(int fd, const char *buf, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, buf + off, len - off);
+int main(void) {
+    int fd = open("demo.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        fprintf(stderr, "open 失败: %s\n", strerror(errno));
+        return 1;
+    }
+
+    const char *msg = "水冰月 20\n水野亚美 21\n";
+    size_t total = strlen(msg), off = 0;
+    while (off < total) {
+        ssize_t n = write(fd, msg + off, total - off);
         if (n < 0) {
             if (errno == EINTR) continue;
-            return -1;
+            fprintf(stderr, "write 失败: %s\n", strerror(errno));
+            close(fd);
+            return 1;
         }
         off += (size_t)n;
     }
+
+    if (close(fd) != 0) {
+        fprintf(stderr, "close 失败: %s\n", strerror(errno));
+        return 1;
+    }
+    printf("写入 %zu 字节\n", total);
     return 0;
 }
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O0 w1.c -o w1 && ./w1
+cat demo.txt
+# 预期：写入 18 字节左右；文件两行中文
+```
+
+### 第 2 步：读回来并正确处理短读
+
+```bash
+cat > r1.c <<'EOF'
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
 
 int main(void) {
-    int fd = open("/var/log/demo.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    int fd = open("demo.txt", O_RDONLY);
     if (fd < 0) { perror("open"); return 1; }
 
-    char line[256];
-    time_t now = time(NULL);
-    struct tm tm; localtime_r(&now, &tm);
-    int n = snprintf(line, sizeof line,
-        "%04d-%02d-%02d %02d:%02d:%02d hello\n",
-        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-        tm.tm_hour, tm.tm_min, tm.tm_sec);
-    if (n < 0 || (size_t)n >= sizeof line) { close(fd); return 1; }
+    char buf[8];
+    size_t total = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            perror("read");
+            close(fd);
+            return 1;
+        }
+        if (n == 0) break;
+        buf[n] = '\0';
+        total += (size_t)n;
+        printf("[chunk %zd] %s\n", n, buf);
+    }
+    close(fd);
+    printf("总字节 = %zu\n", total);
+    return 0;
+}
+EOF
 
-    if (write_all(fd, line, (size_t)n) < 0) perror("write");
-    if (fsync(fd) < 0) perror("fsync");
+gcc -std=c11 -Wall -Wextra -g -O0 r1.c -o r1 && ./r1
+# 预期：按 7 字节一块打印多行（可能把中文切半，出现乱码块——正好说明按字节读）
+```
+
+**中文被切成半截是正常的**：`read` 只保证字节数，不保证 UTF-8 字符边界。
+
+### 第 3 步：`lseek` 与文件大小
+
+```bash
+cat > size.c <<'EOF'
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+
+int main(void) {
+    int fd = open("demo.txt", O_RDONLY);
+    if (fd < 0) { perror("open"); return 1; }
+
+    off_t end = lseek(fd, 0, SEEK_END);
+    printf("文件大小 = %lld 字节\n", (long long)end);
+
+    lseek(fd, 0, SEEK_SET);
+    char buf[16] = {0};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    printf("前 %zd 字节: %s\n", n, buf);
+
     close(fd);
     return 0;
 }
+EOF
+gcc -std=c11 -Wall -Wextra -g -O0 size.c -o size && ./size
+# 预期：文件大小与实际一致；打印开头内容
 ```
 
-2. 编译运行并查看结果：
+## 三、动手 B：stdio 与裸 syscall 的差距
+
+### 第 1 步：造 200MB 测试数据
 
 ```bash
-gcc -Wall -Wextra -o logwriter logwriter.c
-sudo ./logwriter && cat /var/log/demo.log
-# 预期：文件里出现带时间戳的一行日志
+dd if=/dev/zero of=big.bin bs=1M count=200 status=none
+ls -lh big.bin | awk '{print $5}'
+# 预期：200M
 ```
 
-3. 用 strace 跟踪调用序列：
+### 第 2 步：两种拷贝实现
 
 ```bash
-strace -f -e trace=open,read,write,close,fsync sudo ./logwriter
-# 预期：依次看到 open 拿到 fd、write 返回写入字节数、fsync、close
+cat > copy_sys.c <<'EOF'
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc != 3) { fprintf(stderr, "用法: %s src dst\n", argv[0]); return 2; }
+    int in = open(argv[1], O_RDONLY);
+    if (in < 0) { perror("open src"); return 1; }
+    int out = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) { perror("open dst"); close(in); return 1; }
+
+    char buf[64 * 1024];
+    for (;;) {
+        ssize_t n = read(in, buf, sizeof(buf));
+        if (n < 0) { perror("read"); return 1; }
+        if (n == 0) break;
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w < 0) { perror("write"); return 1; }
+            off += w;
+        }
+    }
+    close(in);
+    close(out);
+    return 0;
+}
+EOF
+
+cat > copy_stdio.c <<'EOF'
+#include <stdio.h>
+
+int main(int argc, char **argv) {
+    if (argc != 3) { fprintf(stderr, "用法: %s src dst\n", argv[0]); return 2; }
+    FILE *in = fopen(argv[1], "rb");
+    if (!in) { perror("fopen src"); return 1; }
+    FILE *out = fopen(argv[2], "wb");
+    if (!out) { perror("fopen dst"); fclose(in); return 1; }
+
+    char buf[64 * 1024];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) { perror("fwrite"); return 1; }
+    }
+    fclose(in);
+    fclose(out);
+    return 0;
+}
+EOF
+
+gcc -std=c11 -O2 copy_sys.c -o copy_sys
+gcc -std=c11 -O2 copy_stdio.c -o copy_stdio
+echo built
+# 预期：built
 ```
 
-观察点：去掉 `fsync` 再用 `kill -9` 打断进程，重启后日志可能缺失——这就是"写成功 ≠ 落盘"。write 返回正值只代表数据进了内核页缓存。
+### 第 3 步：比时间与系统调用次数
 
-**演练要求**：open 检查 -1 与 errno；write_all 循环处理短写；EINTR 重试；关键记录调 fsync；每个 open 对应 close；能用 strace 核对调用序列与返回值。
+```bash
+time ./copy_sys big.bin out1.bin
+time ./copy_stdio big.bin out2.bin
+cmp big.bin out1.bin && cmp big.bin out2.bin && echo "内容一致"
+# 预期：两者时间接近（都用 64KB 块），内容一致
+```
 
-## 三、判据表
+```bash
+strace -c -f ./copy_sys big.bin out3.bin 2>&1 | grep -E "read|write" | head -5
+strace -c -f ./copy_stdio big.bin out4.bin 2>&1 | grep -E "read|write" | head -5
+# 预期：两者 read/write 调用次数相当（约 200M/64K≈3200 次），因为都用了大缓冲
+```
+
+**关键结论**：真正决定快慢的是**块大小**，不是 stdio 还是 syscall。把块改成 1 字节再试：
+
+```bash
+sed 's/64 \* 1024/1/' copy_sys.c > copy1.c && gcc -std=c11 -O2 copy1.c -o copy1
+timeout 60 time ./copy1 big.bin out5.bin; echo "退出码=$?"
+# 预期：明显慢很多，或 60 秒超时（1 字节一块 = 2 亿次系统调用）
+rm -f out5.bin big.bin out1.bin out2.bin out3.bin out4.bin
+```
+
+## 四、动手 C：strace 观察 + 零拷贝与内存映射
+
+### 第 1 步：用 strace 看一次真实写入
+
+```bash
+cat > tiny.c <<'EOF'
+#include <fcntl.h>
+#include <unistd.h>
+int main(void) {
+    int fd = open("/tmp/tiny.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    write(fd, "abc", 3);
+    write(fd, "def", 3);
+    close(fd);
+    return 0;
+}
+EOF
+gcc -std=c11 -g tiny.c -o tiny
+strace -e trace=openat,write,close ./tiny 2>&1 | head -8
+# 预期：openat(...)=3；write(3,"abc",3)=3；write(3,"def",3)=3；close(3)=0
+```
+
+| strace 行 | 解读 |
+| --- | --- |
+| `= 3` | 返回 fd 3 |
+| `= -1 ENOENT` | 文件不存在 |
+| `= -1 EINTR` | 被信号打断，应重试 |
+| `<unfinished ...>` | 调用被阻塞，多线程常见 |
+
+### 第 2 步：`mmap` 读文件（不走 read）
+
+```bash
+cat > mm.c <<'EOF'
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int main(void) {
+    int fd = open("demo.txt", O_RDONLY);
+    if (fd < 0) { perror("open"); return 1; }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) { perror("fstat"); return 1; }
+
+    char *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED) { perror("mmap"); return 1; }
+
+    printf("大小=%lld 首字节=%d\n", (long long)st.st_size, p[0]);
+    printf("内容:\n%.*s", (int)st.st_size, p);
+
+    munmap(p, (size_t)st.st_size);
+    close(fd);
+    return 0;
+}
+EOF
+gcc -std=c11 -Wall -Wextra -g -O0 mm.c -o mm && ./mm
+# 预期：打印文件大小与完整内容
+```
+
+**`mmap` 的优势**：大文件随机访问不用自己管缓冲；**代价**：文件被改会 `SIGBUS`，不适合边写边读。
+
+### 第 3 步：`O_APPEND` 的原子性
+
+```bash
+cat > append.c <<'EOF'
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(void) {
+    int fd = open("log.txt", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) { perror("open"); return 1; }
+    for (int i = 0; i < 3; i++) {
+        char line[64];
+        int n = snprintf(line, sizeof(line), "第 %d 行 from %d\n", i, getpid());
+        if (write(fd, line, (size_t)n) != n) { perror("write"); return 1; }
+    }
+    close(fd);
+    return 0;
+}
+EOF
+gcc -std=c11 -Wall -Wextra -g -O0 append.c -o append
+./append && ./append && cat log.txt
+# 预期：6 行，两次运行内容不交错（多进程写日志要用 O_APPEND）
+rm -f log.txt
+```
+
+**不用 `O_APPEND` 而手动 `lseek` 再 `write`**：多进程下会互相覆盖。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 日志最后几行丢失 | stdio 缓冲未 flush 或未 fsync | setvbuf、fflush、fsync 调用位置 |
-| `open` 返回 -1，errno=24 | 打开文件过多（EMFILE） | ulimit -n、fd 泄漏（lsof -p） |
-| 读到一半就停 | 短读没循环 | 是否 while 读满缓冲区 |
-| 写入偶发失败 errno=4 | 被信号打断（EINTR） | 重试逻辑是否覆盖 EINTR |
-| 文件"写成功"但断电后为空 | 只写了页缓存 | 是否需要 fsync 或 O_SYNC |
-| CPU 卡在 read | 阻塞读空管道或对端不写 | strace -p、/proc/<pid>/fd |
-| strace 里 write 返回 -1/EAGAIN | 非阻塞 fd 暂无空间 | 是否缺重试或等待可读可写 |
-| close 后写进别的文件 | fd 号被新打开文件复用 | 关闭后是否还持有旧 fd |
+| `open` 返回 -1 `ENOENT` | 路径错/目录不存在 | `strace` |
+| `read` 返回 0 但不是空文件 | 已到 EOF | `lseek` 位置 |
+| 写文件大小比预期小 | 短写没循环 | 检查 `write` 返回值 |
+| 程序偶发失败 `EINTR` | 被信号打断 | 判 `errno` 重试 |
+| 拷贝慢到无法接受 | 块太小 | 用 64KB~1MB |
+| 多进程日志串行错乱 | 没有 `O_APPEND` | 加 `O_APPEND` |
+| `SIGBUS` 崩 | `mmap` 文件被截断 | 改用 `read` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **只写一次 write 就当写完**
-   现象：大包或管道上只处理了一部分数据。
-   原因：忽略短写语义，一次调用返回字节数可能小于请求数。
-   怎么避免：用 write_all 循环到全部写完，按返回值推进偏移。
+1. **`write` 不检查返回值**
+   现象：磁盘满时静默丢数据。
+   怎么避免：循环短写 + 报错。
 
-2. **`printf` 当日志**
-   现象：没有时间戳、没有级别，还被缓冲。
-   原因：stdio 输出受缓冲影响，进程被 kill -9 时数据留在缓冲。
-   怎么避免：日志走显式写入器，带时间戳级别，关键记录按时机 flush/fsync。
+2. **`close` 不检查**
+   现象：NFS 上写入失败被吞。
+   怎么避免：`if (close(fd) != 0)` 处理。
 
-3. **close 后继续用 fd**
-   现象：fd 号被新打开文件复用，写进别人的文件。
-   原因：关闭后 fd 进入可复用池，旧句柄失效。
-   怎么避免：关闭后不再引用该 fd，错误路径上同样 close。
+3. **`EINTR` 当致命错误**
+   现象：有定时器/信号时随机失败。
+   怎么避免：`if (errno == EINTR) continue;`。
 
-4. **忘记处理 EINTR**
-   现象：信号一多就随机失败。
-   原因：被信号打断的调用返回 -1/EINTR，被当成真错误。
-   怎么避免：read/write 循环里先判断 EINTR 重试，其它 errno 才返回失败。
+4. **忘了 `O_TRUNC`**
+   现象：新内容比旧内容短，尾部残留旧数据。
+   怎么避免：覆盖写一定加 `O_TRUNC`。
 
-5. **以为 write 成功就安全**
-   现象：掉电后关键数据丢失。
-   原因：write 只保证进页缓存，未要求落盘。
-   怎么避免：关键事务记录调用 fsync；评估吞吐代价，普通批量日志不必每条 fsync。
+5. **用 1 字节缓冲做 IO**
+   现象：CPU 全耗在系统调用。
+   怎么避免：块 ≥ 4KB，文件拷贝用 64KB 起。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 所有 read/write 都是循环处理短读写
-[ ] 每个 open 检查 -1 并读 errno 分支
-[ ] errno 分支覆盖 EINTR / EAGAIN / EMFILE
-[ ] EINTR 走重试，不当作失败退出
-[ ] 关键日志按时机 fsync，知道它只保证单个文件
-[ ] 每个 open 都有对应 close，含错误路径
-[ ] 用 lsof / /proc/<pid>/fd 定期查 fd 泄漏
-[ ] 会用 strace 跟踪 open/read/write/close/fsync 序列
-[ ] 分清 stdio 缓冲、页缓存与落盘三层
-[ ] 大文件 IO 评估是否需要 mmap / O_DIRECT
-```
+**要点**
+
+- syscall 无缓冲，stdio 有用户态缓冲；性能主要看块大小；
+- 五个核心调用：`open/read/write/lseek/close`；
+- 短读短写与 `EINTR` 必须循环处理；
+- `mmap` 适合只读大文件随机访问；
+- 多进程追加日志必须 `O_APPEND`。
+
+**练习**
+
+1. 用 `w1.c` 写一个文件，再用 `r1.c` 按 7 字节读出，解释中文乱码原因。
+2. 造 200MB 文件，用 64KB 与 1 字节两种块各拷一次，比较 `time` 与 `strace -c` 次数。
+3. 用 `strace -e trace=openat,write,close` 跟一遍 `tiny.c`，抄下 fd 编号。
+4. 用 `mmap` 打印 `demo.txt` 全部内容，并说明为什么不能边写边读。
+5. 起两个进程同时用 `O_APPEND` 各写 100 行，确认无交错。

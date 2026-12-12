@@ -1,213 +1,401 @@
 ---
-title: 数组、字符串与结构体：C 的三种数据形状
-module: 入门篇
-summary: 数组为什么会退化成指针、字符串为什么总要 +1、结构体为什么有内存对齐，三件事讲透再去写代码。
-minutes: 45
+title: 数组、字符串与结构体：C 的三种数据形状（手把手）
+module: 基础篇
+summary: 从"为什么 sizeof 在函数里不对了"讲起，先讲清数组退化、C 字符串的 NUL 约定与结构体对齐填充，再动手写安全字符串函数、用结构体造一个小通讯录、验证 sizeof 与偏移、踩一次溢出与一次漏 NUL，最后用 offsetof 与 ASan 收口。
+minutes: 125
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 `yum groupinstall "Development Tools"`（gcc 4.8.5），CentOS 8+/Rocky `dnf groupinstall "Development Tools"`，Ubuntu/Debian `apt install build-essential`；`strlcpy` 在 glibc 里不存在（BSD 才有），本章自写安全拷贝，**任何发行版都能跑**。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「c」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+| 项目 | 要求 |
+| --- | --- |
+| gcc | 4.8+ |
+| gdb | 可选 |
+| ASan | gcc 自带 |
 
-## 一、先弄懂它是什么
-
-**C 不帮你做边界检查，类型与内存布局都由你自己负责。** 这一章讲数组传参退化成指针、字符串以 `\0` 结尾、结构体对齐与 `offsetof`，以及指针与数组的常见混淆；编译与调试流程在 C 入门那一章，这里不展开。
-
-```
-数组   连续内存，长度在定义时确定，sizeof 得整块大小
-指针   存一个地址，sizeof 得机器字长，不关心指向内容的长度
-字符串 字符数组 + 末尾 '\0'，处理时按终止符判断结束
-结构体 字段按对齐规则排列，字段之间可能有填充
+```bash
+gcc --version | head -1
+mkdir -p ~/c-lab/str && cd ~/c-lab/str
+# 预期：gcc 版本；目录建好
 ```
 
-这解释了三件事：把数组传给函数后，函数内 `sizeof` 拿不到原数组长度；`strlen` 遇到没有 `\0` 的数组会越界；结构体大小不等于各字段宽度之和。
+## 一、先弄懂：三种数据形状的规则
 
-### 数组退化与 sizeof
+### 数组的两条铁律
+
+| 规则 | 说明 | 后果 |
+| --- | --- | --- |
+| 数组名在表达式中退化为首元素地址 | 传参后只得到指针 | 函数里 `sizeof` 不再是整块大小 |
+| 编译器**不检查**下标 | `a[100]` 照样编译 | 越界是 UB |
 
 ```c
-int a[10] = {0};
-sizeof(a);            // 40（10 * sizeof(int)）
-
-void f(int p[]) {
-    sizeof(p);        // 8（指针，64 位机器），不是 40
-}
+void f(int a[10]) { printf("%zu\n", sizeof(a)); }  // 打印 8，不是 40
 ```
 
-数组作为函数参数时退化成指向首元素的指针，长度信息丢失；需要长度就显式再传一个 `size_t len`。
+### C 字符串的三条约定
 
-### 字符串边界
+| 约定 | 说明 |
+| --- | --- |
+| 以 `\0` 结尾 | 所有 `str*` 函数靠它找结尾 |
+| 容量 = 字符数 + 1 | `"abc"` 占 4 字节 |
+| 越界写不会报错 | 只会悄悄破坏后面内存 |
 
-```
-strcpy  不检查目标容量，溢出即栈破坏
-strncpy 不一定补 '\0'，目标剩余空间要显式写终止符
-snprintf 按给定长度写，超出截断并返回应写长度
-```
+**忘了 `\0` 的后果**：`strlen` 越过缓冲区继续数，直到撞到随机 0，轻则长度错，重则段错误。
+
+### 结构体的对齐与填充
 
 ```c
-char buf[8];
-strncpy(buf, src, sizeof(buf) - 1);
-buf[sizeof(buf) - 1] = '\0';   // 必须补终止符
+struct A { char c; int i; };       // sizeof = 8，不是 5
+struct B { int i; char c; };       // sizeof = 8
+struct C { char a; char b; int i; };// sizeof = 8
 ```
 
-判据：缓冲区长度减一留给终止符；`snprintf` 的返回值大于等于容量时，说明发生了截断。
+| 规则 | 说明 |
+| --- | --- |
+| 每个成员按自身对齐要求放 | `int` 要 4 字节对齐 |
+| 结构体总大小按最大对齐补齐 | 便于数组连续访问 |
+| `#pragma pack(1)` 可取消对齐 | 省空间但可能慢、可能非对齐访问崩 |
 
-### 结构体对齐与 offsetof
+**字段顺序影响大小**：`char,int,char` 比 `int,char,char` 更占空间。
 
-编译器按字段对齐规则排列字段，保证每个字段落在其自然对齐边界上，未填满处插入填充字节：
+## 二、动手 A：数组与 sizeof 的真相
 
-```c
-struct S {
-    char  c;    // 偏移 0
-    int   n;    // 偏移 4（前面填充 3 字节）
-    char  d;    // 偏移 8
-};              // 整体大小对齐到最大成员：12
-```
+### 第 1 步：验证退化
 
-`offsetof(struct, field)` 取字段在结构体内的偏移；字段按宽度从大到小排列可减少填充。判据：结构体大小比字段宽度之和大，差额就是填充。
-
-### 指针与数组的混淆
-
-```
-a[i]      等价于 *(a + i)，按元素步长移动
-指针 + 1  移动一个元素宽度，不是加 1 字节
-数组名取地址 &a 得到整个数组的指针，步长是整个数组
-```
-
-一维数组与首元素指针在大多数表达式里可互换；二维数组是"数组的数组"，不能退化成二级指针传给需要 `int **` 的函数。
-
-一套合格的 C 数据理解与一套不合格的，差别在退化、边界、对齐三件事能对上实际布局：
-
-- 合格：传参带长度，字符串留终止符，结构体对齐有数，指针步长按元素宽度。
-- 不合格：函数内 sizeof 取长度，strcpy 不看容量，结构体大小想当然，二维数组当二级指针传。
-
-**底线：数组长度显式传；缓冲区留终止符；结构体大小看对齐；指针运算按元素步长；编译开 -Wall -Wextra。**
-
-## 二、动手：用编译器看退化、告警与对齐
-
-1. 写一段覆盖数组退化、字符串截断与结构体对齐的示例：
-
-```c
-// shape.c
+```bash
+cat > arr.c <<'EOF'
 #include <stdio.h>
-#include <string.h>
-#include <stddef.h>
 
-static int arr_size(int p[]) { return (int)sizeof(p); }
+static void byPointer(int *a) {
+    printf("[函数内] sizeof(a) = %zu（指针大小）\n", sizeof(a));
+}
 
-struct S {
-    char c;
-    int  n;
-    char d;
-};
+static void byArray(int a[10]) {
+    printf("[形参数组] sizeof(a) = %zu（还是指针）\n", sizeof(a));
+}
 
 int main(void) {
     int a[10] = {0};
-    printf("sizeof array = %zu\n", sizeof(a));
-    printf("sizeof param = %d\n", arr_size(a));
-
-    char buf[8];
-    int need = snprintf(buf, sizeof(buf), "hello world");
-    printf("need=%d buf=%s\n", need, buf);
-
-    printf("size=%zu off.c=%zu off.n=%zu off.d=%zu\n",
-           sizeof(struct S),
-           offsetof(struct S, c),
-           offsetof(struct S, n),
-           offsetof(struct S, d));
+    printf("[main] sizeof(a)   = %zu\n", sizeof(a));
+    printf("[main] 元素个数     = %zu\n", sizeof(a) / sizeof(a[0]));
+    byPointer(a);
+    byArray(a);
     return 0;
 }
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O0 arr.c -o arr && ./arr
+# 预期：main 40 / 10；两个函数内都是 8
 ```
 
-2. 用严格告警编译，对照输出：
+### 第 2 步：正确传数组长度的两种写法
 
-```
-$ gcc -Wall -Wextra -o shape shape.c
-$ ./shape
-sizeof array = 40
-sizeof param = 8
-need=12 buf=hello w
-size=12 off.c=0 off.n=4 off.d=8
-```
+```bash
+cat > arr2.c <<'EOF'
+#include <stdio.h>
 
-预期：`sizeof array=40`，函数参数里 `sizeof param=8`（指针）；`snprintf` 返回 12 表示需要 12 字节，buf 被截断为 7 字符；结构体 12 字节，`n` 偏移 4，前面有 3 字节填充。
-
-3. 故意写一个越界拷贝，观察编译告警：
-
-```c
-// warn.c
-#include <string.h>
-void f(char *dst, const char *src) {
-    strcpy(dst, src);
+// 写法一：显式传长度（最通用）
+static int sum_n(const int *a, size_t n) {
+    int s = 0;
+    for (size_t i = 0; i < n; i++) s += a[i];
+    return s;
 }
+
+// 写法二：宏（仅限数组还在作用域时）
+#define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
+
+int main(void) {
+    int a[] = {1, 2, 3, 4, 5};
+    printf("sum_n = %d\n", sum_n(a, ARRAY_LEN(a)));
+    printf("ARRAY_LEN = %zu\n", ARRAY_LEN(a));
+    return 0;
+}
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O0 arr2.c -o arr2 && ./arr2
+# 预期：sum_n = 15；ARRAY_LEN = 5
 ```
 
+**`ARRAY_LEN` 传指针进去会算错**：宏没法区分数组和指针，这是它唯一的陷阱。
+
+## 三、动手 B：字符串的正确姿势
+
+### 第 1 步：看清 NUL 与容量
+
+```bash
+cat > str1.c <<'EOF'
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    char s1[] = "abc";        // 4 字节：a b c \0
+    char s2[8] = "abc";       // 8 字节，后 5 个为 0
+    const char *s3 = "abc";   // 指向只读区
+
+    printf("sizeof(s1)=%zu strlen(s1)=%zu\n", sizeof(s1), strlen(s1));
+    printf("sizeof(s2)=%zu strlen(s2)=%zu\n", sizeof(s2), strlen(s2));
+    printf("s3 内容=%s 长度=%zu\n", s3, strlen(s3));
+
+    for (int i = 0; i < 4; i++) printf("s1[%d]=%d\n", i, s1[i]);
+    return 0;
+}
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O0 str1.c -o str1 && ./str1
+# 预期：sizeof 4/8；strlen 都 3；s1[3]=0
 ```
-$ gcc -Wall -Wextra -c warn.c
-warn.c: In function 'f':
-warn.c:3:5: warning: 'strcpy' does not check buffer lengths
+
+### 第 2 步：自写安全拷贝与拼接
+
+```bash
+cat > safe.c <<'EOF'
+#include <stdio.h>
+#include <string.h>
+
+// 返回实际写入的字符数（不含 NUL），总是保证 NUL 结尾
+static size_t safe_copy(char *dst, size_t cap, const char *src) {
+    if (cap == 0) return 0;
+    size_t i = 0;
+    while (i + 1 < cap && src[i] != '\0') {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+    return i;
+}
+
+// 追加：从已有结尾继续写
+static size_t safe_append(char *dst, size_t cap, const char *src) {
+    size_t used = strlen(dst);
+    if (used >= cap) return used;
+    return used + safe_copy(dst + used, cap - used, src);
+}
+
+int main(void) {
+    char buf[16];
+
+    size_t n = safe_copy(buf, sizeof(buf), "水冰月");
+    printf("copy: [%s] n=%zu len=%zu\n", buf, n, strlen(buf));
+
+    safe_copy(buf, sizeof(buf), "0123456789");
+    printf("截断: [%s] len=%zu\n", buf, strlen(buf));
+
+    safe_copy(buf, sizeof(buf), "abc");
+    safe_append(buf, sizeof(buf), "-def");
+    safe_append(buf, sizeof(buf), "-ghi-jkl-mno");   // 超长被截
+    printf("append: [%s] len=%zu\n", buf, strlen(buf));
+    return 0;
+}
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O0 safe.c -o safe && ./safe
+# 预期：copy 正常；截断后 len=15（留了 NUL）；append 内容被截但始终 NUL 结尾
 ```
 
-预期：编译器或静态检查提示 `strcpy` 无边界检查；替换为 `strncpy`/`snprintf` 并显式补终止符。
+**为什么不直接用 `strncpy`**：`strncpy` 在源超长时不补 NUL，是无数线上 bug 的源头。
 
-**演练要求**：函数传参带长度；缓冲区留终止符；snprintf 截断看返回值；结构体对齐用 offsetof 核对；指针步长按元素宽度；编译全程开 -Wall -Wextra。
+### 第 3 步：故意漏 NUL，看它怎么坏
 
-## 三、判据表
+```bash
+cat > nonul.c <<'EOF'
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    char dst[4];
+    strncpy(dst, "abcdef", sizeof(dst));   // 只有 4 字节，无 NUL
+    printf("strlen=%zu\n", strlen(dst));   // 越界读
+    printf("内容=%s\n", dst);
+    return 0;
+}
+EOF
+
+gcc -std=c11 -g -O0 -fsanitize=address nonul.c -o nonul
+./nonul 2>&1 | head -8
+# 预期：ASan 报 heap/stack-buffer-overflow 或 strlen 读取越界
+```
+
+## 四、动手 C：结构体、对齐与一个小通讯录
+
+### 第 1 步：sizeof 与偏移
+
+```bash
+cat > st1.c <<'EOF'
+#include <stdio.h>
+#include <stddef.h>
+
+struct A { char c; int i; };
+struct B { int i; char c; };
+struct C { char a; char b; int i; };
+struct D { char a; int i; char b; };
+
+int main(void) {
+    printf("A=%zu B=%zu C=%zu D=%zu\n", sizeof(struct A), sizeof(struct B), sizeof(struct C), sizeof(struct D));
+    printf("A.i 偏移=%zu D.i 偏移=%zu D.b 偏移=%zu\n",
+           offsetof(struct A, i), offsetof(struct D, i), offsetof(struct D, b));
+    return 0;
+}
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O0 st1.c -o st1 && ./st1
+# 预期：A=8 B=8 C=8 D=12；D.i=4 D.b=8
+```
+
+**重排字段就能省空间**：把大的放前面、小的聚一起。
+
+### 第 2 步：通讯录（定长数组版）
+
+```bash
+cat > contacts.c <<'EOF'
+#include <stdio.h>
+#include <string.h>
+
+#define NAME_CAP 32
+#define PHONE_CAP 20
+#define MAX_CONTACTS 8
+
+typedef struct {
+    char name[NAME_CAP];
+    char phone[PHONE_CAP];
+    int  age;
+} Contact;
+
+typedef struct {
+    Contact items[MAX_CONTACTS];
+    size_t  count;
+} Book;
+
+static int book_add(Book *b, const char *name, const char *phone, int age) {
+    if (b->count >= MAX_CONTACTS) return -1;
+    Contact *c = &b->items[b->count];
+    snprintf(c->name, NAME_CAP, "%s", name);       // snprintf 一定补 NUL
+    snprintf(c->phone, PHONE_CAP, "%s", phone);
+    c->age = age;
+    b->count++;
+    return 0;
+}
+
+static const Contact *book_find(const Book *b, const char *name) {
+    for (size_t i = 0; i < b->count; i++) {
+        if (strcmp(b->items[i].name, name) == 0) return &b->items[i];
+    }
+    return NULL;
+}
+
+static void book_dump(const Book *b) {
+    printf("共 %zu 条\n", b->count);
+    for (size_t i = 0; i < b->count; i++) {
+        const Contact *c = &b->items[i];
+        printf("  [%zu] %-16s %-13s %d\n", i, c->name, c->phone, c->age);
+    }
+}
+
+int main(void) {
+    Book b = {0};
+    book_add(&b, "水冰月", "13800000001", 20);
+    book_add(&b, "水野亚美", "13800000002", 21);
+    book_add(&b, "火野丽", "13800000003", 19);
+    book_dump(&b);
+
+    const Contact *hit = book_find(&b, "水野亚美");
+    printf("查找: %s\n", hit ? hit->phone : "未找到");
+    printf("未命中: %s\n", book_find(&b, "木野真琴") ? "找到" : "未找到");
+
+    for (int i = 0; i < 10; i++) book_add(&b, "爱野美奈子", "13900000000", 22);
+    printf("溢出后条数 = %zu（上限 %d）\n", b.count, MAX_CONTACTS);
+    return 0;
+}
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O0 contacts.c -o contacts && ./contacts
+# 预期：3 条列表；查找命中 13800000002；未命中；溢出后条数 8
+```
+
+**`snprintf(dst, cap, "%s", src)` 是 C 里最稳的字符串拷贝**：总补 NUL，超长自动截断。
+
+### 第 3 步：结构体传参——值传还是指针
+
+```bash
+cat > pass.c <<'EOF'
+#include <stdio.h>
+#include <string.h>
+
+typedef struct { char name[32]; int age; } P;
+
+static void byValue(P p) { p.age = 99; }              // 改的是副本
+static void byPtr(P *p)   { p->age = 99; }            // 改的是原对象
+
+int main(void) {
+    P a = {"水冰月", 20};
+    P b = a;                                           // 整块拷贝
+    byValue(a);
+    printf("byValue 后 a.age = %d\n", a.age);
+    byPtr(&b);
+    printf("byPtr   后 b.age = %d\n", b.age);
+    printf("sizeof(P) = %zu\n", sizeof(P));
+    return 0;
+}
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O0 pass.c -o pass && ./pass
+# 预期：byValue 后 20；byPtr 后 99；sizeof(P)=36 或 40（视对齐）
+```
+
+**大结构体一律传指针**：值传会整块拷贝，几十字节还好，几 KB 就明显拖慢。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 函数内 sizeof 得到很小的值 | 数组已退化为指针 | 是否另传了长度参数 |
-| 字符串输出乱码或越界 | 缺少 '\0' 终止符 | 目标缓冲是否显式补终止符 |
-| snprintf 后内容被截断 | 目标容量不足 | 返回值与容量对比 |
-| 结构体大小大于字段宽度之和 | 对齐填充 | offsetof 各字段偏移 |
-| 二维数组传给 int** 报错 | 数组与二级指针不兼容 | 函数签名与数组层级 |
-| 指针加减后地址跳度过大 | 按字节误算而非元素步长 | 指针类型与 sizeof(元素) |
-| strcpy 告警或运行时崩溃 | 目标容量不足 | 源串长度与目标缓冲大小 |
-| 未初始化结构体被打印 | 填充字节不确定 | 是否逐字段初始化 |
+| 函数里 `sizeof` 只有 8 | 数组退化成指针 | 显式传长度 |
+| `strlen` 结果离谱 | 缺 NUL | 用 `snprintf`/自写拷贝 |
+| 输出末尾有乱码 | 无终止符 | 同上 |
+| `sizeof(struct)` 比字段和大 | 对齐填充 | `offsetof` 验证 |
+| 结构体赋值后原对象被改 | 以为传引用 | 确认是否 `&` |
+| 通讯录写满后崩 | 没判 `count < MAX` | 加边界检查 |
+| ASan 报 stack-buffer-overflow | 栈上缓冲区写越界 | 看分配的 cap |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **函数内用 sizeof 取数组长度**
-   现象：函数里 `sizeof(p)` 只有 8，按它遍历越界。
-   原因：数组传参退化成指针，长度信息丢失。
-   怎么避免：长度作为 `size_t` 参数显式传入。
+1. **`strncpy` 不补 NUL**
+   现象：后续 `strlen` 越界读。
+   怎么避免：`snprintf` 或自写。
 
-2. **strncpy 后忘记补 '\0'**
-   现象：长串拷贝后字符串带随机尾部字符。
-   原因：源串不填满目标时 strncpy 不补终止符。
-   怎么避免：目标末尾强制写 `'\0'`，优先用 snprintf。
+2. **把 `sizeof` 当运行时长度**
+   现象：函数里永远 8。
+   怎么避免：长度随指针一起传。
 
-3. **结构体大小按字段宽度之和想当然**
-   现象：按紧凑布局分配内存，访问字段偏移错位。
-   原因：对齐填充未计入。
-   怎么避免：用 offsetof 核对偏移，字段按宽度排序减少填充。
+3. **忘了数组 0 下标**
+   现象：循环写成 `for (i=1; i<=n; i++)`。
+   怎么避免：一律 `i=0; i<n`。
 
-4. **把二维数组当二级指针传**
-   现象：编译报错或运行时访问错乱。
-   原因：二维数组内存连续，与 int** 的间接寻址结构不同。
-   怎么避免：函数参数写明第一维或用指向数组的指针。
+4. **结构体字段乱序**
+   现象：多占 30% 内存。
+   怎么避免：大类型在前，`offsetof` 自查。
 
-5. **指针运算按字节加减**
-   现象：地址移动一个字节而非一个元素，访问错位。
-   原因：忽略指针类型决定步长。
-   怎么避免：指针 + n 按元素宽度移动，需要字节级用 char* 并显式乘 sizeof。
+5. **字符串字面量当可写缓冲**
+   现象：写入即崩。
+   怎么避免：`char buf[N]` 而非 `char *buf = "..."`。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 数组传参同时传入长度
-[ ] 缓冲区长度减一留给 '\0'
-[ ] 字符串操作优先 snprintf/strncpy 并补终止符
-[ ] snprintf 截断时检查返回值
-[ ] 结构体大小用 offsetof 核对偏移与填充
-[ ] 字段按宽度排序以减少填充
-[ ] 指针运算按元素步长理解
-[ ] 二维数组与二级指针不混传
-[ ] 编译全程开启 -Wall -Wextra
-[ ] 未初始化内存不直接读取或打印
-```
+**要点**
+
+- 数组传参必退化，长度必须显式传；
+- C 字符串靠 `\0`，拷贝一律 `snprintf`；
+- 结构体有对齐填充，字段顺序影响 `sizeof`；
+- 结构体传参：只读传 `const T*`，要改传 `T*`；
+- 定长数组必须做上限检查。
+
+**练习**
+
+1. 运行 `arr.c`，解释为什么函数里 `sizeof` 是 8。
+2. 用 `safe_copy`/`safe_append` 拼一个 15 字节内刚好放下的字符串。
+3. 复现 `nonul.c` 的越界，用 ASan 报告定位到行。
+4. 用 `offsetof` 打印 `struct D` 三个字段偏移，解释 D 为什么是 12。
+5. 给通讯录加 `book_del`，删除后保持 `count` 与数据连续。

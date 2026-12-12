@@ -1,217 +1,390 @@
 ---
-title: C 语言的核心：内存、指针与未定义行为
-module: 入门篇
-summary: 先把"变量在哪、指针是什么、为什么 free 之后还会崩"讲透，再动手用 gdb 与 valgrind 看见内存的真实样子。
-minutes: 50
+title: C 语言的核心：内存、指针与未定义行为（手把手）
+module: 基础篇
+summary: 从"指针到底是什么、为什么会段错误"讲起，先讲清栈/堆/静态区与指针的四件事（取值、取址、算术、类型），再动手编译运行、打印地址、做指针运算、踩空指针与越界，最后用 gdb 与 Valgrind 把每一次崩溃定位到行。
+minutes: 130
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 用 `yum groupinstall "Development Tools"`（gcc 4.8，`-std=c11` 部分特性要加 devtoolset），CentOS 8+/Rocky 用 `dnf groupinstall "Development Tools"`（gcc 8+），Ubuntu/Debian 用 `apt install build-essential`。`gdb` 分别是 `yum install gdb` / `dnf install gdb` / `apt install gdb`；Valgrind 分别是 `yum install valgrind` / `dnf install valgrind` / `apt install valgrind`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「c」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| gcc | 4.8+（建议 8+） | 编译 |
+| gdb | 任意 | 调试 |
+| Valgrind | 可选 | 内存检查 |
+| 内存 | ≥ 512MB | |
 
-## 一、先弄懂它是什么
-
-**C 是一门"你几乎能看见内存"的语言**：没有 GC、没有边界检查、没有隐式装箱。它给你两样东西——地址和类型——其余全靠自己守规矩。这一章讲栈与堆、malloc/free 配对、悬垂与二次释放，以及用工具当场定位；数组退化、字符串边界与结构体对齐在数据形状那一章，这里不展开。
-
-```
-变量 = 一块内存 + 一个类型（决定多大、怎么解释里面的位）
-指针 = 一个整数（地址）+ 指向类型（决定解引用读多少字节）
-```
-
-C 的内存 bug 三类，都不是单纯逻辑错：
-
-```
-① 越界：写了不属于你的内存
-② 悬垂：指向的内存已释放或已出作用域
-③ 类型错配：把 int 当 float 解释（未定义行为）
+```bash
+gcc --version | head -1
+gdb --version 2>/dev/null | head -1 || echo "无 gdb"
+valgrind --version 2>/dev/null || echo "无 valgrind（可后装）"
+mkdir -p ~/c-lab && cd ~/c-lab
+# 预期：gcc 版本；gdb 版本或提示；目录建好
 ```
 
-### 内存分区
+### 第 0 步：装齐工具
 
-```
-高地址
-┌──────────────┐
-│   栈 stack    │ 局部变量、调用帧，自动回收，几 MB，向下增长
-├──────────────┤
-│   ↓ 空闲 ↓    │
-├──────────────┤
-│   ↑ 堆 heap ↑ │ malloc 申请，手动 free，向上增长
-├──────────────┤
-│  BSS / Data   │ 未初始化与已初始化全局静态
-├──────────────┤
-│  Text         │ 机器码，只读
-└──────────────┘
-低地址
+```bash
+# 按发行版选一条
+sudo dnf groupinstall -y "Development Tools" 2>/dev/null || sudo apt install -y build-essential
+sudo dnf install -y gdb valgrind 2>/dev/null || sudo apt install -y gdb valgrind
+gcc -dumpversion
+# 预期：4.8 以上（CentOS 7 是 4.8.5）
 ```
 
-这张图解释了所有"为什么"：局部数组太大栈溢出；malloc 的指针出函数还能用是因为在堆上；返回局部变量地址是悬垂指针；字符串常量在只读段改不了。
+**CentOS 7 上 `-std=c17` 报错**：gcc 4.8 只认到 `c11`，本章示例统一用 `-std=c11`。
 
-### 栈与堆的配对责任
+## 一、先弄懂：内存分五段，指针只做四件事
 
-```
-栈：函数进入分配、退出回收，不需要也不能手动 free
-堆：malloc/calloc 申请，必须由明确的所有者 free 一次
-```
+### 进程内存布局
 
-判据：每个堆分配都要能指出谁负责释放；malloc 与 free 必须一一配对，漏 free 是泄漏，多 free 是二次释放。
+| 区 | 放什么 | 谁分配 | 生命周期 |
+| --- | --- | --- | --- |
+| 栈 | 局部变量、参数、返回地址 | 编译器 | 函数进出 |
+| 堆 | `malloc` 出来的 | 手动 | 到 `free` |
+| .bss | 未初始化全局/静态 | 加载器 | 全程 |
+| .data | 已初始化全局/静态 | 加载器 | 全程 |
+| .rodata | 字符串字面量、常量 | 加载器 | 全程（只读） |
 
-### 指针的三种值状态
+**典型段错误来源**：往 `.rodata` 写、解引用空指针、栈越界、`free` 后又用。
 
-```
-有效指针 → 指向你拥有的内存
-NULL     → 明确不指向任何东西，解引用即崩但可判断
-野指针   → 未初始化或已释放，值不确定，最危险，可能"还能用"
-```
+### 指针只做四件事
 
-野指针比 NULL 更可怕：NULL 必崩、能定位；野指针有时正常、有时改坏别人数据，故障点离现场很远。
+| 操作 | 写法 | 含义 |
+| --- | --- | --- |
+| 取址 | `&x` | 得到变量地址 |
+| 解引用 | `*p` | 读写该地址的值 |
+| 算术 | `p + 1` | 前进 `sizeof(*p)` 字节 |
+| 比较 | `p == NULL` | 判空 |
 
-### 悬垂指针与二次释放
+**指针类型决定步长**：`char*` 加 1 走 1 字节，`int*` 加 1 走 4 字节。
 
-```
-use-after-free：free 之后继续读/写原指针
-double free：同一块堆内存 free 两次
-返回栈地址：函数返回后栈帧被复用，内容是垃圾
-```
-
-判据：释放后要么把指针置 NULL 并判空，要么重构所有权；不要留一个"看起来还能用"的旧指针。
-
-### 未定义行为（UB）
-
-越界访问、有符号整数溢出、解引用 NULL、free 两次、读未初始化变量、序列点之间多次修改同一变量，都属 UB。UB 的可怕之处：编译器假设 UB 不会发生并据此优化。`-O2` 下能跑、`-O0` 下崩（或反过来）就是 UB 典型表现，别去调优化等级，去修代码。
-
-### 工具链
-
-```
-gcc -Wall -Wextra -Werror -fsanitize=address,undefined
-valgrind --leak-check=full
-gdb（bt / frame / p / x）
-```
-
-`-fsanitize=address` 性价比最高：在越界、悬垂、二次释放发生的那一刻报错并给调用栈；valgrind 适合查泄漏与未初始化读取，速度慢但覆盖全。
-
-一套合格的 C 内存理解与一套不合格的，差别在分区清楚、配对有数、工具能定位：
-
-- 合格：栈堆分工明确，malloc 有唯一所有者，释放后置 NULL，调试期开 ASan/UBSan。
-- 不合格：返回局部数组地址，free 后继续用，忽略 malloc 返回值，UB 靠换优化等级碰运气。
-
-**底线：堆分配有唯一所有者；free 配对一次；释放后置 NULL 判空；不在栈上放 MB 级数组；调试期开 sanitizer；UB 必须修掉。**
-
-## 二、动手：让内存问题当场暴露
-
-1. 写一段覆盖悬垂读与二次释放的示例：
+### 未定义行为（UB）为什么可怕
 
 ```c
-// demo.c
-#include <stdio.h>  /* printf 观察悬垂读 */
-#include <stdlib.h>
+int a[3];
+a[3] = 1;          // 越界写：UB
+int *p = NULL;
+*p = 1;            // 空指针解引用：UB，通常段错误
+free(p); free(p);  // 双重释放：UB
+```
 
-int *make_array(int n) {
-    int *p = malloc(n * sizeof(int));
-    return p;          /* 堆内存，函数返回后仍有效 */
-}
+**UB 不等于"一定崩溃"**：可能静默改坏别的变量，也可能在换编译器/优化级别后突然崩——所以必须用工具查。
+
+## 二、动手 A：编译、运行、看地址
+
+### 第 1 步：第一个指针程序
+
+```bash
+cat > p1.c <<'EOF'
+#include <stdio.h>
 
 int main(void) {
-    int *a = make_array(4);
-    for (int i = 0; i < 4; i++) a[i] = i;
-    free(a);
-    printf("%d\n", a[0]);   /* 悬垂读 */
-    free(a);                /* 二次释放 */
+    int x = 42;
+    int *p = &x;
+
+    printf("x 的值      = %d\n", x);
+    printf("x 的地址    = %p\n", (void *)&x);
+    printf("p 里存的东西= %p\n", (void *)p);
+    printf("*p 的值     = %d\n", *p);
+    printf("sizeof(int) = %zu\n", sizeof(int));
+    printf("sizeof(int*)= %zu\n", sizeof(int *));
+
+    *p = 100;                 // 通过指针改原变量
+    printf("改完后 x    = %d\n", x);
+
+    int **pp = &p;
+    printf("**pp        = %d\n", **pp);
     return 0;
 }
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O0 p1.c -o p1 && ./p1
+# 预期：x=42；两个地址相同；*p=42；sizeof(int)=4；改完 x=100；**pp=100
 ```
 
-2. 带地址消毒编译并运行：
+**`-Wall -Wextra` 必须加**：不加编译器会放过大量可疑代码。
 
+### 第 2 步：指针算术与数组退化
+
+```bash
+cat > p2.c <<'EOF'
+#include <stdio.h>
+
+int main(void) {
+    int a[5] = {10, 20, 30, 40, 50};
+    int *p = a;              // 数组名退化为首元素地址
+
+    printf("a      = %p\n", (void *)a);
+    printf("&a[0]  = %p\n", (void *)&a[0]);
+    printf("a+1    = %p（差 %ld 字节）\n", (void *)(a + 1), (long)((char *)(a + 1) - (char *)a));
+
+    for (int i = 0; i < 5; i++) {
+        printf("a[%d]=%d  *(p+%d)=%d\n", i, a[i], i, *(p + i));
+    }
+
+    char s[] = "abc";
+    char *q = s;
+    printf("q+1    = %p（差 %ld 字节）\n", (void *)(q + 1), (long)((q + 1) - q));
+
+    printf("元素个数 = %zu\n", sizeof(a) / sizeof(a[0]));
+    return 0;
+}
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O0 p2.c -o p2 && ./p2
+# 预期：a 与 &a[0] 相同；a+1 差 4 字节；q+1 差 1 字节；元素个数=5
 ```
-$ gcc -g -fsanitize=address,undefined -o demo demo.c
-$ ./demo
-ERROR: AddressSanitizer: heap-use-after-free on address 0x602000000010
-    at 0x... in main demo.c:12
-freed by thread T0 here:
-    at 0x... in main demo.c:11
+
+**`sizeof(a)/sizeof(a[0])` 只在数组所在作用域有效**：传进函数后 `a` 退化成指针，`sizeof(a)` 变成 8。
+
+### 第 3 步：踩一次空指针，看它怎么崩
+
+```bash
+cat > crash.c <<'EOF'
+#include <stdio.h>
+
+int main(void) {
+    int *p = NULL;
+    printf("准备解引用空指针\n");
+    fflush(stdout);
+    printf("%d\n", *p);   // 这里崩
+    printf("这行不会执行\n");
+    return 0;
+}
+EOF
+
+gcc -std=c11 -g -O0 crash.c -o crash
+./crash; echo "退出码=$?"
+# 预期：打印"准备解引用空指针"，然后 Segmentation fault，退出码 139
 ```
 
-预期：ASan 在悬垂读那一刻报 `heap-use-after-free`，并给出分配与释放调用栈；紧接着二次释放会再报 `double-free`。这就是"free 之后还崩"的直接答案。
+**退出码 139 = 128 + 11（SIGSEGV）**，记住这个数字，排查脚本里很常见。
 
-3. 用 valgrind 查泄漏与未初始化读取：
+## 三、动手 B：用 gdb 把崩溃定位到行
 
+### 第 1 步：编译带调试信息并进 gdb
+
+```bash
+gcc -std=c11 -g -O0 crash.c -o crash
+gdb -q ./crash <<'EOF'
+run
+bt
+frame 0
+print p
+print *p
+info locals
+quit
+EOF
+# 预期：SIGSEGV 停在 printf 那行；bt 显示 main；p 打印 (int *) 0x0
 ```
-$ valgrind --leak-check=full ./demo
-==12345== Invalid read of size 4
-==12345==    at 0x... in main demo.c:12
-==12345== 4 bytes in 1 blocks are definitely lost in loss record 1
+
+### 第 2 步：一个"不会崩但已越界"的例子
+
+```bash
+cat > ub1.c <<'EOF'
+#include <stdio.h>
+
+int main(void) {
+    int a[3] = {1, 2, 3};
+    int secret = 0xdead;
+
+    a[3] = 999;                  // 越界：写到 secret 上（布局相关）
+    printf("secret = 0x%x\n", secret);
+    printf("a[3]    = %d\n", a[3]);
+    return 0;
+}
+EOF
+
+gcc -std=c11 -g -O0 -fstack-protector-strong ub1.c -o ub1
+./ub1; echo "退出码=$?"
+# 预期：可能打印被改的 secret，也可能 stack smashing detected 后 abort（退出码 134）
 ```
 
-预期：报告无效读与确定泄漏块，给出分配位置；对照每个 malloc 是否有对应 free。
+**同一个越界在不同编译选项下表现不同**——这正是 UB 的特征，也是"本地好好的、线上一上线就崩"的根因。
 
-4. 核对栈空间与大数组：
+### 第 3 步：用 gdb 观察栈帧与变量地址
 
+```bash
+gcc -std=c11 -g -O0 ub1.c -o ub1
+gdb -q ./ub1 <<'EOF'
+break main
+run
+next 4
+print &a[0]
+print &a[2]
+print &secret
+print (char*)&secret - (char*)&a[0]
+continue
+quit
+EOF
+# 预期：能算出 a 与 secret 的地址差；越界位置与 secret 是否相邻一目了然
 ```
-$ ulimit -s
-8192
+
+## 四、动手 C：堆内存与 Valgrind 查漏
+
+### 第 1 步：malloc / free 正确姿势
+
+```bash
+cat > heap.c <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+    size_t n = 5;
+    int *p = malloc(n * sizeof(int));
+    if (p == NULL) {                     // 必须判空
+        fprintf(stderr, "malloc 失败\n");
+        return 1;
+    }
+    for (size_t i = 0; i < n; i++) p[i] = (int)(i + 1) * 10;
+
+    for (size_t i = 0; i < n; i++) printf("%d ", p[i]);
+    printf("\n");
+
+    // 扩容：realloc 一定要用临时变量接
+    int *q = realloc(p, 10 * sizeof(int));
+    if (q == NULL) { free(p); return 1; }
+    p = q;
+    for (size_t i = n; i < 10; i++) p[i] = (int)(i + 1) * 10;
+
+    char *s = strdup("水冰月");
+    printf("%s 长度=%zu\n", s, strlen(s));
+    free(s);
+
+    free(p);
+    p = NULL;                            // 防悬空指针
+    return 0;
+}
+EOF
+
+gcc -std=c11 -Wall -Wextra -g -O0 heap.c -o heap && ./heap
+# 预期：10 20 30 40 50 / 水冰月 长度=9
 ```
 
-预期：栈默认约 8MB；函数里放 MB 级局部数组会 SIGSEGV，这类数据应改堆分配。
+**`realloc` 直接用 `p = realloc(p, ...)` 是经典错误**：失败时原指针丢失，内存泄漏。
 
-**演练要求**：栈堆分工说得清；每个 malloc 能指出 free 所有者；释放后置 NULL 判空；ASan 复现悬垂与二次释放；valgrind 查过泄漏；大数组走堆分配。
+### 第 2 步：故意泄漏与越界，让 Valgrind 抓
 
-## 三、判据表
+```bash
+cat > bad.c <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    int *p = malloc(4 * sizeof(int));
+    p[4] = 1;                  // 越界写
+    printf("p[4]=%d\n", p[4]);
+
+    int *q = malloc(8 * sizeof(int));
+    (void)q;                   // 泄漏：没有 free
+
+    printf("done\n");
+    return 0;
+}
+EOF
+
+gcc -std=c11 -g -O0 bad.c -o bad && ./bad
+# 预期：能跑完（不一定崩）
+```
+
+```bash
+valgrind --leak-check=full --show-leak-kinds=all ./bad 2>&1 | grep -E "Invalid write|definitely lost|ERROR SUMMARY" 
+# 预期：Invalid write of size 4；definitely lost: 32 bytes；ERROR SUMMARY: 2 errors
+```
+
+| Valgrind 关键词 | 含义 | 处置 |
+| --- | --- | --- |
+| `Invalid write/read` | 越界 | 检查下标与分配大小 |
+| `definitely lost` | 泄漏 | 补 `free` |
+| `uninitialised value` | 用了未初始化内存 | 初始化 |
+| `Invalid free` | 重复释放/野指针 | 释放后置 NULL |
+
+### 第 3 步：AddressSanitizer（比 Valgrind 快，编译期插桩）
+
+```bash
+gcc -std=c11 -g -O1 -fsanitize=address,undefined bad.c -o bad_asan
+./bad_asan 2>&1 | head -12
+# 预期：ERROR: AddressSanitizer: heap-buffer-overflow，并给出分配与写入的调用栈
+```
+
+**ASan 报错比 Valgrind 更直观**（直接指到行），但需要重编译；生产排查用 Valgrind，开发自测用 ASan。
+
+### 第 4 步：一个"释放后使用"的完整复现
+
+```bash
+cat > uaf.c <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    int *p = malloc(sizeof(int));
+    *p = 7;
+    free(p);
+    printf("%d\n", *p);        // UAF
+    return 0;
+}
+EOF
+
+gcc -std=c11 -g -O0 -fsanitize=address uaf.c -o uaf
+./uaf 2>&1 | head -8
+# 预期：AddressSanitizer: heap-use-after-free
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 段错误，栈顶在主函数外 | 越界或悬垂写 | ASan 报告与 gdb bt |
-| 程序偶尔算错、位置飘忽 | 野指针或未初始化 | valgrind 与 -Wall 警告 |
-| 只在 -O2 崩 | 未定义行为 | UBSan 定位 UB 点 |
-| 退出码 139 / 134 | 内存错误或二次释放 | ASan 与 MALLOC_CHECK_ |
-| 内存持续上涨 | malloc 未配对 free | valgrind --leak-check=full |
-| 大数组一进函数就崩 | 栈空间不足 | ulimit -s 与是否应堆分配 |
-| 释放后内容偶发正常 | 悬垂指针被复用 | 释放后是否置 NULL |
-| 解引用 NULL 崩溃 | 未判空直接访问 | 指针来源与判空逻辑 |
+| `Segmentation fault`（139） | 空指针/越界/写只读段 | `gdb` + `bt` |
+| `stack smashing detected`（134） | 栈缓冲区溢出 | ASan/Valgrind |
+| 结果随优化级别变化 | 触发了 UB | 降 `-O0` 复现 + ASan |
+| 程序跑久了内存涨 | 泄漏 | `valgrind --leak-check=full` |
+| `double free` | 释放后未置 NULL | 释放即置空 |
+| 指针加法结果不对 | 忘了按类型步长 | `sizeof(*p)` |
+| `sizeof(arr)` 变成 8 | 数组退化为指针 | 传长度参数 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **返回局部数组地址**
-   现象：函数返回后读到的是垃圾值。
-   原因：栈帧退出后被复用，地址已悬垂。
-   怎么避免：堆分配由调用方释放，或由调用方传入缓冲。
+1. **不判 `malloc` 返回值**
+   现象：内存紧张时直接段错误。
+   怎么避免：每次都判 NULL。
 
-2. **free 后继续使用原指针**
-   现象：有时正常、有时改坏相邻数据。
-   原因：悬垂指针指向已释放堆块。
-   怎么避免：释放后置 NULL，使用前判空，理清所有权。
+2. **`realloc` 覆盖原指针**
+   现象：失败即泄漏。
+   怎么避免：临时变量接。
 
-3. **同一块内存 free 两次**
-   现象：堆元数据破坏，崩溃位置飘忽。
-   原因：所有权不清，两条路径各 free 一次。
-   怎么避免：单一所有者释放，free 后置 NULL，避免重复路径。
+3. **释放后不置 NULL**
+   现象：后续误用成 UAF。
+   怎么避免：`free(p); p = NULL;`。
 
-4. **忽略 malloc 返回 NULL**
-   现象：内存紧张时直接崩在解引用上。
-   原因：未检查分配是否成功。
-   怎么避免：malloc/calloc 后判空，失败走错误处理。
+4. **把字符串字面量当地址写**
+   现象：`char *s = "abc"; s[0]='x';` 崩在 `.rodata`。
+   怎么避免：用 `char s[]`。
 
-5. **在栈上放大数组**
-   现象：进函数即 SIGSEGV。
-   原因：局部数组占栈空间，超过栈上限。
-   怎么避免：大缓冲改堆分配，栈上只放小局部变量。
+5. **只测 `-O0` 就算通过**
+   现象：开 `-O2` 行为变了。
+   怎么避免：至少两档优化都跑一次 + ASan。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 编译带 -Wall -Wextra，警告当错误看
-[ ] 调试期开启 -fsanitize=address,undefined
-[ ] 每个 malloc 有唯一所有者并能指出谁 free
-[ ] 释放后置 NULL，解引用前判空
-[ ] 不返回局部变量或数组地址
-[ ] 不在函数里放 MB 级局部数组
-[ ] 字符串与内存操作带显式长度
-[ ] malloc/calloc 检查返回值
-[ ] valgrind 复查泄漏与未初始化读取
-[ ] 未定义行为在源头修掉，不靠优化等级规避
-```
+**要点**
+
+- 内存五段：栈/堆/bss/data/rodata，崩溃先想是哪一段；
+- 指针四件事：取址、解引用、算术、判空；步长由类型决定；
+- UB 的本质是"编译器不保证"，必须靠工具查；
+- 退出码 139 是 SIGSEGV，134 常见于栈保护；
+- 堆内存三铁律：判空、`realloc` 用临时变量、释放置 NULL。
+
+**练习**
+
+1. 编译 `p1.c` 打印 `x` 与 `p` 的地址，确认相同。
+2. 用 `p2.c` 打印 `a+1` 与 `&a[0]` 的字节差，解释为什么是 4。
+3. 让 `crash.c` 崩掉，用 gdb 打出 `bt` 与 `p`。
+4. 用 Valgrind 跑 `bad.c`，抄下 `definitely lost` 字节数并修好它。
+5. 用 `-fsanitize=address` 复现 `uaf.c`，说明 ASan 报告里的三个关键行。
