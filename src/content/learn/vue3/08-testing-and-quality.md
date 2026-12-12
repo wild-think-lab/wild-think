@@ -1,223 +1,464 @@
 ---
-title: 测试与质量：组件测试边界与 e2e 取舍
+title: 测试与质量：组件测试边界与 e2e 取舍（手把手）
 module: 进阶篇
-summary: 按测试金字塔分层：纯函数单测、组件测试边界、异步更新断言，以及 Playwright/Cypress 取舍。
-minutes: 50
+summary: 从"手改了 20 个组件，不知道哪几个还正常"讲起，先讲清测试金字塔在 Vue 项目里怎么落、组件测试的边界是"用户可见行为"、异步更新为什么要 await，再动手用 vitest + @vue/test-utils 写纯函数测试与组件测试、用桩替掉子组件、最后判断哪些流程必须交给 Playwright 做 e2e。
+minutes: 135
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：需要 Node 18+（vitest 2 与 Vite 5/6）。Rocky/CentOS 8+：`dnf module install nodejs:20`；Ubuntu 22.04 自带 Node 12 装不动，需 NodeSource/nvm；Debian 12 自带 Node 18 可用；CentOS 7 必须 NodeSource。e2e 需要下载浏览器二进制，国内网络慢可先只做前两节。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「vue3」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-测试金字塔在 Vue 项目里落成三层：纯逻辑最该测，组件测试次之，e2e 少而精只覆盖关键路径。越往下，执行越快、定位越准、维护成本越低；越往上，越接近真实用户路径，但反馈慢、环境依赖重、用例容易不稳定。把细粒度断言都压到 e2e 层，是测试成本失控的主要原因。这一章讲三层分层、组件测试边界、异步更新断言、e2e 取舍与快照适用边界。纯 JS 单测组织与 mock 在 JavaScript 测试章节，这里聚焦 Vue 组件与端到端。
-
-### 最适合单测的部分
-
-```
-纯函数 / 工具方法      输入确定、输出确定，不需要挂载组件
-composable            直接调用函数，断言返回的状态与方法
-store 的 getter/action 脱离组件实例即可验证
-校验 / 格式化函数      边界值与异常输入逐条覆盖
-```
-
-这些代码不碰 DOM，在 vitest 里毫秒级跑完，是性价比最高的一层；组件测试只补纯函数覆盖不到的渲染与交互部分。
-
-### 组件测试：测行为，不测实现
-
-`@vue/test-utils` 提供两种挂载方式：
-
-| 方式 | 行为 | 适用 |
-| --- | --- | --- |
-| `mount` | 渲染完整父子组件链 | 需要子组件真实交互、验证集成 |
-| `shallowMount` | 子组件打桩为占位 | 专注本组件行为，隔离外部依赖 |
-
-行为断言看用户能感知的东西：可见文本、按钮状态、触发的事件、输入输出；实现断言看内部细节：私有方法被调用几次、内部 class 名、组件实例上的字段。测实现的代价是重构内部结构就大面积变红，测试变成改动的阻力而不是安全网。
-
-### 异步更新必须等刷新
-
-Vue 的视图更新是批量异步的：触发状态变更后，DOM 不会同步刷新。断言更新后的内容前，要 `await nextTick`，或用 `flushPromises` 等待异步链路跑完；事件触发用 `await wrapper.get('button').trigger('click')`。忘记等待，断言读到的还是旧 DOM，表现为偶发失败。
-
-### e2e 的价值与成本
-
-e2e 在真实浏览器里走完跨页流程，覆盖单元和组件测试碰不到的集成裂缝：路由跳转、登录态、表单串联、第三方接入。成本同样明确：用例不稳定即动画、等待时机、测试数据残留，环境依赖重、反馈周期长。因此 e2e 只覆盖关键业务路径，分支细节留给组件测试。
-
-### Playwright 与 Cypress 的取舍
-
-| 维度 | Playwright | Cypress |
-| --- | --- | --- |
-| 浏览器矩阵 | 多浏览器、多引擎 | 以 Chromium 系为主，兼容覆盖有限 |
-| 多标签/跨域 | 支持较好 | 多标签与跨域场景受限 |
-| 网络拦截 | 内置路由拦截能力 | 支持拦截，能力边界不同 |
-| 调试体验 | trace、截图、录屏 | 交互式调试体验成熟 |
-| 并行与规模 | 并行调度能力强 | 中小项目上手快 |
-
-选择判据：需要多浏览器矩阵、多标签流程、强网络隔离时倾向 Playwright；团队规模小、追求开发期快速反馈、流程以单页内交互为主时 Cypress 也够用。具体能力以当前版本文档为准。
-
-### 快照测试什么时候害人
-
-快照适合结构稳定的展示组件：渲染结果长期不变，改动会被快照差异拦下。组件样式、文案、布局频繁变动时，快照会产生大量误报，团队逐渐忽略快照差异；给易变组件存过大快照，等于把测试变成维护负担。
-
-三条判据：组件测试的隔离需要决定 mount 还是 shallowMount，子组件本身有测试覆盖时优先打桩；e2e 断言走语义选择器即 role、label、文本，不要绑死 class 和 DOM 层级；时间、随机数、外部请求在测试里必须固定或 mock，否则用例结果不可复现。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 说明 |
 | --- | --- |
-| 单元测试 | 纯函数、composable、store、工具方法，数量最多 |
-| 组件测试 | 单个组件的行为与事件，数量中等 |
-| e2e | 跨页流程真实浏览器，数量最少 |
-| mount | 渲染完整父子组件链 |
-| shallowMount | 子组件打桩占位，隔离外部依赖 |
-| nextTick | 等待 Vue 批量异步视图刷新 |
-| 语义选择器 | 按 role、label、文本定位元素 |
-| 快照 | 渲染结果基线，差异拦下结构改动 |
+| Vue 3 项目 | 见第 1 章第 0 步 |
+| vitest / @vue/test-utils / jsdom | 本章安装 |
 
-合格测试分层与成本失控的差别在层级配比、行为断言、异步等待、e2e 范围、选择器稳定：
+```bash
+cd ~/vue-lab/reactive-demo 2>/dev/null || { echo "先按第 1 章建项目"; exit 1; }
+npm i -D vitest@2 @vue/test-utils@2 jsdom @vitejs/plugin-vue > /dev/null 2>&1
+npx vitest --version
+node -e "console.log('test-utils:', require('./node_modules/@vue/test-utils/package.json').version)"
+# 预期：2.x.x 与 2.x.x
+```
 
-- 合格：纯逻辑优先单测，组件测行为与事件，异步先刷新再断言，e2e 只走关键路径用语义选择器，外部依赖固定或 mock。
-- 不合格：断言私有方法实现，忘记 await 异步触发，e2e 铺得过细，固定 sleep 等待，给易变大组件存快照。
+## 一、先弄懂：金字塔与"测什么"
 
-**底线：金字塔底层单测最多、e2e 最少；组件测试 mount/shallowMount 按隔离需要选；断言可见文本、事件、URL 而非内部实现；异步更新先 nextTick 或 flushPromises；e2e 只覆盖关键路径用语义选择器；时间随机数请求固定或 mock；快照只留稳定展示组件。**
+### 三层分工
 
-## 二、动手：给带 props 与 emit 的组件写 vitest 用例，再写一条 Playwright 登录流程骨架
+| 层 | 测什么 | 工具 | 数量 |
+| --- | --- | --- | --- |
+| 单元 | 纯函数、规则、工具 | vitest | 最多 |
+| 组件 | 渲染结果、交互、emit | @vue/test-utils | 中等 |
+| e2e | 真实浏览器里的关键流程 | Playwright | 最少（3–10 条） |
 
-1. 被测组件：
+### 组件测试的边界
 
-```vue
-<!-- components/CounterButton.vue -->
+| 该断言 | 不该断言 |
+| --- | --- |
+| 文本/可见元素 | 内部 `ref` 的名字 |
+| 点击后 emit 的参数 | 私有方法是否被调用 |
+| 禁用态、错误提示 | CSS 具体颜色值 |
+| 条件渲染的分支 | 组件内部实现顺序 |
+
+**一句话**：断言"用户能感知到的东西"。
+
+### 为什么必须 await
+
+| 动作 | 为什么要 await |
+| --- | --- |
+| 改 props / 触事件 | DOM 更新在微任务里 |
+| `setValue` | 同上 |
+| 异步接口返回 | 要用 `flushPromises` 清微任务 |
+
+## 二、动手 A：纯函数测试（最快见效）
+
+### 第 1 步：被测规则
+
+```bash
+mkdir -p tests
+cat > src/forms/rules.js <<'EOF'
+export const rules = {
+  username(v) {
+    if (!v) return '用户名必填';
+    if (!/^[a-zA-Z][a-zA-Z0-9_]{3,15}$/.test(v)) return '字母开头，4–16 位字母数字下划线';
+    return '';
+  },
+  age(v) {
+    if (v === '' || v == null) return '年龄必填';
+    const n = Number(v);
+    if (!Number.isInteger(n)) return '必须是整数';
+    if (n < 18 || n > 120) return '需在 18–120 之间';
+    return '';
+  },
+};
+
+export function summarize(errors) {
+  const list = Object.entries(errors).filter(([, v]) => v);
+  return { count: list.length, first: list[0] ? list[0][0] : null };
+}
+EOF
+
+cat > tests/rules.test.js <<'EOF'
+import { describe, it, expect } from 'vitest';
+import { rules, summarize } from '../src/forms/rules.js';
+
+describe('rules.username', () => {
+  it('合法', () => {
+    expect(rules.username('shuiyamei')).toBe('');
+  });
+  it.each([
+    ['', '用户名必填'],
+    ['1abc', '字母开头，4–16 位字母数字下划线'],
+    ['ab', '字母开头，4–16 位字母数字下划线'],
+    ['a'.repeat(17), '字母开头，4–16 位字母数字下划线'],
+  ])('非法 %s', (input, msg) => {
+    expect(rules.username(input)).toBe(msg);
+  });
+});
+
+describe('rules.age', () => {
+  it('边界 18 与 120 通过', () => {
+    expect(rules.age(18)).toBe('');
+    expect(rules.age(120)).toBe('');
+  });
+  it('17 与 121 不通过', () => {
+    expect(rules.age(17)).toBe('需在 18–120 之间');
+    expect(rules.age(121)).toBe('需在 18–120 之间');
+  });
+  it('小数不通过', () => {
+    expect(rules.age(18.5)).toBe('必须是整数');
+  });
+  it('空值必填', () => {
+    expect(rules.age('')).toBe('年龄必填');
+  });
+});
+
+describe('summarize', () => {
+  it('统计并取第一个字段', () => {
+    expect(summarize({ a: 'x', b: '', c: 'y' })).toEqual({ count: 2, first: 'a' });
+  });
+  it('全空返回 0', () => {
+    expect(summarize({ a: '', b: '' })).toEqual({ count: 0, first: null });
+  });
+});
+EOF
+npx vitest run tests/rules.test.js 2>&1 | tail -8
+# 预期：Tests 9 passed（it.each 会展开成多条）
+```
+
+## 三、动手 B：组件测试
+
+### 第 1 步：配置 vitest（jsdom 环境）
+
+```bash
+cat > vitest.config.js <<'EOF'
+import { defineConfig } from 'vitest/config';
+import vue from '@vitejs/plugin-vue';
+
+export default defineConfig({
+  plugins: [vue()],
+  test: {
+    environment: 'jsdom',
+    include: ['tests/**/*.test.js'],
+    globals: false,
+    restoreMocks: true,
+  },
+});
+EOF
+
+cat > src/components/Counter.vue <<'EOF'
+<template>
+  <div class="counter">
+    <button data-test="dec" :disabled="n <= min" @click="change(-step)">-</button>
+    <span data-test="value">{{ n }}</span>
+    <button data-test="inc" :disabled="n >= max" @click="change(step)">+</button>
+    <p v-if="n >= max" class="warn">已到上限</p>
+  </div>
+</template>
+
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, watch } from 'vue';
 
 const props = defineProps({
-  initial: { type: Number, default: 0 },
-})
-const emit = defineEmits(['change'])
+  modelValue: { type: Number, default: 0 },
+  min: { type: Number, default: 0 },
+  max: { type: Number, default: 10 },
+  step: { type: Number, default: 1 },
+});
+const emit = defineEmits(['update:modelValue', 'reach-max']);
 
-const count = ref(props.initial)
-const label = computed(() => `当前计数：${count.value}`)
+const n = ref(props.modelValue);
 
-function increment() {
-  count.value += 1
-  emit('change', count.value)
+watch(() => props.modelValue, (v) => { n.value = v; });
+
+function change(delta) {
+  const next = Math.min(props.max, Math.max(props.min, n.value + delta));
+  n.value = next;
+  emit('update:modelValue', next);
+  if (next >= props.max) emit('reach-max', next);
 }
 </script>
 
-<template>
-  <p>{{ label }}</p>
-  <button type="button" @click="increment">加一</button>
-</template>
+<style scoped>
+.counter { display: flex; gap: 8px; align-items: center; font-family: system-ui; }
+.warn { color: #ff8a3d; }
+</style>
+EOF
+echo ok
+# 预期：配置与组件写入
 ```
 
-2. 组件测试用例：
-
-```js
-// components/CounterButton.spec.js
-import { describe, it, expect } from 'vitest'
-import { mount } from '@vue/test-utils'
-import CounterButton from '@/components/CounterButton.vue'
-
-describe('CounterButton', () => {
-  it('初始展示 props 传入的计数', () => {
-    const wrapper = mount(CounterButton, { props: { initial: 3 } })
-    expect(wrapper.text()).toContain('当前计数：3')
-  })
-
-  it('点击后计数加一并触发 change 事件', async () => {
-    const wrapper = mount(CounterButton, { props: { initial: 0 } })
-
-    await wrapper.get('button').trigger('click')
-
-    expect(wrapper.text()).toContain('当前计数：1')
-    expect(wrapper.emitted('change')).toEqual([[1]])
-  })
-})
-```
-
-3. Playwright 登录流程骨架：
-
-```js
-// tests/login.spec.js（Playwright 骨架，地址为文档保留占位）
-import { test, expect } from '@playwright/test'
-
-test('登录成功后进入控制台首页', async ({ page }) => {
-  await page.goto('https://app.lab/login')
-
-  await page.getByLabel('用户名').fill('demo')
-  await page.getByLabel('密码').fill('secret')
-  await page.getByRole('button', { name: '登录' }).click()
-
-  await expect(page).toHaveURL(/dashboard/)
-  await expect(page.getByRole('heading', { name: '控制台' })).toBeVisible()
-})
-```
-
-4. 安装依赖并运行：
+### 第 2 步：写组件测试（渲染、交互、emit、边界）
 
 ```bash
-npm install -D vitest @vue/test-utils @playwright/test
-npx playwright install
-npx vitest run
-npx playwright test
+cat > tests/Counter.test.js <<'EOF'
+import { describe, it, expect } from 'vitest';
+import { mount } from '@vue/test-utils';
+import Counter from '../src/components/Counter.vue';
+
+describe('Counter', () => {
+  it('默认渲染 modelValue', () => {
+    const w = mount(Counter, { props: { modelValue: 3 } });
+    expect(w.get('[data-test="value"]').text()).toBe('3');
+  });
+
+  it('点 + 后 emit 新值', async () => {
+    const w = mount(Counter, { props: { modelValue: 3, step: 2 } });
+    await w.get('[data-test="inc"]').trigger('click');
+    expect(w.emitted('update:modelValue')[0]).toEqual([5]);
+    expect(w.get('[data-test="value"]').text()).toBe('5');   // 本地状态也更新
+  });
+
+  it('到上限时按钮禁用并 emit reach-max', async () => {
+    const w = mount(Counter, { props: { modelValue: 9, max: 10 } });
+    await w.get('[data-test="inc"]').trigger('click');
+    expect(w.emitted('reach-max')[0]).toEqual([10]);
+    expect(w.get('[data-test="inc"]').attributes('disabled')).toBeDefined();
+    expect(w.text()).toContain('已到上限');
+  });
+
+  it('到下限时减号禁用', () => {
+    const w = mount(Counter, { props: { modelValue: 0, min: 0 } });
+    expect(w.get('[data-test="dec"]').attributes('disabled')).toBeDefined();
+  });
+
+  it('props 变化会同步到内部', async () => {
+    const w = mount(Counter, { props: { modelValue: 1 } });
+    await w.setProps({ modelValue: 7 });
+    expect(w.get('[data-test="value"]').text()).toBe('7');
+  });
+
+  it('不越界：min 为 2 时点减号停在 2', async () => {
+    const w = mount(Counter, { props: { modelValue: 2, min: 2 } });
+    await w.get('[data-test="dec"]').trigger('click');   // 按钮禁用，trigger 无效
+    expect(w.get('[data-test="value"]').text()).toBe('2');
+  });
+});
+EOF
+npx vitest run tests/Counter.test.js 2>&1 | tail -10
+# 预期：6 passed
 ```
 
-## 三、判据表
+### 第 3 步：异步组件与桩（stub）
+
+```bash
+cat > src/components/UserCard.vue <<'EOF'
+<template>
+  <article class="card">
+    <h3>{{ user?.name || '加载中...' }}</h3>
+    <Avatar :src="user?.avatar" />
+    <button @click="load">刷新</button>
+  </article>
+</template>
+
+<script setup>
+import { ref } from 'vue';
+import Avatar from './Avatar.vue';
+
+const user = ref(null);
+
+async function load() {
+  user.value = null;
+  await new Promise((r) => setTimeout(r, 100));
+  user.value = { name: '水冰月', avatar: '/a.png' };
+}
+</script>
+
+<style scoped>
+.card { background: #1b1f27; color: #e6e8ee; padding: 12px; border-radius: 8px; font-family: system-ui; }
+</style>
+EOF
+
+cat > src/components/Avatar.vue <<'EOF'
+<template>
+  <img :src="src" alt="avatar" class="avatar" />
+</template>
+
+<script setup>
+defineProps({ src: { type: String, default: '' } });
+</script>
+
+<style scoped>.avatar { width: 32px; height: 32px; border-radius: 50%; }</style>
+EOF
+
+cat > tests/UserCard.test.js <<'EOF'
+import { describe, it, expect } from 'vitest';
+import { mount, flushPromises } from '@vue/test-utils';
+import UserCard from '../src/components/UserCard.vue';
+
+describe('UserCard', () => {
+  it('初始显示加载中', () => {
+    const w = mount(UserCard, { global: { stubs: { Avatar: true } } });
+    expect(w.text()).toContain('加载中');
+  });
+
+  it('点刷新后显示用户名（用桩替掉 Avatar）', async () => {
+    const w = mount(UserCard, { global: { stubs: { Avatar: true } } });
+
+    await w.get('button').trigger('click');
+    expect(w.text()).toContain('加载中');          // 还没到点
+
+    await flushPromises();                          // 等 100ms 定时器触发的 promise
+    await new Promise((r) => setTimeout(r, 120));   // 定时器是真实的，这里真的等
+    await w.vm.$nextTick();
+
+    expect(w.text()).toContain('水冰月');
+    expect(w.findComponent({ name: 'Avatar' }).exists()).toBe(false);   // 桩被使用
+  });
+
+  it('用假实现替掉 Avatar 并断言 props', () => {
+    const w = mount(UserCard, {
+      global: {
+        stubs: {
+          Avatar: { props: ['src'], template: '<i class="fake-avatar" :data-src="src" />' },
+        },
+      },
+    });
+    expect(w.find('.fake-avatar').exists()).toBe(true);
+  });
+});
+EOF
+npx vitest run tests/UserCard.test.js 2>&1 | tail -10
+# 预期：3 passed
+```
+
+| 手段 | 用途 |
+| --- | --- |
+| `stubs: { 组件: true }` | 完全替掉，不渲染 |
+| `stubs: { 组件: {template} }` | 用轻量模板替换 |
+| `flushPromises()` | 清空微任务队列 |
+| 真实定时器 | 需要 `setTimeout` 真的走 |
+
+## 四、动手 C：什么时候必须上 e2e
+
+### 第 1 步：判断表
+
+| 场景 | 组件测试够吗 | 要 e2e 吗 |
+| --- | --- | --- |
+| 表单校验规则 | 够 | 不用 |
+| 路由跳转 + 守卫 | 勉强 | **要** |
+| 登录 → 下单 → 支付 | 不够 | **必须** |
+| 文件上传、拖拽 | 不够 | 要 |
+| 跨域、cookie、重定向 | 不行 | **必须** |
+| 视觉回归 | 不行 | 要（截图对比） |
+
+### 第 2 步：Playwright 最小可用流程
+
+```bash
+npm i -D @playwright/test > /dev/null 2>&1
+npx playwright install chromium 2>&1 | tail -3
+# 预期：下载 chromium（国内网络慢可跳过，改用已有 Chrome：channel: 'chrome'）
+```
+
+```bash
+cat > playwright.config.js <<'EOF'
+import { defineConfig } from '@playwright/test';
+
+export default defineConfig({
+  testDir: 'e2e',
+  use: {
+    baseURL: 'http://127.0.0.1:4173',
+    channel: 'chrome',        // 用本机 Chrome，省一次下载
+    trace: 'on-first-retry',
+  },
+  webServer: {
+    command: 'npx vite preview --port 4173',
+    url: 'http://127.0.0.1:4173',
+    reuseExistingServer: true,
+    timeout: 60000,
+  },
+});
+EOF
+
+mkdir -p e2e
+cat > e2e/smoke.spec.js <<'EOF'
+import { test, expect } from '@playwright/test';
+
+test('首页可打开并渲染出导航', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('nav')).toBeVisible();
+});
+
+test('深链刷新不 404（SPA 回退生效）', async ({ page }) => {
+  const res = await page.goto('/user/1');
+  expect(res.status()).toBeLessThan(400);
+  await expect(page.locator('h2')).toContainText('用户详情');
+});
+EOF
+head -6 playwright.config.js
+# 预期：打印配置头部（真正运行需先 npm run build）
+```
+
+```bash
+npm run build > build.log 2>&1 && npx playwright test 2>&1 | tail -10
+# 预期：2 passed（若本机无 Chrome，把 channel 改成 'chromium' 并安装）
+```
+
+### 第 3 步：质量闸门放在哪
+
+| 阶段 | 跑什么 | 时长目标 |
+| --- | --- | --- |
+| 提交前（本地） | 单元 + 组件 | < 10s |
+| PR | 单元 + 组件 + 构建 | < 3min |
+| 合并后 | e2e 冒烟 3–5 条 | < 5min |
+| 发布前 | e2e 全量 + 视觉回归 | 可长 |
+
+```bash
+npx vitest run 2>&1 | tail -6
+# 预期：所有测试文件通过
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 断言读到旧 DOM、测试偶发失败 | 未等待异步更新 | 是否 await nextTick 或 flushPromises |
-| 子组件报错连带本组件测试挂掉 | 未隔离子组件 | 该用例是否改 shallowMount |
-| 重构内部方法名后测试大面积变红 | 测试耦合实现而非行为 | 断言的是私有方法还是可见输出 |
-| e2e 偶发失败重试就通过 | 等待时机、动画或数据未稳定 | 是否用显式可见性断言代替固定 sleep |
-| 快照每次都产生差异 | 测了易变组件或快照过大 | 该组件是否适合存快照 |
-| 测试结果受接口或时间影响 | 外部请求、时间、随机数未固定 | 是否 mock 请求并固定时间 |
-| 用例找不到元素 | 选择器绑死 class 或层级 | 是否改用 role、label、文本语义选择器 |
+| 断言 DOM 没更新 | 忘了 `await trigger` | 加 await |
+| `emitted()` 为空 | 事件名拼错 | 对照 `defineEmits` |
+| 异步组件一直"加载中" | 定时器没等 | `flushPromises` + 延时 |
+| 桩没生效 | 组件是 `<script setup>` 且名字大小写不同 | 用 `findComponent({name})` 核对 |
+| e2e 深层路由 404 | preview 前没 build 或没回退 | 先 `npm run build` |
+| CI 偶发红 | 真实定时器/网络 | 冻结时间、禁网 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **在组件测试里断言内部私有方法调用次数**
-   现象：重构内部方法名后测试大面积变红。
-   原因：测试耦合实现而非对外行为。
-   怎么避免：断言可见文本、事件、URL 等对外行为与事件。
+1. **断言 CSS 颜色/像素**
+   现象：改主题就红一片。
+   怎么避免：断言语义（禁用、可见、文本）。
 
-2. **忘记 await 异步触发就断言**
-   现象：DOM 还没刷新，读到旧状态，用例时过时不过。
-   原因：未等待 Vue 批量异步更新。
-   怎么避免：触发后 await nextTick 或 flushPromises 再断言。
+2. **不 await 就断言**
+   现象：时过时不过。
+   怎么避免：所有 `trigger`/`setProps` 都 await。
 
-3. **e2e 铺得过细，所有分支都走浏览器**
-   现象：反馈慢、维护重，用例不稳定。
-   原因：细粒度断言压到 e2e 层。
-   怎么避免：分支细节下沉到组件测试，e2e 只覆盖关键路径。
+3. **测试里用真实网络**
+   现象：CI 无网必红。
+   怎么避免：桩掉请求或 MSW。
 
-4. **用固定 sleep 等待代替显式断言**
-   现象：环境一慢就失败，重试才通过。
-   原因：等待时机写死，未等元素可见或状态稳定。
-   怎么避免：等待元素可见或状态稳定，不用固定 sleep。
+4. **一个 e2e 覆盖全部流程**
+   现象：一处改动全红，难定位。
+   怎么避免：按用户旅程拆小。
 
-5. **给频繁改动的大组件存快照**
-   现象：快照差异淹没真正的回归告警。
-   原因：易变组件快照过大，团队逐渐忽略差异。
-   怎么避免：快照只保留结构稳定的展示组件。
+5. **只测 happy path**
+   现象：线上炸在错误分支。
+   怎么避免：每个组件至少一条错误/边界用例。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 纯函数、composable、store 优先写单元测试
-[ ] 组件测试按隔离需要选择 mount 或 shallowMount
-[ ] 异步更新前 await nextTick 或 flushPromises
-[ ] 断言行为（文本、事件、URL），不断言内部实现
-[ ] e2e 只覆盖关键业务路径，使用语义选择器
-[ ] 外部依赖、时间、随机数在测试中固定或 mock
-[ ] 快照只用于结构稳定的展示组件
-[ ] 能按浏览器矩阵、多标签、网络拦截取舍 Playwright 与 Cypress
-[ ] 知道子组件已有测试覆盖时优先打桩隔离
-[ ] 有练习组件，敢写 props 渲染与 emit 事件两类用例
-```
+**要点**
+
+- 三层金字塔：单元最多、组件居中、e2e 精挑；
+- 组件测试只断言用户可见行为；
+- 一切 DOM 更新都要 await；
+- 异步用 `flushPromises`，子组件用桩隔离；
+- 路由守卫、登录、跨域、上传必须 e2e。
+
+**练习**
+
+1. 给 `rules.username` 加"不能全数字"规则，先写红再写实现。
+2. 给 `Counter` 加 `data-test="reset"`，写一条"点了回 0"的用例。
+3. 用自定义桩替掉 `Avatar`，断言拿到的 `src` 是 `/a.png`。
+4. 写一条 e2e：从首页点"用户 1"，断言 URL 与标题都正确。
+5. 把 `vitest.config.js` 的 `environment` 改成 `node`，观察组件测试怎么报错（理解为什么需要 jsdom）。

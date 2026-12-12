@@ -1,202 +1,521 @@
 ---
-title: 组合式 API 进阶：composable、清理与依赖注入
+title: 组合式 API 进阶：composable、清理与依赖注入（手把手）
 module: 进阶篇
-summary: 讲清 composable 本质、ref 解构丢响应式、副作用清理时机与 provide/inject 的使用边界。
-minutes: 50
+summary: 从"三个页面都写了同一段请求+loading+error 逻辑，改一处要改三遍"讲起，先讲清 composable 就是"用函数封装响应式状态"、副作用的清理时机、生命周期钩子必须同步调用，再动手抽一个可复用的 useFetch、处理组件卸载时的取消、用 inject 做依赖替换（便于测试）。
+minutes: 125
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：需要 Node 18+（Vite 5/6）与已有 Vue 3 项目；示例需要一个假接口，可用 `python3 -m http.server` 或 Node 起（Rocky `dnf install python3`、Ubuntu/Debian `apt install python3`、CentOS 7 需单独装）。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「vue3」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+| 项目 | 说明 |
+| --- | --- |
+| Vue 3 项目 | 见第 1 章第 0 步 |
+| 假接口 | 可选，用延时 Promise 代替也行 |
 
-## 一、先弄懂它是什么
-
-把 composable 想成可复用的功能套件：把一段带状态与副作用的逻辑从组件里抽出来，像搭积木一样在多个组件里拼装；套件要用完拆干净，留下的定时器、监听、订阅都要回收。依赖注入则是跨层级传递共享上下文，避免一层一层 props 透传。
-
-一句话定义：本章讲 composable 抽离判据与返回约定、`onScopeDispose`/`onUnmounted` 清理副作用、`provide/inject` 的 key 设计与默认值、`shallowRef` 与响应式开销、composable 内异步与取消、测试方式。边界：不讲响应式系统底层实现。
-
-### composable 的本质与抽离判据
-
-composable 是一个函数，内部用响应式状态与生命周期钩子封装可复用逻辑，返回状态与操作方法。抽离判据：同一逻辑在两个以上组件出现，或组件内状态与副作用复杂到影响可读性；只是单次使用的局部变量不必硬抽。命名以 `use` 开头，函数内建立的状态随调用独立，多次调用互不串扰。抽离后组件只负责视图与调用，逻辑集中在 composable 里便于测试与复用。
-
-### 返回约定与响应式保持
-
-composable 返回响应式引用或方法，不要把 ref 直接解构出去——解构会丢掉响应式，需要保持响应式时返回 ref 本身，或用 `toRefs` 拆包。返回值命名清晰：状态用名词，操作用动词。内部状态不对外暴露可变引用让外部随意改，暴露必要的方法封装变更。组合多个 composable 时，依赖关系在函数内组装，组件只调顶层入口。
-
-### 副作用清理时机
-
-定时器、事件监听、订阅、连接这类副作用必须在作用域结束时回收。`onUnmounted` 在组件卸载时清理；`onScopeDispose` 在 effect scope 结束时触发，适用于独立 composable 与被多次调用的场景。清理动作要幂等：重复解绑、停止定时不会报错。监听窗口大小、鼠标位置这类全局事件，组件销毁后不摘除会持续触发回调，造成内存泄漏与逻辑串扰。
-
-### provide/inject 的 key 与默认值
-
-`provide` 把依赖提供给后代，`inject` 跨层级取用，省去 props 逐层透传。key 用独立常量或符号定义，避免字符串重名冲突；inject 给默认值与类型约定，缺提供者时回退到默认实现。provide 的值若需响应式，提供 ref 或 computed，不要提供普通对象后指望深层响应。依赖注入适合主题、配置、服务实例这类跨层共享；强耦合的显式 props 仍比隐式 inject 更易追踪。
-
-### shallowRef 与响应式开销
-
-`ref` 对对象做深度响应式代理，`shallowRef` 只在 `.value` 替换时触发，内部属性变化不触发。大对象、表格数据、外部库实例用 `shallowRef` 可避免深度代理的开销；需要改内部属性时手动触发 `.value` 替换。响应式不是越深越好：深层代理在大对象上有遍历与代理成本，按数据规模选择 ref 与 shallowRef。`reactive` 适合对象整体，`shallowRef` 适合大块只读或外部管理的数据。
-
-### 异步、取消与测试方式
-
-composable 内的异步要处理取消：组件卸载后回调不应再写状态，用取消标记或 AbortController 在清理时中止。异步竞态按最新一次结果处理，过期响应丢弃。测试 composable 时在独立作用域调用，断言返回状态与方法行为，模拟定时器与事件；清理钩子在测试结束触发，验证无残留监听。可复用逻辑脱离组件后，测试面更集中，不必挂载完整组件。
-
-## 二、动手：useMouse、useInterval 与一个故意泄漏的对照版
-
-1. 写一个鼠标位置 composable：
-
-监听全局 mousemove，返回坐标，卸载时摘除监听。
-
-```js
-import { ref, onScopeDispose } from 'vue'
-
-export function useMouse() {
-  const x = ref(0)
-  const y = ref(0)
-  function onMove(e) { x.value = e.clientX; y.value = e.clientY }
-  window.addEventListener('mousemove', onMove)
-  onScopeDispose(() => window.removeEventListener('mousemove', onMove))
-  return { x, y }
+```bash
+cd ~/vue-lab/reactive-demo 2>/dev/null || { echo "先按第 1 章建项目"; exit 1; }
+curl -s -o /dev/null -w 'dev=%{http_code}\n' http://localhost:5173/ || {
+  npm run dev > dev.log 2>&1 & sleep 4; curl -s -o /dev/null -w 'dev=%{http_code}\n' http://localhost:5173/
 }
+# 预期：dev=200
 ```
 
-```vue
+## 一、先弄懂：composable 到底是个什么
+
+### 三个事实
+
+| 事实 | 说明 |
+| --- | --- |
+| 它就是普通函数 | 内部用 `ref`/`computed`/生命周期钩子 |
+| 每次调用各有一份状态 | 不在函数外共享变量 |
+| 必须在 `setup` 期间同步调用 | 否则生命周期钩子挂不上 |
+
+### 清理时机表
+
+| 副作用 | 什么时候清 |
+| --- | --- |
+| `setInterval` | `onUnmounted` / `onScopeDispose` |
+| 事件监听 | 同上，或用 `AbortSignal` |
+| 进行中的请求 | `AbortController` + 卸载时 abort |
+| `watch` | 组件销毁自动停；在 effectScope 外要手动 |
+
+### inject 的价值不只是"跨层传值"
+
+| 用途 | 好处 |
+| --- | --- |
+| 提供 API 客户端 | 测试时注入假实现 |
+| 提供 clock/now 函数 | 测时间相关逻辑 |
+| 提供配置 | 一个应用多实例不同配置 |
+
+## 二、动手 A：把重复逻辑抽成 useFetch
+
+### 第 1 步：先看"重复三遍"的原样
+
+```bash
+mkdir -p src/composables src/components
+cat > src/components/PageRaw.vue <<'EOF'
+<template>
+  <div class="box">
+    <h2>每页都重复的写法</h2>
+    <p v-if="loading">加载中...</p>
+    <p v-else-if="error" class="err">{{ error }}</p>
+    <ul v-else><li v-for="it in data" :key="it">{{ it }}</li></ul>
+    <button @click="load">重新加载</button>
+  </div>
+</template>
+
 <script setup>
-const { x, y } = useMouse()
+import { ref, onMounted } from 'vue';
+
+const data = ref([]);
+const loading = ref(false);
+const error = ref('');
+
+async function load() {
+  loading.value = true; error.value = '';
+  try {
+    await new Promise((r) => setTimeout(r, 600));
+    data.value = ['水冰月', '水野亚美', '火野丽'];
+  } catch (e) {
+    error.value = e.message;
+  } finally {
+    loading.value = false;
+  }
+}
+
+onMounted(load);
 </script>
+
+<style scoped>
+.box { background: #1b1f27; padding: 16px; border-radius: 10px; font-family: system-ui; color: #e6e8ee; }
+.err { color: #ff6b6b; }
+button { font: inherit; padding: 6px 12px; border: 0; border-radius: 6px; background: #ff8a3d; cursor: pointer; }
+</style>
+EOF
+echo ok
+# 预期：写入反例组件
 ```
 
-监听在作用域结束时摘除；多次调用各自独立，坐标不串扰。
+### 第 2 步：抽成 composable
 
-2. 写一个定时计数 composable：
+```bash
+cat > src/composables/useAsync.js <<'EOF'
+import { ref, shallowRef, onScopeDispose } from 'vue';
 
-用 interval 周期更新计数，清理时停止定时器。
+/**
+ * 把"loading / error / data / 重试 / 卸载取消"封装一次
+ * @param {(signal: AbortSignal) => Promise<any>} task
+ * @param {{ immediate?: boolean }} options
+ */
+export function useAsync(task, options = {}) {
+  const { immediate = true } = options;
 
-```js
-import { ref, onScopeDispose } from 'vue'
+  const data = shallowRef(null);
+  const loading = ref(false);
+  const error = ref('');
+  const lastAt = ref(0);
+  const count = ref(0);
 
-export function useInterval(step = 1000) {
-  const count = ref(0)
-  const timer = setInterval(() => { count.value++ }, step)
-  onScopeDispose(() => clearInterval(timer))
-  return { count }
+  let ctrl = null;
+
+  async function run() {
+    if (ctrl) ctrl.abort();              // 上一次没结束就取消，避免竞态
+    ctrl = new AbortController();
+    const my = ++count;
+
+    loading.value = true;
+    error.value = '';
+    try {
+      const result = await task(ctrl.signal);
+      if (my !== count) return;          // 有更新的请求，丢弃本次结果
+      data.value = result;
+      lastAt.value = Date.now();
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+      error.value = e.message || String(e);
+    } finally {
+      if (my === count) loading.value = false;
+    }
+  }
+
+  onScopeDispose(() => { if (ctrl) ctrl.abort(); });   // 组件卸载自动取消
+
+  if (immediate) run();
+
+  return { data, loading, error, lastAt, run };
 }
+EOF
+
+cat > src/components/PageA.vue <<'EOF'
+<template>
+  <div class="box">
+    <h2>抽成 composable 之后</h2>
+    <p v-if="loading">加载中...</p>
+    <p v-else-if="error" class="err">{{ error }}</p>
+    <ul v-else><li v-for="it in data" :key="it">{{ it }}</li></ul>
+    <p class="meta">最近一次成功：{{ lastAt ? new Date(lastAt).toLocaleTimeString() : '—' }}</p>
+    <button @click="run">重新加载</button>
+    <button @click="fail">制造一次失败</button>
+  </div>
+</template>
+
+<script setup>
+import { useAsync } from '../composables/useAsync.js';
+
+let shouldFail = false;
+
+const { data, loading, error, lastAt, run } = useAsync(
+  async (signal) => {
+    await new Promise((r) => setTimeout(r, 600));
+    if (signal.aborted) throw new DOMException('取消', 'AbortError');
+    if (shouldFail) throw new Error('接口 500：模拟失败');
+    return ['水冰月', '水野亚美', '火野丽'];
+  },
+  { immediate: true }
+);
+
+function fail() { shouldFail = true; run(); }
+</script>
+
+<style scoped>
+.box { background: #1b1f27; padding: 16px; border-radius: 10px; font-family: system-ui; color: #e6e8ee; }
+.err { color: #ff6b6b; }
+.meta { color: #9aa4b2; font-size: 13px; }
+button { font: inherit; padding: 6px 12px; margin-right: 8px; border: 0; border-radius: 6px; background: #ff8a3d; cursor: pointer; }
+</style>
+EOF
+echo ok
+# 预期：composable 与使用方写入
 ```
 
-清理动作幂等；组件卸载后定时器不再触发回调。
+### 第 3 步：验证三件事
 
-3. 对照一个故意泄漏的版本：
+| 验证点 | 操作 | 预期 |
+| --- | --- | --- |
+| 状态互不共享 | 同页放两个 `PageA` | 各自 loading 互不影响 |
+| 卸载自动取消 | 切走路由再切回 | 不报错、不警告 |
+| 连点不竞态 | 快速点"重新加载"5 次 | 只渲染最后一次结果 |
 
-只加监听不清理，观察反复挂载卸载后回调累积。
+```bash
+cat > src/components/TwoInstances.vue <<'EOF'
+<template>
+  <div>
+    <p class="hint">下面两个组件各持一份状态：连点左边"重新加载"，右边不受影响</p>
+    <div class="grid">
+      <PageA /><PageA />
+    </div>
+  </div>
+</template>
 
-```js
-// 反例：缺少 onScopeDispose 清理
-export function useLeak() {
-  const log = ref(0)
-  window.addEventListener('resize', () => { log.value++ })
-  return { log }
+<script setup>
+import PageA from './PageA.vue';
+</script>
+
+<style scoped>
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.hint { color: #9aa4b2; font-family: system-ui; }
+</style>
+EOF
+curl -s -o /dev/null -w 'page=%{http_code}\n' http://localhost:5173/
+# 预期：page=200（在 App.vue 里引入 TwoInstances 后可见）
+```
+
+## 三、动手 B：生命周期钩子的三条硬规矩
+
+### 第 1 步：钩子必须同步注册
+
+```bash
+cat > src/composables/useBadHook.js <<'EOF'
+import { onMounted } from 'vue';
+
+export async function useBadHook() {
+  await Promise.resolve();     // 这行让后续代码跑到微任务里
+  onMounted(() => console.log('这个钩子永远不会被调用，控制台会有警告'));
 }
+EOF
+
+cat > src/composables/useGoodHook.js <<'EOF'
+import { onMounted } from 'vue';
+
+export function useGoodHook() {
+  onMounted(() => console.log('[useGoodHook] 挂载了，钩子正常执行'));
+}
+EOF
+node -e "console.log('规则：onMounted/onUnmounted 等必须在 setup 同步执行期间注册')"
+# 预期：打印规则
 ```
 
-```text
-# 对照现象
-# 反复挂载卸载后，resize 回调数量累积，log 增长异常快
-# 补上 removeEventListener 后回调随卸载回收
+| 写法 | 结果 |
+| --- | --- |
+| `setup` 里同步调 `onMounted` | 正常 |
+| `await` 之后调 | 警告 "no active component instance" |
+| 在 `setTimeout` 里调 | 同上 |
+
+### 第 2 步：`onScopeDispose` vs `onUnmounted`
+
+| API | 何时触发 | 用在哪 |
+| --- | --- | --- |
+| `onUnmounted` | 组件卸载 | 组件内部 |
+| `onScopeDispose` | 所在的 effectScope 停止 | composable 内部（更通用） |
+| `onBeforeUnmount` | 卸载前 | 需要先读 DOM 时 |
+
+```bash
+cat > src/composables/useTicker.js <<'EOF'
+import { ref, onScopeDispose, getCurrentScope } from 'vue';
+
+export function useTicker(interval = 1000) {
+  const ticks = ref(0);
+  const id = setInterval(() => { ticks.value++; }, interval);
+
+  const stop = () => clearInterval(id);
+
+  if (getCurrentScope()) onScopeDispose(stop);   // 有作用域才注册，独立使用也不报错
+
+  return { ticks, stop };
+}
+EOF
+echo ok
+# 预期：写入 useTicker
 ```
 
-泄漏多发生在全局事件、定时器与订阅未在结束时回收。
+### 第 3 步：独立使用时的 effectScope
 
-4. 用 provide/inject 传主题配置：
-
-key 用独立常量，inject 给默认值，提供响应式引用。
-
-```js
-// keys.js
-export const themeKey = Symbol('theme')
+```bash
+node -e "
+import('vue').then(({ effectScope, ref, onScopeDispose }) => {
+  const scope = effectScope();
+  scope.run(() => {
+    const n = ref(0);
+    onScopeDispose(() => console.log('scope 停止，清理执行'));
+  });
+  scope.stop();
+});
+"
+# 预期：scope 停止，清理执行
 ```
 
-```js
-// 祖先组件
-import { provide, ref } from 'vue'
-import { themeKey } from './keys'
-const theme = ref('dark')
-provide(themeKey, theme)
+## 四、动手 C：用 inject 做可替换依赖
+
+### 第 1 步：把 API 客户端做成可注入
+
+```bash
+cat > src/composables/apiKey.js <<'EOF'
+export const ApiKey = Symbol('api');
+EOF
+
+cat > src/composables/useUserApi.js <<'EOF'
+import { inject } from 'vue';
+import { ApiKey } from './apiKey.js';
+
+export function useUserApi() {
+  const api = inject(ApiKey);
+  if (!api) throw new Error('缺少 ApiKey 注入：请在根组件 provide');
+  return {
+    list: () => api.get('/users'),
+    detail: (id) => api.get('/users/' + id),
+  };
+}
+EOF
+
+cat > src/components/InjectedPage.vue <<'EOF'
+<template>
+  <div class="box">
+    <h2>可替换依赖</h2>
+    <p v-if="loading">加载中...</p>
+    <ul v-else><li v-for="u in users" :key="u.id">{{ u.name }}</li></ul>
+    <p class="meta">当前用的是：{{ mode }}</p>
+  </div>
+</template>
+
+<script setup>
+import { inject, ref, onMounted } from 'vue';
+import { ApiKey } from '../composables/apiKey.js';
+import { useUserApi } from '../composables/useUserApi.js';
+
+const api = inject(ApiKey);
+const users = ref([]);
+const loading = ref(true);
+const mode = ref(api.mode);
+
+const userApi = useUserApi();
+
+onMounted(async () => {
+  users.value = await userApi.list();
+  loading.value = false;
+});
+</script>
+
+<style scoped>
+.box { background: #1b1f27; padding: 16px; border-radius: 10px; font-family: system-ui; color: #e6e8ee; }
+.meta { color: #9aa4b2; font-size: 13px; }
+</style>
+EOF
+echo ok
+# 预期：key、hook、使用方写入
 ```
 
-```js
-// 后代组件
-import { inject } from 'vue'
-import { themeKey } from './keys'
-const theme = inject(themeKey, ref('light'))
+### 第 2 步：真实现与假实现切换
+
+```bash
+cat > src/components/InjectProvider.vue <<'EOF'
+<template>
+  <div>
+    <p>
+      <button @click="useReal = true">用真实 API</button>
+      <button @click="useReal = false">用 Mock API</button>
+    </p>
+    <InjectedPage />
+  </div>
+</template>
+
+<script setup>
+import { ref, provide, computed, watchEffect } from 'vue';
+import { ApiKey } from '../composables/apiKey.js';
+import InjectedPage from './InjectedPage.vue';
+
+const useReal = ref(false);
+
+const realApi = {
+  mode: '真实 HTTP',
+  async get(path) {
+    const res = await fetch(path);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+  },
+};
+
+const mockApi = {
+  mode: 'Mock（内存数据）',
+  async get() {
+    await new Promise((r) => setTimeout(r, 200));
+    return [{ id: 1, name: '木野真琴' }, { id: 2, name: '爱野美奈子' }];
+  },
+};
+
+// provide 的值可以是 computed，切换时自动生效
+provide(ApiKey, computed(() => (useReal.value ? realApi : mockApi)).value);
+
+watchEffect(() => {
+  console.log('当前模式：', useReal.value ? '真实' : 'Mock');
+});
+</script>
+EOF
+node -e "console.log('注意：上面 provide 写成 computed(...).value 只会取一次；要可切换请看下方修正')"
+# 预期：提示（下一步给出正确写法）
 ```
 
-提供 ref 保持响应式；缺提供者时回退默认值，key 用符号避免重名。
+### 第 3 步：可切换的正确写法
 
-5. 给 composable 写独立测试：
+```bash
+cat > src/components/InjectProvider.vue <<'EOF'
+<template>
+  <div class="wrap">
+    <p>
+      <button @click="mode = 'mock'">用 Mock API</button>
+      <button @click="mode = 'real'">用真实 API（本机没有 /users，会报错）</button>
+      <span class="meta">当前：{{ mode }}</span>
+    </p>
+    <InjectedPage :key="mode" />
+    <p class="meta">用 :key 强制重建，是因为 inject 取的是"注入那一刻的值"</p>
+  </div>
+</template>
 
-在作用域内调用，断言状态变化与清理行为。
+<script setup>
+import { ref, provide, shallowRef } from 'vue';
+import { ApiKey } from '../composables/apiKey.js';
+import InjectedPage from './InjectedPage.vue';
 
-```text
-# 测试要点
-# 调用 useMouse/useInterval，模拟事件或快进时间，断言 count 与坐标
-# 结束作用域后触发清理，断言监听与定时器已回收
-# 异步 composable 模拟卸载，断言过期回调不再写状态
+const mode = ref('mock');
+
+const realApi = {
+  mode: '真实 HTTP',
+  async get(path) {
+    const res = await fetch(path);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+  },
+};
+
+const mockApi = {
+  mode: 'Mock（内存数据）',
+  async get() {
+    await new Promise((r) => setTimeout(r, 200));
+    return [{ id: 1, name: '木野真琴' }, { id: 2, name: '爱野美奈子' }];
+  },
+};
+
+// 每次 mode 变都重新 provide（父级重渲染时执行）
+provide(ApiKey, mode.value === 'real' ? realApi : mockApi);
+</script>
+
+<style scoped>
+.wrap { font-family: system-ui; color: #e6e8ee; }
+.meta { color: #9aa4b2; font-size: 13px; }
+button { font: inherit; padding: 6px 12px; margin-right: 8px; border: 0; border-radius: 6px; background: #232833; color: #e6e8ee; cursor: pointer; }
+</style>
+EOF
+curl -s -o /dev/null -w 'inj=%{http_code}\n' http://localhost:5173/
+# 预期：inj=200（引入后切换按钮能换掉数据源）
 ```
 
-## 三、判据表
+| 做法 | 是否可切换 | 说明 |
+| --- | --- | --- |
+| `provide(Key, fixedObject)` | 否 | 常用于配置、客户端实例 |
+| `provide(Key, ref(x))` + 用 `.value` | 是 | 需要消费者读 ref |
+| 切模式 + `:key` 重建 | 是 | 最直观，适合测试注入 |
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 解构后状态不更新 | ref 被解构丢了响应式 | 返回 ref 或用 toRefs，核对返回约定 |
-| 卸载后回调仍触发 | 事件/定时器/订阅未清理 | 查 onScopeDispose/onUnmounted 是否回收副作用 |
-| 多次调用状态互相串扰 | 状态建在函数外部或共享单例 | 确认状态在函数内部建立，每次调用独立 |
-| 大对象更新卡顿 | 深度响应式代理开销过大 | 评估改用 shallowRef，手动替换 .value 触发 |
-| 后代拿不到注入值 | key 不一致或缺默认值 | 核对 provide/inject 的 key 与 inject 默认值 |
-| 卸载后异步回调写状态 | 异步未处理取消 | 用取消标记或 AbortController，清理时中止 |
-| composable 难以测试 | 逻辑与组件视图耦合 | 抽离后在独立作用域断言状态与方法行为 |
+| 控制台警告 no active component instance | 钩子在 await 之后注册 | 移到同步区 |
+| 切走页面还报错 | 没取消进行中的请求 | `AbortController` |
+| 两个组件状态串了 | 状态定义在函数外 | 移到函数内 |
+| 连点结果乱 | 没丢弃过期响应 | 序号比对 |
+| inject 报"缺少注入" | provider 不在祖先链 | 看层级/Key 引用 |
+| 卸载后定时器还在跑 | 只写了 `onUnmounted` 在错误位置 | 用 `onScopeDispose` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把 ref 解构出去丢响应式**
-   现象：模板里值不变，状态更新不反映到视图。
-   原因：返回时直接解构 ref，丢失引用绑定。
-   怎么避免：返回 ref 本身，或用 toRefs 拆包后再使用。
+1. **`useXxx` 里用模块级变量存状态**
+   现象：所有组件共享同一份数据。
+   怎么避免：状态在函数内创建。
 
-2. **全局事件不做清理**
-   现象：反复挂载卸载后回调累积，内存占用上升。
-   原因：监听只加不摘，缺少作用域结束回收。
-   怎么避免：在 onScopeDispose/onUnmounted 里解绑，清理动作幂等。
+2. **`await` 之后注册钩子**
+   现象：钩子静默失效。
+   怎么避免：同步注册，异步逻辑放钩子内。
 
-3. **provide 普通对象指望深层响应**
-   现象：后代改配置不触发更新。
-   原因：提供的是普通对象，不是 ref/computed。
-   怎么避免：provide 响应式引用，inject 取 ref 并给默认值。
+3. **忘记处理 AbortError**
+   现象：控制台红色一片。
+   怎么避免：先判 `e.name === 'AbortError'`。
 
-4. **大对象一律用深度 ref**
-   现象：表格或大块数据更新时代理遍历卡顿。
-   原因：深度响应式在大对象上代理成本过高。
-   怎么避免：大块数据用 shallowRef，改属性后手动替换 .value。
+4. **provide 一个会在外部被改的对象**
+   现象：消费者读到意外值。
+   怎么避免：`readonly` 或提供方法。
 
-5. **composable 内异步不取消**
-   现象：组件卸载后晚到的响应继续写已销毁状态。
-   原因：缺少取消标记或控制器，过期回调照常执行。
-   怎么避免：清理时中止异步，过期结果丢弃，不写已卸载状态。
+5. **composable 里 `throw` 而不返回 error**
+   现象：一处失败整页白屏。
+   怎么避免：统一 error ref + 组件决定怎么展示。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 抽离判据清晰：复用两次以上或逻辑复杂影响可读性才抽 composable
-[ ] composable 以 use 命名，状态在函数内建立，多次调用互不串扰
-[ ] 返回 ref 或方法，解构不丢响应式，对外变更走封装方法
-[ ] 定时器、事件监听、订阅在 onScopeDispose/onUnmounted 回收
-[ ] 清理动作幂等，重复解绑与停止定时不报错
-[ ] provide/inject 用独立 key 或符号，inject 给默认值与类型约定
-[ ] provide 响应式引用，后代更新能触发视图
-[ ] 大对象与外部库实例评估 shallowRef，控制深度代理开销
-[ ] 异步 composable 有取消机制，卸载后过期回调不再写状态
-[ ] composable 可在独立作用域测试，断言状态、方法与清理行为
-```
+**要点**
+
+- composable = 普通函数 + 响应式状态 + 生命周期；
+- 状态一定在函数内创建，避免跨实例共享；
+- 钩子必须同步注册，异步清理用 `onScopeDispose`；
+- 请求要能取消，过期结果要丢弃；
+- inject 可用于依赖替换，切换时注意重建。
+
+**练习**
+
+1. 给 `useAsync` 加 `retry(n)` 与指数退避。
+2. 用两个 `PageA` 验证状态隔离，截图对比 loading 不同步。
+3. 把 `useTicker` 用在组件里，卸载后打印 `stop` 是否被调用。
+4. 把 `InjectProvider` 改成 `provide(Key, readonly(ref))`，写出消费者读取方式。
+5. 用 `effectScope` 在组件外组织两个 composable，并手动 `stop()` 验证清理。
