@@ -1,199 +1,354 @@
 ---
-title: 第 3 章 · 从 Deployment 到能上生产：资源、探针、PDB 与滚动
+title: 从 Deployment 到能上生产：资源、探针、PDB 与滚动（手把手）
 module: 入门篇
-summary: 把服务补到生产可用：取舍资源预留，分清三类探针，配好中断保护、优雅终止链路与滚动参数。
-minutes: 40
+summary: 从"上线当天 Pod 被驱逐、流量打到还没启动完的容器、扩容时把服务打挂"讲起，先讲清 requests/limits 与 QoS 的关系、三类探针各自管什么，再动手把这些配置逐项补齐，并用一次真实滚动更新验证"零中断"。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：本章只要求有一个能用的单节点集群，k3s（免 Docker）与 kind 都可以。
 
+| 系统 | kind（需 Docker） | k3s（免 Docker） |
+| --- | --- | --- |
+| Rocky 9 / Alma 9 | `kind create cluster --name lab` | `curl -sfL https://get.k3s.io \| sh -` |
+| Rocky 8 / Alma 8 | 同上 | 同上 |
+| CentOS 7 | Docker CE 装不上 → 用 k3s | 推荐 |
+| Ubuntu / Debian | `kind create cluster --name lab` | 同上 |
 
-- 本章属于「cloud-native」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
-
-一个能跑的 Deployment 离生产可用还有一段距离：资源要按实测留额度，探针要区分摘流与重启，维护窗口不能腾空副本，下线要有优雅退出。本章逐项动手把 Deployment 补到生产标准；检查清单式的判定标准另有章节，本篇聚焦参数怎么填、失败会怎样。
-
-一句话定义：本章讲 `resources` 实测取值法（VPA recommend/压测）、三种探针具体参数与失败后果、PDB `minAvailable` 与 drain 的关系、`maxSurge/maxUnavailable` 滚动节奏、`preStop` 与宽限期、灰度与回滚命令。边界：不重复上线十项的清单判定。
-
-### 从 Deployment 到生产可用的差距
-
-默认 Deployment 只有副本数与镜像，没有资源额度、健康检查、中断保护与退出安排。生产化要补齐：requests/limits 按实测配，探针区分存活/就绪/启动，PDB 保证维护期可用副本，滚动参数控制新旧副本节奏，preStop 配合宽限期收尾在途请求。每一项都对应一类线上风险：限额缺失被挤垮，探针误判被重启，无 PDB 维护时丢服务，退出粗暴中断请求。
-
-### resources 实测取值法
-
-requests 是调度预留，limits 是硬上限。取值不靠猜：压测或 VPA recommend 给出稳态 CPU/内存区间，requests 按历史实测留余量，limits 覆盖突发。CPU limits 不设成与 requests 相等导致长期限流；内存 limits 给足避免 OOMKilled。Java 类运行时按容器内存比例配堆，避免堆与限额不一致。改完用 `kubectl top` 对照实际用量，逼近限额再调额度或查泄漏。
-
-### 三种探针参数与失败后果
-
-存活探针失败：重启容器，适合死锁、进程卡死；频繁误杀说明路径或阈值不对。就绪探针失败：从 Endpoints 摘除但不重启，适合临时不可用、依赖未就绪。启动探针：给慢启动应用缓冲，启动期不计入失败次数。参数含 `initialDelaySeconds`、`periodSeconds`、`failureThreshold`、`startPeriod`。liveness 配成慢接口路径会把正常容器判死；readiness 不覆盖依赖未就绪场景。探针命令/端口要对准真实健康检查。
-
-### PDB 与节点 drain
-
-PDB 声明自愿中断（驱逐、升级、节点维护）时最少保留的可用副本。`minAvailable` 写最少可用数或比例；drain 节点前调度器检查 PDB，若腾空副本会低于下限，drain 被阻断等待。多副本服务不配 PDB，一次节点维护或滚动升级可能把副本全部腾空。PDB 下限与副本数匹配：单副本服务无法靠 PDB 保证高可用，应先扩副本。
-
-### 滚动参数与优雅终止
-
-`maxSurge` 允许超出期望副本的数量，`maxUnavailable` 允许不可用的数量。先起新副本再摘旧副本，保留新旧重叠；`maxUnavailable` 过大会在发布期清空旧副本。终止流程：收到 SIGTERM 后跑 `preStop`，再等 `terminationGracePeriodSeconds`，超时强杀。preStop 做摘流等待、连接排空；宽限期覆盖在途请求收尾时间。进程要响应 SIGTERM，否则宽限期到被强杀，请求中断。
-
-### 灰度与回滚命令
-
-滚动更新改镜像或配置触发 Deployment  rollout；`rollout status` 看发布进度，`rollout history` 看版本，`rollout undo` 指回上一版本。灰度可先小流量新版本验证，再放大。回滚前确认上一版本镜像仍在仓库；回滚后核对探针与副本状态。发布期间观察错误率与延迟，异常先暂停放量或回退，不等全量完成。
-
-## 二、动手：把 Deployment 补成能上生产的样子
-
-1. 按实测配 resources：
-
-压测或 VPA 给区间，requests 留余量，limits 覆盖突发。
-
-```yaml
-resources:
-  requests: { cpu: "250m", memory: "512Mi" }
-  limits: { cpu: "500m", memory: "1Gi" }
-```
+| 项目 | 说明 |
+| --- | --- |
+| 单节点集群 | 见上一章 |
+| metrics-server（可选） | 看资源用量 |
 
 ```bash
-kubectl top pod -n app
-# 预期：稳态用量距限额有余量；逼近 limits 查泄漏或调额度
+kubectl get nodes
+kubectl version --short 2>/dev/null || kubectl version
+mkdir -p ~/cn-lab/prod && cd ~/cn-lab/prod
+# 预期：节点 Ready，kubectl 可用
 ```
+
+## 一、先弄懂：三类探针、两种资源、一个预算
+
+### 三类探针
+
+| 探针 | 回答的问题 | 失败后果 |
+| --- | --- | --- |
+| startupProbe | 启动完了吗 | 未通过前不执行另两个；超时则重启 |
+| livenessProbe | 还活着吗 | 重启容器 |
+| readinessProbe | 能接流量吗 | 从 Service 摘除，不重启 |
+
+**常见错**：把"依赖数据库慢"写进 liveness → 数据库抖一下，全部 Pod 连锁重启。
+
+### requests 与 limits
+
+| 字段 | 作用 | 调度影响 |
+| --- | --- | --- |
+| requests | 保证量 | 调度器按它找节点 |
+| limits | 上限 | 超 CPU 被限流，超内存被 OOMKill |
+
+### QoS 三档
+
+| QoS | 条件 | 被驱逐顺序 |
+| --- | --- | --- |
+| Guaranteed | 每个容器 requests = limits | 最后 |
+| Burstable | 有 requests，但不等于 limits | 中间 |
+| BestEffort | 都没设 | 最先 |
+
+### PDB 是什么
+
+```text
+PDB minAvailable: 2  →  自愿中断（驱逐/升级）时，保证至少 2 个可用
+```
+
+## 二、动手 A：补齐资源与探针
+
+### 第 1 步：先看"裸奔"版会怎样
 
 ```bash
-# VPA 推荐（如已安装）查看建议区间
-kubectl describe vpa order-api -n app
+cat > bare.yaml <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: bare}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: bare}}
+  template:
+    metadata: {labels: {app: bare}}
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.27-alpine
+YAML
+kubectl apply -f bare.yaml
+kubectl get pods -l app=bare -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.qosClass}{"\n"}{end}'
+# 预期：BestEffort（没设 requests/limits，最先被驱逐）
 ```
 
-2. 配三类探针：
-
-存活管重启，就绪管摘流，启动缓冲慢启动。
-
-```yaml
-livenessProbe:
-  httpGet: { path: /healthz, port: 8080 }
-  initialDelaySeconds: 10
-  periodSeconds: 10
-  failureThreshold: 3
-readinessProbe:
-  httpGet: { path: /ready, port: 8080 }
-  periodSeconds: 5
-startupProbe:
-  httpGet: { path: /healthz, port: 8080 }
-  failureThreshold: 30
-  periodSeconds: 5
-```
+### 第 2 步：写好资源与探针的完整版
 
 ```bash
-kubectl describe pod <pod> -n app
-# 预期：三类探针可见；readiness 失败只摘流，liveness 失败才重启
-```
-
-3. 加 PDB 保护中断窗口：
-
-声明最少可用副本，drain 不会腾空服务。
-
-```yaml
+cat > prod.yaml <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels: {app: web}
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0        # 关键：更新时不允许少一个
+  selector:
+    matchLabels: {app: web}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: web
+          image: nginx:1.27-alpine
+          ports: [{name: http, containerPort: 80}]
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits:   {cpu: 500m, memory: 256Mi}
+          startupProbe:
+            httpGet: {path: /, port: http}
+            failureThreshold: 30
+            periodSeconds: 2
+          readinessProbe:
+            httpGet: {path: /, port: http}
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /, port: http}
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web}
+spec:
+  selector: {app: web}
+  ports: [{port: 80, targetPort: http}]
+---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
-metadata: { name: order-api, namespace: app }
+metadata: {name: web-pdb}
 spec:
   minAvailable: 2
   selector:
-    matchLabels: { app: order-api }
+    matchLabels: {app: web}
+YAML
+kubectl apply -f prod.yaml
+kubectl rollout status deploy/web --timeout=180s
+kubectl get pods -l app=web -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.qosClass}{"\n"}{end}'
+# 预期：3 个 Burstable；PDB 已创建
+```
+
+| 配置 | 这条为什么必须有 |
+| --- | --- |
+| `maxUnavailable: 0` | 更新期间容量不下降 |
+| `startupProbe` | 慢启动不被误判死亡 |
+| `readinessProbe` | 未就绪不接流量 |
+| `preStop sleep` | 等负载均衡摘除再退出 |
+| PDB | 驱逐时保住最小可用数 |
+
+### 第 3 步：验证探针真的生效
+
+```bash
+# 把 readiness 指向一个不存在的路径，观察 Pod 变 NotReady 但**不重启**
+kubectl patch deploy web --type=json -p='[{"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/path","value":"/nope"}]'
+sleep 25
+kubectl get pods -l app=web -o custom-columns=NAME:.metadata.name,READY:.status.containerStatuses[0].ready,RESTARTS:.status.containerStatuses[0].restartCount
+kubectl get ep web
+# 预期：READY=false，RESTARTS=0（不重启），Endpoints 里没有这些 Pod
 ```
 
 ```bash
-kubectl get pdb -n app
-# 预期：minAvailable 生效；副本数不少于下限
+kubectl patch deploy web --type=json -p='[{"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/path","value":"/"}]'
+sleep 20
+kubectl get ep web
+# 预期：Endpoints 恢复 3 个地址
 ```
 
-4. 配滚动节奏与优雅退出：
+## 三、动手 B：零中断滚动更新
 
-maxSurge 先扩新副本，preStop 排空连接，宽限期覆盖收尾。
-
-```yaml
-strategy:
-  type: RollingUpdate
-  rollingUpdate:
-    maxSurge: 1
-    maxUnavailable: 0
-template:
-  spec:
-    terminationGracePeriodSeconds: 30
-    containers:
-    - name: app
-      lifecycle:
-        preStop:
-          exec:
-            command: ["sh", "-c", "sleep 10"]
-```
-
-5. 发布与回滚：
-
-观察 rollout 进度，异常按历史版本回退。
+### 第 1 步：起一个持续压测，观察有没有 5xx
 
 ```bash
-kubectl rollout status deployment/order-api -n app
-kubectl rollout history deployment/order-api -n app
-# 预期：列出修订版本；异常时 undo 指回上一版本
-kubectl rollout undo deployment/order-api -n app
+cat > load.py <<'PY'
+import urllib.request, time, sys
+ok = err = 0
+end = time.time() + 45
+while time.time() < end:
+    try:
+        urllib.request.urlopen('http://127.0.0.1:30080', timeout=2).read()
+        ok += 1
+    except Exception as e:
+        err += 1
+    time.sleep(0.1)
+print(f'成功 {ok} 失败 {err}')
+PY
+# 端口转发：kubectl port-forward svc/web 30080:80 &
+kubectl port-forward svc/web 30080:80 > pf.log 2>&1 &
+sleep 3
+python3 load.py > load.out 2>&1 &
+LOAD=$!
+sleep 2
+kubectl set image deploy/web web=nginx:1.26-alpine
+kubectl rollout status deploy/web --timeout=180s
+wait $LOAD
+cat load.out
+# 预期：失败 0（或极少且能解释）；更新期间容量从未低于 3
 ```
 
-回滚后核对探针、副本与错误率；旧镜像确认仍在仓库可取。
+### 第 2 步：故意把 maxUnavailable 改坏，再对比
 
-## 三、判据表
+```bash
+kubectl patch deploy web --type=merge -p '{"spec":{"strategy":{"rollingUpdate":{"maxUnavailable":2}}}}'
+python3 load.py > load2.out 2>&1 &
+LOAD=$!
+sleep 2
+kubectl set image deploy/web web=nginx:1.27-alpine
+kubectl rollout status deploy/web --timeout=180s
+wait $LOAD
+cat load2.out
+# 预期：失败数明显上升（同时下线 2 个 Pod）
+```
+
+| 参数 | 保守值 | 激进值 | 后果 |
+| --- | --- | --- | --- |
+| maxUnavailable | 0 | 2 | 容量骤降 |
+| maxSurge | 1 | 3 | 峰值资源翻倍 |
+| minReadySeconds | 5 | 0 | 未稳定就继续滚 |
+
+### 第 3 步：优雅终止链路讲清楚
+
+```text
+kubectl delete pod
+  → Pod 标记 Terminating（同时从 Endpoints 摘除）
+  → 执行 preStop（sleep 5，等 LB 生效）
+  → 发送 SIGTERM 给主进程
+  → 最多等 terminationGracePeriodSeconds
+  → SIGKILL
+```
+
+| 设置 | 建议 |
+| --- | --- |
+| preStop sleep | 3–10 秒 |
+| grace period | 大于应用最大请求耗时 |
+| 应用收到 SIGTERM | 停止接新请求，处理完存量 |
+
+## 四、动手 C：让 HPA 与 PDB 一起工作
+
+### 第 1 步：装 metrics-server（kind/k3s 差异）
+
+```bash
+kubectl top pods 2>/dev/null | head -3 || echo "metrics-server 未就绪"
+# kind：kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+# k3s：默认自带，直接可用
+# 预期：能列出 Pod 的 CPU/内存用量
+```
+
+### 第 2 步：加 HPA
+
+```bash
+cat > hpa.yaml <<'YAML'
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: web}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: web}
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 50}
+YAML
+kubectl apply -f hpa.yaml
+kubectl get hpa web
+# 预期：出现 TARGETS（可能显示 <unknown>，等 30–60 秒后变成百分比）
+```
+
+**注意**：HPA 的 CPU 利用率是相对 **requests** 算的——没设 requests 就用不了。
+
+### 第 3 步：验证"排空节点不中断"
+
+```bash
+kubectl get nodes
+NODE=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+kubectl drain $NODE --ignore-daemonsets --delete-emptydir-data --dry-run=server 2>&1 | head -5
+# 预期：dry-run 能通过（PDB 允许），说明升级时不会把服务打挂
+```
+
+| 场景 | 保护机制 |
+| --- | --- |
+| 节点维护 | PDB + drain |
+| 滚动更新 | maxUnavailable |
+| 资源紧张 | QoS + requests |
+| 慢启动 | startupProbe |
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 容器 137 被 OOM 杀 | 内存超 limits 被回收 | top 看内存占用，查泄漏或调大 limits |
-| 正常容器被反复重启 | liveness 路径/阈值误判 | 核对存活探针健康路径与启动缓冲 |
-| Pod 在跑但不接流量 | readiness 失败或依赖未就绪 | 读就绪条件与探针输出，查下游依赖 |
-| drain 节点被卡住 | PDB 下限不满足，副本会腾空 | 查 PDB minAvailable 与当前可用副本 |
-| 发布期旧副本被清空 | maxUnavailable 配置过激 | 读滚动策略，改大 maxSurge、收紧不可用比例 |
-| 下线时在途请求被断 | 缺 preStop 或宽限期太短 | 核对 lifecycle 与 gracePeriod，进程是否响应 SIGTERM |
-| 回滚找不到旧版本 | 旧镜像被清理或无历史记录 | 查镜像仓库保留策略与 rollout history |
+| 更新时出现 502/503 | maxUnavailable 过大 / 无 readiness | `get ep` + rollout 参数 |
+| Pod 反复重启 | liveness 太激进 | `describe` 的 Restart 原因 |
+| OOMKilled | limits 太小 | `kubectl describe` 的 Last State |
+| 一直 Pending | requests 大于节点可分配 | `describe` 的 Events |
+| drain 卡住 | PDB 不允许 | `get pdb` |
+| HPA 不扩 | 没 requests / 无 metrics | `describe hpa` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **不写 requests 只留 limits**
-   现象：调度不预留，资源紧张时最先被驱逐，HPA 利用率也算不出。
-   原因：把限额当成预留，没按实测留调度余量。
-   怎么避免：requests 与 limits 同时配，requests 按历史用量留足。
+1. **requests 写 1m**
+   现象：调度器认为很闲，全塞一台机器。
+   怎么避免：按实测 P95 设。
 
-2. **liveness 指向慢接口**
-   现象：启动慢或瞬时抖动的容器被反复判死重启。
-   原因：存活探针覆盖了不该由重启解决的场景。
-   怎么避免：存活只探真正死锁，慢启动交给 startup，摘流交给 readiness。
+2. **liveness 检查外部依赖**
+   现象：数据库抖动 → 全量重启 → 雪崩。
+   怎么避免：liveness 只查进程自身。
 
-3. **多副本服务不配 PDB**
-   现象：节点维护或升级时副本被同时腾空，服务中断。
-   原因：缺中断保护，自愿中断不受下限约束。
-   怎么避免：按副本数配 minAvailable，单副本先扩副本再谈高可用。
+3. **没有 preStop**
+   现象：滚动时零星 502。
+   怎么避免：`preStop sleep 5`。
 
-4. **maxUnavailable 设成可清空旧副本**
-   现象：滚动发布过程在途请求被中断，回退窗口不可用。
-   原因：新旧副本没有重叠缓冲。
-   怎么避免：用 maxSurge 先起新副本，maxUnavailable 收紧到 0 或小比例。
+4. **PDB 设成 minAvailable = replicas**
+   现象：drain 永远卡住。
+   怎么避免：留 1 个余量。
 
-5. **进程不响应 SIGTERM 靠强杀**
-   现象：退出时连接未排空，在途请求中断。
-   原因：缺 preStop 与优雅终止，宽限期到被强杀。
-   怎么避免：preStop 摘流等待，宽限期覆盖收尾，应用响应终止信号。
+5. **HPA 与固定 replicas 打架**
+   现象：手动改副本被 HPA 覆盖，或反之。
+   怎么避免：HPA 管理时不要手改副本。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] requests/limits 按压测或 VPA 实测配置，top 对照过实际用量
-[ ] 堆内存等运行时参数与容器限额比例一致
-[ ] liveness/readiness/startup 职责清晰，路径端口与阈值匹配
-[ ] 慢启动配 startupProbe，启动期不计入失败次数
-[ ] PDB minAvailable 与副本数匹配，drain 不会腾空服务
-[ ] 滚动 maxSurge 与 maxUnavailable 配置保留新旧重叠
-[ ] 配了 preStop 摘流排空，terminationGracePeriodSeconds 覆盖收尾
-[ ] 应用响应 SIGTERM，下线不粗暴中断在途请求
-[ ] rollout status/history 可用，回滚指回上一修订版本
-[ ] 回滚前确认旧镜像在仓库，回退后核对探针与错误率
-```
+**要点**
+
+- startup/readiness/liveness 三者职责不同，别混用；
+- requests 决定调度，limits 决定被限流/被杀；
+- `maxUnavailable: 0` + readiness + preStop 是零中断三件套；
+- PDB 保护自愿中断，不能设满；
+- HPA 依赖 requests 与 metrics。
+
+**练习**
+
+1. 把 `limits.cpu` 设成 `100m`，用 `stress` 打满，观察限流（`cpu.throttled`）。
+2. 把 `startupProbe.failureThreshold` 设成 1，模拟慢启动失败。
+3. 用 `kubectl get ep -w` 观察滚动更新时 Endpoints 的变化。
+4. 把 PDB 改成 `minAvailable: 3`，再 `drain`，记录卡住的原因。
+5. 写一份"上生产检查清单"，至少 10 项。
