@@ -1,186 +1,493 @@
 ---
-title: 智能指针与移动语义：现代 C++ 的资源纪律
-module: 熟练篇
-summary: unique_ptr 和 shared_ptr 各自解决什么、为什么循环引用会泄漏、std::move 到底搬走了什么，讲清再写代码。
-minutes: 55
+title: 智能指针与移动语义：现代 C++ 的资源纪律（手把手）
+module: 基础篇
+summary: 从"new 了却忘了 delete、两个指针删同一块"讲起，先讲清三种智能指针的所有权语义与 make_* 为什么更好，再动手用 unique_ptr/shared_ptr/weak_ptr 各解决一个问题、用引用计数观察生命周期、打破循环引用、写出支持移动的类型，最后用 ASan 与自定义删除器收口。
+minutes: 130
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 的 g++ 4.8.5 支持 `unique_ptr`/`shared_ptr`/`make_unique`（`make_unique` 是 C++14，OK），但**不支持 `std::make_unique` 以外的 C++17 特性**；CentOS 8+/Rocky `dnf install gcc-c++`，Ubuntu/Debian `apt install g++`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「cpp」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-裸 new 出来的对象，忘记 delete 就泄漏，异常提前返回也会跳过释放。智能指针把资源生命周期交给对象析构来管：指针离开作用域时自动释放内存。这一章讲两种所有权模型、循环引用怎么破、移动语义到底搬了什么，以及创建对象的推荐写法；类与 RAII 的基础在前面那一章。
-
-### unique_ptr：独占所有权
-
-`unique_ptr` 独占所指对象，同一时刻只有一个 unique_ptr 拥有它；不能拷贝，只能移动把所有权交出去。它零额外开销，表达"这块资源归我管"的语义。函数要把对象交出去，就返回 unique_ptr 或用移动转移；需要共享再考虑 shared_ptr。
-
-### shared_ptr：共享与引用计数
-
-`shared_ptr` 内部维护引用计数，多个指针共享同一对象；计数归零时释放对象。适合所有权不唯一、多处共同持有的场景。代价是计数维护有开销，控制块单独分配；拷贝 shared_ptr 会增加计数，离开作用域减计数。不要把同一裸指针交给两个 shared_ptr，否则计数各自独立，会重复释放。
-
-### weak_ptr：打破循环引用
-
-两个对象互相用 shared_ptr 持有对方，计数永远不归零，形成循环引用泄漏。`weak_ptr` 是不增加计数的弱引用，需要用时 `lock()` 提升为 shared_ptr，对象已销毁则为空。父子、互相回调这类关系，一方用 weak_ptr 断开环。
-
-### 移动构造与 std::move 的真实效果
-
-`std::move` 不搬任何数据，它只是把对象标记为可被移动；真正搬运由移动构造函数或移动赋值完成，通常是偷取内部指针、把源对象置空。移动避免深拷贝大对象。对基本类型 move 没有额外收益；源对象被移动后处于有效但未指定状态，不要再使用。
-
-### make_shared 与裸 new 的差别
-
-`make_shared<T>(...)` 一次分配对象与控制块，计数与对象在同一块内存，缓存友好、少一次分配；`shared_ptr<T>(new T(...))` 对象与控制块分两次分配。优先用 make_shared；需要自定义删除器或对象与控制块生命周期分离时才用裸 new 构造。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 工具 | 要求 |
 | --- | --- |
-| 所有权 | 谁负责释放这块资源 |
-| unique_ptr | 独占持有，不可拷贝只能移动 |
-| shared_ptr | 共享持有，引用计数归零释放 |
-| 引用计数 | 记录共享指针个数，归零时析构对象 |
-| weak_ptr | 弱引用不增计数，lock 后临时提升 |
-| 循环引用 | 双方强引用互持，计数不归零泄漏 |
-| 移动语义 | 偷取内部资源而非深拷贝 |
-| make_shared | 一次分配对象与控制块的推荐写法 |
+| g++ | 4.8+（`-std=c++14`） |
+| ASan | g++ 自带 |
+| 内存 | ≥ 512MB |
 
-合格资源纪律与凑出来的，差别在所有权清晰、共享才用计数、环用 weak 断开、移动不深拷贝：
+```bash
+g++ --version | head -1
+mkdir -p ~/cpp-lab/smart && cd ~/cpp-lab/smart
+# 预期：g++ 版本；目录建好
+```
 
-- 合格：独占用 unique_ptr，共享用 shared_ptr，环用 weak_ptr，大对象移动转移，对象用 make_shared 创建。
-- 不合格：裸 new 手动 delete，同一裸指针交两个 shared_ptr，互相 shared 成环，大对象到处深拷贝。
+## 一、先弄懂：三种指针管三种所有权
 
-**底线：独占 unique、共享 shared、破环 weak；std::move 只是标记可移动；源对象移动后别再用；优先 make_shared。**
+### 所有权语义
 
-## 二、动手：看见泄漏与循环引用
+| 指针 | 所有权 | 拷贝 | 适用 |
+| --- | --- | --- | --- |
+| `unique_ptr<T>` | 独占 | 不可拷贝，可移动 | 默认选择 |
+| `shared_ptr<T>` | 共享（引用计数） | 可拷贝，计数 +1 | 多方共同持有 |
+| `weak_ptr<T>` | 不持有 | 可拷贝，不增计数 | 打破循环、观察者 |
+| 裸指针 `T*` | 不拥有 | — | 仅"借用"，不负责释放 |
 
-1. 用 unique_ptr 独占并转移所有权：
+### 为什么用 `make_unique` / `make_shared`
+
+| 写法 | 问题 |
+| --- | --- |
+| `std::shared_ptr<T>(new T)` | 两次分配（对象 + 控制块），异常时不安全 |
+| `std::make_shared<T>()` | 一次分配，异常安全，更快 |
+| `std::unique_ptr<T>(new T)` | 可用，但 `make_unique` 更简洁 |
+
+**唯一的例外**：需要自定义删除器时不能用 `make_shared`。
+
+### 引用计数的代价
 
 ```cpp
-#include <memory>
-#include <iostream>
+auto a = std::make_shared<int>(1);  // count = 1
+auto b = a;                          // count = 2
+```
+计数是**原子操作**：多线程安全但比 `unique_ptr` 慢；不需要共享就别用 `shared_ptr`。
 
-std::unique_ptr<int> make() {
-    auto p = std::make_unique<int>(42);
-    return p;  // 移动交出所有权
+## 二、动手 A：unique_ptr 独占
+
+### 第 1 步：基本用法与所有权转移
+
+```bash
+cat > u1.cpp <<'EOF'
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <utility>
+
+struct User {
+    std::string name;
+    explicit User(std::string n) : name(std::move(n)) { printf("构造 %s\n", name.c_str()); }
+    ~User() { printf("析构 %s\n", name.c_str()); }
+};
+
+static std::unique_ptr<User> make_user(const char* n) {
+    return std::make_unique<User>(n);          // 返回值自动移动
 }
 
 int main() {
-    auto a = make();
-    // auto b = a;  // 错误：unique_ptr 不可拷贝
-    std::cout << *a << "\n";
+    auto p = make_user("水冰月");
+    printf("p=%s\n", p->name.c_str());
+
+    // 转移所有权：p 变空
+    auto q = std::move(p);
+    printf("p 是否为空: %s\n", p ? "否" : "是");
+    printf("q=%s\n", q->name.c_str());
+
+    // 释放：reset 或离开作用域
+    q.reset();
+    printf("reset 后 q 为空: %s\n", q ? "否" : "是");
+    printf("main 结束\n");
+    return 0;
 }
-// 预期：所有权随返回值移动，离开作用域自动释放；拷贝会编译报错
+EOF
+
+g++ -std=c++14 -Wall -Wextra -g -O0 -fsanitize=address u1.cpp -o u1 && ./u1
+# 预期：构造 水冰月；p 是否为空: 是；reset 后析构 水冰月；无泄漏
 ```
 
-想拷贝独占指针就是语义错误；需要共享再换成 shared_ptr。
+### 第 2 步：容器里放 unique_ptr
 
-2. 用 shared_ptr 看引用计数：
+```bash
+cat > u2.cpp <<'EOF'
+#include <cstdio>
+#include <memory>
+#include <vector>
 
-```cpp
-auto sp = std::make_shared<Node>();
-std::cout << sp.use_count() << "\n";  // 1
-auto copy = sp;
-std::cout << sp.use_count() << "\n";  // 2
-// 离开作用域计数递减，归零析构
-```
-
-拷贝增加计数，离开作用域减少；计数长期不降说明有地方一直持有。
-
-3. 复现并打破循环引用：
-
-```cpp
-struct Node {
-    std::shared_ptr<Node> other;
-    std::weak_ptr<Node> weak;
+struct Task {
+    int id;
+    explicit Task(int i) : id(i) {}
+    ~Task() { printf("任务 %d 完成\n", id); }
 };
 
-auto a = std::make_shared<Node>();
-auto b = std::make_shared<Node>();
-a->other = b;
-b->weak = a;  // 一方用 weak_ptr，不增加 a 的计数
-// 预期：weak 一侧不形成环，作用域结束后对象能正常释放
+int main() {
+    std::vector<std::unique_ptr<Task>> tasks;
+    for (int i = 1; i <= 3; i++) tasks.push_back(std::make_unique<Task>(i));
+
+    for (auto& t : tasks) printf("处理任务 %d\n", t->id);
+
+    tasks.clear();          // 三个任务全部析构
+    printf("清空后 size=%zu\n", tasks.size());
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -Wall -Wextra -g -O0 -fsanitize=address u2.cpp -o u2 && ./u2
+# 预期：处理 1/2/3；任务 1/2/3 完成；清空后 size=0
 ```
 
-双方都用 shared_ptr 互持会泄漏；把其中一方改成 weak_ptr，需要访问时 lock 提升。
+### 第 3 步：自定义删除器（管非内存资源）
 
-4. 看移动如何偷资源：
+```bash
+cat > u3.cpp <<'EOF'
+#include <cstdio>
+#include <memory>
 
-```cpp
-std::vector<int> big(1000, 1);
-std::vector<int> moved = std::move(big);
-// 预期：moved 接管内部数组，big 置空，不拷贝 1000 个元素
+int main() {
+    // 用 unique_ptr 管 FILE*，离开作用域自动 fclose
+    std::unique_ptr<FILE, int (*)(FILE*)> fp(std::fopen("/tmp/u3.txt", "w"), std::fclose);
+    if (!fp) { printf("打开失败\n"); return 1; }
+    std::fputs("hello\n", fp.get());
+    printf("写入完成\n");
+    // 不用手动 fclose
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -Wall -Wextra -g -O0 -fsanitize=address u3.cpp -o u3 && ./u3
+cat /tmp/u3.txt; rm -f /tmp/u3.txt
+# 预期：写入完成；文件内容 hello
 ```
 
-移动后不要再读 `big`；它处于有效但未指定状态。
+**这把"任意资源"都变成 RAII**：文件、socket、锁、mmap 都能这么包。
 
-5. 对比创建方式：
+## 三、动手 B：shared_ptr 与 weak_ptr
 
-```cpp
-auto p1 = std::make_shared<Thing>(args);        // 对象与控制块一次分配
-std::shared_ptr<Thing> p2(new Thing(args));    // 两次分配，一般不推荐
+### 第 1 步：引用计数
+
+```bash
+cat > s1.cpp <<'EOF'
+#include <cstdio>
+#include <memory>
+
+struct Res {
+    ~Res() { printf("Res 析构\n"); }
+};
+
+int main() {
+    auto a = std::make_shared<Res>();
+    printf("count=%ld\n", a.use_count());
+
+    {
+        auto b = a;
+        printf("b 存在时 count=%ld\n", a.use_count());
+        auto c = b;
+        printf("c 也存在时 count=%ld\n", a.use_count());
+    }
+    printf("b/c 释放后 count=%ld\n", a.use_count());
+    a.reset();
+    printf("a reset 后 count=%ld\n", a.use_count());
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -Wall -Wextra -g -O0 -fsanitize=address s1.cpp -o s1 && ./s1
+# 预期：1 → 2 → 3 → 1；a reset 后打印 Res 析构，count=0
 ```
 
-无特殊删除器需求时优先 make_shared；裸 new 构造 shared_ptr 只在需要自定义删除器等场景使用。
+### 第 2 步：循环引用（内存泄漏经典）
 
-## 三、判据表
+```bash
+cat > cyc1.cpp <<'EOF'
+#include <cstdio>
+#include <memory>
+
+struct Node {
+    std::string name;
+    std::shared_ptr<Node> peer;
+    explicit Node(std::string n) : name(std::move(n)) {}
+    ~Node() { printf("Node %s 析构\n", name.c_str()); }
+};
+
+int main() {
+    auto a = std::make_shared<Node>("水冰月");
+    auto b = std::make_shared<Node>("火野丽");
+    a->peer = b;
+    b->peer = a;
+    printf("a count=%ld b count=%ld\n", a.use_count(), b.use_count());
+    printf("main 结束（若没打印析构就是泄漏）\n");
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -Wall -Wextra -g -O0 -fsanitize=address cyc1.cpp -o cyc1
+./cyc1 2>&1 | tail -12
+# 预期：count 都是 2；最后 LeakSanitizer 报 2 处泄漏
+```
+
+### 第 3 步：用 weak_ptr 打破
+
+```bash
+cat > cyc2.cpp <<'EOF'
+#include <cstdio>
+#include <memory>
+#include <string>
+
+struct Node {
+    std::string name;
+    std::weak_ptr<Node> peer;          // 改成 weak
+    explicit Node(std::string n) : name(std::move(n)) {}
+    ~Node() { printf("Node %s 析构\n", name.c_str()); }
+};
+
+int main() {
+    auto a = std::make_shared<Node>("水冰月");
+    auto b = std::make_shared<Node>("火野丽");
+    a->peer = b;
+    b->peer = a;
+    printf("a count=%ld b count=%ld\n", a.use_count(), b.use_count());
+
+    if (auto p = a->peer.lock()) {
+        printf("从 a 找到 peer=%s\n", p->name.c_str());
+    }
+    printf("main 结束\n");
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -Wall -Wextra -g -O0 -fsanitize=address cyc2.cpp -o cyc2 && ./cyc2
+# 预期：count 都是 1；能 lock 到 peer；结束打印两个析构；无泄漏
+```
+
+**`weak_ptr` 必须 `lock()` 后才能用**：直接解引用是编译错误，因为它不保证对象还活着。
+
+### 第 4 步：观察者模式（weak 的标准用法）
+
+```bash
+cat > observer.cpp <<'EOF'
+#include <cstdio>
+#include <memory>
+#include <vector>
+
+struct Subject;
+
+struct Observer {
+    const char* name;
+    explicit Observer(const char* n) : name(n) {}
+    void on_change(int v) const { printf("%s 收到 %d\n", name, v); }
+};
+
+struct Subject {
+    std::vector<std::weak_ptr<Observer>> subs;
+    void subscribe(const std::shared_ptr<Observer>& o) { subs.push_back(o); }
+    void fire(int v) {
+        for (auto it = subs.begin(); it != subs.end();) {
+            if (auto o = it->lock()) { o->on_change(v); ++it; }
+            else it = subs.erase(it);      // 已销毁，顺手清理
+        }
+    }
+};
+
+int main() {
+    Subject s;
+    auto o1 = std::make_shared<Observer>("水冰月");
+    {
+        auto o2 = std::make_shared<Observer>("水野亚美");
+        s.subscribe(o1);
+        s.subscribe(o2);
+        s.fire(1);
+    }   // o2 销毁
+    printf("o2 销毁后再 fire：\n");
+    s.fire(2);
+    printf("订阅数=%zu\n", s.subs.size());
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -Wall -Wextra -g -O0 observer.cpp -o observer && ./observer
+# 预期：第一次两个都收到；第二次只有水冰月；订阅数=1
+```
+
+## 四、动手 C：把"可移动类型"写对
+
+### 第 1 步：一个完整的可移动 Buffer
+
+```bash
+cat > mv.cpp <<'EOF'
+#include <cstdio>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+class Buf {
+public:
+    explicit Buf(size_t n) : data_(new char[n]()), size_(n) {
+        printf("  ctor(%zu)\n", n);
+    }
+    Buf(const Buf& o) : data_(new char[o.size_]()), size_(o.size_) {
+        std::memcpy(data_, o.data_, size_);
+        printf("  copy(%zu)\n", size_);
+    }
+    Buf(Buf&& o) noexcept : data_(o.data_), size_(o.size_) {
+        o.data_ = nullptr;
+        o.size_ = 0;
+        printf("  move(%zu)\n", size_);
+    }
+    Buf& operator=(const Buf& o) {
+        if (this != &o) { Buf tmp(o); swap(tmp); }
+        printf("  copy-assign\n");
+        return *this;
+    }
+    Buf& operator=(Buf&& o) noexcept {
+        if (this != &o) {
+            delete[] data_;
+            data_ = o.data_; size_ = o.size_;
+            o.data_ = nullptr; o.size_ = 0;
+        }
+        printf("  move-assign\n");
+        return *this;
+    }
+    ~Buf() { delete[] data_; }
+
+    void swap(Buf& o) noexcept { std::swap(data_, o.data_); std::swap(size_, o.size_); }
+    size_t size() const { return size_; }
+
+private:
+    char* data_;
+    size_t size_;
+};
+
+int main() {
+    printf("放入 vector（触发扩容）\n");
+    std::vector<Buf> v;
+    v.reserve(1);
+    v.push_back(Buf(1024));   // 移动
+    v.push_back(Buf(2048));   // 扩容：因为没有 noexcept 会走拷贝，有则走移动
+    printf("v[0].size=%zu\n", v[0].size());
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -Wall -Wextra -g -O0 -fsanitize=address mv.cpp -o mv && ./mv
+# 预期：能看到 move(...) 而不是 copy（因为移动构造标了 noexcept）
+```
+
+### 第 2 步：去掉 noexcept 看区别
+
+```bash
+sed 's/Buf(Buf&& o) noexcept/Buf(Buf\&\& o)/' mv.cpp > mv_nonx.cpp
+g++ -std=c++14 -Wall -Wextra -O0 mv_nonx.cpp -o mv_nonx && ./mv_nonx
+# 预期：扩容时出现 copy 而不是 move（vector 不敢用可能抛异常的移动）
+```
+
+**这就是"移动构造必须 `noexcept`"的实际后果**。
+
+### 第 3 步：shared_ptr 的代价（多线程原子计数）
+
+```bash
+cat > cost.cpp <<'EOF'
+#include <chrono>
+#include <cstdio>
+#include <memory>
+#include <vector>
+
+int main() {
+    const int N = 1000000;
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::unique_ptr<int>> v;
+        v.reserve(N);
+        for (int i = 0; i < N; i++) v.push_back(std::make_unique<int>(i));
+        auto t1 = std::chrono::steady_clock::now();
+        printf("unique_ptr: %.1f ms\n", std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::shared_ptr<int>> v;
+        v.reserve(N);
+        for (int i = 0; i < N; i++) v.push_back(std::make_shared<int>(i));
+        auto t1 = std::chrono::steady_clock::now();
+        printf("shared_ptr: %.1f ms\n", std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -O2 cost.cpp -o cost && ./cost
+# 预期：shared_ptr 明显更慢（通常 1.5–3 倍）
+```
+
+| 选择 | 依据 |
+| --- | --- |
+| 默认 `unique_ptr` | 零额外开销 |
+| 多方共享、生命周期不确定 | `shared_ptr` |
+| 需要观察但不持有 | `weak_ptr` |
+| 只是借用、不负责释放 | 裸指针或 `T&` |
+
+### 第 4 步：`shared_ptr` 误用检测
+
+```bash
+cat > bad_shared.cpp <<'EOF'
+#include <cstdio>
+#include <memory>
+
+struct A {
+    ~A() { printf("A 析构\n"); }
+};
+
+int main() {
+    A* raw = new A();
+    std::shared_ptr<A> p1(raw);
+    std::shared_ptr<A> p2(raw);     // 两个独立控制块 → 双重释放
+    printf("p1=%ld p2=%ld\n", p1.use_count(), p2.use_count());
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -g -O0 -fsanitize=address bad_shared.cpp -o bad_shared
+./bad_shared 2>&1 | head -14
+# 预期：use_count 都是 1；随后 ASan 报 double-free
+```
+
+**正确写法**：只在 `new` 处包一次，之后全部拷贝同一个 `shared_ptr`。
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 对象用完内存不释放 | 双方 shared_ptr 互持成环 | 查互相持有关系，一方改 weak_ptr |
-| 编译报 unique_ptr 不可拷贝 | 试图复制独占指针 | 用 std::move 转移所有权，或改 shared_ptr |
-| 重复释放或堆损坏 | 同一裸指针交给多个 shared_ptr | 始终用智能指针持有，不再手动包裸指针 |
-| use_count 一直不降 | 某处长期持有 shared_ptr | 查找缓存、容器或回调里未释放的引用 |
-| 移动后源对象读到空值 | 移动后又使用了被偷资源的源对象 | 移动后不再访问源对象 |
-| 大对象传参发生深拷贝 | 按值传大容器未用移动或引用 | 优先传引用，返回时移动转移 |
-| shared_ptr 分配次数偏多 | 用裸 new 构造，对象与控制块分开 | 改用 make_shared 一次分配 |
-| weak_ptr 提升为空 | 所指对象已销毁 | lock 前先判断是否有效，不假设对象存活 |
+| `double-free` | 同一裸指针包了两次 `shared_ptr` | 只包一次 |
+| 对象永不析构 | 循环引用 | 改 `weak_ptr` |
+| `bad_weak_ptr` | 没经 `shared_ptr` 构造就 `weak_from_this` | 用 `enable_shared_from_this` |
+| vector 扩容慢 | 移动构造非 `noexcept` | 加 `noexcept` |
+| 程序退出卡住 | 析构里有阻塞 | 别在析构做重活 |
+| `use_count` 一直涨 | 忘记 `reset` 或容器未清 | 检查持有链 |
+| 删除器没调用 | 用 `p.release()` 放弃了所有权 | 确认语义 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **两个 shared_ptr 互持成环**
-   现象：对象离开作用域后计数不归零，内存持续增长。
-   原因：双方强引用对方，互相拖住不肯析构。
-   怎么避免：父子或回调关系一方用 weak_ptr，访问前 lock 提升并判空。
+1. **`std::shared_ptr<T>(new T)`**
+   现象：两次分配 + 异常泄漏。
+   怎么避免：`std::make_shared<T>()`。
 
-2. **同一裸指针包两个 shared_ptr**
-   现象：析构时重复释放，堆损坏崩溃。
-   原因：两个 shared_ptr 各自维护独立计数，都认为自己负责释放。
-   怎么避免：对象从一开始就交给智能指针管理，不把裸指针反复包装。
+2. **同一个裸指针包两次**
+   现象：double free。
+   怎么避免：包一次后只用拷贝。
 
-3. **拷贝独占的 unique_ptr**
-   现象：编译报错，提示删除了拷贝构造。
-   原因：unique_ptr 语义是独占，禁止拷贝。
-   怎么避免：用 std::move 转移所有权，确需共享再换 shared_ptr。
+3. **父子互相 `shared_ptr`**
+   现象：循环引用，永不释放。
+   怎么避免：一端用 `weak_ptr`。
 
-4. **移动后继续使用源对象**
-   现象：move 之后读源容器得到空或未定义值。
-   原因：内部资源已被偷走，源对象处于未指定状态。
-   怎么避免：移动后不再访问源对象，需要保留就先拷贝。
+4. **移动构造不标 `noexcept`**
+   现象：容器扩容退化为拷贝。
+   怎么避免：加 `noexcept`。
 
-5. **大对象到处按值拷贝**
-   现象：传参返回时频繁深拷贝，性能差。
-   原因：没利用移动语义，也没传引用。
-   怎么避免：需要修改传引用，所有权转移用移动，大容器避免按值传。
+5. **析构里做重活/抛异常**
+   现象：退出慢、`terminate`。
+   怎么避免：析构只做释放。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 说得出 unique_ptr 独占、shared_ptr 共享的所有权差别
-[ ] 知道 unique_ptr 不可拷贝，只能 std::move 转移
-[ ] 理解 shared_ptr 引用计数增减与归零析构
-[ ] 认得循环引用成因，会用 weak_ptr 断开并 lock 提升
-[ ] 知道 weak_ptr 不增加计数，提升前要判空
-[ ] 理解 std::move 只是标记可移动，真正搬运靠移动构造
-[ ] 知道移动后源对象不可再使用
-[ ] 会用 make_shared 创建对象，理解它与裸 new 的分配差别
-[ ] 不会把同一裸指针交给多个 shared_ptr
-[ ] 有练习目录，敢写一对互持对象观察泄漏再改成 weak_ptr
-```
+**要点**
+
+- 默认 `unique_ptr`，共享才 `shared_ptr`，观察用 `weak_ptr`；
+- 一律 `make_unique`/`make_shared`，不要先 `new` 再包；
+- 循环引用用 `weak_ptr` 打破；
+- 移动构造/赋值标 `noexcept` 并置空源；
+- 裸指针只用于"借用"，不负责释放。
+
+**练习**
+
+1. 用 `unique_ptr` 管一个 `FILE*`，写文件后不手动 `fclose`。
+2. 复现循环引用泄漏，改成 `weak_ptr` 后再跑，确认析构被调用。
+3. 去掉移动构造的 `noexcept`，对比 vector 扩容输出。
+4. 写一个观察者，订阅者在作用域结束时自动从列表里消失。
+5. 用 `use_count()` 打印一段代码里计数的变化轨迹，解释每一步。

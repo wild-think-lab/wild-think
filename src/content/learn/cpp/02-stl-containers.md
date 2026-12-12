@@ -1,185 +1,475 @@
 ---
-title: STL 容器与迭代器：选对容器就赢一半
-module: 熟练篇
-summary: vector 为什么扩容会失效引用、map 为什么有序、unordered_map 为什么快但怕哈希攻击，先讲清结构再谈用法。
-minutes: 55
+title: STL 容器与迭代器：选对容器就赢一半（手把手）
+module: 基础篇
+summary: 从"为什么往 vector 中间插 10 万条慢到卡死"讲起，先讲清三大容器族（顺序/关联/哈希）的复杂度与适用场景，再动手测 vector 与 list 的首插尾插、用 map 与 unordered_map 跑同一批数据比速度、踩一次迭代器失效、用 erase-remove 正确删元素，最后给出"按需求选容器"的决策表与三条铁律。
+minutes: 130
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CentOS 7 是 g++ 4.8.5（`-std=c++14` 已够用），CentOS 8+/Rocky `dnf install gcc-c++`，Ubuntu/Debian `apt install g++`；`unordered_map` 在 4.8 上可用，但 `std::string_view`（C++17）不可用，本章不用它。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「cpp」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+| 工具 | 要求 |
+| --- | --- |
+| g++ | 4.8+ |
+| `time` | 计时 |
+| 内存 | ≥ 1GB（100 万条测试） |
 
-## 一、先弄懂它是什么
+```bash
+g++ --version | head -1
+mkdir -p ~/cpp-lab/stl && cd ~/cpp-lab/stl
+# 预期：g++ 版本；目录建好
+```
 
-写 C++ 处理一批数据，第一步不是选算法，而是选对容器。不同容器在内存布局上差别很大：有的连续存放、有的节点串联，这决定了随机访问快慢、插入删除成本，以及什么操作会让迭代器失效。这一章讲序列容器、关联容器的结构与失效规则，以及怎么按访问模式选容器；RAII 与类的资源纪律在智能指针那一章。
+## 一、先弄懂：三类容器的复杂度
 
-### vector、list、deque 的内存布局
+### 容器族谱
 
-`vector` 元素连续存放，尾部追加快，随机访问 O(1)；但中间插入删除要移动后面元素，扩容时整块搬到新内存。`list` 双向链表，每个元素一个节点，插入删除 O(1)，但不支持随机访问，遍历要顺着节点走，缓存不友好。`deque` 分段连续，头尾两端增删都快，随机访问介于两者之间，实现比 vector 复杂。
+| 族 | 代表 | 底层 | 随机访问 | 首尾插 | 中间插 | 查找 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 顺序 | `vector` | 连续数组 | O(1) | 尾 O(1)、首 O(n) | O(n) | O(n) |
+| 顺序 | `deque` | 分块数组 | O(1) | 首尾 O(1) | O(n) | O(n) |
+| 顺序 | `list` | 双向链表 | 不支持 | 任意位置 O(1)（已有迭代器） | O(1) | O(n) |
+| 关联 | `map`/`set` | 红黑树 | 不支持（有序遍历） | — | O(log n) | O(log n) |
+| 哈希 | `unordered_map`/`set` | 哈希表 | 不支持 | — | 平均 O(1) | 平均 O(1) |
+
+### 三条选型铁律
+
+| 场景 | 选 |
+| --- | --- |
+| 默认就 `vector` | 连续内存、缓存友好，90% 场景最快 |
+| 需要按键查找 | `unordered_map`（无需有序）/ `map`（需要有序遍历） |
+| 频繁头尾增删 | `deque`；**不要**默认 `list` |
+
+**`list` 常被高估**：每个节点单独分配，缓存不友好；实测中间插 10 万条，`vector` 常常还更快。
 
 ### 迭代器失效规则
 
-vector 扩容（capacity 不足重新分配）后，所有迭代器、指针、引用都失效；未扩容时尾部插入，尾部之后的迭代器失效。list 插入删除只失效被删节点的迭代器，其余节点不受影响。往容器里插删之后，继续用旧迭代器是未定义行为，必须重新取。
-
-### map 与 unordered_map 的取舍
-
-`map` 底层红黑树，按键有序，查找 O(log n)，遍历结果按序；`unordered_map` 哈希表，平均查找 O(1)，但无序，哈希冲突多了会退化。需要按序遍历或范围查找选 map；只按键取值、追求平均速度选 unordered_map。哈希表在恶意构造同哈希数据时性能退化，这是它要担心的攻击面。
-
-### reserve 与容量增长
-
-vector 不 reserve 时，多次追加会反复扩容、整块搬迁，每次搬迁都拷贝现有元素。已知元素数量时先 `reserve(n)` 一次性预留容量，避免多次重分配。`size` 是现有元素数，`capacity` 是已分配能放的元素数，两者不等；`shrink_to_fit` 可请求回收多余容量。
-
-### 容器选择判据
-
-按主要操作选：尾部批量追加加随机访问用 vector；频繁中间插入删除用 list；头尾都要增删用 deque；按键有序存取用 map；按键快速取值用 unordered_map。不要默认全部用 vector，也不要为偶尔一次插入就上链表。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 容器 | 哪种操作会让迭代器失效 |
 | --- | --- |
-| 连续存储 | 元素在内存相邻排列，缓存友好随机访问快 |
-| 迭代器失效 | 容器变动后旧迭代器不再有效，继续用是未定义行为 |
-| 扩容 | vector 容量不足时整块搬到更大内存 |
-| reserve | 提前预留容量，避免反复重分配 |
-| 红黑树 | map 底层结构，按键有序，查找对数级 |
-| 哈希表 | unordered_map 底层结构，平均查找常数级 |
-| 缓存友好 | 连续内存访问快，链表跳节点慢 |
+| `vector` | 扩容（push_back、insert、resize）→ 全部失效 |
+| `deque` | 首尾插入 → 迭代器失效但引用可能仍有效 |
+| `list`/`map`/`set` | 只有删除被删元素才失效 |
+| `unordered_map` | rehash 时全部失效 |
 
-合格选型与凑出来的，差别在按访问模式选容器、清楚失效规则、预留容量、理解哈希退化：
+**`v.push_back` 在循环里持有 `it`**：扩容后 `it` 指向已释放内存，必须用下标或重新获取。
 
-- 合格：频繁访问用 vector，中间增删用 list，有序用 map，已知数量先 reserve，失效后重新取迭代器。
-- 不合格：全用 vector 硬塞中间插入，扩容后还用旧引用，无序需求也上 map，从不预留容量。
+## 二、动手 A：vector vs list 的真实差距
 
-**底线：连续访问选 vector，两端增删选 deque，中间增删选 list；有序 map、快速取值 unordered_map；扩容使 vector 迭代器全失效；已知数量先 reserve。**
+### 第 1 步：尾部追加 100 万
 
-## 二、动手：看见扩容、失效与性能差
-
-1. 观察 vector 容量增长：
-
-```cpp
+```bash
+cat > bench_tail.cpp <<'EOF'
+#include <chrono>
+#include <cstdio>
+#include <list>
 #include <vector>
-#include <iostream>
+
+template <typename C>
+static double tail_push(int n) {
+    C c;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < n; i++) c.push_back(i);
+    auto t1 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
 
 int main() {
-    std::vector<int> v;
-    v.reserve(4);
-    for (int i = 0; i < 6; ++i) {
-        v.push_back(i);
-        std::cout << "size=" << v.size() << " cap=" << v.capacity() << "\n";
-    }
+    const int N = 1000000;
+    printf("vector 尾插 %d 条: %.2f ms\n", N, tail_push<std::vector<int>>(N));
+    printf("list   尾插 %d 条: %.2f ms\n", N, tail_push<std::list<int>>(N));
+    return 0;
 }
-// 预期：reserve 后容量先为 4，超出后再翻倍扩容；未 reserve 时搬迁次数更多
+EOF
+
+g++ -std=c++14 -O2 bench_tail.cpp -o bench_tail && ./bench_tail
+# 预期：vector 明显更快（通常快 3–10 倍）
 ```
 
-比较加不加 reserve 的扩容次数；capacity 与 size 的差值就是空闲预留空间。
+### 第 2 步：头部插入 5 万（差距更夸张）
 
-2. 看清扩容导致引用失效：
+```bash
+cat > bench_head.cpp <<'EOF'
+#include <chrono>
+#include <cstdio>
+#include <deque>
+#include <list>
+#include <vector>
 
-```cpp
-std::vector<int> v{1, 2, 3};
-int& ref = v[0];
-v.push_back(10);
-// 扩容后 ref 可能已失效，不能再通过 ref 读写
+template <typename C>
+static double head_insert(int n) {
+    C c;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < n; i++) c.insert(c.begin(), i);
+    auto t1 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+int main() {
+    const int N = 50000;
+    printf("vector 头插 %d 条: %.1f ms\n", N, head_insert<std::vector<int>>(N));
+    printf("deque  头插 %d 条: %.1f ms\n", N, head_insert<std::deque<int>>(N));
+    printf("list   头插 %d 条: %.1f ms\n", N, head_insert<std::list<int>>(N));
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -O2 bench_head.cpp -o bench_head && ./bench_head
+# 预期：vector 慢得多（数量级差），deque 与 list 都很快，deque 通常不慢于 list
 ```
 
-扩容搬迁后旧引用指向已释放内存；需要长期持有元素，先确认不会扩容，或扩容后重新取地址。
+### 第 3 步：遍历求和（缓存友好性）
 
-3. 对比有序 map 与哈希表：
+```bash
+cat > bench_iter.cpp <<'EOF'
+#include <chrono>
+#include <cstdio>
+#include <list>
+#include <numeric>
+#include <vector>
 
-```cpp
+template <typename C>
+static double sum_all(C& c) {
+    auto t0 = std::chrono::steady_clock::now();
+    long long s = 0;
+    for (auto v : c) s += v;
+    auto t1 = std::chrono::steady_clock::now();
+    if (s == 42) printf("");   // 防优化掉
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+int main() {
+    const int N = 1000000;
+    std::vector<int> v(N);
+    std::iota(v.begin(), v.end(), 0);
+    std::list<int> l(v.begin(), v.end());
+    printf("vector 遍历: %.2f ms\n", sum_all(v));
+    printf("list   遍历: %.2f ms\n", sum_all(l));
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -O2 bench_iter.cpp -o bench_iter && ./bench_iter
+# 预期：vector 快数倍（连续内存命中缓存）
+```
+
+**结论**：默认 `vector`；要头尾两端操作用 `deque`；真正需要"任意位置已知迭代器 O(1) 删除"才用 `list`。
+
+## 三、动手 B：map 与 unordered_map
+
+### 第 1 步：同一批数据比插入与查找
+
+```bash
+cat > bench_map.cpp <<'EOF'
+#include <chrono>
+#include <cstdio>
 #include <map>
+#include <random>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+static std::vector<int> make_keys(int n) {
+    std::mt19937 rng(42);
+    std::vector<int> ks;
+    ks.reserve(n);
+    for (int i = 0; i < n; i++) ks.push_back((int)(rng() % 10000000));
+    return ks;
+}
+
+template <typename M>
+static void run(const char* name, const std::vector<int>& ks) {
+    M m;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int k : ks) m[k] = k * 2;
+    auto t1 = std::chrono::steady_clock::now();
+
+    long long hit = 0;
+    for (int k : ks) {
+        auto it = m.find(k);
+        if (it != m.end()) hit += it->second;
+    }
+    auto t2 = std::chrono::steady_clock::now();
+
+    printf("%-14s 插入 %6.1f ms  查找 %6.1f ms  命中=%lld size=%zu\n",
+           name,
+           std::chrono::duration<double, std::milli>(t1 - t0).count(),
+           std::chrono::duration<double, std::milli>(t2 - t1).count(),
+           hit, m.size());
+}
+
+int main() {
+    auto ks = make_keys(200000);
+    run<std::map<int, int>>("map", ks);
+    run<std::unordered_map<int, int>>("unordered_map", ks);
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -O2 bench_map.cpp -o bench_map && ./bench_map
+# 预期：unordered_map 插入与查找都更快（通常 2–5 倍）
+```
+
+### 第 2 步：什么时候必须用 map
+
+```bash
+cat > ordered.cpp <<'EOF'
+#include <cstdio>
+#include <map>
+#include <string>
+
+int main() {
+    std::map<std::string, int> score{{"水冰月", 95}, {"水野亚美", 98}, {"火野丽", 90}};
+
+    // 1) 有序遍历（unordered_map 做不到）
+    for (const auto& kv : score) printf("%s=%d\n", kv.first.c_str(), kv.second);
+
+    // 2) 范围查询：[a, c)
+    auto lo = score.lower_bound("水");
+    printf("第一个不小于'水'的键: %s\n", lo->first.c_str());
+
+    // 3) 前驱后继
+    auto it = score.find("水野亚美");
+    if (it != score.end() && std::next(it) != score.end()) {
+        printf("水野亚美的下一个: %s\n", std::next(it)->first.c_str());
+    }
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -O2 ordered.cpp -o ordered && ./ordered
+# 预期：按字典序输出三行；能取到 lower_bound 与后继
+```
+
+**需要"排序遍历、范围查询、前驱后继"→ `map`**；只要"按键取值"→ `unordered_map`。
+
+### 第 3 步：自定义 key 的哈希
+
+```bash
+cat > customkey.cpp <<'EOF'
+#include <cstdio>
+#include <string>
 #include <unordered_map>
 
-std::map<int, std::string> ordered;
-std::unordered_map<int, std::string> hash;
-ordered[3] = "c"; ordered[1] = "a"; ordered[2] = "b";
-// 遍历 map 得到 1、2、3 有序；unordered_map 遍历顺序不保证按键排序
+struct UserKey {
+    int id;
+    std::string region;
+    bool operator==(const UserKey& o) const { return id == o.id && region == o.region; }
+};
+
+struct UserKeyHash {
+    size_t operator()(const UserKey& k) const {
+        // 简单组合；生产可用 absl::Hash 或 boost::hash_combine
+        return std::hash<int>()(k.id) ^ (std::hash<std::string>()(k.region) << 1);
+    }
+};
+
+int main() {
+    std::unordered_map<UserKey, int, UserKeyHash> m;
+    m[{1, "cn-north"}] = 100;
+    m[{2, "cn-east"}]  = 200;
+
+    printf("size=%zu hit=%d\n", m.size(), m[{1, "cn-north"}]);
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -O2 customkey.cpp -o customkey && ./customkey
+# 预期：size=2 hit=100
 ```
 
-需要按序输出或范围查找用 map；纯按键取值用 unordered_map。
+**自定义 key 必须同时提供 `==` 与 hash**；否则编译报"no matching function"。
 
-4. 列表面前的插入删除：
+## 四、动手 C：迭代器失效与正确删除
 
-```cpp
-#include <list>
-std::list<int> lst{1, 2, 3};
-auto it = std::next(lst.begin());
-lst.insert(it, 9);
-// list 插入只动相关节点，其他迭代器仍有效；不支持用下标随机访问
+### 第 1 步：复现 vector 迭代器失效
+
+```bash
+cat > invalid.cpp <<'EOF'
+#include <cstdio>
+#include <vector>
+
+int main() {
+    std::vector<int> v = {1, 2, 3};
+    auto it = v.begin();
+    printf("it 指向 %d\n", *it);
+
+    for (int i = 0; i < 100; i++) v.push_back(i);   // 触发扩容，it 失效
+    printf("扩容后 size=%zu capacity=%zu\n", v.size(), v.capacity());
+    printf("继续用 it（UB）：%d\n", *it);            // 危险
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -g -O0 -fsanitize=address invalid.cpp -o invalid
+./invalid 2>&1 | head -12
+# 预期：ASan 报 heap-use-after-free 或打印错误值（说明 it 已失效）
 ```
 
-list 不能写 `lst[2]`；需要按下标取元素就不该用 list。
+### 第 2 步：erase-remove 正确删除
 
-5. 按场景选容器对照：
+```bash
+cat > erase.cpp <<'EOF'
+#include <algorithm>
+#include <cstdio>
+#include <vector>
 
-```text
-尾部追加加随机访问：vector，必要时 reserve
-头尾都要增删：deque
-频繁中间插入删除：list
-按键有序遍历：map
-按键快速查找：unordered_map
-# 预期：把主要操作对应到容器类型，再核对失效与容量规则
+static void dump(const char* tag, const std::vector<int>& v) {
+    printf("%s:", tag);
+    for (int x : v) printf(" %d", x);
+    printf(" (size=%zu)\n", v.size());
+}
+
+int main() {
+    std::vector<int> v = {1, 2, 3, 2, 4, 2, 5};
+    dump("原始", v);
+
+    // 错：边遍历边 erase
+    // for (auto it = v.begin(); it != v.end(); ++it) if (*it == 2) v.erase(it);
+
+    // 对：erase-remove（C++20 起可用 std::erase）
+    v.erase(std::remove(v.begin(), v.end(), 2), v.end());
+    dump("删掉所有 2", v);
+
+    // 按条件删
+    v.erase(std::remove_if(v.begin(), v.end(), [](int x) { return x % 2 == 0; }), v.end());
+    dump("删掉所有偶数", v);
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -O0 -Wall -Wextra erase.cpp -o erase && ./erase
+# 预期：原始 7 个；删 2 后 4 个；删偶数后只剩奇数
 ```
 
-主要操作变了，选型也要跟着变；先想清楚数据怎么被访问，再定容器。
+### 第 3 步：边遍历边删的正确写法
 
-## 三、判据表
+```bash
+cat > erase_loop.cpp <<'EOF'
+#include <cstdio>
+#include <map>
+#include <vector>
+
+int main() {
+    // 1) map：可以 erase(it++)，但 C++11 起用返回值更清晰
+    std::map<int, int> m{{1, 10}, {2, 20}, {3, 30}, {4, 40}};
+    for (auto it = m.begin(); it != m.end();) {
+        if (it->first % 2 == 0) it = m.erase(it);
+        else ++it;
+    }
+    printf("map 剩余: ");
+    for (auto& kv : m) printf("%d ", kv.first);
+    printf("\n");
+
+    // 2) vector：用下标 + 双指针（稳定 O(n)）
+    std::vector<int> v{1, 2, 3, 4, 5, 6};
+    size_t w = 0;
+    for (size_t r = 0; r < v.size(); r++) {
+        if (v[r] % 2 == 1) v[w++] = v[r];
+    }
+    v.resize(w);
+    printf("vector 剩余: ");
+    for (int x : v) printf("%d ", x);
+    printf("\n");
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -O2 erase_loop.cpp -o erase_loop && ./erase_loop
+# 预期：map 剩 1 3；vector 剩 1 3 5
+```
+
+| 容器 | 正确删除方式 |
+| --- | --- |
+| `vector`/`deque` | `erase-remove` 或双指针压缩 |
+| `list` | `l.erase(it++)` 或 `it = l.erase(it)` |
+| `map`/`set` | `it = m.erase(it)` |
+| `unordered_map` | 同上（注意 rehash） |
+
+### 第 4 步：reserve 省掉反复扩容
+
+```bash
+cat > reserve.cpp <<'EOF'
+#include <chrono>
+#include <cstdio>
+#include <vector>
+
+int main() {
+    const int N = 3000000;
+
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<int> a;
+    for (int i = 0; i < N; i++) a.push_back(i);
+    auto t1 = std::chrono::steady_clock::now();
+
+    std::vector<int> b;
+    b.reserve(N);
+    for (int i = 0; i < N; i++) b.push_back(i);
+    auto t2 = std::chrono::steady_clock::now();
+
+    printf("不 reserve: %.1f ms (cap=%zu)\n",
+           std::chrono::duration<double, std::milli>(t1 - t0).count(), a.capacity());
+    printf("  reserve: %.1f ms (cap=%zu)\n",
+           std::chrono::duration<double, std::milli>(t2 - t1).count(), b.capacity());
+    return 0;
+}
+EOF
+
+g++ -std=c++14 -O2 reserve.cpp -o reserve && ./reserve
+# 预期：reserve 版本更快；不 reserve 的 capacity 是 2 的幂（约 4M）
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| vector 扩容后程序崩溃或读到脏值 | 旧引用指针迭代器已失效 | 扩容后重新取地址，不长期持有尾部元素引用 |
-| 中间插入大量元素后 vector 很慢 | 连续存储需移动后续元素 | 评估改 list 或 deque，减少移动成本 |
-| list 按下标访问编译或运行错误 | 链表不支持随机访问 | 需要随机访问改用 vector，list 只顺序遍历 |
-| 遍历 unordered_map 顺序乱 | 哈希表本身无序 | 需要有序遍历改用 map |
-| 元素多了哈希表明显变慢 | 哈希冲突多或负载因子过高 | 检查哈希函数与数据分布，必要时换结构 |
-| vector 反复扩容拷贝开销大 | 未预留容量 | 已知数量先 reserve 一次性分配 |
-| 插入后继续用旧迭代器出错 | 失效规则未遵守 | 插删后重新获取迭代器 |
-| size 与 capacity 对不上 | capacity 含预留空闲空间 | 理解差值是预留，shrink_to_fit 可请求回收 |
+| 往 `vector` 中间插很慢 | O(n) 搬移 | 换 `list`/`deque` 或改结构 |
+| 循环里 `push_back` 后数据错乱 | 迭代器失效 | 改下标或 reserve |
+| `map` 查找慢 | O(log n) + cache miss | 换 `unordered_map` |
+| `unordered_map` 超慢 | 哈希冲突/未 reserve | 好哈希 + reserve |
+| 删元素后崩 | 边遍历边 erase | 用返回值 |
+| 内存占用翻倍 | 扩容 + 未 shrink | `reserve`/`shrink_to_fit` |
+| 自定义 key 编译错 | 缺 hash 或 `==` | 补仿函数 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **扩容后继续用旧引用**
-   现象：push_back 后通过保存的引用读到脏值或崩溃。
-   原因：vector 扩容整块搬迁，旧引用指向已释放内存。
-   怎么避免：扩容后重新取元素地址，需要稳定引用先确认容量足够。
+1. **循环里保存 `begin()` 后 `push_back`**
+   现象：UB，随机崩溃。
+   怎么避免：先 `reserve`，或用下标。
 
-2. **中间频繁插入还硬用 vector**
-   现象：插入操作把后续元素整体搬来搬去，耗时随长度增长。
-   原因：连续存储中间插入要移动后面全部元素。
-   怎么避免：频繁中间增删选 list 或 deque，vector 留给尾部追加与随机访问。
+2. **默认用 `list`**
+   现象：比 `vector` 更慢更占内存。
+   怎么避免：先测再用。
 
-3. **把 list 当数组下标访问**
-   现象：试图用 `lst[i]` 取元素，编译不通过或性能极差。
-   原因：链表不支持随机访问。
-   怎么避免：需要下标随机访问就用 vector，list 只顺序遍历与节点增删。
+3. **`unordered_map` 不 reserve**
+   现象：反复 rehash。
+   怎么避免：已知规模就 `reserve`。
 
-4. **需要有序却用 unordered_map**
-   现象：遍历时键序乱，范围查找写不出来。
-   原因：哈希表无序，不保证按键排列。
-   怎么避免：有序遍历与范围查找用 map，纯按键取值才用哈希表。
+4. **`map::operator[]` 无意插入**
+   现象：`m[k]` 读取时也插入默认值。
+   怎么避免：只读用 `find`/`at`。
 
-5. **从不 reserve 导致反复搬迁**
-   现象：装大量元素时频繁拷贝，启动变慢。
-   原因：容量不足就扩容整块搬家。
-   怎么避免：已知元素规模先 reserve，把多次重分配压成一次。
+5. **`erase` 后继续用旧迭代器**
+   现象：崩溃或死循环。
+   怎么避免：用 `it = c.erase(it)`。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 说得出 vector、list、deque 在内存布局与访问方式上的差别
-[ ] 理解 vector 扩容会使全部旧迭代器引用失效
-[ ] 知道 list 插入删除只失效被删节点，其余迭代器有效
-[ ] 分得清 map 红黑树有序与 unordered_map 哈希表平均快速的取舍
-[ ] 理解哈希表冲突退化的风险与适用边界
-[ ] 会用 reserve 提前预留容量，看懂 size 与 capacity 差别
-[ ] 能按尾部追加、中间增删、有序遍历、按键取值选容器
-[ ] 知道插删容器后要重新获取迭代器
-[ ] 不会用下标方式访问 list
-[ ] 有练习目录，敢分别给 vector 加与不加 reserve 对照扩容次数
-```
+**要点**
+
+- 默认 `vector`；头尾两端用 `deque`；`list` 只在特定场景；
+- 按键查找：无需有序用 `unordered_map`，需有序/范围用 `map`；
+- 迭代器失效规则按容器不同，`vector` 扩容最危险；
+- 删除元素用 `erase-remove` 或 `it = erase(it)`；
+- 已知规模就 `reserve`。
+
+**练习**
+
+1. 跑 `bench_tail`/`bench_head`/`bench_iter`，记录三组数字并解释。
+2. 用 `map` 与 `unordered_map` 各存 20 万条，比较插入与查找时间。
+3. 复现 `invalid.cpp` 的 UAF，用 ASan 报告指到行。
+4. 用 `erase-remove` 删掉 vector 里所有能被 3 整除的数。
+5. 给 `vector` 加 `reserve(3000000)` 前后各跑一次，比较耗时与 capacity。

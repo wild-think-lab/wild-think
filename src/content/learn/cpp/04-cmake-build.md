@@ -1,186 +1,406 @@
 ---
-title: CMake 与工程构建：从单文件到可发布项目
-module: 进阶篇
-summary: CMake 到底在解决什么、target 为什么要优于全局变量、Debug 与 Release 差在哪，讲清再写一份能上 CI 的 CMakeLists。
-minutes: 55
+title: CMake 与工程构建：从单文件到可发布项目（手把手）
+module: 工程篇
+summary: 从"换台机器就要改 Makefile 路径"讲起，先讲清 CMake 的配置/构建两阶段与 target 的现代写法，再动手把三文件小项目写成 CMakeLists、加库与可执行、接第三方依赖、开编译告警与 sanitizer、做 install 与 CPack 打包，最后用 ctest 跑测试并用外部目录构建验证可复现。
+minutes: 140
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：CMake 安装——CentOS 7 源里只有 2.8（**太低，本章要求 3.16+**），需 `yum install epel-release && yum install cmake3` 或下官方二进制；CentOS 8+/Rocky `dnf install cmake`（3.20+）；Ubuntu 20.04 `apt install cmake`（3.16）；Debian 11 `apt install cmake`（3.18）；要统一版本最稳是下官方 `cmake-3.x-linux-x86_64.tar.gz` 解压即用。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
 
+### 需要什么
 
-- 本章属于「cpp」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+| 工具 | 要求 | 说明 |
+| --- | --- | --- |
+| cmake | 3.16+ | 本章用 `target_*` 现代写法 |
+| g++ | 4.8+ | |
+| make / ninja | 任一 | ninja 更快（可选） |
+| ctest | 随 cmake | 测试 |
 
-## 一、先弄懂它是什么
-
-直接敲 `g++` 编译，文件少的时候还行；一旦多目录、多依赖、要在不同机器出包，命令行很快失控。CMake 用一份 `CMakeLists.txt` 描述工程，再生成对应平台的构建脚本（Makefile、Ninja 或 VS 工程）。这一章讲从最小工程到可发布项目的结构、target 上的依赖传播、构建类型与编译选项、安装打包，以及常见构建命令的坑。语言基础在前面章节，这里只讲构建组织。
-
-### 从五行到多目录结构
-
-最小工程只需指定版本、项目名、可执行目标与源文件。工程变大后按目录拆子目录，每个子目录放自己的 `CMakeLists.txt`，用 `add_subdirectory` 引入。公共代码抽成库目标，主程序链接该库，而不是把所有源文件堆进一个目标。
-
-### target 优于全局命令
-
-早期写法用全局 `include_directories`、`link_directories`，会作用到之后所有目标，依赖关系说不清。现代写法把编译选项、头文件路径、链接库都挂到具体 target 上（`target_include_directories`、`target_link_libraries`），依赖随目标传播，谁依赖谁一目了然。
-
-### PUBLIC / PRIVATE / INTERFACE 传播
-
-```
-PRIVATE：只当前 target 自己用，不传给链接它的人
-PUBLIC：当前 target 用，且传给链接它的人
-INTERFACE：自己不用，只传给链接它的人
+```bash
+cmake --version | head -1
+g++ --version | head -1
+ninja --version 2>/dev/null || echo "无 ninja（用 make 也行）"
+mkdir -p ~/cpp-lab/cmake && cd ~/cpp-lab/cmake
+# 预期：cmake 3.16+；g++ 版本；ninja 版本或提示
 ```
 
-判断标准：头文件里 include 了依赖，对外暴露就要 PUBLIC；只在实现文件里用，用 PRIVATE。标注错传播方向，下游编译时会找不到头文件。
+### 第 0 步：版本不够时的装法
 
-### 构建类型与编译选项
+```bash
+# 需要 sudo；下官方二进制，避开发行版老版本
+CM_VER=3.28.3
+curl -fLO https://github.com/Kitware/CMake/releases/download/v${CM_VER}/cmake-${CM_VER}-linux-x86_64.tar.gz
+sudo tar -xzf cmake-${CM_VER}-linux-x86_64.tar.gz -C /opt
+sudo ln -sf /opt/cmake-${CM_VER}-linux-x86_64/bin/cmake /usr/local/bin/cmake
+cmake --version | head -1
+# 预期：cmake version 3.28.3
+```
 
-`CMAKE_BUILD_TYPE` 区分 Debug 与 Release：Debug 带调试信息、不优化；Release 开优化、去调试信息。编译选项按 target 加，设置警告标准语言版本。跨平台时用 CMake 提供的抽象变量，不手写编译器专有参数。
+## 一、先弄懂：两阶段与 target
 
-### install 与 CPack 出包
+### 配置与构建是两回事
 
-`install` 定义安装时可执行文件、头文件、库与配置文件放哪；CPack 依据安装规则生成压缩包或系统安装包。开发期先跑通 install 规则，再打包，避免发布时才发现文件没装全。
+| 阶段 | 命令 | 产物 | 何时重跑 |
+| --- | --- | --- | --- |
+| 配置（configure） | `cmake -S . -B build` | `build/CMakeCache.txt`、Makefile | 改 `CMakeLists.txt` |
+| 构建（build） | `cmake --build build` | 可执行/库 | 改源码 |
 
-### 构建命令的常见坑
+**目录必须分开**：`build/` 里全是生成物，源码目录保持干净，删掉 `build/` 就等于清空。
 
-在源目录里直接生成构建产物会污染源码树；正确做法是建单独的 build 目录，在里面 `cmake ..` 配置、`cmake --build .` 编译。改了 CMakeLists 要重新配置；`-j` 控制并行编译，但并行下编译错误信息交错，定位问题时可先降并发。
+### 现代 CMake 的核心：target
 
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 旧写法（不要用） | 新写法（推荐） |
 | --- | --- |
-| target | 可执行文件或库的构建目标 |
-| 依赖传播 | 头路径与链接库随链接关系传给下游 |
-| PRIVATE | 依赖仅当前目标使用 |
-| PUBLIC | 当前目标用并传给下游 |
-| INTERFACE | 只传给下游，自己不编译进去 |
-| Debug/Release | 调试信息与优化开关的构建类型 |
-| install | 定义安装时各文件的落点 |
-| CPack | 按安装规则生成发布包 |
+| `include_directories()` | `target_include_directories(app PRIVATE inc)` |
+| `link_libraries()` | `target_link_libraries(app PRIVATE mylib)` |
+| `add_definitions(-DFOO)` | `target_compile_definitions(app PRIVATE FOO)` |
+| `set(CMAKE_CXX_FLAGS ...)` | `target_compile_options(app PRIVATE -Wall)` |
 
-合格工程与凑出来的，差别在依赖挂 target、传播方向标对、构建目录隔离、安装规则先跑通：
+**target 的三种传播级别**
 
-- 合格：选项头路径链接库挂 target，PUBLIC/PRIVATE 按头文件暴露判断，build 目录隔离，install 先验证再打包。
-- 不合格：全局目录命令到处加，传播方向乱标，源目录里编译，发布时才发现文件没装。
+| 关键字 | 含义 |
+| --- | --- |
+| `PRIVATE` | 只自己用 |
+| `PUBLIC` | 自己用，且传给我的使用者 |
+| `INTERFACE` | 自己不用，只传给使用者（头文件库） |
 
-**底线：依赖挂 target 不用全局；头文件暴露用 PUBLIC、实现自用 PRIVATE；构建类型分清调试与优化；产物放独立 build 目录；install 跑通再 CPack。**
+### 目录结构约定
 
-## 二、动手：一份可用的 CMakeLists
+```
+cmake-demo/
+├── CMakeLists.txt
+├── include/mathx.h
+├── src/mathx.cpp
+├── app/main.cpp
+└── tests/test_mathx.cpp
+```
 
-1. 最小可执行工程：
+## 二、动手 A：最小可构建项目
 
-```cmake
+### 第 1 步：准备源码
+
+```bash
+mkdir -p include src app tests
+cat > include/mathx.h <<'EOF'
+#pragma once
+namespace mathx {
+int add(int a, int b);
+int mul(int a, int b);
+}
+EOF
+
+cat > src/mathx.cpp <<'EOF'
+#include "mathx.h"
+namespace mathx {
+int add(int a, int b) { return a + b; }
+int mul(int a, int b) { return a * b; }
+}
+EOF
+
+cat > app/main.cpp <<'EOF'
+#include <cstdio>
+#include "mathx.h"
+int main() {
+    std::printf("add=%d mul=%d\n", mathx::add(2, 3), mathx::mul(4, 5));
+    return 0;
+}
+EOF
+ls -R | head -20
+```
+
+### 第 2 步：写 CMakeLists
+
+```bash
+cat > CMakeLists.txt <<'EOF'
 cmake_minimum_required(VERSION 3.16)
-project(demo LANGUAGES CXX)
+project(cmake_demo VERSION 0.1.0 LANGUAGES CXX)
 
-add_executable(demo main.cpp)
-target_compile_features(demo PRIVATE cxx_std_17)
+set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+
+add_library(mathx STATIC src/mathx.cpp)
+target_include_directories(mathx PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(mathx PRIVATE -Wall -Wextra)
+
+add_executable(app app/main.cpp)
+target_link_libraries(app PRIVATE mathx)
+EOF
+
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug 2>&1 | tail -5
+cmake --build build -j 2>&1 | tail -5
+./build/app
+# 预期：配置成功、编译成功；add=5 mul=20
 ```
 
-先确认版本、项目名、目标与语言标准；缺源文件或标准版本会在配置阶段报错。
+**`PUBLIC` 让 `app` 自动获得 `include/` 路径**，不需要在 app 上再写一次。
 
-2. 建库目标并链接：
-
-```cmake
-add_library(utils utils.cpp utils.h)
-target_include_directories(utils PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-
-add_executable(app main.cpp)
-target_link_libraries(app PRIVATE utils)
-```
-
-utils 头文件对外暴露，include 目录标 PUBLIC；app 只链接使用，标 PRIVATE。
-
-3. 标注传播方向：
-
-```cmake
-# utils.h 里 #include 了第三方头文件 → 该依赖 PUBLIC
-# 仅 utils.cpp 里用到 → 标 PRIVATE
-target_link_libraries(utils PUBLIC Threads::Threads)
-```
-
-下游链接 utils 时，PUBLIC 的依赖会跟着传下去；标成 PRIVATE 下游编译会缺头文件。
-
-4. 配置、编译与安装：
+### 第 3 步：看生成物与增量构建
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j4
-cmake --install build --prefix ./out
-# 预期：独立 build 目录配置，并行编译，产物按 install 规则落到 out
+ls build | head -10
+touch src/mathx.cpp
+cmake --build build 2>&1 | tail -3
+# 预期：能看到 Makefile/CMakeCache.txt/cmake_install.cmake；只重编 mathx.cpp 并重新链接
 ```
 
-改 CMakeLists 后重新配置；安装目录先本地验证文件齐全，再交给 CPack 打包。
+**只改一个文件只编一个**：这是增量构建，比全量快得多。
 
-5. 加安装规则与打包：
+## 三、动手 B：测试、告警、Sanitizer
 
-```cmake
-install(TARGETS app RUNTIME DESTINATION bin)
-install(FILES config/app.conf DESTINATION etc)
+### 第 1 步：加 ctest
+
+```bash
+cat > tests/test_mathx.cpp <<'EOF'
+#include "mathx.h"
+#include <cassert>
+#include <cstdio>
+
+int main() {
+    assert(mathx::add(2, 3) == 5);
+    assert(mathx::mul(4, 5) == 20);
+    assert(mathx::add(-1, 1) == 0);
+    std::printf("全部断言通过\n");
+    return 0;
+}
+EOF
+
+cat >> CMakeLists.txt <<'EOF'
+
+option(BUILD_TESTING "构建测试" ON)
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(test_mathx tests/test_mathx.cpp)
+  target_link_libraries(test_mathx PRIVATE mathx)
+  add_test(NAME mathx_basic COMMAND test_mathx)
+endif()
+EOF
+
+cmake -S . -B build 2>&1 | tail -3
+cmake --build build -j 2>&1 | tail -3
+cd build && ctest --output-on-failure 2>&1 | tail -6
+# 预期：1/1 Test #1: mathx_basic ... Passed；100% tests passed
+cd ..
+```
+
+### 第 2 步：Debug 打开告警与 sanitizer
+
+```bash
+cat >> CMakeLists.txt <<'EOF'
+
+option(ENABLE_SANITIZER "打开 ASan/UBSan" OFF)
+if(ENABLE_SANITIZER)
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+EOF
+
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZER=ON 2>&1 | tail -3
+cmake --build build-asan -j 2>&1 | tail -2
+./build-asan/test_mathx
+# 预期：全部断言通过；无 sanitizer 报错
+```
+
+### 第 3 步：故意造一个越界，验证 sanitizer 生效
+
+```bash
+cat > tests/test_overflow.cpp <<'EOF'
+#include <cstdio>
+int main() {
+    int a[3] = {1, 2, 3};
+    volatile int idx = 3;
+    a[idx] = 9;                       // 越界
+    std::printf("写完了\n");
+    return 0;
+}
+EOF
+
+cat >> CMakeLists.txt <<'EOF'
+
+add_executable(test_overflow tests/test_overflow.cpp)
+add_test(NAME overflow_check COMMAND test_overflow)
+EOF
+
+cmake -S . -B build-asan -DENABLE_SANITIZER=ON 2>&1 | tail -2
+cmake --build build-asan -j 2>&1 | tail -2
+./build-asan/test_overflow 2>&1 | head -8
+# 预期：AddressSanitizer: stack-buffer-overflow，指向 a[idx] 那一行
+```
+
+| 选项 | 用途 | 何时开 |
+| --- | --- | --- |
+| `-Wall -Wextra` | 常见告警 | 始终 |
+| `-Werror` | 告警当错误 | CI |
+| `-fsanitize=address` | 越界/UAF | Debug + CI |
+| `-fsanitize=undefined` | UB | Debug + CI |
+| `-O2 -DNDEBUG` | 发布优化 | Release |
+
+## 四、动手 C：第三方依赖、install 与打包
+
+### 第 1 步：引入第三方库（vcpkg/系统包/子目录三选一）
+
+```bash
+# 路线一：系统包（最简单，版本随发行版）
+# Rocky: sudo dnf install fmt-devel   Ubuntu: sudo apt install libfmt-dev
+cat > dep_sys.cmake.txt <<'EOF'
+find_package(fmt QUIET)
+if(fmt_FOUND)
+  target_link_libraries(app PRIVATE fmt::fmt)
+else()
+  message(STATUS "未找到 fmt，跳过")
+endif()
+EOF
+echo "已准备依赖片段（按需粘进 CMakeLists.txt）"
+# 预期：文件生成
 ```
 
 ```bash
-cpack --config build/CPackConfig.cmake
-# 预期：按安装规则生成发布包；缺文件先回到 install 规则补全
+# 路线二：FetchContent 拉源码（版本可控，需要网络）
+cat > dep_fetch.cmake.txt <<'EOF'
+include(FetchContent)
+FetchContent_Declare(
+  fmtlib
+  GIT_REPOSITORY https://github.com/fmtlib/fmt.git
+  GIT_TAG        10.2.1
+)
+FetchContent_MakeAvailable(fmtlib)
+target_link_libraries(app PRIVATE fmt::fmt)
+EOF
+echo ok
+# 预期：ok
 ```
 
-打包前先 `--install` 跑一遍；包内缺可执行文件或配置，多半是 install 规则漏写。
+| 路线 | 优点 | 缺点 |
+| --- | --- | --- |
+| `find_package`（系统包） | 快、无网络 | 版本老（CentOS 7 尤其） |
+| `FetchContent` | 版本锁定、可复现 | 首次要网络 |
+| vcpkg / conan | 依赖统一管理 | 多一套工具链 |
 
-## 三、判据表
+### 第 2 步：install 规则
+
+```bash
+cat >> CMakeLists.txt <<'EOF'
+
+include(GNUInstallDirs)
+install(TARGETS app mathx
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES include/mathx.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+EOF
+
+cmake -S . -B build 2>&1 | tail -2
+cmake --build build -j 2>&1 | tail -2
+cmake --install build --prefix /tmp/demo-install 2>&1 | tail -5
+find /tmp/demo-install -type f | sort
+# 预期：bin/app、lib/libmathx.a、include/mathx.h
+```
+
+### 第 3 步：CPack 打 tar.gz
+
+```bash
+cat >> CMakeLists.txt <<'EOF'
+
+set(CPACK_PACKAGE_NAME "cmake-demo")
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+set(CPACK_GENERATOR "TGZ")
+include(CPack)
+EOF
+
+cmake -S . -B build 2>&1 | tail -2
+cd build && cpack 2>&1 | tail -3
+ls *.tar.gz
+# 预期：cmake-demo-0.1.0-Linux.tar.gz
+cd ..
+tar -tzf build/cmake-demo-0.1.0-Linux.tar.gz | head -8
+# 预期：包含 bin/app、include/mathx.h、lib/libmathx.a
+```
+
+### 第 4 步：一次干净的"外部构建"验证可复现
+
+```bash
+rm -rf /tmp/clean-build
+cmake -S . -B /tmp/clean-build -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -2
+cmake --build /tmp/clean-build -j 2>&1 | tail -2
+/tmp/clean-build/app
+cd /tmp/clean-build && ctest 2>&1 | tail -4
+# 预期：add=5 mul=20；100% tests passed
+rm -rf /tmp/clean-build /tmp/demo-install
+```
+
+**能从零构建才算真的可交付**：不要依赖本地残留的缓存。
+
+### 第 5 步：加一个 build.sh 固化流程
+
+```bash
+cat > build.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+MODE="${1:-Debug}"
+cmake -S . -B "build-${MODE}" -DCMAKE_BUILD_TYPE="${MODE}" -DENABLE_SANITIZER=$([ "$MODE" = "Debug" ] && echo ON || echo OFF)
+cmake --build "build-${MODE}" -j
+(cd "build-${MODE}" && ctest --output-on-failure)
+EOF
+chmod +x build.sh
+./build.sh Debug 2>&1 | tail -5
+# 预期：构建 + 测试通过
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 下游链接后找不到头文件 | 依赖标成 PRIVATE，没传给下游 | 头文件暴露的依赖改 PUBLIC |
-| 全局目录命令影响到无关目标 | 用了全局 include/link 目录 | 依赖改挂具体 target |
-| 源目录里混进编译产物 | 没隔离 build 目录 | 建独立 build 目录配置编译 |
-| 改了 CMakeLists 不生效 | 未重新配置 | 重新 cmake 配置后再 build |
-| Release 下仍带调试信息或未优化 | 构建类型未设对 | 核对 CMAKE_BUILD_TYPE 与编译选项 |
-| 编译错误信息交错难定位 | 并行编译输出混在一起 | 降并发重编，逐个看错误 |
-| 发布包里缺配置文件 | install 规则漏写 | 先本地 install 核对落点，再打包 |
-| 链接报未定义引用 | 库目标未链接或顺序缺失 | 检查 target_link_libraries 是否挂上对应库 |
+| `CMake 3.16 or higher is required` | 发行版自带太老 | 装官方二进制 |
+| 头文件找不到 | `target_include_directories` 漏了或用了 PRIVATE | 改 PUBLIC |
+| 链接报 `undefined reference` | 库没 `target_link_libraries` / 顺序 | 检查 target 依赖 |
+| 改了源码不重编 | 在别的目录构建/缓存脏 | 删 `build/` 重建 |
+| `find_package` 找不到 | 没装 dev 包 | 装 `xxx-devel`/`libxxx-dev` |
+| sanitizer 无输出 | 只改了 Debug 目录没重建 | 用 `-DENABLE_SANITIZER=ON` 重配 |
+| 安装路径散乱 | 写死绝对路径 | 用 `GNUInstallDirs` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **依赖用全局命令到处加**
-   现象：无关目标也被加上头路径，依赖关系说不清。
-   原因：沿用全局 include/link_directories 写法。
-   怎么避免：头路径与链接库挂到具体 target，按目标管理依赖。
+1. **在源码目录里 `cmake .`**
+   现象：生成物混进源码，git 一片脏。
+   怎么避免：`cmake -S . -B build`。
 
-2. **PUBLIC/PRIVATE 标反**
-   现象：下游编译缺头文件，或不该暴露的依赖泄露出去。
-   原因：没按头文件是否暴露判断传播方向。
-   怎么避免：头文件 include 的依赖 PUBLIC，实现文件自用 PRIVATE。
+2. **用 `include_directories` 全局加路径**
+   现象：依赖关系不可见、传递污染。
+   怎么避免：`target_include_directories` + `PUBLIC/PRIVATE`。
 
-3. **在源目录直接编译**
-   现象：源码树混入 .o 与构建产物，清理困难。
-   原因：没建独立 build 目录。
-   怎么避免：`-S . -B build` 隔离产物，源码树保持干净。
+3. **`CMAKE_BUILD_TYPE` 不设**
+   现象：默认无优化，性能差一截。
+   怎么避免：显式给 Debug/Release。
 
-4. **改完 CMakeLists 不重新配置**
-   现象：新增源文件或选项没生效。
-   原因：构建系统仍用上次配置。
-   怎么避免：改动描述文件后重新 cmake 配置，再 build。
+4. **测试不接进 ctest**
+   现象：CI 不知道跑什么。
+   怎么避免：`add_test` + `ctest`。
 
-5. **打包前没验证 install**
-   现象：CPack 出的包缺文件。
-   原因：只看编译通过，没跑安装规则。
-   怎么避免：先 `--install` 本地核对落点与文件齐全，再打包。
+5. **依赖用 `git submodule` 锁不住版本**
+   现象：别人拉下来编译不过。
+   怎么避免：`FetchContent` 带 `GIT_TAG`，或锁 `find_package` 版本。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 看得懂最小 CMakeLists 的版本、项目、目标与源文件
-[ ] 会按目录拆子目录并用 add_subdirectory 组织工程
-[ ] 知道头路径与链接库应挂 target，不用全局目录命令
-[ ] 分得清 PRIVATE、PUBLIC、INTERFACE 的传播范围
-[ ] 会按头文件是否暴露判断依赖标注 PUBLIC 还是 PRIVATE
-[ ] 理解 Debug 与 Release 在调试信息和优化上的差别
-[ ] 会用独立 build 目录配置、并行编译
-[ ] 会写 install 规则并本地验证安装落点
-[ ] 知道 CPack 依据安装规则出包，缺文件先补 install
-[ ] 有练习目录，敢把一个单文件工程拆成主程序加库目标
-```
+**要点**
+
+- 配置与构建分离，产物只在 `build/`；
+- 一切围绕 target：`target_include_directories`/`target_link_libraries`；
+- `PUBLIC/PRIVATE/INTERFACE` 决定依赖是否传递；
+- 告警与 sanitizer 在 Debug/CI 默认开；
+- install + cpack 才能叫"可发布"。
+
+**练习**
+
+1. 建三文件项目，用 `cmake -S . -B build` 构建并运行。
+2. 给 `mathx` 加 `target_include_directories(... PUBLIC ...)`，把 app 上的 include 去掉验证仍能编。
+3. 用 `add_test` + `ctest` 跑两个测试，故意让一个失败看输出。
+4. 开 `-DENABLE_SANITIZER=ON` 跑 `test_overflow`，抄下 ASan 报告首行。
+5. 用 `cmake --install --prefix` 装到临时目录，再 `cpack` 打 tar.gz 并列出内容。
