@@ -1,202 +1,322 @@
 ---
-title: 第 11 章 · 服务网格：Istio 的用处与代价
+title: 服务网格：Istio 的用处与代价（手把手）
 module: 进阶篇
-summary: 理清网格在加密、治理、路由与遥测上的作用，看懂代理注入与劫持，评估代价与不上网格的情形。
-minutes: 50
+summary: 从"每个服务各写一套重试、超时、mTLS，语言不同实现不同"讲起，先讲清网格把治理下沉到边车（或节点代理）后能得到什么、要付什么，再动手在本地集群装一个最小网格，验证加密、流量切分、超时重试与可观测四件事，并算出它到底贵在哪。
+minutes: 160
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：Istio 用 `istioctl` 直接装（k3s 可用）；不装 Istio 也能做第 A、B 节的部分（用 nginx 模拟流量切分）。**资源紧张就别装**：Istio 起一套约需 2GB 内存。
 
+| 系统 | istioctl | 备注 |
+| --- | --- | --- |
+| Rocky 9 / Alma 9 | `curl -L https://istio.io/downloadIstio \| sh -` | 装到 `~/istio-1.x/bin` |
+| Rocky 8 / Alma 8 | 同上 | 同上 |
+| CentOS 7 | 同上（二进制，无系统依赖） | 可用 |
+| Ubuntu / Debian | 同上 | 同上 |
+| 资源 | ≥ 4 核 8G 更稳 | 2 核 4G 会紧张 |
 
-- 本章属于「cloud-native」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
-
-服务网格给每个服务旁挂一个代理（sidecar），服务间流量先经过代理，由代理统一做加密、重试、路由和采集遥测；业务代码不用再内嵌这些治理逻辑。网格分数据面（一个个 sidecar 代理）与控制面（下发规则、管理证书的中心组件）。本章讲网格能解决什么、代价是什么、什么规模才值得上；mTLS 的 STRICT/PERMISSIVE 模式与搭建步骤见对应专题与实验手册。
-
-### 数据面与控制面分工、sidecar 注入
-
-数据面是随 Pod 一起注入的 Envoy 代理，拦截进出 Pod 的流量；控制面（如 Istio 控制面）把路由、策略、证书下发到各代理。注入可以用命令手工打注解，也可以按命名空间自动注入。sidecar 劫持了容器的进出流量，应用看到的仍是本地连接，但实际收发都经过代理。
-
-### mTLS 自动加密
-
-网格给服务间通信自动双向认证：代理间签发并轮换证书，业务无需在代码里处理 TLS。服务身份由工作负载标签与服务账号决定，替代了在应用里配证书和密钥。加密与身份是网格最直接的收益，证书轮换由控制面统一管理。
-
-### 重试、超时与灰度路由
-
-重试次数、超时、熔断在代理层配置，不用改业务代码。灰度按权重或头信息把一部分流量导到新版本；故障转移、金丝雀发布通过路由规则描述。路由规则按主机、路径、标签和权重匹配，命中后转发到对应后端。
-
-### 可观测：指标、日志与追踪
-
-sidecar 自动采集每个调用的指标（成功率、延迟、流量）、访问日志与追踪跨度，汇聚到监控与链路系统。不用在业务代码埋点就能看到服务间调用拓扑和慢调用位置。遥测数据来自代理，覆盖所有经过网格的流量。
-
-### 代价：延迟、资源与运维复杂度
-
-每个 Pod 多一个代理，带来额外网络跳数与 CPU/内存开销；规则、证书、版本升级都要理解网格模型，排障要分清应用、代理、控制面三层。规模小、服务少时，网格的运维成本可能高于它带来的治理收益。
-
-### 何时值得上、替代方案
-
-服务数量多、跨团队、需要统一加密与流量治理时，网格收益才盖过代价。不上网格的替代：治理逻辑写进 SDK 统一封装，或用 API 网关在入口做鉴权、限流与路由；简单系统不必为了流行上网格。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 说明 |
 | --- | --- |
-| sidecar | 随 Pod 注入的 Envoy 代理，拦截进出流量的数据面组件 |
-| 数据面 | 各 Pod 旁挂代理组成的流量处理层 |
-| 控制面 | 下发路由、策略与证书的中心组件 |
-| mTLS | 代理间双向认证加密，证书由控制面轮换 |
-| 灰度路由 | 按权重或头信息把部分流量导到新版本 |
-| 遥测 | 代理自动采集的指标、日志与追踪跨度 |
-| 服务网格 | 用代理层统一做加密、治理与观测的基础设施 |
-
-合格网格评估与盲目上网格的差别在收益量化、代价认知、规模匹配与替代方案比较：
-
-- 合格：先列加密/治理/观测需求，评估代理开销与运维成本，规模够大再上，备选 SDK 或网关。
-- 不合格：为流行装网格，忽略代理资源与延迟，规则复杂度超团队理解，排障分不清三层。
-
-**底线：数据面代理拦截流量、控制面下发规则；mTLS、重试超时、灰度、遥测是主要收益；代价是延迟、资源与运维复杂度；规模不够用 SDK 或 API 网关替代。**
-
-## 二、动手：看懂注入、劫持与规则落地
-
-1. 确认注入方式与 sidecar 状态：
-
-先看命名空间是否自动注入，Pod 里是否已带上代理容器。
+| 单节点集群 | k3s 或 kind |
+| 4GB 空闲内存 | 控制面 + 两个边车 |
+| 示例应用 | httpbin + 一个客户端 |
 
 ```bash
-kubectl get pods -n default -o wide
-# 预期：每个 Pod 含业务容器与一个 istio-proxy 容器；没有代理说明未注入
-kubectl describe pod 应用名 -n default | grep -i istio
-# 预期：看到 sidecar 注解或代理容器信息
+kubectl get nodes
+free -h | head -2
+mkdir -p ~/cn-lab/mesh && cd ~/cn-lab/mesh
+# 预期：节点 Ready，内存 ≥ 4G 更佳
 ```
 
-Pod 里只有业务容器时，检查命名空间注入注解与控制面是否正常下发。
+## 一、先弄懂：网格把什么下沉了
 
-2. 理解流量被代理劫持：
+### 治理能力从应用搬到基础设施
 
-应用仍连本地端口，实际进出流量经 Envoy 转发，业务无需感知代理。
+| 能力 | 不用网格 | 用网格 |
+| --- | --- | --- |
+| 重试/超时 | 每个服务自己写 | 统一策略 |
+| mTLS | 自己管证书 | 自动签发轮换 |
+| 灰度/权重 | 改代码或 Ingress | 路由规则 |
+| 指标 | 各自埋点 | 边车统一采集 |
+| 追踪 | 各自传 header | 自动透传 |
+
+### 边车模式 vs 节点代理
+
+| 模式 | 代表 | 资源 | 隔离 |
+| --- | --- | --- | --- |
+| Sidecar | Istio 默认 | 每 Pod 一个代理 | 强 |
+| Ambient（节点级 ztunnel） | Istio 1.22+ | 每节点一个 | 中 |
+| eBPF | Cilium Mesh | 内核态 | 依赖内核 |
+
+### 代价清单
+
+| 代价 | 具体 |
+| --- | --- |
+| 资源 | 控制面 + 每 Pod 代理内存/CPU |
+| 延迟 | 每次请求多两跳（约 1–3ms） |
+| 复杂度 | CRD 多、排障要懂两层 |
+| 升级 | 控制面与数据面版本要对齐 |
+
+### 判断"要不要上"
+
+| 情况 | 建议 |
+| --- | --- |
+| 服务 < 10 个、语言统一 | 先别上，用库/Ingress 够 |
+| 多语言、要统一 mTLS | 值得 |
+| 合规要求全链路加密 | 值得 |
+| 团队没人懂 Envoy | 别上 |
+
+## 二、动手 A：装一个最小网格
+
+### 第 1 步：装 istioctl 与控制面
 
 ```bash
-kubectl exec -it 应用名 -n default -- curl -s http://后端服务名/healthz
-# 预期：请求经 sidecar 转发到后端；失败先区分应用、代理还是控制面规则
+cd ~/cn-lab/mesh
+curl -L https://istio.io/downloadIstio | sh - 2>/dev/null || echo "无网时可跳过，用第 B 节的 nginx 方案"
+ISTIO_DIR=$(ls -d istio-* 2>/dev/null | head -1)
+export PATH="$PWD/$ISTIO_DIR/bin:$PATH"
+istioctl version --remote=false 2>/dev/null || echo "istioctl 未就绪"
+# 预期：打印客户端版本（如 1.23.x）
 ```
 
-直连后端不通时，先看代理日志与路由规则，而不是先改业务代码。
+```bash
+istioctl install --set profile=minimal -y 2>&1 | tail -3
+kubectl -n istio-system get pods
+# 预期：istiod Running（minimal 不装 ingressgateway）
+```
 
-3. 配一条按权重的灰度路由：
+### 第 2 步：给命名空间开注入
 
-一部分流量到新版本，其余留在稳定版本，规则在代理层生效。
+```bash
+kubectl create namespace mesh-demo --dry-run=client -o yaml | kubectl apply -f -
+kubectl label namespace mesh-demo istio-injection=enabled --overwrite
+kubectl -n mesh-demo create deployment httpbin --image=kennethreitz/httpbin --replicas=1
+kubectl -n mesh-demo expose deploy httpbin --port=80
+kubectl -n mesh-demo create deployment sleep --image=curlimages/curl --replicas=1 -- sleep 3600
+kubectl -n mesh-demo rollout status deploy/httpbin --timeout=180s
+kubectl -n mesh-demo get pods
+# 预期：每个 Pod 显示 2/2（应用 + istio-proxy）
+```
 
-```yaml
-# 路由规则片段：50% 到 v2，其余到 v1
+### 第 3 步：验证 mTLS 真的在加密
+
+```bash
+kubectl -n mesh-demo exec deploy/sleep -- curl -s -o /dev/null -w '%{http_code}\n' http://httpbin
+istioctl -n mesh-demo authn tls-check $(kubectl -n mesh-demo get pod -l app=sleep -o jsonpath='{.items[0].metadata.name}') 2>/dev/null | head -6
+# 预期：200；tls-check 显示 httpbin 为 STRICT/mTLS
+```
+
+| 观察 | 含义 |
+| --- | --- |
+| Pod 2/2 | 边车已注入 |
+| `tls-check` STRICT | 强制双向 TLS |
+| 直连 Pod IP 被抓 | 未注入的客户端会被拒（取决于模式） |
+
+## 三、动手 B：四件真实治理事
+
+### 第 1 步：权重切分（灰度）
+
+```bash
+kubectl -n mesh-demo create deployment httpbin-v2 --image=kennethreitz/httpbin --replicas=1
+kubectl -n mesh-demo label deploy httpbin-v2 app=httpbin-v2 version=v2 --overwrite 2>/dev/null || true
+kubectl -n mesh-demo patch deploy httpbin-v2 --type=merge -p '{"spec":{"template":{"metadata":{"labels":{"app":"httpbin-v2","version":"v2"}}}}}'
+kubectl -n mesh-demo get pods -l app=httpbin-v2
+# 预期：v2 的 Pod 存在（先不起流量）
+```
+
+```bash
+cat > vs.yaml <<'YAML'
 apiVersion: networking.istio.io/v1beta1
 kind: VirtualService
+metadata: {name: httpbin, namespace: mesh-demo}
 spec:
-  hosts: [order-api]
+  hosts: [httpbin]
   http:
-  - route:
-    - destination: { host: order-api, subset: v1 }
-      weight: 50
-    - destination: { host: order-api, subset: v2 }
-      weight: 50
+    - route:
+        - destination: {host: httpbin, subset: v1}
+          weight: 80
+        - destination: {host: httpbin, subset: v2}
+          weight: 20
+---
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata: {name: httpbin, namespace: mesh-demo}
+spec:
+  host: httpbin
+  subsets:
+    - {name: v1, labels: {app: httpbin}}
+    - {name: v2, labels: {app: httpbin-v2}}
+YAML
+kubectl apply -f vs.yaml
+for i in $(seq 1 20); do kubectl -n mesh-demo exec deploy/sleep -- curl -s http://httpbin/headers | grep -o '"Host": "[^"]*"' ; done | sort | uniq -c
+# 预期：约 8:2 的请求分布（看实际来源可加 header 区分）
 ```
+
+### 第 2 步：超时与重试（不改一行业务代码）
 
 ```bash
-kubectl apply -f virtualservice.yaml
-# 预期：规则下发到代理；逐步调整权重观察新版本流量比例
-```
-
-4. 核对遥测与加密状态：
-
-代理自动采集指标与日志，服务间 mTLS 由网格管理。
-
-```bash
-kubectl get pods -n istio-system
-# 预期：控制面组件在运行；遥测数据汇聚到监控与链路系统
-```
-
-规则不生效时，先确认控制面把规则推到了对应代理，再看匹配条件是否命中。
-
-5. 对照网格带来的四件能力与对应代价：
-
-网格把治理逻辑从业务进程下沉到数据面代理，换来四件事：服务间 mTLS 自动加密、重试与超时统一配置、按权重/Header 的灰度路由、指标与链路追踪自动采集。代价也要逐项记清：每个 Pod 多一个 sidecar 带来内存与 CPU 开销，请求多一跳增加毫秒级延迟，规则与代理本身成为新的运维面，团队要懂这套 CRD 与排障路径。
-
-```yaml
-# VirtualService 给上游配置超时与重试，替代在每个客户端手写
+cat > timeout.yaml <<'YAML'
 apiVersion: networking.istio.io/v1beta1
 kind: VirtualService
-metadata:
-  name: order-api
+metadata: {name: httpbin-timeout, namespace: mesh-demo}
 spec:
-  hosts: [order-api]
+  hosts: [httpbin]
   http:
-  - route:
-    - destination: { host: order-api, subset: v1 }
-    timeout: 3s
-    retries: { attempts: 2, perTryTimeout: 1s }
+    - timeout: 1s
+      retries:
+        attempts: 3
+        perTryTimeout: 300ms
+        retryOn: 5xx,reset,connect-failure
+      route:
+        - destination: {host: httpbin, subset: v1}
+YAML
+kubectl apply -f timeout.yaml
+kubectl -n mesh-demo exec deploy/sleep -- curl -s -o /dev/null -w 'status=%{http_code} time=%{time_total}\n' http://httpbin/delay/2
+# 预期：约 1 秒后返回 504（超时生效），而不是等 2 秒
 ```
 
-判断值不值得上：服务数量多、语言栈杂、跨团队调用频繁，且已有专人维护基础设施时收益明显；只有几个服务、调用简单，网格的复杂度会超过收益。
+| 配置 | 效果 |
+| --- | --- |
+| `timeout: 1s` | 整体超时 |
+| `perTryTimeout` | 单次尝试超时 |
+| `attempts: 3` | 最多重试 3 次 |
+| `retryOn` | 只对指定错误重试 |
 
-6. 评估不上网格的替代方案：
+### 第 3 步：故障注入（演练降级）
 
-不引入网格时，同类能力可由 SDK 或 API 网关承担：客户端 SDK 内置重试、超时与熔断，网关在入口做 TLS 终止、限流与路由。SDK 方案侵入业务代码、多语言要各实现一遍；网关只覆盖南北向流量，东西向服务间调用管不到。把三类方案按流量方向、语言栈与团队运维能力对比，再决定是否需要网格。
+```bash
+cat > fault.yaml <<'YAML'
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata: {name: httpbin-fault, namespace: mesh-demo}
+spec:
+  hosts: [httpbin]
+  http:
+    - fault:
+        abort:
+          percentage: {value: 50}
+          httpStatus: 500
+      route:
+        - destination: {host: httpbin, subset: v1}
+YAML
+kubectl apply -f fault.yaml
+ok=0; bad=0
+for i in $(seq 1 20); do
+  c=$(kubectl -n mesh-demo exec deploy/sleep -- curl -s -o /dev/null -w '%{http_code}' http://httpbin/get)
+  [ "$c" = "200" ] && ok=$((ok+1)) || bad=$((bad+1))
+done
+echo "200=$ok 非200=$bad"
+# 预期：约一半请求返回 500（演练熔断/降级）
+kubectl delete -f fault.yaml
+```
 
-## 三、判据表
+### 第 4 步：看网格给的遥测
+
+```bash
+kubectl -n mesh-demo exec deploy/sleep -- curl -s http://httpbin/status/200 -o /dev/null
+kubectl -n istio-system get pods | grep -E 'prometheus|kiali' || echo "minimal 未装 prometheus/kiali"
+istioctl dashboard kiali 2>/dev/null | head -2 || echo "kiali 未安装：istioctl install --set addonComponents.kiali.enabled=true"
+# 预期：有 addon 则输出访问地址；没有则提示
+```
+
+## 四、动手 C：算清代价与不装的替代
+
+### 第 1 步：量一次延迟与资源
+
+```bash
+kubectl -n mesh-demo top pods 2>/dev/null || echo "metrics-server 未就绪"
+# 预期：istio-proxy 每个约 20–80Mi 内存
+```
+
+| 指标 | 典型值 |
+| --- | --- |
+| 单次请求额外延迟 | 1–3ms（同节点更低） |
+| 每 Pod 代理内存 | 30–100Mi |
+| 控制面内存 | 200–500Mi |
+| 运维复杂度 | 中高 |
+
+### 第 2 步：不装网格的替代组合
+
+| 需求 | 轻量替代 |
+| --- | --- |
+| 重试/超时 | 应用库（gRPC/HTTP client）或 Ingress 注解 |
+| mTLS | 云厂商 LB 到后端 TLS + 服务间内网 |
+| 灰度 | Ingress 权重（见第 4 章） |
+| 可观测 | OpenTelemetry SDK + Prometheus |
+| 限流 | 网关层 |
+
+```bash
+echo "结论：网格是'统一治理'的解法，不是'更快更强'的解法；先有痛点再上。"
+# 预期：打印结论
+```
+
+### 第 3 步：上了网格之后的运维清单
+
+| 项 | 做法 |
+| --- | --- |
+| 版本 | 控制面/数据面同版本 |
+| 升级 | 先 canary 控制面，再滚动重启工作负载 |
+| 注入 | 按 namespace 白名单，不要全局 |
+| 资源 | 给 proxy 设 requests/limits |
+| 排障 | 先看 `istioctl proxy-status`，再看 Envoy 日志 |
+
+```bash
+istioctl proxy-status 2>/dev/null | head -5 || echo "未安装 Istio 时跳过"
+# 预期：列出每个代理的同步状态（SYNCED 才算正常）
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| Pod 里没有代理容器 | 命名空间未注入或注解缺失 | 查注入注解与控制面下发状态，必要时手工注入 |
-| 规则配了流量不走新版本 | 路由权重或子集标签没匹配上 | 核对 VirtualService 的 subset 与后端标签 |
-| 服务间调用延迟偏高 | 多了代理跳数与资源争抢 | 看代理 CPU/内存与调用链，区分应用慢还是代理慢 |
-| 直连后端不通 | 应用、代理或控制面规则某一层阻断 | 分层看应用日志、代理日志与路由规则 |
-| 遥测缺某段调用 | 该流量没经过网格代理 | 核对 Pod 是否注入 sidecar，流量是否被旁路 |
-| 证书相关报错 | 控制面证书下发或轮换异常 | 查控制面日志与代理证书状态 |
-| 小团队硬上网格后排障困难 | 规模不够，运维复杂度超过收益 | 评估服务数量与治理需求，退回 SDK 或网关方案 |
+| Pod 一直 1/2 | 边车没起来 | `describe` 的 istio-proxy |
+| 注入没生效 | namespace 没 label | `kubectl get ns --show-labels` |
+| 503 UF | 上游连接被重置/超时 | Envoy 日志 `UF` |
+| 503 NR | 没有可用路由 | VirtualService/DestinationRule 是否匹配 |
+| 全站变慢 | 代理资源不足 | `top pods` 看 proxy |
+| 灰度不生效 | subset label 不匹配 | `get pods --show-labels` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **为了流行直接上网格**
-   现象：多一套要理解、升级、排障的组件，收益说不清。
-   原因：服务少、治理需求简单，网格成本盖过收益。
-   怎么避免：先量化加密、治理、观测需求，规模够大再引入。
+1. **全局开启注入**
+   现象：系统组件也被注入，升级/排障全乱。
+   怎么避免：按 namespace 白名单。
 
-2. **忽略 sidecar 的资源与延迟开销**
-   现象：每个 Pod 多一个代理，CPU 内存上涨，调用多一跳。
-   原因：代理本身要跑进程、转发流量，占用资源并增加跳数。
-   怎么避免：上线前压测代理开销，按节点容量预留资源。
+2. **忘记给 proxy 设资源**
+   现象：节点资源被代理吃掉。
+   怎么避免：requests/limits 必设。
 
-3. **规则复杂度超出团队理解**
-   现象：出问题分不清应用、代理、控制面哪一层。
-   原因：网格模型与路由规则没有被团队掌握。
-   怎么避免：规则保持简单，先掌握排障分层再扩规则。
+3. **VirtualService 与 Service 同名冲突**
+   现象：规则不生效或互相覆盖。
+   怎么避免：一个 host 只留一条主路由。
 
-4. **把治理逻辑又写回业务代码**
-   现象：代理层配了重试超时，代码里还内嵌一套。
-   原因：没分清网格职责，重复实现治理。
-   怎么避免：重试、超时、路由统一在代理层配置，业务只写业务。
+4. **以为网格能解决应用 bug**
+   现象：重试把幂等性问题放大。
+   怎么避免：非幂等接口别配重试。
 
-5. **以为不上网格就没法做加密治理**
-   现象：把网格当成唯一方案，简单系统也硬套。
-   原因：不了解 SDK 封装与 API 网关这些替代路径。
-   怎么避免：按规模选方案：SDK 统一封装治理，网关在入口做鉴权限流路由。
+5. **CentOS 7 上硬上高版本 Istio**
+   现象：镜像/内核不兼容。
+   怎么避免：选与 k8s 版本匹配的 Istio。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 说得出数据面 sidecar 与控制面各自职责和注入方式
-[ ] 理解 sidecar 劫持进出流量后，应用仍看到本地连接
-[ ] 知道网格 mTLS 由代理间证书完成，业务无需内嵌 TLS
-[ ] 能描述重试、超时、灰度在代理层如何配置
-[ ] 理解遥测指标、日志、追踪来自代理自动采集
-[ ] 列得出网格在延迟、资源、运维复杂度上的代价
-[ ] 能判断服务规模与治理需求是否值得上网格
-[ ] 知道不上网格可用 SDK 封装或 API 网关替代
-[ ] 排障会分层看应用、代理、控制面三层日志与规则
-[ ] 在练习目录保留 VirtualService 与注入注解副本
-```
+**要点**
+
+- 网格把重试、mTLS、路由、遥测从应用下沉到基础设施；
+- 代价是资源、延迟与复杂度，先有痛点再上；
+- 注入按 namespace 白名单，proxy 必须设资源；
+- 权重切分、超时重试、故障注入是三个最实用的能力；
+- 排障先看 `proxy-status`，再看 Envoy 日志。
+
+**练习**
+
+1. 把 `weight` 改成 50/50，用循环请求统计实际比例。
+2. 把 `timeout` 改成 `3s`，验证 `/delay/2` 能成功。
+3. 用 `fault.delay` 注入 500ms 延迟，观察客户端耗时。
+4. 给 `istio-proxy` 加 `resources.limits`，说明为什么必须设。
+5. 用三句话向同事解释"为什么我们暂时不上网格"。

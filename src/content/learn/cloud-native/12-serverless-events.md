@@ -1,219 +1,365 @@
 ---
-title: 第 12 章 · Serverless 与事件驱动：什么时候值得
+title: Serverless 与事件驱动：什么时候值得（手把手）
 module: 进阶篇
-summary: 分清函数计算与自建服务模型和并发单位，理解冷启动与缩零代价，掌握幂等顺序取舍与成本护栏。
-minutes: 45
+summary: 从"半夜没人访问，机器还开着烧钱"讲起，先讲清函数计算与常驻服务的模型差异、并发单位与冷启动从哪来，再动手用一个最小事件驱动系统验证至少一次投递、幂等消费、重试与死信，并实测"冷启动"到底花多少毫秒。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：主路线只用 Python 标准库 + 文件队列，**不需要任何云服务**；Knative/FaaS 平台放第 C 节选做。
 
+| 系统 | Python | 说明 |
+| --- | --- | --- |
+| Rocky 9 / Rocky 8 | 自带 3.9+ | 推荐 |
+| CentOS 7 | `yum install -y python3` | 可用 |
+| Ubuntu / Debian | 自带 3.10+ | 推荐 |
+| 云函数（选做） | 任意云厂商 | 需账号 |
 
-- 本章属于「cloud-native」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
-
-把 Serverless 想成按次叫外卖：不用自己厨房（不管机器），来一单做一单，做完收拾干净；代价是每次等餐有起锅时间，厨房不能存私人物品（状态无处放）。事件驱动则像传话流水线：生产者把消息投进公告栏（事件总线），多个消费者各自取走处理，加消费者不影响生产者，公告栏还能在高峰时暂存消息。Serverless 是不用常驻管理机器、按调用或用量计费的运行模型，托管函数 FaaS 由云厂商提供，Knative 在 Kubernetes 上实现按需扩缩；事件驱动是生产者与消费者通过消息总线解耦的架构。两者都不解决有状态存储、长连接和重计算问题；冷启动延迟、可观测性与成本失控是主要代价。
-
-### FaaS 与自建 Serverless 的差别
-
-托管函数由平台托管运行时，按调用次数与时长计费，无常驻进程，适合短任务；Knative 跑在自有集群，按流量把工作负载扩缩到零或按需拉起，可控性更高但要自己维护平台。选型前先确认负载属于哪一类：短任务、突发稀疏、状态简单更贴近 FaaS；需要自有权限、内网打通、运行时定制则更贴近自建模型。
-
-### 并发单位与扩缩口径
-
-平台衡量负载的口径可能是请求数、实例数或每实例并发度，口径不清扩容阈值就设不对。有的按实例数扩，有的按每实例并发请求数扩；队列积压类负载则以待处理量为依据。读平台文档确认口径，再定最小副本、最大副本与触发阈值，避免阈值与平台计量方式错位。
-
-### 冷启动三段与缩零代价
-
-冷启动是从无到有拉起实例到能接请求的全过程，分三段：拉镜像与起容器，语言运行时初始化，连接池与 DNS 首次建立。scale-to-zero 指无负载时副本缩到 0，有新请求或新消息再从 0 拉起。对 P99 延迟要求很严的接口，纯缩零方案不适合，应保留最小副本或用预留实例预热；离线可容忍延迟的任务才考虑缩零。
-
-### 事件驱动解耦与削峰
-
-生产者发事件到总线，消费者订阅处理，双方不直接调用。加消费者不影响生产者，高峰由总线暂存削峰，保留期内可重放。代价是最终一致，要处理“还没处理完”的中间状态；跨服务链路追踪需要把 trace 标识透传到消息头。事件驱动不适合要求强一致同步返回的场景。
-
-### 投递语义、幂等与顺序
-
-主流消息语义是至少一次，重复投递是常态，总线不替你去重。幂等指同一消息重复处理多次结果与处理一次相同；幂等键是每条消息携带的唯一标识，消费者据此去重。顺序性指同一实体的消息按发生先后被处理，通常靠分区键保证：用同一实体标识做分区键，相关消息落同一分区按序消费。
-
-### 成本护栏五个成因
-
-Serverless 账单往往不是计算本身贵，而是调用被放大、实例被突发拉起、日志按量堆积造成的。五个成因：函数内循环调外部接口，调用次数随请求数放大；流量稀疏又缩零，频繁冷启动且冷启动单价更高；日志存储按量计费，无采样全量上报账单超过计算；失败无限重试放大调用且缺退避上限；没有并发上限，突发流量瞬间拉起大量实例。对应护栏见动手章节。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 说明 |
 | --- | --- |
-| FaaS | 函数即服务，按调用次数与时长计费，无常驻进程 |
-| Knative | Kubernetes 上的 Serverless 组件，按流量扩缩到零或按需拉起 |
-| 并发单位 | 平台衡量负载的口径，可能是请求数、实例数或并发度 |
-| 冷启动 | 从无到有拉起实例到能接请求的全过程 |
-| scale-to-zero | 无负载时副本缩到 0，有新请求再从 0 拉起 |
-| 事件总线 | 承接与暂存事件的中间件，如消息队列或流平台 |
-| 幂等键 | 每条消息携带的唯一标识，消费者据此去重 |
-| 至少一次投递 | 消息可能重复送达，消费者必须自己做幂等 |
-| 重试退避 | 失败后按间隔递增重试并设次数上限，避免放大调用 |
-
-合格选型与盲目上 Serverless 的差别在负载匹配、冷启动预估、幂等设计与成本护栏：
-
-- 合格：按延迟与状态特征选模型，冷启动分段预估，重复消息幂等处理，并发与实例设上限，日志采样保留期可控。
-- 不合格：延迟敏感接口缩零，以为总线不重复，函数内循环调下游，重试无退避上限，突发时实例数失控。
-
-**底线：先分清 FaaS 与自建模型及并发口径；延迟敏感负载不留缩零；至少一次投递下必须幂等；顺序靠分区键；外部调用合并缓存；重试带退避上限；并发实例设上限并接成本告警。**
-
-## 二、动手：搭一个按需扩缩的服务并看清代价
-
-1. 分清模型与并发口径：
-
-托管 FaaS 与自建 Knative 的计费、冷启动和状态边界不同，选型前先确认负载属于哪一类。
+| Python 3.9+ | 标准库即可 |
+| 2GB 内存 | 全部本地跑 |
+| 一个"函数" | 下面会给 |
 
 ```bash
-kubectl get ksvc -n app
-# 预期：Knative 服务列表；没有 CRD 输出说明集群未装 Knative
-kubectl get pods -n app
-# 预期：空闲一段时间后 Pod 逐步消失，有流量时再拉起
+python3 -V
+mkdir -p ~/cn-lab/serverless && cd ~/cn-lab/serverless
+# 预期：Python 3.9 及以上
 ```
 
-延迟要求极高的在线接口先算冷启动时间，再决定是否用预留实例或最小副本；并发口径按平台文档确认，避免阈值设错。
+## 一、先弄懂：模型、并发与冷启动
 
-2. 写 Knative 服务观察缩零与冷启动：
+### 两种模型
 
-只有亲眼看到空闲后 Pod 消失、首请求等待拉起，才能理解 scale-to-zero 的真实代价。
+| 维度 | 常驻服务 | 函数计算 |
+| --- | --- | --- |
+| 计费 | 按机器时长 | 按调用次数 × 时长 |
+| 空闲成本 | 一直付费 | 接近 0（缩零） |
+| 并发单位 | 进程/线程 | 实例（一实例一并发） |
+| 状态 | 可常驻内存 | 无状态，靠外部存储 |
+| 启动 | 一次 | 每次冷启动可能重建 |
 
-```yaml
-# ksvc-echo.yaml
-apiVersion: serving.knative.dev/v1
-kind: Service
-metadata: { name: echo, namespace: app }
-spec:
-  template:
-    spec:
-      containers:
-      - { image: registry.example.com/echo:1.0 }
-```
-
-```bash
-kubectl apply -f ksvc-echo.yaml
-kubectl get ksvc echo -n app
-# 预期：READY 为 True，显示访问地址与当前副本
-kubectl get pods -n app
-# 预期：空闲后 Pod 消失；再次发请求时新 Pod 从 0 拉起
-```
-
-首请求超时，先量冷启动各段耗时，判断是镜像太大、运行时初始化慢还是连接建立慢。
-
-3. 按事件源积压扩缩工作负载：
-
-队列积压、任务消费这类负载有明确待处理量，比按流量或 CPU 更适合做扩缩依据。
-
-```yaml
-# scaled-worker.yaml
-apiVersion: keda.sh/v1alpha1
-kind: ScaledObject
-metadata: { name: mq-worker, namespace: app }
-spec:
-  scaleTargetRef: { name: worker }
-  minReplicaCount: 1
-  maxReplicaCount: 30
-  triggers:
-  - type: rabbitmq
-    metadata:
-      queueName: orders
-      mode: QueueLength
-      value: "20"
-```
-
-```bash
-kubectl get scaledobject -n app
-# 预期：看到当前副本与积压指标；积压达阈值加副本，回落再逐步减少
-```
-
-在线相关任务把 minReplicaCount 设为 1，避免每次从 0 冷启动；积压高却不扩容，核对事件源连接、阈值与 maxReplicaCount。
-
-4. 搭事件链路落实幂等与顺序：
-
-至少一次投递下重复是常态，总线不替你去重；同一实体的消息要有序，必须在设计上保证。
+### 冷启动从哪来
 
 ```text
-生产者 → 事件总线（消息队列或流平台）→ 多个消费者
+调度 → 拉镜像/解压 → 启动运行时 → 加载依赖 → 初始化连接 → 处理第一个请求
 ```
 
-```text
-幂等做法：
-1. 每条消息带唯一 id 作为幂等键
-2. 消费者在本地库或缓存记录已处理键
-3. 重复投递命中记录就直接确认，不重复执行
-顺序做法：用同一实体标识做分区键，保证相关消息落同一分区按序消费
-```
+| 阶段 | 典型耗时 | 优化 |
+| --- | --- | --- |
+| 调度 | 50–500ms | 预热池 |
+| 拉镜像 | 0.5–5s | 更小镜像、本地缓存 |
+| 运行时启动 | 100ms–1s | 轻运行时（Go/Python） |
+| 依赖加载 | 100ms–3s | 精简依赖、懒加载 |
+| 建连 | 50–500ms | 连接复用（放全局） |
 
-出现重复扣款或重复下单，先查消费端有没有幂等键与去重记录，而不是怪总线重复投递；trace 标识要透传到消息头。
+### 事件驱动的三条铁律
 
-5. 配成本护栏：
+| 铁律 | 含义 |
+| --- | --- |
+| 至少一次 | 队列可能重复投递 |
+| 必须幂等 | 用业务主键去重 |
+| 有死信 | 重试 N 次后进 DLQ，人工处理 |
 
-Serverless 账单往往不是计算本身贵，而是调用被放大、实例被突发拉起、日志按量堆积造成的。
+### 什么时候值得
+
+| 场景 | 适合 |
+| --- | --- |
+| 突发、稀疏（每天几百次） | 适合 |
+| 长连接/WebSocket | 不适合 |
+| 重计算、长任务（> 15 分钟） | 不适合 |
+| 事件处理（上传图片、消息） | 适合 |
+
+## 二、动手 A：写一个最小事件驱动系统
+
+### 第 1 步：定义"函数"与队列
 
 ```bash
-kubectl get scaledobject -n app
-# 预期：核对 maxReplicaCount 是否设了并发上限
-kubectl logs -n app --since=1h
-# 预期：估算日志量；无采样全量上报会推高按量日志成本
+mkdir -p queue done dlq
+cat > fn.py <<'PY'
+import json, os, sys, time
+from datetime import datetime
+
+# 模拟"函数"：输入一个事件，输出处理结果
+def handle(event: dict) -> dict:
+    # 故意做点耗时的事，便于观察
+    time.sleep(0.05)
+    return {'order_id': event['order_id'], 'amount': event['amount'] * 2,
+            'handled_at': datetime.now().isoformat(timespec='seconds')}
+
+if __name__ == '__main__':
+    path = sys.argv[1]
+    event = json.load(open(path, encoding='utf-8'))
+    out = handle(event)
+    print(json.dumps(out, ensure_ascii=False))
+PY
+cat > queue/e1.json <<'JSON'
+{"order_id": "o1", "amount": 100}
+JSON
+python3 fn.py queue/e1.json
+# 预期：输出 order_id=o1、amount=200
 ```
 
-外部调用加缓存与批量合并，关键负载留最小副本，日志采样并设保留期，重试带退避和次数上限，ScaledObject 与服务都设并发与实例上限，并接成本预算告警。
+### 第 2 步：写"至少一次"的消费者（带幂等）
 
-## 三、判据表
+```bash
+cat > worker.py <<'PY'
+import json, os, shutil, sys, time, hashlib
+from pathlib import Path
+
+QUEUE, DONE, DLQ = Path('queue'), Path('done'), Path('dlq')
+for d in (QUEUE, DONE, DLQ):
+    d.mkdir(exist_ok=True)
+
+def key_of(event):
+    return hashlib.sha256(event['order_id'].encode()).hexdigest()[:16]
+
+def process(path: Path, max_retry=2):
+    event = json.loads(path.read_text(encoding='utf-8'))
+    k = key_of(event)
+    if (DONE / f'{k}.json').exists():
+        print(f'[skip] {event["order_id"]} 已处理过（幂等）')
+        path.unlink()
+        return 'skipped'
+    for attempt in range(1, max_retry + 2):
+        try:
+            if event.get('amount', 0) < 0:
+                raise ValueError('金额为负，业务拒绝')
+            out = {'order_id': event['order_id'], 'amount': event['amount'] * 2}
+            (DONE / f'{k}.json').write_text(json.dumps(out, ensure_ascii=False), encoding='utf-8')
+            path.unlink()
+            print(f'[ok] {event["order_id"]} 第{attempt}次成功')
+            return 'ok'
+        except Exception as e:
+            print(f'[retry {attempt}] {event["order_id"]} {e}')
+            time.sleep(0.2 * attempt)
+    shutil.move(str(path), DLQ / path.name)
+    print(f'[dlq] {event["order_id"]} 进死信')
+    return 'dlq'
+
+if __name__ == '__main__':
+    files = sorted(QUEUE.glob('*.json'))
+    print(f'待处理 {len(files)} 条')
+    stats = {}
+    for f in files:
+        r = process(f)
+        stats[r] = stats.get(r, 0) + 1
+    print('汇总:', stats)
+PY
+python3 worker.py
+ls done | head -3
+# 预期：ok=1，done 下出现一个结果文件
+```
+
+### 第 3 步：制造重复投递（验证幂等）
+
+```bash
+cp done/*.json /dev/null 2>/dev/null
+cat > queue/e1-again.json <<'JSON'
+{"order_id": "o1", "amount": 100}
+JSON
+python3 worker.py
+# 预期：[skip] o1 已处理过（幂等）—— 重复投递不会重复计算结果
+```
+
+| 机制 | 你刚验证了 |
+| --- | --- |
+| 至少一次 | 同一事件投两次 |
+| 幂等 | 第二次被 skip |
+| 去重键 | 业务主键（order_id）的哈希 |
+
+### 第 4 步：造失败与死信
+
+```bash
+cat > queue/bad.json <<'JSON'
+{"order_id": "o-bad", "amount": -5}
+JSON
+python3 worker.py
+ls dlq
+# 预期：重试 3 次后进 dlq；queue 里不再有 bad.json
+```
+
+## 三、动手 B：实测冷启动
+
+### 第 1 步：写一个"冷启动"测量
+
+```bash
+cat > coldstart.py <<'PY'
+import subprocess, sys, time, json
+from pathlib import Path
+
+Path('bench').mkdir(exist_ok=True)
+Path('bench/in.json').write_text(json.dumps({'order_id': 'bench', 'amount': 1}), encoding='utf-8')
+
+t0 = time.perf_counter()
+subprocess.run([sys.executable, 'fn.py', 'bench/in.json'], capture_output=True)
+print(f'冷启动+处理 总耗时: {(time.perf_counter()-t0)*1000:.0f}ms')
+
+t0 = time.perf_counter()
+subprocess.run([sys.executable, 'fn.py', 'bench/in.json'], capture_output=True)
+print(f'第二次（OS 缓存已热）: {(time.perf_counter()-t0)*1000:.0f}ms')
+PY
+for i in 1 2 3; do python3 coldstart.py; done
+# 预期：首次通常比第二次慢（Python 解释器启动 + 依赖导入）
+```
+
+### 第 2 步：用"常驻进程"对比（省掉启动成本）
+
+```bash
+cat > server.py <<'PY'
+import json, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get('Content-Length', 0))
+        ev = json.loads(self.rfile.read(n) or b'{}')
+        out = {'order_id': ev.get('order_id'), 'amount': ev.get('amount', 0) * 2}
+        body = json.dumps(out).encode()
+        self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+
+HTTPServer(('127.0.0.1', 8089), H).serve_forever()
+PY
+python3 server.py &
+sleep 1
+python3 - <<'PY'
+import json, time, urllib.request
+payload = json.dumps({'order_id': 'x', 'amount': 2}).encode()
+t = time.perf_counter()
+for _ in range(20):
+    req = urllib.request.Request('http://127.0.0.1:8089', data=payload, headers={'Content-Type': 'application/json'})
+    urllib.request.urlopen(req).read()
+print(f'常驻服务 20 次平均: {(time.perf_counter()-t)/20*1000:.1f}ms')
+PY
+kill %1 2>/dev/null
+# 预期：常驻每次约 1–3ms，远低于冷启动
+```
+
+| 测法 | 结果含义 |
+| --- | --- |
+| 每次起新进程 | 含解释器/依赖启动（真实冷启动） |
+| 常驻进程 | 只有业务耗时 |
+| 差值 | 冷启动的代价 |
+
+### 第 3 步：降低冷启动的四个手段
+
+| 手段 | 效果 | 代价 |
+| --- | --- | --- |
+| 更小镜像/更少依赖 | 大 | 无 |
+| 全局初始化（连接复用） | 中 | 需注意并发安全 |
+| 预热/最小实例数 | 大 | 一直付费 |
+| 换轻运行时（Go） | 大 | 重写 |
+
+```bash
+echo "经验：交互型接口冷启动 > 500ms 就该考虑最小实例数；批处理型可以容忍数秒。"
+# 预期：打印经验值
+```
+
+## 四、动手 C：平台化（选做）
+
+### 第 1 步：Knative 的思路（不强求装）
+
+| 组件 | 作用 |
+| --- | --- |
+| Serving | 缩零 + 按请求自动扩 |
+| Eventing | 事件源 → Broker → Trigger |
+
+```bash
+kubectl get ns 2>/dev/null | head -3 && echo "有集群时可装 Knative，约需 2GB 内存；资源不足就跳过"
+# 预期：打印提示（本章不依赖）
+```
+
+### 第 2 步：云函数的工程约束
+
+| 约束 | 应对 |
+| --- | --- |
+| 无状态 | 状态放 Redis/DB/对象存储 |
+| 执行时长上限 | 长任务拆成步骤/编排 |
+| 并发模型 | 一实例一并发，注意连接数 |
+| 本地盘临时 | 只当缓存，别当存储 |
+| 日志 | 结构化输出到 stdout |
+
+```bash
+cat > contract.md <<'MD'
+# 函数契约
+- 入参：{order_id, amount}
+- 出参：{order_id, amount, handled_at}
+- 幂等键：order_id
+- 失败：重试 2 次后进 DLQ
+- 超时：1s（超过由平台杀进程）
+- 副作用：只写 done/，不直接改业务库
+MD
+head -6 contract.md
+# 预期：契约可读
+```
+
+### 第 3 步：成本护栏
+
+| 风险 | 护栏 |
+| --- | --- |
+| 死循环调用 | 最大调用次数 + 预算告警 |
+| 事件风暴 | 队列限流 + 消费并发上限 |
+| 长时间运行 | 超时强制 + 长任务转批 |
+| 闲置实例 | 最小实例数按 SLA 设，不盲目预热 |
+
+```bash
+echo "成本公式：月成本 ≈ 调用次数 × 平均时长 × 单价 + 最小实例数 × 常驻单价。"
+# 预期：打印公式
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 首请求明显慢之后变快 | 从 0 冷启动，拉起容器与初始化运行时 | 量冷启动各段耗时，评估最小副本或预留实例 |
-| 空闲后 Pod 消失再次请求等待 | scale-to-zero 行为，无负载不保留实例 | 确认服务是否容忍冷启动，必要时调高最小副本 |
-| 队列积压很高却不加副本 | 事件源未连上、阈值过高或上限卡住 | 查 ScaledObject 事件、trigger 阈值与最大副本数 |
-| 同一消息被重复处理 | 至少一次投递，消费端没做幂等 | 核对幂等键与去重记录，重复命中直接确认 |
-| 同一实体消息处理乱序 | 分区键未按实体标识选择 | 检查消息分区键，保证相关消息落同一分区 |
-| 账单中日志费用高于计算费用 | 无采样全量日志，保留期过长 | 看日志量与保留策略，加采样并压缩旧日志 |
-| 突发时实例数瞬间暴涨 | 未设并发上限与实例上限 | 核对最大副本数、每实例并发度与平台并发配置 |
+| 同一订单算两次 | 无幂等键 | done 目录/去重表 |
+| 事件消失 | 消费失败未重试 | dlq 与日志 |
+| 冷启动 3 秒+ | 依赖太重/镜像大 | 启动耗时分解 |
+| 缩零后首请求超时 | 冷启动超过客户端超时 | 最小实例数 |
+| 并发上不去 | 一实例一并发 + 限流 | 平台并发配置 |
+| 账单暴涨 | 事件风暴/重试放大 | 调用量与重试次数 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把延迟敏感接口放进纯缩零的 FaaS**
-   现象：首请求注定等待，P99 达不到接口要求，高峰期反复超时。
-   原因：从 0 拉起的冷启动有固定耗时，缩零后没有预热实例。
-   怎么避免：按延迟要求选型，严格场景用预留实例或常驻最小副本，不为省钱把在线接口缩零。
+1. **把状态放进程内存**
+   现象：扩容/缩零后数据丢。
+   怎么避免：外部存储。
 
-2. **以为消息队列保证不重复**
-   现象：消费者重复执行扣减、发通知等副作用，业务出账对不上。
-   原因：主流消息语义是至少一次，重复投递是常态，总线不去重。
-   怎么避免：每条消息带幂等键，消费端先去重再处理，重试与重放都按幂等设计。
+2. **不做幂等**
+   现象：重试导致重复扣款。
+   怎么避免：业务主键去重。
 
-3. **函数里循环调用外部接口**
-   现象：外部 API 配额被打满，按量费用和下游压力同时上涨。
-   原因：每次请求内部多次下游调用，调用量随请求数成倍放大。
-   怎么避免：能合并的批量合并，能缓存的缓存，减少单次请求内的下游往返。
+3. **重试无上限**
+   现象：坏消息把队列堵死。
+   怎么避免：重试 N 次进 DLQ。
 
-4. **重试不设退避和上限**
-   现象：故障期间下游被重试压垮，账单随重试次数飙升。
-   原因：失败后立即反复重试，调用次数被重试放大，无退避无上限。
-   怎么避免：重试按间隔递增退避，设最大次数，区分可重试错误与致命错误。
+4. **给交互接口缩零**
+   现象：首个用户总是慢。
+   怎么避免：最小实例数 ≥ 1。
 
-5. **不给并发和实例设上限**
-   现象：资源配额耗尽，账单瞬间失控，平台短时间拉起大量副本。
-   原因：突发流量直接映射成并发实例数，缺并发与实例上限。
-   怎么避免：ScaledObject 与服务都设最大副本数和每实例并发上限，配成本预算告警，超出阈值先限流。
+5. **在函数里做长任务**
+   现象：超时被杀，任务半途而废。
+   怎么避免：拆步骤/编排引擎。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 能说清托管 FaaS 与自建模型在计费、冷启动和状态边界上的差别
-[ ] 会看 Knative Service 的副本与就绪状态，理解缩零后从 0 拉起的过程
-[ ] 知道冷启动三段耗时，能按 P99 要求判断是否需要预留实例或最小副本
-[ ] 会用 KEDA 按队列积压扩缩，区分在线任务保留副本与离线任务缩零
-[ ] 理解至少一次投递，会给消息设计幂等键与消费端去重
-[ ] 能用分区键保证同一实体消息的处理顺序
-[ ] 能列出账单爆炸五个成因，并对应配上缓存、采样、退避、并发上限等护栏
-[ ] 知道 trace 标识需要透传到消息头，支撑跨服务链路追踪
-[ ] ScaledObject 与服务都设置了最大副本数和并发上限
-[ ] 练习目录保留 Knative Service 与 ScaledObject 两份 YAML，记录一次冷启动实测
-```
+**要点**
+
+- 函数的优势是"按用付费 + 缩零"，代价是冷启动与无状态约束；
+- 事件驱动必须假设"至少一次"，所以必须幂等；
+- 重试要有上限，失败进死信；
+- 冷启动可用更小依赖、全局初始化、预热来压；
+- 成本要算"调用量 × 时长 + 常驻实例"。
+
+**练习**
+
+1. 把 `worker.py` 的 `max_retry` 改成 0，观察坏消息直接进 DLQ。
+2. 给 `fn.py` 加一个 0.3 秒的初始化（模拟建连放全局），比较冷启动变化。
+3. 用 `time` 统计 100 次冷启动的 P50/P95。
+4. 给 `server.py` 加一个并发压测，观察连接复用效果。
+5. 写一条成本告警规则：日调用量超过基线 3 倍时告警。
