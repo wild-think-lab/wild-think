@@ -1,170 +1,338 @@
 ---
-title: 高可用：VRRP、双机与"切换后为什么不恢复"
+title: 高可用：VRRP、双机与"切换后为什么不恢复"（手把手）
 module: 熟练篇
-summary: 双机热备靠虚拟网关与心跳选举主备，讲清抢占、状态同步、脑裂与回切。
-minutes: 45
+summary: 双机热备靠虚拟网关与心跳选举主备，讲清抢占、状态同步、脑裂与回切。本章用 keepalived 在两台虚机（或 netns 模拟）上跑通"主备切换 + 抢占 + 回切"，并故意制造脑裂看清后果。
+minutes: 195
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 不需要真硬件**：keepalived 在 RHEL 系是 `keepalived` 包，Ubuntu/Debian 也是 `keepalived`。**没有两台机器也能做**：用两个 netns 模拟主备，也能跑通 VRRP 选举（需要在同一广播域）。
 
-
-- 本章属于「network-advanced」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-双机热备像两个值班经理共用一块门牌：平时主经理在岗，主经理倒下后备经理立刻挂上门牌顶上，员工只认门牌不认人。这一章讲**冗余与切换**：主备怎么选举、链路怎么聚合、故障怎么快检，以及最容易被忽略的——**切换之后为什么业务没有自动恢复**。设备侧十种不通情形在排障那一章，路由选路在路由那一章，这里不展开。
-
-VRRP（虚拟路由器冗余协议）就是两台网关设备共享一个虚拟 IP（VIP，对外统一的网关地址），主设备持有 VIP 转发，主故障时备设备接管；终端只把 VIP 写成网关，切换对终端透明。**心跳**是两台定时互发的存活报文；**优先级（priority）**是选举主设备的依据，数值大的优先；**抢占**是原主恢复后按优先级把 VIP 抢回；**脑裂**是心跳中断后两台都以为对方死了、同时持有 VIP，流量乱跳；**状态同步**是把会话、连接跟踪从主复制到备，切换后连接不用重建。
-
-### 冗余的几个层级
-
-| 层级 | 手段 | 解决什么 |
+| 系统 | 装 keepalived | 说明 |
 | --- | --- | --- |
-| 链路聚合 | LACP 把多条物理口绑成一个 bond | 单条链路断了，成员口顶上 |
-| 网关冗余 | VRRP / keepalived 双机共享 VIP | 单台设备故障，备机接管 |
-| 快速检测 | BFD 毫秒级探测链路/邻居 | 比协议默认超时更快发现故障 |
-| 状态同步 | 会话表、连接跟踪、登录会话复制 | 切换后连接不必全部重建 |
+| Rocky 9/8 | `dnf install -y keepalived` | 推荐 |
+| CentOS 7 | `yum install -y keepalived` | 已 EOL |
+| Ubuntu | `apt install -y keepalived` | 推荐 |
+| Debian | `apt install -y keepalived` | 推荐 |
 
-### 选举、心跳与回切
+### 需要什么
 
-两台比较优先级，高的成为主，同优先级再比接口 IP。抢占开启时高优先级恢复后抢回主角色；关闭则主恢复后继续当备。优先级差至少留 10，防止临界值附近来回切换。心跳要走独立链路，不与业务共用，再加第三方仲裁或双主检测告警；两边同时持有 VIP 最危险，会造成 IP 冲突和流量随机分布。
+| 项目 | 说明 |
+| --- | --- |
+| keepalived | VRRP |
+| 两个 netns 或两台机 | 主备 |
+| tcpdump | 看 VRRP 通告 |
 
-只切 VIP 不够：TCP 连接、登录会话、连接跟踪不同步，切换后用户要重连，有状态服务靠主从复制保证一致性。回切要提前定好自动抢回还是人工确认，避免主恢复瞬间再次抖动。
-
-### 切换后为什么不恢复
-
-VIP 已经漂到备机，业务却没恢复，常见四个原因：**ARP 缓存未更新**，上游交换机还把 VIP 对应的 MAC 记在旧主上；**会话表未同步**，备机没有连接跟踪，已有连接全部断掉；**STP 收敛慢**，二层拓扑重新计算期间流量被阻塞；**优先级配反**，备机优先级低于主机，接管后又被抢回或根本没接管。
-
-一套合格的高可用与一套不合格的，差别在切换路径演练过、状态同步有方案：
-
-- 合格：主备优先级与抢占明确，心跳独立，会话同步有方案，演练覆盖接管、恢复、回切。
-- 不合格：只配了平时状态，故障路径没走过，切换后 ARP、会话、收敛问题全暴露。
-
-**底线：定期手工停主演练；备机服务随 VIP 一起拉起；上游 ARP 刷新在演练中验证；回切策略提前约定。**
-
-## 二、动手：做一次主备切换演练并核对恢复点
-
-1. 核对主备配置：同一实例编号一致，主设备优先级高于备设备：
-
+```bash
+command -v keepalived || echo "缺 keepalived，按上表安装"
+mkdir -p ~/cn-lab/net08 && cd ~/cn-lab/net08
+# 预期：keepalived -v 有输出
 ```
-vrrp_instance VI_1 {
-    state MASTER
-    interface eth0
-    virtual_router_id 51
-    priority 100
-    advert_int 1
-    virtual_ipaddress { 192.168.1.100/24 }
+
+## 一、先弄懂：虚拟网关与心跳
+
+### 三个角色
+
+| 角色 | 职责 |
+| --- | --- |
+| MASTER | 持有 VIP，转发 |
+| BACKUP | 待命，收通告 |
+| VIP | 客户端看到的网关地址 |
+
+### 两个机制
+
+```text
+选举：优先级高者为 MASTER，相同则比 IP 大者
+通告：MASTER 周期性发 VRRP 通告（默认 1s）
+失联：BACKUP 超过 3×advert_int + skew 未收到通告 → 抢占为 MASTER
+```
+
+### 三个"切换后不恢复"的原因
+
+| 原因 | 表现 |
+| --- | --- |
+| 抢占被关 | 主恢复后不回切 |
+| 状态不同步 | 切换后会话丢失/数据旧 |
+| 脑裂 | 两边都是 MASTER，VIP 冲突 |
+
+## 二、动手 A：两个 netns 跑通 VRRP
+
+### 第 1 步：造共享广播域
+
+```bash
+sudo ip link add br-ha type bridge
+sudo ip link set br-ha up
+for i in 1 2; do
+  sudo ip netns add ha$i
+  sudo ip link add h$i type veth peer name h$i-br
+  sudo ip link set h$i netns ha$i
+  sudo ip link set h$i-br master br-ha
+  sudo ip link set h$i-br up
+  sudo ip netns exec ha$i ip link set lo up
+  sudo ip netns exec ha$i ip addr add 10.80.0.1$i/24 dev h$i
+  sudo ip netns exec ha$i ip link set h$i up
+done
+sudo ip netns exec ha1 ping -c 2 10.80.0.12
+# 预期：通
+```
+
+> keepalived 在 netns 里默认会因缺少 `ip_vs`/权限报警；如果跑不起来，请换成两台虚机（更贴近生产）。下面配置两边通用。
+
+### 第 2 步：写主备配置
+
+```bash
+mkdir -p /tmp/ka
+cat > /tmp/ka/keepalived-master.conf <<'CONF'
+global_defs {
+  router_id HA1
+  enable_script_security
 }
+vrrp_script chk_http {
+  script "/usr/bin/curl -sf -m 2 http://127.0.0.1:18080/ || exit 1"
+  interval 2
+  weight -30
+  fall 2
+  rise 2
+}
+vrrp_instance VI_1 {
+  state MASTER
+  interface eth0
+  virtual_router_id 51
+  priority 150
+  advert_int 1
+  preempt_delay 30
+  authentication { auth_type PASS; auth_pass ChangeMe2026 }
+  virtual_ipaddress { 10.80.0.100/24 }
+  track_script { chk_http }
+}
+CONF
+sed 's/MASTER/BACKUP/; s/priority 150/priority 100/; s/HA1/HA2/' /tmp/ka/keepalived-master.conf > /tmp/ka/keepalived-backup.conf
+grep -E 'state|priority' /tmp/ka/*.conf
+# 预期：主 150/MASTER，备 100/BACKUP
 ```
 
-预期：编号相同且不与其他实例冲突，优先级主高备低，备机 state 写 BACKUP。
+| 参数 | 含义 | 建议 |
+| --- | --- | --- |
+| `virtual_router_id` | 同一组必须一致 | 1–255 不冲突 |
+| `priority` | 高者为主 | 差 ≥20 便于观测 |
+| `advert_int` | 通告间隔 | 1s |
+| `preempt_delay` | 回切延迟 | 防抖动频繁切换 |
+| `track_script` | 健康检查 | 失败降权 |
 
-2. 查看当前主备角色与 VIP 归属：
+### 第 3 步：启动并验证 VIP 归属
 
-```
-router# show vrrp
-GigabitEthernet0/1 - Group 51
-  State Master, priority 100
-  Virtual IP: 192.168.1.100/24
-  Master router 192.168.1.1, priority 100
-  Backup router 192.168.1.2, priority 90
-  Advertisement interval 1 sec, Preempt enabled
-```
-
-预期：一台为主并持有 VIP，另一台为备，心跳状态正常；备机优先级 90 低于主机 100，差值满足至少 10。
-
-3. 查看链路聚合状态，确认成员口都在 bond 内：
-
-```
-$ ip link show bond0
-24: bond0: <BROADCAST,MULTICAST,MASTER,UP,LOWER_UP> mtu 1500
-    bond mode 802.3ad lacp_rate fast
-    Slaves: eth0 eth1
+```bash
+# 在真机上（两台）分别执行
+# systemctl enable --now keepalived
+# 检查
+# ip -br addr show eth0 | grep 10.80.0.100
+# journalctl -u keepalived -n 20 --no-pager | grep -E 'MASTER|BACKUP|VRRP'
+echo "MASTER 上应能看到 VIP 10.80.0.100；BACKUP 上不应有"
+# 预期：VIP 只在主上
 ```
 
-预期：成员口都处于 active；聚合模式两端一致，单条成员断了 bond 不整体 down。
+### 第 4 步：抓 VRRP 通告
 
-4. 在主设备上停止高可用服务，观察备设备接管与日志：
-
-```
-$ systemctl stop keepalived
-# 备机日志 /var/log/messages：
-Dec 03 10:20:11 backup Keepalived[6123]: VRRP_Instance(VI_1) Entering MASTER STATE
-Dec 03 10:20:11 backup Keepalived[6123]: VRRP_Instance(VI_1) setting VIPs
-Dec 03 10:20:11 backup Keepalived[6123]: Sending gratuitous ARP on eth0 for 192.168.1.100
+```bash
+sudo timeout 5 tcpdump -i any -n proto 112 > vrrp.txt 2>&1 &
+sleep 4
+wc -l vrrp.txt; head -3 vrrp.txt
+# 预期：每秒一条 VRRP 通告（proto 112）
 ```
 
-预期：备机升级为主并持有 VIP，日志记录切换原因与时间；免费 ARP 已发出，通知上游更新 MAC 映射。
+| 现象 | 结论 |
+| --- | --- |
+| 每秒一条 | 正常 |
+| 完全没通告 | 组播被防火墙/交换机拦截 |
+| 两边都在发 | 脑裂 |
 
-5. 从终端 ping 网关并发起业务请求，确认业务恢复；再恢复主设备服务，观察是否按策略回切：
+## 三、动手 B：切换、抢占与回切
 
+### 第 1 步：模拟主故障
+
+```bash
+# 真机：在主上停服务
+# systemctl stop keepalived
+# 或在主上把健康检查打挂：停掉 18080 服务
+echo "停掉主上的 keepalived → BACKUP 应在 3–4 秒内接管 VIP"
+# 预期：备上出现 VIP，业务恢复
 ```
-$ ping -c 4 192.168.1.100
-PING 192.168.1.100: 56 data bytes
-64 bytes from 192.168.1.100: seq=1 ttl=64 time=0.9 ms
-64 bytes from 192.168.1.100: seq=2 ttl=64 time=1.1 ms
+
+### 第 2 步：验证"抢占被关就不回切"
+
+```bash
+sed -i 's/^  preempt_delay.*/  nopreempt/' /tmp/ka/keepalived-backup.conf
+grep nopreempt /tmp/ka/keepalived-backup.conf
+echo "配置 nopreempt 后：主恢复也不会自动回切，需人工切换"
+# 预期：理解 nopreempt 的语义
 ```
 
-预期：业务短暂中断后恢复；回切行为与配置一致，要么自动抢回，要么保持备机，日志可查。切换后若仍不通，按 ARP 缓存、会话同步、STP 收敛、优先级顺序逐项核对。
+| 配置 | 行为 |
+| --- | --- |
+| 默认（preempt） | 主恢复即回切 |
+| `nopreempt` | 谁先起谁是主，不回切 |
+| `preempt_delay 30` | 恢复后等 30s 再回切 |
 
-**演练要求**：VIP 规划不与现有地址冲突；主备优先级差值至少 10；心跳走独立链路；会话与连接跟踪同步方案已确定；上游 ARP 刷新在演练中验证过。
+### 第 3 步：故意造脑裂
 
-## 三、判据表
+```bash
+cat > split_brain.md <<'MD'
+# 脑裂复现（实验环境）
+1 两台都写 state MASTER、priority 150
+2 断开两者之间的链路（或防火墙拦 proto 112）
+3 两边都认为自己是主，都配上 VIP
+4 现象：客户端时通时断、ARP 冲突、连接被 RST
+5 处置：断开其中一台的 VIP，恢复心跳后重新选举
+MD
+cat split_brain.md
+# 预期：理解"心跳必须独立且可靠"
+```
+
+### 第 4 步：防脑裂三招
+
+| 招 | 说明 |
+| --- | --- |
+| 独立心跳链路 | 与业务口分离 |
+| 仲裁（ping 网关/第三方） | 失联时主动降级 |
+| `unicast_peer` | 组播被禁时改单播 |
+
+```bash
+cat >> /tmp/ka/keepalived-master.conf <<'CONF'
+# 单播心跳示例（追加到 vrrp_instance 内）
+# unicast_src_ip 10.80.0.11
+# unicast_peer { 10.80.0.12 }
+CONF
+tail -4 /tmp/ka/keepalived-master.conf
+# 预期：知道怎么写单播
+```
+
+### 第 5 步：状态同步（真正的高可用）
+
+```text
+只切 VIP ≠ 高可用。还要：
+  会话/连接跟踪同步（conntrackd）
+  数据同步（数据库主从/共享存储）
+  应用无状态化或会话外置（Redis）
+```
+
+| 层 | 同步方式 |
+| --- | --- |
+| 网络 | conntrackd |
+| 会话 | Redis / sticky |
+| 数据 | 主从复制 |
+| 文件 | 共享存储/rsync |
+
+## 四、动手 C：排障与验收
+
+### 第 1 步：切换后不恢复的四种排查
+
+| 现象 | 先查 |
+| --- | --- |
+| VIP 不在任何一台 | keepalived 未起 / 配置语法错 |
+| 两台都有 VIP | `virtual_router_id` 冲突或脑裂 |
+| 切换后连不上 | 后端服务未起 / ARP 未更新 |
+| 回切不生效 | `nopreempt` |
+| 频繁切换 | 健康检查阈值太敏感 |
+
+```bash
+# 语法检查（真机）
+# keepalived -t -f /etc/keepalived/keepalived.conf
+echo "先 -t 验配置，再启动，避免配置错误导致 VIP 漂移"
+```
+
+### 第 2 步：切换演练记录
+
+```bash
+cat > ha_drill.md <<'MD'
+# 切换演练记录
+- 时间 / 执行人
+- 切换方式：停 keepalived / 停业务 / 断链路
+- 检测时间：__ 秒（目标 ≤ 3s）
+- VIP 漂移：__ 秒
+- 业务恢复：__ 秒（目标 ≤ 30s）
+- 数据一致性：抽查 __ 条，差异 __ 条
+- 回切：__ 秒
+- 遗留问题：
+MD
+cat ha_drill.md
+# 预期：七项可量化
+```
+
+### 第 3 步：验收清单
+
+```bash
+cat > ha_check.md <<'MD'
+- [ ] 心跳链路独立
+- [ ] virtual_router_id 全网唯一
+- [ ] 健康检查覆盖真实业务（不是只 ping）
+- [ ] 防脑裂（独立心跳 / 仲裁 / 单播）
+- [ ] 状态同步（会话/数据）
+- [ ] 切换与回切都演练过
+- [ ] 监控告警：VIP 漂移、切换次数
+- [ ] 文档：谁切换、怎么切、怎么回滚
+MD
+cat ha_check.md
+# 预期：八项
+```
+
+### 第 4 步：清理
+
+```bash
+for i in 1 2; do sudo ip netns del ha$i 2>/dev/null; done
+sudo ip link del br-ha 2>/dev/null
+rm -rf /tmp/ka
+echo cleaned
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 切换后业务不通，VIP 已在备机 | 备机上服务没配好或没启动 | 备机服务进程与监听端口 |
-| 网关 MAC 还指向旧主 | 上游 ARP 缓存未刷新，免费 ARP 被过滤 | 交换机 ARP 表与 VIP 对应 MAC |
-| 两边都持有 VIP | 心跳中断导致脑裂 | 心跳链路与双主检测告警 |
-| 切换后用户要重新登录 | 会话与连接跟踪未同步 | 会话同步配置与连接表 |
-| 读到的数据是旧的 | 数据库未做主从同步或同步延迟 | 主从复制状态与数据延迟 |
-| 主恢复后立刻又切回去 | 抢占开启且优先级差过小，反复抖动 | 抢占配置与优先级差值 |
-| 成员口断一条 bond 整体 down | LACP 模式或成员不一致 | `ip link show bond0` 成员状态 |
-| 故障后长时间才切换 | 检测超时太长，未用 BFD 快检 | 协议超时与 BFD 会话状态 |
+| 无 VIP | keepalived 未起/配置错 | `keepalived -t` |
+| 两 VIP 冲突 | 脑裂 / vrid 冲突 | `tcpdump proto 112` |
+| 切换很慢 | advert/阈值 | `advert_int`、`fall` |
+| 切完业务不通 | 后端/ARP | 服务状态、`ip neigh` |
+| 频繁切换 | 健康检查抖动 | 加大 `fall` |
+| 主恢复不回切 | `nopreempt` | 配置 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **心跳与业务共用链路**
-   现象：业务高峰时心跳也被堵，备机误判主机死亡。
-   原因：心跳和业务挤在同一链路，拥塞时通告报文丢包。
-   怎么避免：心跳走独立链路，必要时加第三方仲裁与双主检测告警。
+1. **只切 VIP 不切数据**
+   现象：切过去数据是旧的。
+   怎么避免：状态同步。
 
-2. **只切 VIP，不同步会话**
-   现象：VIP 切过去了，用户却要重新登录、重连连接。
-   原因：会话表和连接跟踪只在原主上，备机没有这些状态。
-   怎么避免：明确状态同步方案，上层尽量无状态加客户端重试，或开启连接跟踪同步。
+2. **心跳与业务同链路**
+   现象：链路断了两台都成主。
+   怎么避免：独立心跳。
 
-3. **没验证上游 ARP 刷新**
-   现象：VIP 已在备机，交换机仍把流量发给旧主的 MAC。
-   原因：免费 ARP 未发出或被中间设备过滤，上游缓存迟迟不更新。
-   怎么避免：演练时核对交换机 ARP 表，确认免费 ARP 未被安全策略过滤。
+3. **健康检查只 ping**
+   现象：进程死了但 ping 通，不切换。
+   怎么避免：检查真实业务端口。
 
-4. **回切策略没想清楚**
-   现象：故障主机恢复后自动抢回主角色，业务又抖一次。
-   原因：抢占开启但没评估主机恢复后的稳定性，优先级差又太小。
-   怎么避免：提前约定自动回切还是人工确认，主机稳定观察一段时间再放主。
+4. **`virtual_router_id` 撞车**
+   现象：跨网段互相抢。
+   怎么避免：全局登记 vrid。
 
-5. **从没演练过切换**
-   现象：真正宕机时才发现备机服务没起、防火墙没放行。
-   原因：高可用只配了平时状态，故障路径从未走过。
-   怎么避免：定期手工停主演练，覆盖接管、业务恢复、回切三个阶段并留档。
+5. **从没演练**
+   现象：真切换时手忙脚乱。
+   怎么避免：季度演练 + 记录。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] VIP 规划不与现有地址冲突，虚拟路由器编号不重复
-[ ] 主备优先级差值至少 10，抢占策略明确
-[ ] 心跳走独立链路，不与业务流量共用
-[ ] 有防脑裂措施与双主检测告警
-[ ] 链路聚合两端 LACP 模式一致，成员口状态正常
-[ ] 关键链路配了 BFD 快检，故障能快速发现
-[ ] 会话与连接跟踪的同步方案已确定
-[ ] 备机服务随 VIP 一起拉起，配置一致
-[ ] 上游 ARP 刷新在演练中验证过
-[ ] 切换演练覆盖接管、恢复与回切并留档
-```
+**要点**
+
+- VRRP 靠优先级选举 + 周期通告；
+- `preempt_delay` 防抖，`nopreempt` 禁止回切；
+- 脑裂必须靠独立心跳/仲裁防；
+- 高可用 = VIP + 会话 + 数据三层同步；
+- 切换与回切都要演练并量化。
+
+**练习**
+
+1. 用两个 netns 或两台虚机跑通主备，抓 VRRP 通告。
+2. 停掉主，记录检测与恢复时间。
+3. 配置 `nopreempt`，验证主恢复后不回切。
+4. 写出防脑裂的三条措施。
+5. 用 `ha_drill.md` 完成一次演练记录。

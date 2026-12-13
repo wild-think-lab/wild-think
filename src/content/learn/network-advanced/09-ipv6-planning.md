@@ -1,166 +1,312 @@
 ---
-title: 双栈与 IPv6 规划：别让"新协议"变成新故障
+title: 双栈与 IPv6 规划：别让"新协议"变成新故障（手把手）
 module: 进阶篇
-summary: 先定前缀与网段，理清 SLAAC 与 DHCPv6 分工，避开 v6 上线常见坑。
-minutes: 45
+summary: 先定前缀与网段，理清 SLAAC 与 DHCPv6 分工，避开 v6 上线常见坑。本章在本机用 netns 配通双栈，验证 SLAAC 自动配置、邻居发现与"有 v6 地址却不通"的典型故障。
+minutes: 185
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 不需要公网 IPv6**：用 ULA（`fd00::/8`）在 netns 里做实验，完全离线。RHEL 系与 Debian 系都要确认内核未禁用 v6。
 
+| 系统 | 检查 v6 | 开启 v6 | 说明 |
+| --- | --- | --- | --- |
+| Rocky 9/8 | `sysctl net.ipv6.conf.all.disable_ipv6` | 设为 0 并 `sysctl -p` | 推荐 |
+| CentOS 7 | 同上 | 同上 | 已 EOL |
+| Ubuntu/Debian | 同上 | 同上（有的镜像默认禁用） | 推荐 |
 
-- 本章属于「network-advanced」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| netns | 双栈实验 |
+| `ip`、`ping6`/`ping -6`、`ss` | 验证 |
+| Python 3 | 规划计算 |
 
-IPv6 地址像门牌号：运营商先给你一大段街区（前缀），你再把每条小巷切成规整的小段分给各栋楼；规划混乱就会出现门牌重复或送错地方。这一章讲**双栈与 IPv6 规划**：地址怎么分、SLAAC 与 DHCPv6 怎么分工、双栈环境下的典型故障怎么判断。
-
-IPv6 是下一代互联网协议地址，长度 128 位；双栈指同一设备同时跑 v4 和 v6，两套协议独立工作。**前缀**是运营商分配的地址段，常见 /56 或 /48；**/64 网段**是 64 位前缀加 64 位接口标识，SLAAC 要求每段必须 /64。**SLAAC（无状态自动配置）**是终端按路由器宣告的前缀自己生成地址；**RA（路由器宣告）**是网关广播前缀和默认路由；**DHCPv6** 是服务器统一下发地址和 DNS 的有状态协议。**NDP（邻居发现协议）**是 v6 版的 ARP，负责解析邻居 MAC、探测可达性与重复地址；**PMTU** 是整条路径允许的最大包长，大包靠 ICMPv6 通知源端；**AAAA 记录**是 DNS 里对应 v6 的地址记录。
-
-### 前缀分配与网段划分
-
-先定前缀来源：运营商分配的公网前缀，或内部自用的 ULA（唯一本地地址，类似私有 v4）。每个业务网段切一个 /64，编号与 VLAN 对齐便于排障。不要切 /80 这类更短掩码，接口标识需要 64 位，强行压缩会破坏 SLAAC。
-
-### RA、NDP 与 DHCPv6 分工
-
-RA 负责下发前缀和默认路由，是必需的；DHCPv6 负责下发 DNS 等参数，可选。RA 的 A 位为 1 允许 SLAAC，M 位为 1 则终端走 DHCPv6 取地址，两种方式要在全网段保持一致，不能一段自动一段手动。NDP 在同网段完成邻居解析与可达性探测，NDP 被防火墙拦掉，同网段 v6 也会不通。
-
-### 双栈环境下的典型故障
-
-```
-① 首选地址顺序：一个网卡有多条 v6 地址，源地址选择不符合预期
-② 防火墙只放了 v4 规则，v6 默认宽松或被整体丢弃
-③ disable_ipv6 被误开，内核根本没起 v6 栈
-④ ICMPv6 被整体封禁，PMTU 大包通知收不到
-⑤ 对外发了 AAAA，但 v6 路径不通，客户端先试 v6 超时才回落 v4
+```bash
+sysctl net.ipv6.conf.all.disable_ipv6
+ip -6 addr show | head -5
+mkdir -p ~/cn-lab/net09 && cd ~/cn-lab/net09
+# 预期：disable_ipv6=0，能看到 ::1
 ```
 
-### v6 防火墙与 PMTU
+## 一、先弄懂：v6 与 v4 的四个关键差别
 
-v6 规则必须独立配一遍，v4 放行不代表 v6 放行。ICMPv6 必须放行，尤其是 Packet Too Big 消息；v6 中间路由器不分片，该消息被拦就会出现小包通、大包卡。
+### 四个关键差别
 
-迁移分阶段：内部先双栈（有 v6 地址但 DNS 只发 A），再内部互访验证路径与防火墙，对外先灰度发 AAAA，最后观察回退率，保证 v6 不通的用户能降级到 v4。
+| 项 | IPv4 | IPv6 |
+| --- | --- | --- |
+| 地址长度 | 32 位 | 128 位 |
+| 配置 | DHCP | SLAAC（默认）+ DHCPv6 |
+| 广播 | 有 | 无（用组播） |
+| NAT | 普遍 | 设计上端到端，实际仍有 NAT66 |
 
-一套合格的双栈规划与一套不合格的，差别在前缀整齐、分工一致、v6 规则独立核对：
+### 地址类型
 
-- 合格：每段一个 /64，SLAAC/DHCPv6 分工明确，v6 规则与 v4 对齐，AAAA 灰度有回退验证。
-- 不合格：网段切 /80，ICMPv6 整体封禁，只审 v4 规则，监控只测 v4。
+| 类型 | 前缀 | 说明 |
+| --- | --- | --- |
+| 全局单播 GUA | `2000::/3` | 公网可路由 |
+| 唯一本地 ULA | `fc00::/7`（常用 `fd00::/8`） | 内网，类比私网 |
+| 链路本地 | `fe80::/10` | 每口自动生成，永远存在 |
+| 组播 | `ff00::/8` | 替代广播 |
+| 环回 | `::1/128` | 类比 127.0.0.1 |
 
-**底线：每段固定 /64；v6 防火墙与 v4 逐项对齐；ICMPv6 必要类型放行；AAAA 灰度发布并验证回退。**
+### SLAAC vs DHCPv6
 
-## 二、动手：核对前缀、地址分配与大包连通性
+| 方式 | 谁分配 | 客户端拿到什么 |
+| --- | --- | --- |
+| SLAAC | 路由器通告（RA） | 前缀 + 自己生成接口 ID |
+| DHCPv6 有状态 | 服务器 | 地址 + DNS + 其他 |
+| DHCPv6 无状态 | 服务器只给 DNS | 地址仍由 SLAAC 生成 |
 
-1. 查看终端拿到的 v6 地址与前缀，判断分配方式：
+### 子网规划原则
 
-```
-$ ip -6 addr show eth0
-2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP>
-    inet6 2001:db8:10:2::10/64 scope global dynamic mngtmpaddr
-       valid_lft 86399sec preferred_lft 14399sec
-    inet6 fe80::1b:44ff:feaa:bbcc/64 scope link
-```
-
-预期：全局地址前缀与规划一致，`dynamic` 表示由 SLAAC 生成；链路本地地址（fe80::）总是存在。地址前缀不对，先核对 RA 宣告与 DHCPv6 配置。
-
-2. 查看 v6 默认路由与网关：
-
-```
-$ ip -6 route show default
-default via fe80::1 dev eth0 proto ra metric 100
-```
-
-预期：默认路由由 RA 下发，下一跳是网关的链路本地地址；缺默认路由，终端有 v6 地址也出不去。
-
-3. 核对内核 v6 是否被关闭：
-
-```
-$ sysctl net.ipv6.conf.all.disable_ipv6
-net.ipv6.conf.all.disable_ipv6 = 0
+```text
+1 每个业务段一个 /64（不要小于 /64，SLAAC 要求）
+2 ULA 段与 GUA 段一一对应，便于内网直连
+3 互联链路用 /127（点对点）或 /64（简单统一）
+4 前缀按站点+业务分层：2001:db8:site:业务::/64
 ```
 
-预期：值为 0 表示 v6 启用；为 1 则内核 v6 栈被关，需检查是否被配置或镜像模板误开。
+## 二、动手 A：规划前缀并算容量
 
-4. 用指定包长探测 v6 路径的 PMTU，并做连通性测试：
+### 第 1 步：定义分段表
 
-```
-$ ping -6 -s 1400 -M do 2001:db8::1
-PING 2001:db8::1(2001:db8::1) 1400 data bytes
-64 bytes from 2001:db8::1: seq=1 ttl=64 time=1.2 ms
-
-$ ping -6 -c 3 2001:db8::1
-64 bytes from 2001:db8::1: seq=1 ttl=64 time=1.1 ms
-```
-
-预期：大包能通；若小包通大包卡，检查 ICMPv6 Packet Too Big 是否被防火墙放行。
-
-5. 核对 v6 防火墙规则，与 v4 放行方向逐项对齐：
-
-```
-$ ip6tables -L INPUT -n -v
-  包数  字节   动作       协议  来源          目的
-  182  96128 ACCEPT     tcp  ::/0         ::/0  tcp dpt:443
-  12   841   DROP       icmpv6 -- ::/0       ::/0
+```bash
+cat > plan6.md <<'MD'
+# IPv6 分段（示例前缀 2001:db8:acad::/48，ULA fd00:acad::/48）
+| 业务 | GUA /64 | ULA /64 | VLAN |
+| --- | --- | --- | --- |
+| OFFICE | 2001:db8:acad:10::/64 | fd00:acad:10::/64 | 10 |
+| RD | 2001:db8:acad:20::/64 | fd00:acad:20::/64 | 20 |
+| SERVER | 2001:db8:acad:30::/64 | fd00:acad:30::/64 | 30 |
+| MGMT | 2001:db8:acad:40::/64 | fd00:acad:40::/64 | 40 |
+| GUEST | 2001:db8:acad:50::/64 | fd00:acad:50::/64 | 50 |
+MD
+cat plan6.md
+# 预期：VLAN 号直接作为第 4 段，便于记忆
 ```
 
-预期：v6 入站规则覆盖业务端口；ICMPv6 不能整体 DROP，必要类型（NDP、Packet Too Big）要放行。
+### 第 2 步：用脚本校验 /48 切 /64
 
-**演练要求**：每段一个 /64 编号与 VLAN 对齐；前缀来源分清公网与 ULA；RA 的 A/M 位一致；v6 规则与 v4 对齐；ICMPv6 放行；大包测试通过；AAAA 灰度有回退验证；双栈可用性都在监控内。
+```bash
+cat > plan6.py <<'PY'
+import ipaddress
 
-## 三、判据表
+base = ipaddress.ip_network('2001:db8:acad::/48')
+subs = list(base.subnets(new_prefix=64))
+print(f'{base} 可切出 {len(subs)} 个 /64')
+for i in (0x10, 0x20, 0x30, 0x40, 0x50):
+    n = subs[i]
+    print(f'VLAN{i:>3} → {n}  可用地址 2^64 ≈ {2**64:,}'.replace(',', ' '))
+
+# 常见错误：把 /64 再切小
+small = list(ipaddress.ip_network('2001:db8:acad:10::/64').subnets(new_prefix=72))
+print(f'\n若切成 /72 会得到 {len(small)} 段 —— 但 SLAAC 要求 /64，切小会破坏自动配置')
+PY
+python3 plan6.py
+# 预期：256 个 /64；并说明为什么不能切小
+```
+
+| 错误 | 后果 |
+| --- | --- |
+| 用 /72 给终端 | SLAAC 失效 |
+| 一业务多段不连续 | 聚合困难 |
+| ULA 与 GUA 不对应 | 排查混乱 |
+
+### 第 3 步：地址书写规范
+
+```bash
+python3 - <<'PY'
+import ipaddress
+for s in ['2001:0db8:0000:0010:0000:0000:0000:0001',
+          '2001:db8:0:10::1',
+          '2001:DB8:0:10::1']:
+    print(s, '→', ipaddress.ip_address(s).compressed)
+PY
+# 预期：三种写法归一到同一形式
+```
+
+## 三、动手 B：netns 配通双栈
+
+### 第 1 步：两端加 v4 + v6
+
+```bash
+sudo ip netns add v61; sudo ip netns add v62
+sudo ip link add w1 type veth peer name w2
+sudo ip link set w1 netns v61; sudo ip link set w2 netns v62
+for n in v61 v62; do sudo ip netns exec $n ip link set lo up; done
+sudo ip netns exec v61 ip addr add 10.90.0.11/24 dev w1
+sudo ip netns exec v62 ip addr add 10.90.0.12/24 dev w2
+sudo ip netns exec v61 ip -6 addr add fd00:90::11/64 dev w1
+sudo ip netns exec v62 ip -6 addr add fd00:90::12/64 dev w2
+sudo ip netns exec v61 ip link set w1 up
+sudo ip netns exec v62 ip link set w2 up
+sudo ip netns exec v61 ip -6 addr show dev w1
+# 预期：有 fd00:90::11/64 与自动生成的 fe80:: 链路本地地址
+```
+
+### 第 2 步：双栈互通验证
+
+```bash
+sudo ip netns exec v61 ping -c 2 10.90.0.12
+sudo ip netns exec v61 ping -6 -c 2 fd00:90::12
+# 预期：两种都通
+sudo ip netns exec v61 ping -6 -c 2 fe80::12%w1 2>/dev/null || sudo ip netns exec v61 ping -6 -c 2 -I w1 fe80::12
+# 预期：链路本地也能通（注意要指定接口/zone）
+```
+
+| 命令 | 说明 |
+| --- | --- |
+| `ping -6` | 强制 v6 |
+| `%w1` 或 `-I w1` | 链路本地必须指定接口 |
+| `ip -6 neigh` | v6 邻居表 |
+
+### 第 3 步：看邻居发现（NDP）
+
+```bash
+sudo ip netns exec v61 ip -6 neigh show
+sudo timeout 4 tcpdump -i any -n icmp6 > ndp.txt 2>&1 &
+sleep 1; sudo ip netns exec v61 ping -6 -c 1 fd00:90::12 >/dev/null; wait
+grep -E 'neighbor solicitation|neighbor advertisement' ndp.txt | head -3
+# 预期：看到 NS/NA，等价于 v4 的 ARP
+```
+
+### 第 4 步：加路由并验证跨段
+
+```bash
+sudo ip netns add r6
+sudo ip link add ra type veth peer name ra1; sudo ip link set ra netns v61
+sudo ip link add rb type veth peer name rb1; sudo ip link set rb netns r6
+sudo ip netns exec v61 ip addr add 10.91.0.2/24 dev ra
+sudo ip netns exec r6 ip addr add 10.91.0.1/24 dev ra1
+sudo ip netns exec v61 ip -6 addr add fd00:91::2/64 dev ra
+sudo ip netns exec r6 ip -6 addr add fd00:91::1/64 dev ra1
+sudo ip netns exec v61 ip link set ra up; sudo ip netns exec r6 ip link set ra1 up
+sudo ip netns exec r6 sysctl -w net.ipv6.conf.all.forwarding=1
+sudo ip netns exec v61 ip -6 route add fd00:92::/64 via fd00:91::1
+sudo ip netns exec v61 ping -6 -c 2 fd00:91::1
+# 预期：能到 r6 的接口地址
+```
+
+## 四、动手 C：典型故障与排查
+
+### 第 1 步：有地址但 ping 不通
+
+| 原因 | 验证 |
+| --- | --- |
+| 缺 v6 默认路由 | `ip -6 route` |
+| ICMPv6 被防火墙拦（v6 依赖 ICMPv6） | `nft list ruleset` |
+| 前缀不一致 | 两端 `ip -6 addr` |
+| DAD 失败（地址冲突） | `ip -6 addr` 显示 `tentative`/`dadfailed` |
+
+```bash
+sudo ip netns exec v61 ip -6 addr show dev w1 | grep -E 'inet6|tentative|dadfailed'
+# 预期：正常只有 inet6；若出现 dadfailed 说明地址冲突
+```
+
+> **最常见的坑**：v4 经验里"禁 ping 没关系"，在 v6 里**禁 ICMPv6 会直接断网**（NDP/PMTU 都靠它）。防火墙必须放行 `icmpv6` 的 neighbor-solicitation/advertisement、router-advertisement、packet-too-big。
+
+### 第 2 步：SLAAC 为什么没生效
+
+```text
+SLAAC 需要路由器发 RA（Router Advertisement）
+若网关是 Linux，要开：net.ipv6.conf.<if>.accept_ra / 用 radvd
+若网关是交换机/防火墙，要开 RA 服务
+```
+
+```bash
+sudo ip netns exec v61 sysctl net.ipv6.conf.w1.accept_ra
+# 预期：1（接受 RA）；为 0 则不接受，SLAAC 不生效
+```
+
+### 第 3 步：双栈"优先走哪个"
+
+```bash
+cat /etc/gai.conf 2>/dev/null | grep -v '^#' | head -5 || echo "默认按 RFC 6724：优先 GUA v6"
+getent ahosts example.com | head -4
+# 预期：能看到 v4/v6 排序；必要时用 gai.conf 调偏好
+```
+
+| 现象 | 处置 |
+| --- | --- |
+| v6 不通但应用先试 v6，卡顿 | 修 v6 或调 `gai.conf` 优先 v4 |
+| 只想监听 v4 | `bind 0.0.0.0` 而非 `::` |
+| 想双栈 | `bind ::` 并开 `IPV6_V6ONLY=0` |
+
+### 第 4 步：上线检查清单
+
+```bash
+cat > ipv6_check.md <<'MD'
+- [ ] 每业务段一个 /64（不切小）
+- [ ] ULA 与 GUA 对应
+- [ ] 防火墙放行 ICMPv6（NDP/RA/PMTU）
+- [ ] RA 服务与 SLAAC 或 DHCPv6 分工明确
+- [ ] DNS 有 AAAA 记录
+- [ ] 监控覆盖 v6（很多监控只测 v4）
+- [ ] 双栈优先策略已确认（gai.conf / 应用配置）
+- [ ] 回退方案：能单独关 v6 而不影响 v4
+MD
+cat ipv6_check.md
+# 预期：八项
+```
+
+### 第 5 步：清理
+
+```bash
+for n in v61 v62 r6; do sudo ip netns del $n 2>/dev/null; done
+rm -f ndp.txt
+echo cleaned
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 终端拿到 v6 地址但不通 | 网关或防火墙 v6 规则未配 | v6 默认路由与防火墙策略 |
-| 小包通、大包卡死 | PMTU 的 ICMPv6 消息被拦 | ICMPv6 放行与 Packet Too Big |
-| 地址自动配不出来 | RA 关闭或 M/A 位配置不一致 | RA 配置与终端收到的宣告 |
-| 部分用户打不开网站 | 对外发了 AAAA 但 v6 路径不通 | v4/v6 双路径可用性与回退情况 |
-| v6 暴露面比 v4 还大 | 只配了 v4 防火墙，v6 默认宽松 | 逐条核对 v6 入站规则 |
-| 前缀变更后白名单全失效 | 运营商更换前缀，规则未同步 | 新前缀与相关 ACL、白名单 |
-| 网卡有多条 v6 地址源地址选错 | 首选地址顺序不符合预期 | 地址优先级与临时/公网地址标记 |
-| 同网段 v6 邻居解析失败 | NDP 被防火墙拦或邻居不可达 | NDP 邻居表与 ICMPv6 放行 |
+| 有 v6 地址 ping 不通 | 缺路由/ICMPv6 被拦 | `ip -6 route`、`nft` |
+| 地址显示 dadfailed | 地址冲突 | `ip -6 addr` |
+| SLAAC 不生效 | RA 未发/accept_ra=0 | `sysctl` |
+| 应用卡顿后回落 v4 | v6 半通 | 先修 v6 或调优先级 |
+| DNS 无 AAAA | 只配了 A | `dig AAAA` |
+| 监控看不到 v6 | 只测 v4 | 加 v6 探测 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **网段切成 /80 破坏 SLAAC**
-   现象：终端自动配出的地址不完整，或前缀与网关对不上。
-   原因：接口标识需要 64 位，掩码短于 /64 后 SLAAC 无法正常生成地址。
-   怎么避免：每个网段固定一个 /64，细分在更上层做，不在接入网段压缩掩码。
+1. **把 /64 切小**
+   现象：SLAAC 失效。
+   怎么避免：终端段永远 /64。
 
-2. **把 ICMPv6 整体封禁**
-   现象：小包正常，传文件、加载页面时大包卡住。
-   原因：v6 中间设备不分片，源端收不到 Packet Too Big，一直发过大的包。
-   怎么避免：放行 ICMPv6 必要类型，只过滤明显扫描报文，不整体丢弃。
+2. **禁 ICMPv6**
+   现象：整个 v6 断。
+   怎么避免：放行 NDP/RA/PTB。
 
-3. **v6 防火墙照搬 v4 思路漏配**
-   现象：v6 地址能被外部直接访问到内部服务。
-   原因：只审了 v4 规则，v6 默认策略更宽松，暴露面反而变大。
-   怎么避免：v6 规则与 v4 逐项对齐，上线前从外部探测一遍各端口。
+3. **只配地址不配路由**
+   现象：同段通、跨段不通。
+   怎么避免：`ip -6 route` 双向都配。
 
-4. **一次性全量发 AAAA**
-   现象：部分用户直接打不开网站，隔一会或刷新才恢复。
-   原因：v6 路径不通的客户端先试 v6，超时后才回落到 v4。
-   怎么避免：先内部验证，再低权重灰度 AAAA，观察回退率后逐步放量。
+4. **以为 v6 不需要防火墙**
+   现象：内网设备直接暴露。
+   怎么避免：v6 也做默认拒绝。
 
-5. **监控只测 v4**
-   现象：v6 链路或网关出问题，监控大盘全绿，用户先报障。
-   原因：探测项只发 A 记录、只连 v4 地址，v6 故障不可见。
-   怎么避免：核心服务同时采集 v4 与 v6 可用性，异常分别告警。
+5. **只测 v4 监控**
+   现象：v6 故障无人知。
+   怎么避免：监控加 v6 探测。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 每个业务网段一个 /64，编号与 VLAN 对齐
-[ ] 前缀来源明确，公网前缀与 ULA 用途分清
-[ ] RA 的 A/M 位配置一致，SLAAC 或 DHCPv6 二选一明确
-[ ] NDP 邻居解析正常，ICMPv6 必要类型已放行
-[ ] v6 防火墙规则与 v4 逐项对齐
-[ ] 内核 disable_ipv6 未被误开
-[ ] 大包 PMTU 测试通过，小包大包都能通
-[ ] 源地址首选顺序符合预期，临时地址标记正确
-[ ] AAAA 记录灰度发布，有 v6 不通的回退验证
-[ ] 双栈可用性都在监控范围内，网段前缀有文档
-```
+**要点**
+
+- 终端段必须 /64，VLAN 号可直接做第 4 段；
+- ULA 与 GUA 一一对应；
+- SLAAC 依赖 RA，DHCPv6 只补 DNS 等；
+- ICMPv6 不能禁，NDP 等价于 ARP；
+- 双栈要定优先级，监控要覆盖 v6。
+
+**练习**
+
+1. 用 `plan6.py` 把你的 /48 切成 /64 并列表。
+2. 用 netns 配通 v4+v6 双栈，验证 ping 与 ping -6。
+3. 抓一次 NDP 的 NS/NA。
+4. 造"有地址不通"，用三条命令定位到 ICMPv6 被拦。
+5. 用 `ipv6_check.md` 给你的环境做一次自评。

@@ -1,169 +1,283 @@
 ---
-title: 接入层：无线、POE 与"最后一公里"
+title: 接入层：无线、POE 与"最后一公里"（手把手）
 module: 熟练篇
-summary: 接入层是终端进网的第一跳，讲清 AP 上线漫游、POE 供电预算与端口隔离。
-minutes: 40
+summary: 接入层是终端进网的第一跳，讲清 AP 上线漫游、POE 供电预算与端口隔离。本章用一份可算的供电预算表 + 端口隔离实验，把"AP 老是掉线""摄像头重启"这类最后一公里问题落到可验证的数字上。
+minutes: 175
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 不需要真 AP**：端口隔离用 Linux 网桥的 `isolated` 口验证；无线部分给出可对照的配置项与排查点。**不需要 Docker**。
 
+| 系统 | bridge/ip | 无线工具（可选） | 说明 |
+| --- | --- | --- | --- |
+| Rocky 9/8 | 自带 | `iw`（`dnf install -y iw`） | 推荐 |
+| CentOS 7 | 自带 | `iw`（`yum install -y iw`） | 已 EOL |
+| Ubuntu/Debian | 自带 | `iw`（`apt install -y iw`） | 推荐 |
 
-- 本章属于「network-advanced」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| root/sudo | 建网桥、改隔离 |
+| Python 3 | 算 POE 预算 |
+| 三个 netns | 验证隔离 |
 
-接入层像写字楼大堂：每个工位、每台无线设备先在这一层登记、分类、通电，再被放进内网。它就是直接连接终端的交换机和无线 AP（接入点，发出无线信号让终端进有线网的设备），负责端口接入、VLAN 隔离、网线供电和远程可管理。核心汇聚层解决的是"楼与楼之间怎么连"，接入层解决的是"每台终端凭什么进来、进来后能到哪"。
-
-先把这一章要用到的词固定下来：
-
-- **VLAN（虚拟局域网）**：在一台交换机上把端口逻辑分成几组，组间默认不能直接通信。
-- **POE（网线供电）**：同一根网线既传数据又送电，设备不用另接电源。
-- **802.1X**：终端接入网络时先做身份认证，认证通过才把端口放进对应 VLAN，防止私接设备直接进内网。
-- **生成树（STP）**：在有冗余链路时自动阻塞一部分端口，防止广播帧在环路里无限循环。
-- **收敛比**：接入侧总带宽与上联带宽的比值；接入终端很多、上联很窄时，高峰期会拥塞。
-
-### AP 上线、信道与漫游
-
-AC（无线控制器，统一管理所有 AP 的设备）发现 AP 后下发 SSID、信道和功率。**信道**是无线信号在 2.4G 或 5G 频段占用的频段编号，相邻 AP 错开信道减少干扰。5G 信道多、干扰小，优先让终端走 5G；2.4G 只负责覆盖。**漫游**指终端从一个 AP 覆盖范围走到另一个、自动切换接入点而不断网，阈值要合理，切太早反复横跳，切太晚在弱信号里硬撑。
-
-### 准入、隔离与上联
-
-办公、访客、IoT、管理各占一个 VLAN；访客只出公网，IoT 段限制访问内网。接终端的口配 access，接 AP 或上联的口配 trunk，只放行需要的 VLAN。802.1X 给终端先认证再入网；端口安全限制单口接入 MAC 数量，防止私接小交换机扩散网络。上联链路速率要按收敛比核算：接入终端总流量远大于上联带宽时，高峰期再怎么调无线都慢。
-
-### POE 供电预算
-
-单个 AP 约 10~20W，摄像头、话机各 5~10W。交换机 POE 总功率要大于受电设备功率之和再乘 1.2，留两成余量。预算算紧，后上电的设备会反复重启或不上电，时好时坏最难查。
-
-一套合格的接入配置与一套不合格的，差别在边界是否提前定死：
-
-- 合格：端口归属与规划一致，认证与隔离策略方向正确，环路防护开启，上联留足余量。
-- 不合格：访客与办公混网段，环路未防护，上联仍是百兆，供电算满不留余量。
-
-**底线：接终端的口不开 trunk；上联带宽按收敛比留足；跨段访问默认拒绝，只放行策略允许的方向。**
-
-## 二、动手：核对端口归属、准入、供电与环路
-
-1. 查看端口列表与 VLAN 归属，接终端的口应属于对应业务 VLAN，接 AP 的口是 trunk 且只放行对应 VLAN：
-
-```
-SW-ACC1# show vlan brief
-VLAN Name                             Status    Ports
----- -------------------------------- --------- -------------------------------
-1    default                          active
-10   OFFICE                           active    Gi0/1-12
-20   GUEST                            active    Gi0/13-20
-30   IOT                              active    Gi0/21-28
-99   MGMT                             active    Gi0/49
+```bash
+python3 -V; which bridge ip; sudo ip netns add t && sudo ip netns del t && echo netns-ok
+mkdir -p ~/cn-lab/net07 && cd ~/cn-lab/net07
+# 预期：工具齐、netns 可用
 ```
 
-预期：端口分组与规划一致；trunk 口只放行需要的 VLAN，其余业务口不混在管理 VLAN 里。
+## 一、先弄懂：最后一公里的四件事
 
-2. 查看生成树状态，确认有冗余时存在被阻塞的端口，接入端口开了 PortFast 并带 BPDU 防护：
+### 接入层要解决的四件事
 
-```
-SW-ACC1# show spanning-tree summary
-Switch is in pvst mode
-Root bridge for: VLAN0010 VLAN0020 VLAN0030
-PortFast BPDU Guard is enabled
-Blocked ports: Gi0/24 (VLAN0010), Gi0/47 (VLAN0020)
-```
+| 事 | 判断标准 |
+| --- | --- |
+| 供电 | POE 总功率够不够、单口够不够 |
+| 覆盖 | 信号强度、漫游切换是否掉线 |
+| 隔离 | 终端之间是否要互通（访客/摄像头） |
+| 认证 | 谁能接入（802.1X / MAC 白名单 / Portal） |
 
-预期：有阻塞端口说明环路被抑制；接入口 PortFast 开启且 BPDU 防护生效，私接环路时端口会被 err-disable 而不是把全网打满。
+### POE 两个数字
 
-3. 查看 POE 各端口供电状态与整机功率占用：
-
-```
-SW-ACC1# show power inline
-Interface  Admin  Oper      Power(W)  Device
-Gi0/21     auto   on        6.3       AP-AP67
-Gi0/22     auto   on        5.1       CAM-02
-Gi0/23     auto   off       0.0       -
-Available: 370.0W   Used: 96.4W   Remaining: 273.6W
+```text
+单口预算：802.3af 15.4W / 802.3at 30W / 802.3bt 60–90W
+整机预算：交换机总 POE 功率（如 370W）
+可带设备数 = 整机预算 ÷ 单设备峰值功率（要留 20% 余量）
 ```
 
-预期：受电设备全部上电成功，整机占用低于额定八成；没有端口因功率不足被关闭，Remaining 仍有余量。
+### 漫游为什么掉线
 
-4. 查看 802.1X 准入状态，确认未认证端口被隔离在访客或受限 VLAN：
+| 原因 | 表现 |
+| --- | --- |
+| 两个 AP 不同 SSID | 切换即重连 |
+| 不同 VLAN/网段 | 切换后 IP 变，会话断 |
+| 未开 802.11r/k/v | 切换慢，语音断 |
+| AP 功率过大 | 终端"粘"在远 AP 上不切 |
 
+## 二、动手 A：算清 POE 预算
+
+### 第 1 步：列出设备峰值功率
+
+```bash
+cat > devices.csv <<'CSV'
+name,type,peak_w,count
+AP-办公,ap,12.9,2
+AP-会议室,ap,12.9,1
+摄像头-走廊,cam,7.5,8
+摄像头-门口,cam,12.95,2
+IP电话,phone,6.5,10
+CSV
+cat devices.csv
+# 预期：五类设备，峰值与数量
 ```
-SW-ACC1# show dot1x interface Gi0/5
-Interface: Gi0/5
-Host mode: Single-host
-User: workstation-22 (MAC 00:1b:44:aa:bb:cc)
-Auth status: authenticated
-VLAN: OFFICE (10)
+
+### 第 2 步：算总功率与余量
+
+```bash
+cat > poe_budget.py <<'PY'
+import csv
+
+SWITCH_BUDGET = 370.0   # 交换机整机 POE 预算（W）
+MARGIN = 0.20           # 预留 20%
+
+rows = list(csv.DictReader(open('devices.csv')))
+total = 0.0
+print(f"{'设备':<14}{'单台W':>8}{'数量':>6}{'小计W':>9}")
+for r in rows:
+    sub = float(r['peak_w']) * int(r['count'])
+    total += sub
+    print(f"{r['name']:<14}{r['peak_w']:>8}{r['count']:>6}{sub:>9.1f}")
+
+limit = SWITCH_BUDGET * (1 - MARGIN)
+print(f"\n总需求 {total:.1f} W / 交换机 {SWITCH_BUDGET} W / 可用(留{MARGIN:.0%}) {limit:.1f} W")
+print('结论:', '✅ 够用' if total <= limit else f'❌ 超预算 {total-limit:.1f} W，需减设备或换更高功率交换机')
+PY
+python3 poe_budget.py
+# 预期：算出总需求并与可用额度比较
 ```
 
-预期：认证通过才进办公 VLAN；未认证终端停在受限 VLAN，拿不到内网访问权限。
+| 判断 | 处置 |
+| --- | --- |
+| 超预算 | 减摄像头/换 bt 交换机/就近取电 |
+| 接近上限 | 至少留 20%，防启动峰值 |
+| 单口超限 | 换 802.3at/bt 口，别硬接 |
 
-5. 查看上联口速率与双工，核对收敛比：
+### 第 3 步：验证"启动峰值"才是坑
 
+```bash
+cat > poe_peak.py <<'PY'
+# 摄像头启动瞬间常达额定 1.5–2 倍
+base = 7.5 * 8 + 12.95 * 2
+peak = base * 1.8
+print(f'稳态 {base:.1f} W，启动峰值约 {peak:.1f} W')
+print('若交换机预算按稳态选，上电瞬间可能触发过载保护 → 部分口反复重启')
+PY
+python3 poe_peak.py
+# 预期：峰值明显高于稳态，解释"为什么刚上电总有几个摄像头重启"
 ```
-SW-ACC1# show interfaces gi0/48 status
-Port      Name              Speed    Duplex   Status
-Gi0/48    UPLINK-CORE       1000     full     connected
+
+## 三、动手 B：端口隔离（终端之间不通）
+
+### 第 1 步：造三个终端 + 一个网桥
+
+```bash
+sudo ip link add br-acc type bridge
+sudo ip link set br-acc up
+for i in 1 2 3; do
+  sudo ip netns add pc$i
+  sudo ip link add p$i type veth peer name p$i-br
+  sudo ip link set p$i netns pc$i
+  sudo ip link set p$i-br master br-acc
+  sudo ip link set p$i-br up
+  sudo ip netns exec pc$i ip link set lo up
+  sudo ip netns exec pc$i ip addr add 10.70.0.1$i/24 dev p$i
+  sudo ip netns exec pc$i ip link set p$i up
+done
+sudo ip addr add 10.70.0.1/24 dev br-acc 2>/dev/null || true
+sudo ip link set br-acc up
+sudo ip netns exec pc1 ping -c 2 10.70.0.12
+# 预期：通（同一广播域）
 ```
 
-预期：上联千兆以上，协商速率与双工正确；接入终端数量明显偏多时，上联应按收敛比升级，而不是把瓶颈留在最后一跳。
+### 第 2 步：开启端口隔离
 
-**演练要求**：逐台核对 trunk 放行列表与规划 VLAN 一一对应；从访客和 IoT 网段分别尝试访问办公与管理网段，跨段访问应被拒绝；重点区域无线覆盖均匀，相邻 AP 的 5G 信道不重叠。
+```bash
+for i in 1 2 3; do sudo bridge link set dev p$i-br isolated on; done
+bridge link show | grep p[123]-br
+sudo ip netns exec pc1 ping -c 2 -W 1 10.70.0.12
+# 预期：100% loss（终端之间不通）
+sudo ip netns exec pc1 ping -c 2 10.70.0.1
+# 预期：仍通（隔离口可以访问网关/上行口，这就是"端口隔离"的语义）
+```
 
-## 三、判据表
+| 配置 | 效果 |
+| --- | --- |
+| `isolated on` | 隔离口之间不能互通，但能到非隔离口 |
+| VLAN 隔离 | 彻底不同广播域 |
+| ACL | 精细到 IP/端口 |
+
+### 第 3 步：对比"VLAN 隔离"与"端口隔离"
+
+```bash
+# 端口隔离：同网段、不能互访，配置简单，适合访客/客房
+# VLAN 隔离：不同网段、需三层转发与策略，适合业务分区
+echo "选择依据：要不要同网段？要不要互访？策略精细到哪一层？"
+```
+
+### 第 4 步：清理
+
+```bash
+for i in 1 2 3; do sudo ip netns del pc$i 2>/dev/null; done
+sudo ip link del br-acc 2>/dev/null
+echo cleaned
+```
+
+## 四、动手 C：无线上线与漫游排查
+
+### 第 1 步：AP 上线要过的四关
+
+| 关 | 检查 |
+| --- | --- |
+| 供电 | POE 口协商到 at/bt？`show power inline` |
+| 地址 | AP 拿到管理段 IP（DHCP option 或静态） |
+| 注册 | 能到 AC/控制器，证书/版本匹配 |
+| 射频 | 信道不重叠、功率合理 |
+
+```bash
+# Linux 侧看无线（若有无线网卡）
+iw dev 2>/dev/null | head -5 || echo "无无线设备，跳过"
+iw dev wlan0 info 2>/dev/null | head -3 || true
+# 预期：有线机器无输出属正常
+```
+
+### 第 2 步：漫游不掉线的三条要求
+
+```text
+1 同一 SSID + 同一安全方式（否则等于重连）
+2 同一 VLAN/网段（否则换 IP 断会话）
+3 开启 802.11r/k/v（快速切换 + 邻区上报 + 网络提示）
+```
+
+### 第 3 步：常见"AP 掉线"定位表
+
+| 现象 | 先查 | 结论 |
+| --- | --- | --- |
+| 深夜批量掉线 | POE 预算/温度 | 供电或过热 |
+| 走动时断 | 是否同 SSID/VLAN | 漫游配置 |
+| 某个房间弱 | 信道/功率/遮挡 | 覆盖 |
+| 连上无网 | AP 的管理 VLAN 与业务 VLAN | 打标错误 |
+| 认证失败 | RADIUS/证书 | 认证链 |
+
+### 第 4 步：接入层交付清单
+
+```bash
+cat > access_check.md <<'MD'
+## 接入层交付
+- [ ] POE 预算表（含 20% 余量）
+- [ ] 单口功率与设备匹配（af/at/bt）
+- [ ] AP 管理地址规划
+- [ ] SSID 与 VLAN 对应表
+- [ ] 访客网络端口隔离或 VLAN 隔离
+- [ ] 摄像头独立 VLAN（禁止访问办公网）
+- [ ] 802.1X 或 MAC 白名单（如需）
+- [ ] 上行 Trunk 允许列表与规划一致
+- [ ] 弱电间温度与 UPS
+MD
+cat access_check.md
+# 预期：九项
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 无线能连上但上不了网 | AP 上联口没配 trunk，管理 VLAN 之外的流量过不去 | AP 端口的 trunk 放行 VLAN 列表 |
-| 设备反复重启或不上电 | POE 功率超预算，后接入的设备被挤掉 | POE 功率占用与单口供电状态 |
-| 人一多无线就卡 | 2.4G 接入用户过多，空口拥挤 | 各 AP 频段分布与终端数，引导走 5G |
-| 内网互传慢 | 交换机上行链路仍是百兆或协商半双工 | 上联口速率与双工模式、收敛比 |
-| 插一根网线后全网瘫 | 形成环路且未开启 STP 或 BPDU 防护 | 生成树状态与被阻塞端口 |
-| 访客能访问办公电脑 | 访客与办公在同一网段，未做隔离 | 访客 VLAN 与 ACL 放行规则 |
-| 私接小交换机后一批终端进内网 | 端口安全未限制单口 MAC 数量 | 端口安全配置与 MAC 计数 |
-| 新终端插上拿不到内网地址 | 802.1X 未认证被关进受限 VLAN | 认证状态与授权 VLAN |
+| 设备反复重启 | POE 峰值超预算 | `poe_peak.py` |
+| 终端之间能互访（不该） | 未做端口隔离 | `bridge link show` |
+| 走动掉线 | 漫游配置缺失 | SSID/VLAN/11r |
+| AP 上线失败 | 供电/地址/注册 | 四关逐个查 |
+| 访客能访问内网 | 隔离未做 | 隔离或 ACL |
+| 某房间信号差 | 信道/功率 | 现场勘测 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **AP 上联口漏配 trunk**
-   现象：终端拿到地址却上不了网，只有管理 VLAN 能通。
-   原因：端口只放行了管理 VLAN，多业务流量带不回有线侧。
-   怎么避免：上线前逐台核对 trunk 放行列表，与规划 VLAN 一一对应。
+1. **POE 按稳态算**
+   现象：上电瞬间几个口反复重启。
+   怎么避免：按峰值 ×1.5–1.8 + 20% 余量。
 
-2. **POE 预算算满不留余量**
-   现象：新增摄像头或 AP 后，部分设备时上电时断电。
-   原因：整机 POE 功率被占满，设备按上电顺序争抢供电。
-   怎么避免：按功率总和乘 1.2 选型，定期核对功率占用与剩余预算。
+2. **两个 AP 用不同 SSID**
+   现象：一走就断。
+   怎么避免：统一 SSID + 统一安全。
 
-3. **终端全挤在 2.4G**
-   现象：信号满格但测速慢、丢包多。
-   原因：2.4G 频段少、干扰大，终端粘在信号强的旧频段。
-   怎么避免：调整频段引导优先接入 5G，2.4G 只做边缘覆盖。
+3. **漫游跨网段**
+   现象：切换即换 IP，视频会议断。
+   怎么避免：同一 VLAN 或做隧道。
 
-4. **忽略环路防护**
-   现象：一根网线两端插回交换机，广播把全网打满。
-   原因：没开生成树或环回检测，广播帧在环路里无限循环。
-   怎么避免：统一开启 STP，接入端口启用 PortFast 并保留 BPDU 防护。
+4. **访客与办公同 VLAN**
+   现象：访客能扫内网。
+   怎么避免：VLAN 隔离 + 端口隔离。
 
-5. **访客与办公混在一个网段**
-   现象：访客手机能扫到内网电脑和打印机。
-   原因：VLAN 只分了无线 SSID，有线侧和防火墙策略没跟上。
-   怎么避免：访客单独 VLAN，防火墙只允许出公网，禁止访问内网网段。
+5. **摄像头与办公混用**
+   现象：一个中毒终端横向到摄像头。
+   怎么避免：摄像头独立 VLAN + 禁互访。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 端口数量按工位预留三成，上联链路千兆以上
-[ ] POE 总功率按设备总和乘 1.2 选型，留两成余量
-[ ] 办公、访客、IoT、管理各占独立 VLAN
-[ ] 接终端口为 access，AP/上联口 trunk 放行列表与规划一致
-[ ] 802.1X 或等效准入已覆盖办公端口，未认证进受限 VLAN
-[ ] 相邻 AP 信道错开，5G 优先接入，漫游阈值合理
-[ ] 生成树已开启，接入端口有 PortFast 与 BPDU 防护
-[ ] 访客网络隔离，仅允许出公网，禁止访问内网网段
-[ ] 上联带宽按收敛比核算，高峰期不形成瓶颈
-[ ] 端口流量与错误计数有监控，新设备接入有登记
-```
+**要点**
+
+- 接入层四件事：供电、覆盖、隔离、认证；
+- POE 要按峰值算并留 20% 余量；
+- 端口隔离 = 同网段不互访，VLAN 隔离 = 不同广播域；
+- 漫游不断线要求同 SSID、同 VLAN、开 11r/k/v；
+- 摄像头与访客必须独立隔离。
+
+**练习**
+
+1. 用 `poe_budget.py` 算你环境的总功率，判断是否够。
+2. 造三个终端，开启 `isolated`，验证"互不通但能到网关"。
+3. 给一个"走动掉线"的场景写出三条检查项。
+4. 写出访客网络的三条隔离要求。
+5. 为什么摄像头要单独 VLAN？给出两条理由。

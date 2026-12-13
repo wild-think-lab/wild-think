@@ -1,153 +1,314 @@
 ---
-title: BGP 入门：多线接入与路由选路
+title: BGP 入门：多线接入与路由选路（手把手）
 module: 进阶篇
-summary: 讲清 BGP 入门概念，AS 与对等建立、选路属性先后与多线接入常见不通原因。
-minutes: 50
+summary: 讲清 BGP 入门概念，AS 与对等建立、选路属性先后与多线接入常见不通原因。本章用两份配置逐行解释"为什么两条线却只走一条"，并用脚本复现选路决策顺序。
+minutes: 185
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 不需要真 BGP 会话**：本章以配置解读 + 选路决策脚本为主。想真跑，可用 `bird` 或 `frr` 在本机两个 netns 之间建 eBGP（离线可行）。
 
+| 系统 | 装 FRR | 装 bird | 说明 |
+| --- | --- | --- | --- |
+| Rocky 9/8 | `dnf install -y frr` | `dnf install -y bird` | 推荐 |
+| CentOS 7 | `yum install -y frr` | `yum install -y bird` | 已 EOL |
+| Ubuntu/Debian | `apt install -y frr` | `apt install -y bird2` | 推荐 |
 
-- 本章属于「network-advanced」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| Python 3 | 选路决策模拟 |
+| FRR/bird（可选） | 真跑会话 |
+| 两台 netns（可选） | eBGP 对等 |
 
-BGP 像物流公司之间的线路对接表：每家公司把自己能送到的片区告诉相邻公司，再按规矩挑走哪条线；它不保证最快，只保证按策略选路且环路可控。BGP（边界网关协议）是自治系统之间交换路由信息的协议，用来在多运营商线路间选路和故障切换。
-
-先固定几个词：
-
-- **AS（自治系统）**：同一管理机构下的网络整体，有唯一编号 ASN。
-- **eBGP / iBGP**：不同 AS 之间的邻居叫 eBGP，通常直连；同一 AS 内部的邻居叫 iBGP，默认不把 iBGP 路由再转给其他 iBGP 邻居，用来防环。
-- **对等（邻居关系）**：双方互配地址和 AS 号后，建立 TCP 179 连接交换路由。
-- **local-pref**：AS 内出方向选路属性，越大越优先；**AS-path**：路由经过的 AS 编号序列，越短越优先；**MED**：向对端建议入口的属性，越小越优先。
-
-### 邻居状态机
-
-邻居不是配好就直接通，要走过一条状态机：**Idle → Connect → Active → OpenSent → OpenConfirm → Established**。停在 Idle 多为配置或源地址问题；卡在 Active 是 TCP 179 连不上；到 Established 才真正交换路由。状态反复在 Idle/Active 间跳动，说明邻居在反复建连又被重置。
-
-### 选路顺序
-
-简化比较顺序：本地私有 Weight → local-pref → 本地始发 → AS-path 短 → Origin → MED → eBGP 优于 iBGP → 最近邻居。改策略不生效时，先看比较卡在哪一级；排在前面的属性已经分出胜负，后面的属性根本不参与比较。
-
-### AS-PATH 过滤与路由泄漏
-
-**AS-PATH 过滤**：入方向只接受约定的前缀，用前缀列表或 AS-PATH 访问列表限制从邻居学到哪些路由。**路由泄漏**指把本不该对外宣告的前缀（内部网段、其他 AS 的路由）错误地发给外部邻居，或把外部路由再转卖给另一个外部邻居；轻则被上游拒收，重则造成流量绕远甚至环路。典型误配包括：iBGP 路由没打标记就重分发到 eBGP、入方向不过滤前缀、route-map 方向配反。
-
-需要多线路自动切换、有自有或分配的 AS 号与 IP 段、跨机房组网时才上 BGP；单线小网络用策略路由即可。
-
-一套合格的 BGP 落地与一套不合格的，差别在过滤与双向验证是否到位：
-
-- 合格：邻居稳定 Established，入方向按约定前缀过滤，选路与策略文档一致，回程演练验证过。
-- 不合格：邻居反复 Idle，入方向不过滤，只做去程策略，路由泄漏无人察觉。
-
-**底线：只接受约定前缀，配最大前缀数限制；切换演练双向验证路径；改选路策略前先对照比较顺序定位当前胜出项。**
-
-## 二、动手：核对邻居状态、选路与过滤
-
-1. 查看 BGP 邻居汇总表，确认邻居状态是否为 Established：
-
-```
-router# show ip bgp summary
-Neighbor        V    AS MsgRcvd MsgSent   TblVer  InQ OutQ Up/Down  State/PfxRcd
-203.0.113.1     4  65001    1842     1839      128    0    0 06:12:31  12
-198.51.100.2    4  65002      762      758      128    0    0 02:40:18  9
-10.0.0.6        4  65000     2210     2204      128    0    0 1d03h22m  31
+```bash
+python3 -V; command -v vtysh bird 2>/dev/null || echo "可选：未装 FRR/bird，本章用脚本演示也可完成"
+mkdir -p ~/cn-lab/net11 && cd ~/cn-lab/net11
+# 预期：Python 可用即可开始
 ```
 
-预期：State/PfxRcd 列是数字（前缀数）表示 Established；若显示 Idle、Active 或 Connect，说明邻居未建立。前两条是 eBGP 运营商邻居，第三条是 iBGP 内部邻居。
+## 一、先弄懂：BGP 是什么、不做什么
 
-2. 查看目标前缀在 BGP 表中的来源、AS-path 与 local-pref：
+### 一句话
 
+```text
+BGP 是"自治系统之间"交换路由的协议：告诉对方"我能到达哪些网段"
+它不负责快，负责"可控与可策略" —— 选路靠属性，不靠带宽
 ```
-router# show ip bgp 203.0.113.0/24
-BGP routing table entry for 203.0.113.0/24, version 121
+
+### 五个基本概念
+
+| 概念 | 含义 |
+| --- | --- |
+| AS | 自治系统，一个管理域，有 ASN |
+| eBGP | 不同 AS 之间（跨运营商） |
+| iBGP | 同一 AS 内部（传递外部路由） |
+| 对等体 Peer | 建立会话的邻居 |
+| 前缀 Prefix | 宣告的网段 |
+
+### 为什么"两条线只走一条"
+
+```text
+默认 BGP 只选一条最优路径（不是负载均衡）
+想双线都用，需要：
+  1 本地优先级/AS-PATH 精心设计
+  2 或 maximum-paths（多路径负载）
+  3 或按源/目的做策略路由
+```
+
+## 二、动手 A：读懂一条 BGP 路由
+
+### 第 1 步：解析一条真实格式的路由
+
+```bash
+cat > route.txt <<'EOF'
+BGP routing table entry for 203.0.113.0/24, version 42
 Paths: (2 available, best #1, table default)
-  *  65001 65100
-      203.0.113.1 from 203.0.113.1 (203.0.113.1)
-      Origin IGP, localpref 200, metric 0, valid, external, best
-  *  65002 65100 65200
-      198.51.100.2 from 198.51.100.2 (198.51.100.2)
-      Origin IGP, localpref 100, metric 20, valid, external
+  Advertised to update-groups: 3
+  65001 65010
+    203.0.113.1 from 203.0.113.1 (203.0.113.1)
+      Origin IGP, metric 0, localpref 100, valid, external, best
+      Last update: Wed Dec 10 10:00:00 2026
+  65002 65020 65010
+    198.51.100.1 from 198.51.100.1 (198.51.100.1)
+      Origin IGP, metric 0, localpref 100, valid, external
+EOF
+cat route.txt
+# 预期：两条路径，第一条标 best
 ```
 
-预期：最优路由带 `best` 标记；本例第一条 localpref 200、AS-path 更短，胜出。选路结果与策略文档一致，主线路优先，备线路兜底。
+| 字段 | 读法 |
+| --- | --- |
+| `65001 65010` | AS-PATH，越短越优 |
+| `localpref 100` | 本地优先级，越大越优（仅本地有效） |
+| `metric 0` | MED，向同一 AS 建议入口 |
+| `external` | eBGP 学来的 |
+| `best` | 当前选中 |
 
-3. 核对入方向收到的前缀是否都在约定范围内：
+### 第 2 步：选路决策顺序（背下来）
 
+```text
+1 Weight（Cisco 私有，越大越优）
+2 Local Preference（越大越优，AS 内传播）
+3 本地始发（自己 network 宣告的优先）
+4 AS-PATH 最短
+5 Origin（IGP < EGP < Incomplete）
+6 MED（越小越优，同 AS 间比较）
+7 eBGP 优于 iBGP
+8 到 Next-Hop 的 IGP metric 最小
+9 最老的 eBGP 会话（稳定优先）
+10 Router ID 最小
 ```
-router# show ip bgp neighbors 203.0.113.1 received-routes | count
-Total prefixes received: 12
+
+> 只需记住前四条能解决 80% 的"为什么走这条"。
+
+## 三、动手 B：用脚本复现选路
+
+### 第 1 步：实现前六条比较
+
+```bash
+cat > bestpath.py <<'PY'
+paths = [
+    {'name': 'ISP-A', 'weight': 0, 'localpref': 100, 'origin_local': False,
+     'aspath': [65001, 65010], 'origin': 'IGP', 'med': 0, 'ebgp': True, 'igp_cost': 10},
+    {'name': 'ISP-B', 'weight': 0, 'localpref': 200, 'origin_local': False,
+     'aspath': [65002, 65020, 65010], 'origin': 'IGP', 'med': 0, 'ebgp': True, 'igp_cost': 20},
+]
+
+ORIGIN_RANK = {'IGP': 0, 'EGP': 1, 'Incomplete': 2}
+
+def key(p):
+    return (
+        -p['weight'],
+        -p['localpref'],
+        0 if p['origin_local'] else 1,
+        len(p['aspath']),
+        ORIGIN_RANK[p['origin']],
+        p['med'],
+        0 if p['ebgp'] else 1,
+        p['igp_cost'],
+    )
+
+for p in sorted(paths, key=key):
+    print(f"{p['name']:<8} localpref={p['localpref']:<4} aspath_len={len(p['aspath'])} key={key(p)}")
+print('\n最优:', sorted(paths, key=key)[0]['name'])
+PY
+python3 bestpath.py
+# 预期：ISP-B 胜出（localpref 200 > 100，虽然 AS-PATH 更长）
 ```
 
-预期：收到的前缀数量与和对端约定一致；出现大量未约定前缀，先查入方向前缀列表与最大前缀限制。
+| 结论 | 说明 |
+| --- | --- |
+| localpref 优先级高于 AS-PATH | 前四条顺序不能乱 |
+| 想让某线优先 | 调 localpref 最直接 |
 
-4. 模拟一条线路中断，观察流量是否切到另一邻居：
+### 第 2 步：改 AS-PATH 实现"入向引流"
 
+```bash
+cat > aspath_prepend.py <<'PY'
+# 想让自己从 ISP-A 进来：给 ISP-B 方向 prepend 自己的 AS
+def aspath(peer, prepend=0):
+    base = [65000, 65010]
+    # 从对端看：对端会看到我们 prepend 的次数
+    return [65000] * (1 + prepend) + [65010]
+
+for peer, pre in (('ISP-A', 0), ('ISP-B', 3)):
+    p = aspath(peer, pre)
+    print(f'{peer} 看到 AS-PATH: {" ".join(map(str,p))}  长度={len(p)}')
+print('\n对端选最短 → 会从 ISP-A 进来')
+PY
+python3 aspath_prepend.py
+# 预期：ISP-B 方向长度 5，不被优先
 ```
-router# show ip route 198.51.100.0/24
-B    198.51.100.0/24 [20/0] via 198.51.100.2, 00:01:12
+
+> 注意：prepend 只影响**入向**（别人怎么进来）；出向由本地 localpref 决定。这是最容易搞反的一点。
+
+### 第 3 步：想双线都用怎么办
+
+| 方案 | 做法 | 副作用 |
+| --- | --- | --- |
+| 多路径 | `maximum-paths 2` | 需硬件/内核支持，可能乱序 |
+| 按源分流 | 策略路由 | 维护复杂 |
+| 按业务分流 | 不同网段走不同线 | 规划要求高 |
+| 主备 | 备线 localpref 低 | 备线闲置 |
+
+## 四、动手 C：多线接入常见故障
+
+### 第 1 步：五个典型现象
+
+| 现象 | 原因 | 证据 |
+| --- | --- | --- |
+| 只走一条 | 选路属性故意/无意偏置 | `show ip bgp` 的 localpref |
+| 时通时断 | 双线都宣告，回程不一致 | 两端 `traceroute` |
+| 外面进不来 | 未宣告前缀/被上游过滤 | 上游 `show ip bgp <prefix>` |
+| 进来了但很慢 | 次优路径（绕行） | `traceroute` 跳数 |
+| 断了不切换 | 无 BFD/无备用路径 | 会话状态 |
+
+### 第 2 步：会话建立四要素
+
+```text
+1 IP 可达（底层能通，通常直连或静态路由）
+2 AS 号正确（eBGP 直连默认要求同网段，或 ebgp-multihop）
+3 端口 179 放行
+4 认证/版本/TTL 匹配
 ```
 
-预期：可达前缀仍在，切换后业务可通；回程路径也要从对端视角验证，避免去程切了、回程不通。
+```bash
+cat > bgp_check.sh <<'SH'
+#!/usr/bin/env bash
+IP=${1:?对端IP}
+echo "== 1 底层可达 =="; ping -c 2 -W 1 "$IP" | tail -1
+echo "== 2 179 端口 =="; timeout 3 bash -c "echo > /dev/tcp/$IP/179" 2>/dev/null && echo "179 可连" || echo "179 不通（被拦或未监听）"
+echo "== 3 路由 =="; ip route get "$IP" | head -1
+echo "== 4 本机 BGP 状态（若装了 FRR）=="; vtysh -c "show bgp summary" 2>/dev/null | head -8 || echo "未装 FRR"
+SH
+chmod +x bgp_check.sh && ./bgp_check.sh 127.0.0.1
+# 预期：四段，179 不通属正常（本机没跑 BGP）
+```
 
-**演练要求**：邻居状态稳定在 Established，没有反复 Idle 或连接重置；宣告的网段与实际掩码长度逐位对齐；入方向前缀过滤与最大前缀数限制到位；路由异常变化有告警通知。
+### 第 3 步：FRR 最小配置（真跑时用）
 
-## 三、判据表
+```bash
+cat > frr_sample.conf <<'CONF'
+! 本机 AS 65000，与上游 65001 建 eBGP
+router bgp 65000
+ bgp router-id 10.0.0.1
+ neighbor 203.0.113.1 remote-as 65001
+ neighbor 203.0.113.1 description ISP-A
+ !
+ address-family ipv4 unicast
+  network 198.51.100.0/24
+  neighbor 203.0.113.1 activate
+  neighbor 203.0.113.1 route-map FROM-A in
+ exit-address-family
+!
+route-map FROM-A permit 10
+ set local-preference 200
+!
+CONF
+cat frr_sample.conf
+# 预期：能对上"network 宣告 + localpref 偏置"
+```
+
+### 第 4 步：变更安全五条
+
+```bash
+cat > bgp_change.md <<'MD'
+1 改前导出配置并记录当前 best path
+2 先在测试 AS/实验环境验证 route-map
+3 一次只改一个属性（localpref 或 prepend，别同时）
+4 改后立即看：会话是否 Established、best 是否变化、业务是否通
+5 准备回滚命令（no 开头）
+MD
+cat bgp_change.md
+# 预期：五条，能直接照着做
+```
+
+### 第 5 步：读懂"为什么突然绕路"
+
+```bash
+cat > why_detour.md <<'MD'
+排查顺序：
+1 show ip bgp <prefix>        → 看有几条路径、谁是 best、为什么
+2 比对 localpref / aspath     → 属性是否被改
+3 traceroute 到目标           → 实际路径跳数
+4 问上游是否调整了策略        → 最常见原因（对端变更）
+5 看是否有更具体前缀（/25 抢了 /24）
+MD
+cat why_detour.md
+# 预期：五步定位
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 邻居一直 Idle | TCP 179 被拦、源地址或 AS 号配错 | 端口连通性与邻居配置的地址、AS 号 |
-| 卡在 Active 反复连接 | 对端不可达或防火墙拦 179 | 邻居可达性与双向 179 放行 |
-| 邻居建立但路由表里没有自己的前缀 | 未宣告自有网段 | 本地网络宣告配置与掩码长度 |
-| 去程走对了，回程不通 | 只做了去方向策略，回程路由缺失 | 从对端视角查看路由可达性 |
-| 两条线全走一条，另一条闲着 | 没有策略区分，按默认路由发送 | local-pref 与默认路由指向 |
-| 改了 local-pref 选路不变 | 比较顺序还没走到 local-pref 这一级 | 逐级核对选路比较项与当前最优路由来源 |
-| 收到大量未约定前缀 | 入方向未做前缀过滤 | 入方向前缀列表与最大前缀限制 |
-| 外部路由被转发给另一运营商 | 路由泄漏，iBGP 路由未标记就重分发 | 重分发方向、AS-PATH 与 route-map |
+| 只有一条路径被选 | 属性偏置 | `show ip bgp` |
+| 会话 Idle/Active | 底层不可达/AS 错/179 拦 | `bgp_check.sh` |
+| 宣告了但外部收不到 | 上游过滤/未宣告 | 上游侧查询 |
+| 双线时通时断 | 回程不一致 | 两端 traceroute |
+| 突然绕远 | 对端策略变更 | 路径属性 diff |
+| 主断不切 | 无 BFD/无备路径 | 会话与 BFD 状态 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **宣告网段时掩码长度写错**
-   现象：邻居建立了，对端路由表里始终没有你的前缀。
-   原因：宣告的网段与实际掩码长度不一致，前缀不匹配就不被发布。
-   怎么避免：宣告前核对每条前缀的网段与掩码，和分配的地址段逐位对齐。
+1. **搞反 prepend 的方向**
+   现象：以为能控出向。
+   怎么避免：prepend 只影响入向。
 
-2. **防火墙挡住 TCP 179**
-   现象：邻居停在连接尝试状态，起不来。
-   原因：BGP 基于 TCP 179 建连，该端口双向未放行。
-   怎么避免：上线前验证 179 端口双向可达，明确允许对端邻居地址发起连接。
+2. **同时改多个属性**
+   现象：不知哪个生效。
+   怎么避免：一次一个。
 
-3. **只做去程策略，忽略回程路由**
-   现象：出去的包走了优选线路，回来的包却绕远或不通。
-   原因：入方向由对端策略决定，本地没核实回程可达性。
-   怎么避免：切换演练时双向验证路径，必要时配合 MED 或前缀规划引导回程。
+3. **忘了宣告前缀**
+   现象：会话 up 但外部进不来。
+   怎么避免：`network` 或重分发。
 
-4. **入方向不过滤前缀**
-   现象：对端误配置后，本地学到一批不该出现的路由。
-   原因：没有入方向前缀列表限制，对端宣告什么就收什么。
-   怎么避免：只接受约定前缀，配置最大前缀数限制，超限自动告警或断开。
+4. **以为 BGP 会负载均衡**
+   现象：一条线跑满一条闲。
+   怎么避免：显式配多路径或分流。
 
-5. **路由泄漏：内部/外部路由错误外传**
-   现象：本地学到或对外宣告了不属于自己的前缀，流量绕远或出现环路。
-   原因：iBGP 路由没打标记就重分发到 eBGP，或 route-map 方向配反。
-   怎么避免：区分内部与外部路由标记，对外宣告前核对 AS-PATH 与前缀范围，泄漏源在状态机和路由表中逐项排除。
+5. **不设最大前缀数**
+   现象：对端误宣告几十万条，内存爆。
+   怎么避免：`maximum-prefix`。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 自有或分配的 IP 段与 ASN 已明确
-[ ] 邻居状态有监控，反复中断会告警
-[ ] TCP 179 端口双向可达，邻居之间有认证
-[ ] 入方向按约定前缀过滤，配了最大前缀数限制
-[ ] local-pref 与 AS-path 策略有文档说明
-[ ] 选路按比较顺序逐级核对，知道当前胜出项
-[ ] 回程路由在演练中验证过
-[ ] 内部与外部路由标记清楚，未发生路由泄漏
-[ ] 双线切换做过演练
-[ ] 路由异常变化有告警通知
-```
+**要点**
+
+- BGP 交换"可达性"，选路靠属性；
+- 前四条：Weight > LocalPref > 本地始发 > AS-PATH；
+- prepend 管入向，localpref 管出向；
+- 会话要四要素齐备；
+- 多线不全用是设计结果，不是故障。
+
+**练习**
+
+1. 用 `bestpath.py` 改 localpref，观察最优路径变化。
+2. 用 `aspath_prepend.py` 让入向从指定 ISP 进来。
+3. 用 `bgp_check.sh` 检查一个对等体的四要素。
+4. 解释"双线只走一条"的三种原因。
+5. 写出你环境的 BGP 变更五步安全流程。
