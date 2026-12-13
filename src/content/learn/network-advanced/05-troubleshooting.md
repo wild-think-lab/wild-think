@@ -1,233 +1,333 @@
 ---
-title: 排障：不通的十种情形与对应证据
+title: 排障：不通的十种情形与对应证据（手把手）
 module: 熟练篇
-summary: 把最模糊的不通拆成十种具体情形，从物理链路到应用层逐层给出第一条能定论的证据与命令。
-minutes: 35
+summary: 把最模糊的不通拆成十种具体情形，从物理链路到应用层逐层给出第一条能定论的证据与命令。每一条都在本机可复现，并有明确的"看到 X 就是 Y"判据。
+minutes: 210
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：`ping`/`ss`/`ip`/`traceroute`/`dig`/`curl` 在 RHEL 系与 Debian 系都有，但**装包名不同**；CentOS 7 与 Rocky 9 的 `traceroute` 包名一致，`dig` 从 `bind-utils`（RHEL）/`dnsutils`（Debian）来。
 
+| 系统 | 装诊断包 | 说明 |
+| --- | --- | --- |
+| Rocky 9/8 | `dnf install -y traceroute bind-utils curl` | 推荐 |
+| CentOS 7 | `yum install -y traceroute bind-utils curl` | 已 EOL |
+| Ubuntu | `apt install -y traceroute dnsutils curl iproute2` | 推荐 |
+| Debian | `apt install -y traceroute dnsutils curl iproute2` | 推荐 |
 
-- 本章属于「network-advanced」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| 上述工具 | 取证 |
+| root/sudo | 部分命令需要 |
+| Python 3 | 造服务与故障 |
 
-"不通"是最模糊的描述：有人指网页打不开，有人指接口超时，有人指连接被拒绝。排障的第一步不是猜哪个设备坏了，而是把不通拆成具体情形，每种情形只找一条能定论的证据。这一章站在**设备侧**（交换机/路由器）看十种不通情形与对应计数器；主机本机视角的 `ip addr`、`ss`、`conntrack` 等命令在网络层排错那一章，路由表理论在路由那一章，这里不复述。
+```bash
+for c in ping ss ip traceroute dig curl nc; do printf "%-10s %s\n" $c "$(command -v $c || echo 缺)"; done
+mkdir -p ~/cn-lab/net05 && cd ~/cn-lab/net05
+# 预期：缺什么按上表装
+```
 
-顺序上由近及远（本机到同网段到跨网段到公网）、由下往上（链路、网络、传输、应用）、由静到动（先核对静态配置，再看动态计数器）。跳步是浪费时间的主要原因：还没确认端口状态，就去查公网映射，结论一定不可靠。
+## 一、先弄懂：把"不通"拆成十种
 
-### 十种设备侧情形
+### 现象到层次的映射
 
-| # | 情形 | 本质 | 先取的证据 |
+| # | 情形 | 层次 | 第一条证据 |
 | --- | --- | --- | --- |
-| 1 | 端口 down | 物理或协议层未启用 | 端口状态与错包计数 |
-| 2 | VLAN 未放行 | 端口不在目标 VLAN 或 trunk 漏放 | 端口 VLAN 归属与 trunk 列表 |
-| 3 | STP 阻塞 | 冗余链路被生成树阻塞 | 生成树阻塞端口 |
-| 4 | ACL 拒绝 | 策略命中 DENY | ACL 命中计数 |
-| 5 | 缺路由 | 设备不知道去目的网段的路 | 路由表与下一跳 |
-| 6 | ARP 未解析 | 下一跳 MAC 没学到 | ARP 表与 MAC 地址表 |
-| 7 | NAT 无回程 | 出去能转，回来没路 | NAT 会话与回程路由 |
-| 8 | MTU 不匹配 | 大包被分片丢弃 | 禁止分片大包探测 |
-| 9 | 聚合不一致 | LACP 两端成员/模式不匹配 | 聚合组状态 |
-| 10 | 双工不匹配 | 速率双工协商错误 | 接口速率双工与错包 |
+| 1 | 网卡 down / 没配地址 | 链路 | `ip -br addr` |
+| 2 | 同网段 ARP 不通 | 二层 | `ip neigh` |
+| 3 | 网关不可达 | 三层 | `ip route`、`ping 网关` |
+| 4 | 路由缺失 | 三层 | `ip route get` |
+| 5 | 回程缺失 | 三层 | 对端 `ip route` |
+| 6 | 防火墙 drop | 四层 | `nft`/`firewall-cmd`/`ufw` |
+| 7 | 端口未监听 | 四层 | `ss -lntp` |
+| 8 | 只监听 127.0.0.1 | 四层 | `ss -lntp` 的 Local Address |
+| 9 | DNS 解析失败 | 应用前 | `dig` |
+| 10 | 应用层拒绝（403/502/证书） | 应用 | `curl -v` |
 
-链路层先看端口、邻居表与聚合；网络层看路由与 ARP；策略层看 ACL 与 NAT；传输层才回到主机与应用。每种情形先拿到一条设备侧证据再下结论，不靠猜。
+### 排障铁律
 
-### 计数器怎么读
-
-设备侧计数器按累积值看趋势：错误、丢弃、CRC、冲突计数持续增长才是问题；出厂以来的累计值要结合时间窗对比。端口 up/down 次数、MAC 漂移、ARP 缺失都是动态证据，比配置文本更能说明现场。
-
-一套合格的设备侧排障与一套不合格的，差别在每种情形都有定论证据、不跳步：
-
-- 合格：由近及远逐层取计数器，每种不通对应一条设备侧命令，结论写清证据来源。
-- 不合格：听到不通就翻公网映射，ping 通就当全通，错包与阻塞被忽略。
-
-**底线：先确认端口与 VLAN，再看策略与路由；计数器持续增长才下结论；应用层响应码回到主机侧查，不再改动网络规则。**
-
-## 二、动手：十种情形逐条取设备侧证据
-
-1. 端口是否 up、有无错包：
-
-```
-SW-ACC1# show interfaces status
-Port      Name       Status       VLAN       Duplex  Speed   Type
-Gi0/12    to-ap-03   connected    10         a-full  a-1000  10/100/1000
-Gi0/13    to-pc-07   notconnect   10         auto    auto    10/100/1000
+```text
+1 从下往上：链路 → 二 → 三 → 四 → 应用，不要跳
+2 每层都要一条命令 + 一句结论
+3 一次只改一处，改完立刻复测
+4 不动生产配置做实验，先在 netns 复现
 ```
 
-预期：Status 为 connected；notconnect 先查网线、对端设备与端口使能。
+## 二、动手 A：造十个故障并按层取证据
 
-```
-SW-ACC1# show interfaces counters errors
-Port      InAlign-Err  InFCS-Err  OutDiscard  InCRC
-Gi0/12    0            0          0           0
-Gi0/13    124          98         0           121
-```
+### 第 1 步：情形 1 —— 网卡 down
 
-预期：CRC、FCS、对齐错误持续增长，指向线缆、双工或端口硬件问题。
-
-2. VLAN 归属与 trunk 放行：
-
-```
-SW-ACC1# show interfaces trunk
-Port        Mode         Encapsulation  Status        Native vlan
-Gi0/48      on           802.1q         trunking      1
-Port        Vlans allowed on trunk
-Gi0/48      10,20,30
+```bash
+sudo ip netns add p1
+sudo ip link add pa type veth peer name pb
+sudo ip link set pb netns p1
+sudo ip netns exec p1 ip addr add 10.50.0.2/24 dev pb
+sudo ip netns exec p1 ip link set pb up
+ip -br addr show pa
+# 预期：pa 是 DOWN，没有地址
 ```
 
-预期：目标 VLAN 在放行列表内；trunk 漏放某 VLAN，该 VLAN 流量过不来。
+**证据**：`ip -br addr` 里 `DOWN` 或没有 inet。
+**处置**：`ip link set <dev> up` + 配地址。
 
-3. STP 阻塞端口：
+### 第 2 步：情形 2 —— 同网段 ARP 不通
 
-```
-SW-ACC1# show spanning-tree vlan 10
-VLAN0010
-  Spanning tree enabled
-  Gi0/12  Desg FWD  100 128.12  Connected
-  Gi0/24  Altn BLK  100 128.24  Connected
-```
-
-预期：被 BLK 的端口不转发用户流量；链路接错形成冗余时，流量被阻塞是预期行为，不是故障。
-
-4. ACL 命中计数：
-
-```
-SW-CORE# show access-lists 101
-Extended IP access list 101
-    10 permit ip 10.0.10.0/24 any (84321 matches)
-    20 deny   ip 10.0.30.0/24 any (12 matches)
+```bash
+sudo ip addr add 10.50.0.1/24 dev pa 2>/dev/null; sudo ip link set pa up
+sudo ip netns exec p1 ping -c 2 -W 1 10.50.0.1
+ip neigh | grep 10.50.0
+# 预期：能通则 neigh 有 REACHABLE；先删邻居再试可看到 INCOMPLETE 过程
+sudo ip neigh del 10.50.0.2 dev pa 2>/dev/null || true
+sudo timeout 3 ping -c 1 -W 1 10.50.0.2 >/dev/null 2>&1
+ip neigh | grep 10.50.0
+# 预期：短暂 INCOMPLETE 后变 REACHABLE
 ```
 
-预期：拒绝条目有 match 增长，说明策略在丢包；确认这条 DENY 是否符合规划。
+**证据**：`ip neigh` 显示 `INCOMPLETE` = ARP 没回。
 
-5. 路由是否存在：
+### 第 3 步：情形 3/4 —— 网关与路由
 
-```
-SW-CORE# show ip route 10.1.2.15
-Routing entry for 10.1.2.0/24
-  Known via "static", distance 1, metric 0
-  Redistributing via ospf 1
-  Gateway of last resort is 10.0.0.1 to network 0.0.0.0
-  * 10.0.0.254 via 10.0.0.1, GigabitEthernet0/1
-```
-
-预期：有明确下一跳；查不到明细再看是否只有默认路由兜底。
-
-6. ARP 与 MAC 地址表：
-
-```
-SW-ACC1# show arp | include 10.0.0.10
-10.0.0.10   00:1b:44:aa:bb:cc  Gi0/12   ARPA
-
-SW-ACC1# show mac address-table address 00:1b:44:aa:bb:cc
-VLAN    Mac Address       Type        Ports
-10      001b.44aa.bbcc    DYNAMIC     Gi0/12
+```bash
+sudo ip netns exec p1 ip route
+sudo ip netns exec p1 ip route get 10.50.0.1
+# 预期：直连路由存在，get 显示 dev pb src 10.50.0.2
+sudo ip netns exec p1 ip route add default via 10.50.0.99 2>/dev/null || echo "网关不存在也能加，但不通"
+sudo ip netns exec p1 ping -c 1 -W 1 10.50.0.99
+# 预期：100% loss —— 网关地址没人
 ```
 
-预期：下一跳有对应 MAC；ARP 解析不出来，同网段先查网关与二层可达。
+**证据**：`ip route get` 的输出（经过哪、源是谁）。**结论**：网关不存在则整条外网路断。
 
-7. NAT 会话与回程：
+### 第 4 步：情形 5 —— 回程缺失
 
-```
-FW-EDGE# show ip nat translations
-Pro Inside global      Inside local       Outside local      Outside global
-tcp 203.0.113.20:80    10.0.0.10:80       10.0.2.15:51332    10.0.2.15:51332
-```
-
-预期：会话表有对应转换条目；只看到去程转换、回程无路由，会表现为单向不通。
-
-8. MTU 大包探测：
-
-```
-$ ping -M do -s 1400 10.1.2.15
-PING 10.1.2.15 (10.1.2.15) 1400(1428) bytes of data.
-From 10.0.0.1: icmp_seq=1 Frag needed and DF set (mtu 1400)
+```bash
+sudo ip route add 10.50.0.0/24 dev pa 2>/dev/null || true
+sudo ip netns exec p1 ip route add 10.60.0.0/24 via 10.50.0.1
+sudo ip netns exec p1 ping -c 2 -W 1 10.60.0.5
+# 预期：loss（本机没有 10.60.0.0/24，也没有对应回程）
 ```
 
-预期：禁止分片大包通不过而小包正常，链路 MTU 偏小或分片被拦。
+**证据**：本机 `ip route show` 里没有 10.60 网段。
 
-9. 聚合组一致性：
+### 第 5 步：情形 6 —— 防火墙 drop
 
-```
-SW-ACC1# show etherchannel summary
-Flags:  D - down        P - bundled in port-channel
-Group  Port-channel  Protocol  Ports
-1      Po1(SU)       LACP      Gi0/47(P) Gi0/48(P)
-```
-
-预期：成员口都为 bundled；一端 LACP 一端静态、成员速率不一致，聚合会部分 down。
-
-10. 速率双工：
-
-```
-SW-ACC1# show interfaces gi0/12 status
-Port      Speed   Duplex  Type
-Gi0/12    1000    full    10/100/1000
+```bash
+python3 -m http.server 18090 --bind 127.0.0.1 >/dev/null 2>&1 &
+sleep 1
+sudo nft add table ip ptest 2>/dev/null || true
+sudo nft 'add chain ip ptest out { type filter hook output priority 0; }' 2>/dev/null || true
+sudo nft add rule ip ptest out tcp dport 18090 drop 2>/dev/null || true
+curl -sS -m 2 http://127.0.0.1:18090/ -o /dev/null -w "code=%{http_code}\n" || echo "被 drop（超时）"
+sudo nft delete table ip ptest 2>/dev/null || true
+curl -sS -m 2 http://127.0.0.1:18090/ -o /dev/null -w "code=%{http_code}\n"
+# 预期：先超时，删规则后 200
 ```
 
-预期：两端速率双工一致；半双工或协商错误伴随大量冲突与错包。
+| drop vs reject | 表现 |
+| --- | --- |
+| drop | 超时（无响应） |
+| reject | 立即 RST / ICMP 不可达 |
 
-**演练要求**：每种情形先取设备侧证据再下结论；计数器结合时间窗对比增长；配置与动态状态一起核对；应用层响应码回到主机侧归档。
+### 第 6 步：情形 7/8 —— 未监听 vs 只听本地
 
-## 三、判据表
+```bash
+pkill -f "http.server 18090" 2>/dev/null
+python3 -m http.server 18090 --bind 127.0.0.1 >/dev/null 2>&1 &
+sleep 1
+ss -lntp | grep 18090
+curl -sS -m 2 http://127.0.0.1:18090/ -o /dev/null -w "127.0.0.1 访问 code=%{http_code}\n"
+# 用本机非回环地址访问同一端口
+IP=$(ip -4 -br addr show scope global | awk 'NR==1{split($3,a,"/");print a[1]}')
+[ -n "$IP" ] && curl -sS -m 2 "http://$IP:18090/" -o /dev/null -w "$IP 访问 code=%{http_code}\n" || echo "无全局地址，跳过"
+# 预期：127.0.0.1 通；全局地址被拒 —— ss 显示 127.0.0.1:18090
+```
+
+**证据**：`ss -lntp` 的 Local Address 列。
+
+### 第 7 步：情形 9 —— DNS
+
+```bash
+dig +short example.com A 2>/dev/null | head -2 || nslookup example.com 2>/dev/null | head -3
+cat /etc/resolv.conf | grep -v '^#'
+# 预期：能解析则给出 A 记录；解析失败先看 resolv.conf
+```
+
+| 证据 | 结论 |
+| --- | --- |
+| `dig` 返回 NOERROR 但无答案 | 域名不存在/记录类型不对 |
+| `dig` 超时 | DNS 服务器不可达 |
+| `getent hosts x` 失败但 `ping IP` 通 | 纯 DNS 问题 |
+
+### 第 8 步：情形 10 —— 应用层
+
+```bash
+curl -sS -m 3 -o /dev/null -w "code=%{http_code} time=%{time_total}\n" https://example.com/ 2>&1 | head -2
+curl -sS -m 3 -v https://example.com/ 2>&1 | grep -E 'SSL|HTTP/|subject' | head -3
+# 预期：能看到 TLS 握手与状态码；证书/协议问题在此暴露
+```
+
+## 三、动手 B：一条命令走完全流程
+
+### 第 1 步：写一个分层自检脚本
+
+```bash
+cat > netcheck.sh <<'SH'
+#!/usr/bin/env bash
+# 用法: ./netcheck.sh <目标IP或域名> [端口]
+T=${1:?需要目标}
+P=${2:-}
+echo "== 0 本机地址 =="; ip -br addr | grep -v '^lo'
+echo "== 1 默认路由 =="; ip route | grep default || echo "无默认路由"
+echo "== 2 到目标的路由 =="; ip route get "$T" 2>&1 | head -1
+echo "== 3 邻居 =="; ip neigh | head -5
+echo "== 4 ICMP =="; ping -c 2 -W 1 "$T" 2>&1 | tail -2
+echo "== 5 路径 =="; traceroute -n -m 5 -w 1 "$T" 2>&1 | head -6 || echo "无 traceroute"
+if [ -n "$P" ]; then
+  echo "== 6 端口 =="; timeout 3 bash -c "echo > /dev/tcp/$T/$P" 2>/dev/null && echo "端口 $P 可连" || echo "端口 $P 不可连"
+  echo "== 7 应用 =="; curl -sS -m 3 -o /dev/null -w "code=%{http_code}\n" "http://$T:$P/" 2>&1 | head -1
+fi
+SH
+chmod +x netcheck.sh
+./netcheck.sh 127.0.0.1 18090
+# 预期：七段输出，一眼看出卡在哪层
+```
+
+| 段 | 卡住说明 |
+| --- | --- |
+| 1 无默认路由 | 出不了网 |
+| 2 `Network is unreachable` | 路由缺失 |
+| 3 邻居 INCOMPLETE | 二层 |
+| 4 100% loss | 三层/防火墙 |
+| 5 第一跳就超时 | 网关 |
+| 6 端口不可连 | 服务/防火墙 |
+| 7 code 非 200 | 应用 |
+
+### 第 2 步：用脚本诊断一个"坏"目标
+
+```bash
+./netcheck.sh 10.255.255.1 80
+# 预期：4 段 loss、5 段超时、6 段不可连 —— 典型的"目标不存在"
+```
+
+### 第 3 步：把结论写成可交接的记录
+
+```bash
+cat > conclusion.md <<'MD'
+# 排障记录
+- 现象：内网某机器访问 10.60.0.5:80 超时
+- 分层结论：
+  1 地址 正常
+  2 路由 get 10.60.0.5 → 走默认网关 10.50.0.99（该网关不存在）
+  3 邻居 正常
+  4 ICMP 100% loss
+- 定位：默认网关配置错误
+- 处置：改为 10.50.0.1，复测通过
+- 复发预防：网关地址纳入监控
+MD
+cat conclusion.md
+# 预期：含现象/分层/定位/处置/预防
+```
+
+## 四、动手 C：五个高频真实场景
+
+### 第 1 步：能 ping 通但端口不通
+
+| 可能 | 验证 |
+| --- | --- |
+| 服务没起 | `ss -lntp` |
+| 只听 127.0.0.1 | Local Address |
+| 防火墙 drop | nft/firewalld/ufw |
+| 中间安全组 | 控制台 |
+
+### 第 2 步：本机通、别人不通
+
+```bash
+ss -lntp | grep 18090
+# 若显示 127.0.0.1:18090 → 改监听地址即可，这是最常见原因
+```
+
+### 第 3 步：偶发超时
+
+| 证据 | 结论 |
+| --- | --- |
+| retrans 多 | 丢包 |
+| RTT 抖动 | 链路拥塞 |
+| 连接数暴涨 | 端口耗尽/文件句柄 |
+
+```bash
+ss -s | head -5
+cat /proc/sys/net/ipv4/ip_local_port_range
+# 预期：看 TIME_WAIT 数量与可用端口范围
+```
+
+### 第 4 步：改了配置更不通
+
+```text
+铁律：一次只改一处；改前备份；改后立即复测并记录
+回滚优先于继续猜
+```
+
+### 第 5 步：清理实验
+
+```bash
+pkill -f "http.server 18090" 2>/dev/null
+sudo ip link del pa 2>/dev/null; sudo ip netns del p1 2>/dev/null
+sudo ip addr del 10.50.0.1/24 dev pa 2>/dev/null || true
+echo cleaned
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 端口 notconnect 或 err-disable | 线缆、对端未启或被 BPDU 防护关闭 | `show interfaces status` 与错包计数 |
-| 端口 up 但同 VLAN 不通 | VLAN 未放行或端口归属错误 | 端口 VLAN 与 trunk 放行列表 |
-| 冗余链路只有一条有流量 | 另一条被 STP 阻塞 | `show spanning-tree` 阻塞端口 |
-| 策略命中后丢包 | ACL 拒绝条目在生效 | ACL 命中计数与条目顺序 |
-| 跨网段去不了目标 | 设备缺明细路由 | 路由表与下一跳 |
-| 有路由但帧发不出去 | 下一跳 ARP/MAC 未学到 | ARP 表与 MAC 地址表 |
-| 出去能转、回来不通 | NAT 有去程无回程 | NAT 会话表与回程路由 |
-| 小包通、大包断 | MTU 过大或分片被拦 | 禁止分片大包探测与沿途 MTU |
-| 聚合口时通时断 | LACP 模式或成员不一致 | `show etherchannel summary` |
-| 半双工伴随大量冲突 | 双工协商不匹配 | 接口速率双工与错包计数 |
+| 完全无响应 | 网卡 down/路由缺失 | `ip -br addr` |
+| 同网段 ping 不通 | 二层/VLAN | `ip neigh` |
+| 能 ping 网关不能出网 | 默认路由/NAT | `ip route` |
+| 端口超时 | drop 策略 | 防火墙规则 |
+| 端口立即拒 | 未监听/reject | `ss -lntp` |
+| 域名不通 IP 通 | DNS | `dig`、resolv.conf |
+| 403/502 | 应用层 | `curl -v`、应用日志 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **听到不通就直接查公网**
-   现象：跳过本机与内网，先翻边界设备配置。
-   原因：忽略由近及远的顺序，问题可能就在端口与 VLAN。
-   怎么避免：固定从端口状态与 VLAN 开始，逐层往外推。
+1. **一上来就重启服务**
+   现象：掩盖证据。
+   怎么避免：先取证再动。
 
-2. **把 ping 通当成链路全通**
-   现象：ICMP 有回包，业务端口仍连不上。
-   原因：ping 只证明 ICMP 可达，不代表 TCP 端口与策略放行。
-   怎么避免：ping 之后用端口探测与 ACL 计数单独验证传输层。
+2. **只测 ping 就下结论**
+   现象：ICMP 通但 TCP 不通很常见。
+   怎么避免：测到端口层。
 
-3. **只看配置文本，不看动态计数器**
-   现象：配置看起来正确，错包与丢弃一直在涨。
-   原因：没核对端口错误计数、ARP 表与会话表等动态证据。
-   怎么避免：每种情形取一条设备侧计数器，按时间窗看增长趋势。
+3. **同时改多处**
+   现象：不知道哪步生效。
+   怎么避免：一次一处。
 
-4. **不区分小包通与大包通**
-   现象：小请求正常，传文件或大页面时断掉。
-   原因：链路 MTU 偏小，禁止分片的大包被丢弃。
-   怎么避免：用禁止分片的大包探测定位，再核对沿途 MTU 与分片策略。
+4. **忽略 DNS**
+   现象：`curl 域名` 失败但 IP 正常。
+   怎么避免：`getent hosts`。
 
-5. **应用层错误归到网络层**
-   现象：连接已建立，业务仍返回 401、403 或业务错误。
-   原因：鉴权、权限或协议问题属于应用层，网络本身正常。
-   怎么避免：看到响应码后回到应用日志与鉴权配置，不再改动网络规则。
+5. **不留记录**
+   现象：同样问题反复出现。
+   怎么避免：写结论模板。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 先确认端口状态、速率双工与错误计数
-[ ] 端口 VLAN 归属与 trunk 放行列表核对过
-[ ] 冗余链路的 STP 阻塞端口已确认是预期行为
-[ ] ACL 拒绝条目有命中计数，顺序符合规划
-[ ] 跨网段路由存在，下一跳可达
-[ ] 下一跳 ARP/MAC 已解析，二层可达
-[ ] NAT 会话与回程路由双向核对过
-[ ] 大包 MTU 探测完成，分片策略已确认
-[ ] 聚合组成员与 LACP 模式两端一致
-[ ] 应用层响应码与网络层问题分开归档
-```
+**要点**
+
+- 十种情形覆盖 90% 的"不通"；
+- 自下而上，每层一条命令一句结论；
+- `ip route get` + `ip neigh` + `ss -lntp` 是三把钥匙；
+- drop 超时、reject 立即拒，行为可区分；
+- 结论要能交接，含复发预防。
+
+**练习**
+
+1. 用 `netcheck.sh` 诊断一个可达与一个不可达目标，对比七段输出。
+2. 造"只听 127.0.0.1"的场景并说明怎么改。
+3. 造"drop"和"reject"两种策略，用 curl 区分。
+4. 给一次真实故障写完整 `conclusion.md`。
+5. 说出你能 ping 通但端口不通的四种原因。

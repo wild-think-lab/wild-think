@@ -1,183 +1,314 @@
 ---
-title: 路由：一台机器"怎么知道往哪发"
+title: 路由：一台机器"怎么知道往哪发"（手把手）
 module: 入门篇
-summary: 路由表是本机决定数据包走哪个接口、交给哪个下一跳的决策表，本章讲清掩码、默认路由、最长前缀匹配与回程缺失。
-minutes: 25
+summary: 路由表是本机决定数据包走哪个接口、交给哪个下一跳的决策表，本章讲清掩码、默认路由、最长前缀匹配与回程缺失。用多路由表 + 策略路由在本机复现"为什么走错了出口"。
+minutes: 180
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：都用 `ip route`（iproute2 自带）。CentOS 7 与 Rocky 9 都支持 `ip rule`/多路由表；**不需要 Docker，也不需要第二台机器**，用 netns 造"三个路由器"。
 
+| 系统 | iproute2 | 持久化方式 | 说明 |
+| --- | --- | --- | --- |
+| Rocky 9 | 自带 | NetworkManager `nmcli` | 推荐 |
+| Rocky 8 | 自带 | NetworkManager | 可用 |
+| CentOS 7 | 自带 | `network-scripts` 里的 `route-*` | EOL，2024 已停更 |
+| Ubuntu 18+/Debian 10+ | 自带 | netplan | 推荐 |
 
-- 本章属于「network-advanced」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+> **EOL 提醒**：CentOS 7 已停止维护，`network-scripts` 已移除（CentOS 8 起）；Rocky/Ubuntu 新版本请用 NetworkManager 或 netplan，不要照抄 `route-eth0` 文件写法。
 
-## 一、先弄懂它是什么
+### 需要什么
 
-把路由想象成路口问路牌：哪条街和目的地对得上最细，就走哪条；都对不上，就走写着"其它方向"的主干道（默认路由，即没有更具体匹配时使用的出口）。这一章只讲**路由决策本身**：数据包到了一台机器，它凭什么判断往哪个接口、交给哪个下一跳。边界与地址转换是边界那一章的事，抓包取证是抓包那一章的事，这里不展开。
+| 项目 | 说明 |
+| --- | --- |
+| root/sudo | 改路由需要 |
+| netns 可用 | 复现实验 |
+| `ip`、`ping`、`traceroute` | 观察 |
 
-路由表是本机的决策表，每条记录包含网段、掩码（决定地址范围多大）、出接口与下一跳（交给谁继续转）。发包时取出目的 IP 找匹配网段；多条匹配时选前缀最长的那条，叫**最长前缀匹配**；都不匹配且没有默认路由，内核报网络不可达。
+```bash
+ip -V; which ping traceroute 2>/dev/null; sudo ip netns add r-test && sudo ip netns del r-test && echo netns-ok
+# 预期：工具齐全，netns 可用
+```
 
-### 路由表的几种来源
+## 一、先弄懂：路由表是一张"决策表"
 
-| 来源 | 怎么来的 | 典型场景 |
+### 一条路由的五个要素
+
+| 要素 | 例子 | 含义 |
 | --- | --- | --- |
-| 直连路由 | 网卡所在网段自动生成 | 同网段直接交付，无需下一跳 |
-| 静态路由 | 管理员手工写死网段与下一跳 | 小网络、固定出口、临时互联 |
-| 动态路由（OSPF 等） | 邻居之间交换路由条目自动学习 | 多设备互联，链路变化自动收敛 |
-| 默认路由 | 前缀 0.0.0.0/0，兜底出口 | 都匹配不上时走网关 |
+| 目的前缀 | `10.20.0.0/16` | 匹配谁 |
+| 下一跳 | `via 192.168.1.1` | 交给谁 |
+| 出接口 | `dev eth0` | 从哪出去 |
+| 度量 | `metric 100` | 多路径时选谁 |
+| 表 | `table main` | 在哪个表里 |
 
-直连路由是本机网卡所在网段自动生成的记录，同网段的包直接交付。跨网段的包交给下一跳（通常是网关）继续转发。网关是本机通往外部的门，掩码决定哪些地址算同网段、哪些必须敲门出去。
+### 最长前缀匹配（最重要）
 
-### 最长前缀匹配的例子
-
-```
-路由表里同时有：
-  10.0.0.0/8      → 网关 A
-  10.1.0.0/16     → 网关 B
-  10.1.2.0/24     → 网关 C
-
-目标 10.1.2.5 → 命中 /24（最长）→ 走网关 C
-目标 10.1.3.5 → 命中 /16       → 走网关 B
-目标 10.2.0.5 → 命中 /8        → 走网关 A
+```text
+目的 10.20.30.40，路由表里有：
+  10.0.0.0/8      via A
+  10.20.0.0/16    via B
+  10.20.30.0/24   via C
+  0.0.0.0/0       via D
+命中：/24 最长 → 走 C。掩码越长越优先，与顺序无关。
 ```
 
-判据：路由写着却不通，先确认内核命中的是不是你以为的那条，而不是凭肉眼对照路由表猜。
+### 三种特殊路由
 
-### 静态、动态与回程
+| 类型 | 写法 | 用途 |
+| --- | --- | --- |
+| 默认路由 | `default via X` | 兜底 |
+| 直连 | `10.0.0.0/24 dev eth0` | 同网段 |
+| 黑洞 | `blackhole 10.99.0.0/16` | 主动丢弃 |
 
-静态路由写死，不随链路变化；动态路由靠邻居关系学习，链路断了自动撤条目。OSPF 这类动态协议先和邻居建立邻接关系，再交换路由前缀。**回程路由**最容易漏：A 到 B 的包能到，B 却不知道怎么回 A，表现为单向不通。排路由必须两个方向都看。
+### 回程路由
 
-**路由环路**是路由信息互相指向对方，包在两台或多台设备之间来回转发，TTL 逐跳递减直到丢弃；现象是延迟逐跳放大、TTL 超时、目标不可达，而不是端口 down。
-
-一套合格的路由核对与一套不合格的，差别在是否以内核实际选择为准、是否双向验证：
-
-- 合格：用 `ip route get` 确认命中条目，静态与动态条目来源清楚，两侧回程都登记。
-- 不合格：肉眼对照路由表猜出口，只查去程，环路与回程缺失被当成链路故障。
-
-**底线：判断走哪条路由以内核选择为准；跨网段互联两侧路由一起登记；路由核对无误后再往下查防火墙与边界策略。**
-
-## 二、动手：用命令核对本机选路与动态条目
-
-1. 看本机完整路由表，直连、静态、默认路由分别列在哪些行：
-
-```
-$ ip route
-default via 10.0.0.1 dev eth0 proto static metric 100
-10.0.0.0/24 dev eth0 proto kernel scope link src 10.0.0.10
-10.1.2.0/24 via 10.0.0.254 dev eth0 proto static metric 20
-10.1.0.0/16 via 10.0.0.253 dev eth0 proto static metric 30
+```text
+A → B 能通，需要：
+  A 有到 B 的路由
+  B 有回 A 的路由（回程）
+只有单向 = ping 不通但 B 的抓包能看到请求
 ```
 
-预期：默认路由只有一条主用记录；有多条时逐条对照 metric（路由优先级数值，越小越优先），确认不会误选备用线路。`proto static` 是手工静态，`proto kernel` 是直连自动生成。
+## 二、动手 A：读路由表与验证最长匹配
 
-2. 直接问内核：某个目的地址最终命中哪条路由、走哪个接口、下一跳是谁：
+### 第 1 步：读本机路由表
 
-```
-$ ip route get 10.1.2.15
-10.1.2.15 via 10.0.0.254 dev eth0 src 10.0.0.10 uid 1000
-    cache 10.0.0.254
-```
-
-预期：输出显示下一跳地址与出接口；本例命中更细的 /24 走 .254，而不是 /16 的 .253。如果下一跳是错误网关，问题就在这条静态路由上。
-
-3. 动态路由场景，在网络设备上核对 OSPF 邻居与学到的条目：
-
-```
-SW-CORE# show ip ospf neighbor
-Neighbor ID     Pri   State           Dead Time   Address         Interface
-10.0.0.253       1   FULL/BDR        00:00:34    10.0.0.253      GigabitEthernet0/1
-10.0.0.252       1   FULL/DR         00:00:31    10.0.0.252      GigabitEthernet0/2
+```bash
+ip route show
+ip route show table all | head -20
+# 预期：main 表含 default + 直连网段；all 表还会看到 local 表
 ```
 
-预期：邻居状态稳定在 FULL；停在 INIT 或 EXSTART 说明邻接没建起来，先查链路、区域号与认证，再谈路由条目。
+| 输出片段 | 读法 |
+| --- | --- |
+| `default via 192.168.1.1 dev eth0 proto dhcp metric 100` | 默认路由，DHCP 下发 |
+| `192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.20` | 直连，内核自动生成 |
+| `10.20.0.0/16 via 192.168.1.254 dev eth0` | 静态，走网关 |
 
-```
-SW-CORE# show ip route ospf
-O    10.1.2.0/24 [110/20] via 10.0.0.254, 02:14:31, GigabitEthernet0/1
-O    10.1.3.0/24 [110/30] via 10.0.0.253, 01:52:08, GigabitEthernet0/2
-```
+### 第 2 步：造三个网段验证最长前缀
 
-预期：`O` 开头是 OSPF 学到的条目，括号里是管理距离与度量；某网段缺失，先看邻居是否 FULL，再看对端有没有宣告该网段。
-
-4. 核对回程与转发开关：
-
-```
-$ sysctl net.ipv4.ip_forward
-net.ipv4.ip_forward = 1
-
-$ ip route show table all | grep -E "10.0.0.0/24|default"
-```
-
-预期：作为网关或转发机时 `ip_forward` 为 1，为 0 则跨机转发不生效；策略路由与多表场景下，用 `table all` 确认记录落在正确的表与命名空间。
-
-5. 逐跳追踪在哪断掉：
-
-```
-$ traceroute -n 10.1.2.15
- 1  10.0.0.1     0.3 ms
- 2  10.0.0.254   0.8 ms
- 3  10.1.2.15    1.2 ms
+```bash
+sudo ip netns add r1
+sudo ip netns exec r1 ip link set lo up
+# 用 dummy 接口模拟三条不同掩码的出口
+for i in 8 16 24; do
+  sudo ip netns exec r1 ip link add d$i type dummy
+  sudo ip netns exec r1 ip link set d$i up
+done
+sudo ip netns exec r1 ip route add 10.0.0.0/8 dev d8
+sudo ip netns exec r1 ip route add 10.20.0.0/16 dev d16
+sudo ip netns exec r1 ip route add 10.20.30.0/24 dev d24
+sudo ip netns exec r1 ip route get 10.20.30.40
+# 预期：dev d24（最长前缀 /24 命中）
+sudo ip netns exec r1 ip route get 10.20.99.1
+# 预期：dev d16
+sudo ip netns exec r1 ip route get 10.99.1.1
+# 预期：dev d8
 ```
 
-观察点：traceroute 逐跳列出每一跳的回应，第一处不再回应的位置就是断点附近；若包在两跳之间来回重复出现同一地址，再结合路由表判断是否成环。
+**`ip route get` 是排查"到底走哪"的第一条命令**，比读整张表快。
 
-**演练要求**：默认路由存在且下一跳本网段可达；关键静态路由用 `ip route get` 验证过命中结果；跨网段互联两侧回程都已配置；多网卡场景出接口与路由绑定正确。
+### 第 3 步：加默认路由后看变化
 
-## 三、判据表
+```bash
+sudo ip netns exec r1 ip route add default dev d8
+sudo ip netns exec r1 ip route get 8.8.8.8
+# 预期：走 default（d8）
+sudo ip netns exec r1 ip route get 10.20.30.40
+# 预期：仍走 d24 —— 默认路由不会抢最长前缀
+```
+
+## 三、动手 B：三节点链路与回程缺失
+
+### 第 1 步：造 A—R—B 三节点
+
+```bash
+sudo ip netns add A; sudo ip netns add R; sudo ip netns add B
+# A-R 之间
+sudo ip link add a0 type veth peer name r0
+sudo ip link set a0 netns A; sudo ip link set r0 netns R
+# R-B 之间
+sudo ip link add r1 type veth peer name b0
+sudo ip link set r1 netns R; sudo ip link set b0 netns B
+
+sudo ip netns exec A ip addr add 10.1.0.2/24 dev a0
+sudo ip netns exec R ip addr add 10.1.0.1/24 dev r0
+sudo ip netns exec R ip addr add 10.2.0.1/24 dev r1
+sudo ip netns exec B ip addr add 10.2.0.2/24 dev b0
+for ns in A R B; do sudo ip netns exec $ns ip link set lo up; done
+sudo ip netns exec A ip link set a0 up
+sudo ip netns exec R ip link set r0 up; sudo ip netns exec R ip link set r1 up
+sudo ip netns exec B ip link set b0 up
+# 开转发（R 当路由器）
+sudo ip netns exec R sysctl -w net.ipv4.ip_forward=1
+# 预期：ip_forward = 1
+```
+
+### 第 2 步：只配单向路由，观察"不通"
+
+```bash
+sudo ip netns exec A ip route add 10.2.0.0/24 via 10.1.0.1
+sudo ip netns exec A ping -c 2 -W 1 10.2.0.2
+# 预期：100% loss（B 没有回 A 的路由）
+```
+
+### 第 3 步：在 B 上抓包确认"请求到了，回不来"
+
+```bash
+sudo ip netns exec B timeout 4 tcpdump -i b0 -n icmp &
+sleep 1
+sudo ip netns exec A ping -c 2 -W 1 10.2.0.2 >/dev/null
+wait
+# 预期：能看到 request，看不到 reply —— 典型回程缺失
+```
+
+| 抓包现象 | 结论 |
+| --- | --- |
+| 有 request 无 reply | 回程路由或防火墙丢 |
+| 连 request 都没有 | 去程路由或二层不通 |
+| request 有、reply 有但仍 loss | 中间设备丢（策略/限速） |
+
+### 第 4 步：补回程路由，验证恢复
+
+```bash
+sudo ip netns exec B ip route add 10.1.0.0/24 via 10.2.0.1
+sudo ip netns exec A ping -c 2 10.2.0.2
+# 预期：通
+sudo ip netns exec A traceroute -n 10.2.0.2 2>/dev/null || sudo ip netns exec A tracepath -n 10.2.0.2
+# 预期：一跳 10.1.0.1，两跳到 10.2.0.2
+```
+
+## 四、动手 C：多路由表与策略路由
+
+### 第 1 步：为什么需要多表
+
+```text
+场景：一台机器两块外网卡（电信 100M + 联通 200M）
+需求：来自电信口的流量，回程必须走电信口
+问题：main 表只有一条 default，回程会走错口 → 时通时不通
+解法：策略路由（ip rule）+ 独立路由表
+```
+
+### 第 2 步：造两张表并按源地址选表
+
+```bash
+sudo ip netns exec R ip route add 10.9.0.0/24 dev lo table 100
+sudo ip netns exec R ip route add 10.8.0.0/24 dev lo table 200
+sudo ip netns exec R ip rule add from 10.1.0.2 table 100 priority 1000
+sudo ip netns exec R ip rule add from 10.2.0.2 table 200 priority 1001
+sudo ip netns exec R ip rule show
+# 预期：两条 from 规则，priority 1000/1001，都在 main(32766) 之前
+```
+
+| 优先级 | 规则 | 含义 |
+| --- | --- | --- |
+| 0 | local | 本机地址 |
+| 1000 | from 10.1.0.2 → table 100 | 源地址匹配走表 100 |
+| 32766 | main | 默认表 |
+| 32767 | default | 兜底 |
+
+### 第 3 步：验证选表生效
+
+```bash
+sudo ip netns exec R ip route get 10.9.0.5 from 10.1.0.2
+# 预期：table 100，dev lo
+sudo ip netns exec R ip route get 10.9.0.5 from 10.2.0.2
+# 预期：走 main（table 100 不匹配源），可能 unreachable
+```
+
+### 第 4 步：策略路由排错三连
+
+```bash
+ip rule show
+ip route show table 100
+ip route get <目的IP> from <源IP>
+# 顺序不能反：先看规则命中哪张表，再看那张表里有什么，最后 get 验证
+```
+
+### 第 5 步：黑洞路由挡住不该出的流量
+
+```bash
+sudo ip netns exec R ip route add blackhole 10.66.0.0/16
+sudo ip netns exec R ip route get 10.66.1.1
+# 预期：输出含 blackhole
+sudo ip netns exec R ip route del blackhole 10.66.0.0/16
+```
+
+### 第 6 步：持久化（发行版差异，必看）
+
+| 系统 | 静态路由持久化 | 备注 |
+| --- | --- | --- |
+| Rocky 9 / CentOS 8+ | `nmcli con mod <con> +ipv4.routes "10.2.0.0/24 10.1.0.1"` | NetworkManager |
+| CentOS 7 | `/etc/sysconfig/network-scripts/route-eth0` | 已 EOL |
+| Ubuntu 18+ | netplan `routes:` 段 | `netplan apply` |
+| Debian 10+ | `/etc/network/interfaces` 的 `up ip route add` | 或 systemd-networkd |
+
+```bash
+# Rocky/RHEL 系示例（只演示语法，不改本机）
+# nmcli con mod eth0 +ipv4.routes "10.2.0.0/24 10.1.0.1"
+# nmcli con up eth0
+echo "按上表选择你系统的持久化方式：$(cat /etc/os-release | grep ^ID= )"
+```
+
+> **`ip route add` 重启即失效**。生产必须走持久化配置，否则重启后"路由没了"是最常见的低级事故。
+
+### 第 7 步：清理
+
+```bash
+for ns in A R B r1; do sudo ip netns del $ns 2>/dev/null; done
+echo cleaned
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 能 ping 通网关但出不了网 | 缺默认路由或默认路由指向错误 | `ip route show default` |
-| 路由表有记录却走不通 | 命中的是另一条更长前缀的记录 | `ip route get 目标地址` |
-| 单向不通，能请求不能响应 | 回程路由缺失 | 对端到本机方向的路由表 |
-| 多网卡机器选错出口 | 多条默认路由 metric 冲突 | 各默认路由的 metric 与出接口 |
-| 转发机收得到包却转不出去 | 内核转发未开启 | `sysctl net.ipv4.ip_forward` |
-| OSPF 邻居卡在非 FULL 状态 | 链路、区域号或认证不一致 | `show ip ospf neighbor` 状态与对端配置 |
-| 动态表里缺某网段 | 对端未宣告或邻接未建立 | 邻居状态与对端路由宣告 |
-| 逐跳追踪在某一跳后无回应 | 中间设备丢包或路由中断 | traceroute 断点位置与中间设备路由 |
+| ping 不通，B 侧能看到请求 | 回程路由缺失 | `ip route` on B |
+| 走错出口 | 多表/策略冲突 | `ip rule` + `ip route get ... from` |
+| 重启后路由消失 | 未持久化 | nmcli/netplan |
+| 某些源地址不通 | 策略路由只匹配部分源 | `ip rule show` |
+| 目标不可达但网关正常 | 掩码配错 | `ip addr` |
+| 路由存在却不生效 | 优先级被更具体路由覆盖 | `ip route get` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **只看路由表肉眼对照，不问内核**
-   现象：自以为命中某条路由，实际流量走了另一条。
-   原因：最长前缀匹配可能选中一条更细的记录，肉眼容易漏。
-   怎么避免：每次排路由先跑 `ip route get 目标地址`，以内核选择为准。
+1. **只配去程**
+   现象：单向通。
+   怎么避免：双向都配，抓包确认。
 
-2. **只查去程，不查回程**
-   现象：请求发出去了，响应回不来。
-   原因：对端没有回到本机网段的路由，回程被丢弃。
-   怎么避免：双向分别查路由表，跨网段互联时把两侧路由一起登记。
+2. **以为默认路由万能**
+   现象：内网被默认路由带走。
+   怎么避免：内网写明细路由。
 
-3. **默认路由指向错误 IP**
-   现象：所有非本地流量全部丢包。
-   原因：网关地址填成了非本网段地址或已下线设备。
-   怎么避免：配完默认路由用 `ip route get` 验证下一跳可达。
+3. **`ip route add` 忘了持久化**
+   现象：重启后失联。
+   怎么避免：nmcli/netplan 落盘。
 
-4. **把路由写进了错误的表或命名空间**
-   现象：路由表看起来正常，流量仍走不通。
-   原因：容器、策略路由场景下存在多张路由表，记录写到了别的表。
-   怎么避免：用 `ip route show table all` 核对全部表，确认记录落在正确的表与命名空间。
+4. **两条 default 无 metric**
+   现象：出口随机漂移。
+   怎么避免：设不同 metric 或用策略路由。
 
-5. **路由正确却被防火墙丢弃**
-   现象：路由表与下一跳都对，包仍到不了。
-   原因：包被主机防火墙的 DROP 规则丢弃，路由层看不到。
-   怎么避免：路由核对无误后，接着查防火墙规则计数与放行策略，不要停在路由层。
+5. **策略路由规则顺序错**
+   现象：规则永不命中。
+   怎么避免：`ip rule show` 看 priority，小者先匹配。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 默认路由存在，且下一跳是本网段可达网关
-[ ] 多条默认路由的 metric 优先级符合预期
-[ ] 关键静态路由用 ip route get 验证过命中结果
-[ ] 动态邻居状态稳定在 FULL，学到的条目与规划一致
-[ ] 跨网段互联时两侧回程路由都已配置
-[ ] 转发机已开启 ip_forward
-[ ] 多网卡场景下出接口与路由绑定正确
-[ ] 策略路由与多表记录核对过归属表
-[ ] 逐跳追踪确认断点位置，排除路由环路
-[ ] 路由核对完成后再排查防火墙丢弃
-```
+**要点**
+
+- 路由 = 前缀 + 下一跳 + 出接口 + 表；
+- 最长前缀优先，与添加顺序无关；
+- `ip route get` 是排查"走哪"的利器；
+- 单向通 = 缺回程，抓包能定位；
+- 多出口用 `ip rule` + 独立表，规则按 priority 匹配。
+
+**练习**
+
+1. 用 `ip route get` 验证三条不同掩码路由的命中。
+2. 造 A—R—B 链路，故意只配单向路由，用 tcpdump 证明"请求到了回不去"。
+3. 给一台双出口机器设计策略路由（写出 rule + table）。
+4. 在你的发行版上把一条静态路由做成持久化并验证重启仍生效。
+5. 解释为什么 `ip route add blackhole` 在高安全环境里有用。
