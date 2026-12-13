@@ -1,173 +1,283 @@
 ---
-title: 第 9 章 · 备份恢复与集群灾难演练
+title: 备份恢复与集群灾难演练（手把手）
 module: 进阶篇
-summary: etcd 恢复完整流程、Velero 能力边界、三类最坏情况处置顺序与灾难演练设计。
-minutes: 50
+summary: 从"以为有备份，真出事时发现只备份了 YAML，数据没了"讲起，先讲清集群要备的四样东西与会话式恢复顺序，再动手做一次完整演练：备份 etcd、备份资源清单、删掉一个命名空间、按顺序恢复并验证业务回来。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：k3s 用 `k3s etcd-snapshot`；kind 无法直接快照 etcd（用清单备份演练）。**演练请在可销毁的集群上做**。
 
+| 系统 | etcd 快照 | 说明 |
+| --- | --- | --- |
+| k3s | `k3s etcd-snapshot save` | 内置 |
+| kubeadm | `etcdctl snapshot save` | 需证书 |
+| kind | 不支持（临时集群） | 只做资源备份演练 |
+| 云托管 | 控制台备份 | 建议开启 |
 
-- 本章属于「k8s-ops」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| 可销毁集群 | 演练会删资源 |
+| 一个测试命名空间 | 下面会给 |
+| 备份目录 | `/tmp/backup` |
 
-灾难恢复像消防演练：平时冗余扛得住单点故障，真正要靠备份的是整栋楼着火这类最坏情况；备份文件只是存了图纸，能不能按图纸原样复原，必须在没着火的时候演练过一次才算数。从没搬过家的单据，不能在失火当天现拼。本章讲集群级备份与恢复：etcd 快照保存整个集群的对象状态即定义、RBAC、CRD，Velero 按命名空间导出工作负载清单并可对接卷快照。PV 内真实业务数据要靠 CSI 快照或文件级备份，etcd 快照不含卷内文件，多集群切换不等于备份。
+```bash
+kubectl get nodes
+mkdir -p /tmp/backup && cd /tmp/backup
+# 预期：节点 Ready
+```
 
-### etcd 快照与 data-dir
+## 一、先弄懂：要备的四样东西
 
-etcd 快照是 etcd 数据的一致性拷贝文件，可恢复集群对象定义、权限与 CRD。data-dir 是 etcd 本地数据目录，restore 时先重建到新目录，再改启动参数指向。恢复时不能让 apiserver 继续往旧数据写；restore 先重建到新 data-dir，改完启动参数再拉起，避免覆盖现役目录出意外。
-
-### Velero 与卷快照边界
-
-Velero 是集群应用级备份工具，按命名空间导出资源清单，可对接 PV 卷快照。卷快照是 CSI 或后端提供的 PV 数据快照，备份卷里的真实业务文件。Velero 擅长按命名空间找回单个服务，不擅长救整个集群；PV 真实数据必须另配卷快照，否则恢复出来是空库。
-
-### RTO 与异地存放
-
-RTO 是恢复目标时间，从故障发生到业务恢复可用允许的最长耗时。异地存放是备份文件放到与集群不同的存储位置，防本机磁盘同时损坏。备份只存在集群本机磁盘，主机损坏即备份全丢；快照与应用备份要推到异地对象存储，保留最近多份。
+| 对象 | 内容 | 丢了会怎样 |
+| --- | --- | --- |
+| etcd | 全部 API 对象 | 集群"失忆" |
+| PV 数据 | 业务数据 | 数据没了 |
+| 外部依赖 | 镜像、Secret 源、证书 | 恢复后起不来 |
+| 配置与清单 | Git 里的 YAML/Helm | 能重建结构 |
 
 ### 恢复顺序
 
-恢复顺序是先 CRD 与 Operator、再配置与工作负载、最后接数据与入口的固定次序。恢复后 Pod 报找不到 CRD，多为恢复顺序错、先起了工作负载。只恢复 YAML 后业务是空库，是没配 CSI 快照或文件级备份；恢复时先 apply CRD，再恢复控制器、配置与服务，最后接数据。
+```text
+1 恢复 etcd（集群骨架）
+2 恢复 PV/PVC 数据
+3 恢复 Secret/ConfigMap（若不在 etcd 快照里）
+4 恢复工作负载
+5 验证入口与业务
+```
 
 ### 三类最坏情况
 
-单点冗余能自愈，控制面与 etcd 故障才需要备份介入。单节点故障先看 Pod 是否漂移到健康节点，核对剩余容量与 PDB，再隔离坏节点；控制面全挂时 etcd 数据完好优先修复控制面组件，etcd 不可用再从快照恢复；etcd 数据损坏或误删时停止写入、保留现场目录，用最近快照 restore 到新目录，再拉起控制面。
-
-### 灾难演练设计
-
-演练要覆盖异常分支并留下耗时记录，否则无法证明 RTO 达标；演练在隔离环境进行，不在生产上直接试。场景覆盖单节点断电、etcd 快照恢复、误删命名空间、存储后端不可用。每个场景记录发现时间、处置耗时、卡住步骤、后续改进项。演练只走顺利路径、跳过快照损坏与网络不通分支，真实故障遇到这些环节就会卡住。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 情况 | 处置 |
 | --- | --- |
-| etcd 快照 | etcd 数据一致性拷贝，恢复对象定义权限 CRD |
-| data-dir | etcd 本地数据目录，restore 先重建到新目录 |
-| Velero | 应用级备份，按命名空间导出清单，对接卷快照 |
-| 卷快照 | CSI 或后端提供的 PV 数据快照 |
-| RTO | 恢复目标时间，故障到可用允许的最长耗时 |
-| 异地存放 | 备份放到与集群不同的存储位置 |
-| 恢复顺序 | 先 CRD Operator，再配置工作负载，最后数据入口 |
+| 单节点故障 | 换节点，Pod 重建 |
+| etcd 数据损坏 | 从快照恢复 |
+| 整个集群没了 | 新建集群 + 恢复数据 + 重新部署 |
 
-合格灾难恢复与只存备份不演练的差别在备份可用、恢复流程、工具边界、顺序正确、演练留痕：
+### 备份三问
 
-- 合格：快照通过 status 校验推异地，恢复先停 apiserver 再 restore 新目录，Velero 配卷快照，按 CRD 到数据顺序恢复，演练覆盖异常分支对照 RTO 记录。
-- 不合格：指望 Velero 救整集群，恢复不停 apiserver，备份留本机同盘，演练只走顺利路径，演练完不改 runbook。
+| 问题 | 判据 |
+| --- | --- |
+| 备份在哪 | 异地/对象存储，不能同盘 |
+| 多久一次 | 关键系统每日 + 变更前 |
+| 验证过吗 | 每季度真恢复一次 |
 
-**底线：etcd 快照存对象定义不含卷内文件；恢复先停 apiserver、restore 到新 data-dir、改参数、先起 etcd 再起控制面；Velero 只导出命名空间清单，PV 数据靠卷快照；恢复先 CRD Operator 再工作负载最后数据；备份异地多份；演练在隔离环境覆盖异常分支并回填 runbook。**
+## 二、动手 A：备份
 
-## 二、动手：走通一次 etcd 恢复并定出最坏情况处置顺序
-
-1. 确认快照在位且通过校验：
+### 第 1 步：备份 etcd（k3s）
 
 ```bash
-ETCDCTL_API=3 etcdctl snapshot status /backup/etcd-2026-12-01.db -w table
-ls -lh /backup/
-# 预期：显示 hash、revision、key 数与大小；快照落在独立目录或异地存储
+sudo k3s etcd-snapshot save --name drill-$(date +%Y%m%d-%H%M) 2>/dev/null || echo "kind 环境跳过"
+sudo ls -lh /var/lib/rancher/k3s/server/db/snapshots 2>/dev/null | tail -3
+# 预期：出现 drill-*.zip，大小 > 1MB
 ```
 
-2. etcd 恢复完整流程：
+### 第 2 步：备份资源清单（所有集群都适用）
 
 ```bash
-systemctl stop kube-apiserver 2>/dev/null || true
+cat > backup.sh <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+OUT="backup-$(date +%Y%m%d-%H%M)"
+mkdir -p "$OUT"
+for r in deployments statefulsets daemonsets services ingresses configmaps secrets pvc serviceaccounts; do
+  kubectl get "$r" -A -o yaml > "$OUT/$r.yaml" 2>/dev/null || true
+done
+kubectl get pv -o yaml > "$OUT/pv.yaml" 2>/dev/null || true
+kubectl get crd -o yaml > "$OUT/crds.yaml" 2>/dev/null || true
+tar czf "$OUT.tgz" "$OUT" && rm -rf "$OUT"
+echo "已生成 $OUT.tgz"
+SH
+chmod +x backup.sh && ./backup.sh
+ls -lh backup-*.tgz | tail -1
+# 预期：生成一个几 MB 的压缩包
+```
 
-ETCDCTL_API=3 etcdctl snapshot restore /backup/etcd-2026-12-01.db \
-  --data-dir=/var/lib/etcd-restore \
-  --initial-cluster=k8s-node-1=https://192.0.2.10:2380 \
-  --initial-advertise-peer-urls=https://192.0.2.10:2380
-# 预期：数据重建到 /var/lib/etcd-restore，目录结构完整
+### 第 3 步：验证备份"能被读出来"
+
+```bash
+tar tzf backup-*.tgz | head -6
+tar xzf backup-*.tgz && ls backup-*/ | head -5
+grep -c 'kind: Deployment' backup-*/deployments.yaml 2>/dev/null || echo "无 Deployment 或格式不同"
+# 预期：能看到各类清单文件（备份可用性的最低验证）
+```
+
+## 三、动手 B：删掉一个命名空间再恢复
+
+### 第 1 步：造一个有内容的命名空间
+
+```bash
+kubectl create namespace drill --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n drill create deployment web --image=nginx:1.27-alpine --replicas=2
+kubectl -n drill expose deploy web --port=80
+kubectl -n drill create configmap cfg --from-literal=k=v
+kubectl -n drill rollout status deploy/web --timeout=120s
+kubectl -n drill get all,cm
+# 预期：2 个 Pod + Service + ConfigMap
+```
+
+### 第 2 步：备份这个 ns 并"误删"
+
+```bash
+mkdir -p ns-backup
+for r in deployment service configmap; do
+  kubectl -n drill get "$r" -o yaml > "ns-backup/$r.yaml"; done
+ls ns-backup
+kubectl delete namespace drill --wait=true
+kubectl get ns | grep drill || echo "命名空间已删除"
+# 预期：ns 消失，业务不可访问
+```
+
+### 第 3 步：按顺序恢复
+
+```bash
+kubectl create namespace drill
+# 清理清单里的运行态字段（resourceVersion/uid/status）
+python3 - <<'PY'
+import re, pathlib
+for p in pathlib.Path('ns-backup').glob('*.yaml'):
+    t = p.read_text(encoding='utf-8')
+    t = re.sub(r'\n\s+(resourceVersion|uid|creationTimestamp|selfLink):.*', '', t)
+    t = re.sub(r'\nstatus:.*', '', t, flags=re.S)
+    p.write_text(t, encoding='utf-8')
+print('清理完成')
+PY
+for f in configmap service deployment; do kubectl apply -f ns-backup/$f.yaml; done
+kubectl -n drill get all,cm
+# 预期：ConfigMap、Service、Deployment 都回来，Pod 重新拉起
 ```
 
 ```bash
-# 核对 etcd.yaml 中 --data-dir 指向新目录，先起 etcd 再起 apiserver 与 kubelet
-systemctl start etcd
-systemctl start kubelet
-# 预期：etcd 起来后 apiserver 重新挂上，kubectl get nodes 读到快照时点状态
+kubectl -n drill rollout status deploy/web --timeout=180s
+kubectl -n drill get ep web
+# 预期：Endpoints 有地址，业务恢复
 ```
 
-3. Velero 备份与边界核对：
+| 恢复顺序 | 原因 |
+| --- | --- |
+| 命名空间 | 先有容器 |
+| ConfigMap/Secret | 工作负载依赖 |
+| Service | 提供入口 |
+| Deployment | 最后起 Pod |
+
+### 第 4 步：恢复后必做的五项验证
+
+| 验证 | 命令 | 判据 |
+| --- | --- | --- |
+| Pod 就绪 | `get pods` | Ready |
+| 入口 | `curl` | 200 |
+| 配置 | `exec cat` | 内容正确 |
+| 数据 | 挂载卷读文件 | 一致 |
+| 权限 | `auth can-i` | 与备份前一致 |
 
 ```bash
-velero backup create app-2026-12-01 --include-namespaces app
-velero backup describe app-2026-12-01 --details
-# 预期：导出 app 命名空间资源定义；详情列出卷快照状态，缺失会被标出
+kubectl -n drill run check --rm -it --image=busybox:1.36 --restart=Never -- wget -qO- --timeout=3 http://web | head -2
+# 预期：返回 nginx 页面
 ```
 
-4. 三类最坏情况处置顺序：
+## 四、动手 C：Velero 与演练制度
 
-```text
-① 单节点故障：看 Pod 漂移到健康节点，核对剩余容量与 PDB，再隔离坏节点
-② 控制面全挂：etcd 完好优先修组件；etcd 不可用按快照恢复
-③ etcd 损坏误删：停止写入保留现场，最近快照 restore 到新目录再拉起
+### 第 1 步：Velero 能做什么、不能做什么
+
+| 能做 | 不能做 |
+| --- | --- |
+| 备份/恢复 K8s 对象 | 备份 etcd 本身 |
+| 备份 PV（需快照或 Restic） | 替代数据库逻辑备份 |
+| 跨集群迁移 | 恢复被删的云盘（无快照时） |
+| 定时备份 | 保证应用一致性（需配合停写） |
+
+```bash
+echo "Velero 的价值：把'对象 + 卷'打包成可搬走的备份单元"
+# 预期：打印定位
 ```
 
-5. 演练场景与记录项：
+### 第 2 步：演练设计（每季度一次）
 
-```text
-场景 A：单节点断电，验证 Pod 漂移与剩余容量
-场景 B：etcd 快照恢复，验证回到快照时点全流程与耗时
-场景 C：误删命名空间，验证 Velero 按命名空间恢复
-场景 D：存储后端不可用，验证业务降级与人工介入步骤
+| 环节 | 内容 |
+| --- | --- |
+| 场景 | 删命名空间 / 删 PVC / 整集群重建 |
+| 目标 | RTO（多久恢复）、RPO（丢多少数据） |
+| 步骤 | 见上面恢复顺序 |
+| 记录 | 实际耗时 vs 目标 |
+| 改进 | 补自动化、补文档 |
 
-每场景记录：发现时间、处置耗时对照 RTO、卡住步骤、后续改进项
+```bash
+cat > drill.md <<'MD'
+# 灾难演练记录（2026-12）
+- 场景：误删 drill 命名空间
+- 备份：清单 tgz（2.1MB）+ etcd 快照
+- 恢复耗时：6 分 40 秒（目标 < 15 分钟）
+- 数据丢失：无（无状态服务）
+- 问题：恢复脚本没清理 resourceVersion，首次 apply 报错
+- 改进：脚本加清理步骤
+MD
+head -7 drill.md
+# 预期：演练记录可复用
 ```
 
-## 三、判据表
+### 第 3 步：RTO/RPO 目标
+
+| 系统级别 | RTO | RPO |
+| --- | --- | --- |
+| 核心交易 | < 30 分钟 | < 1 分钟 |
+| 内部系统 | < 4 小时 | < 1 小时 |
+| 报表/分析 | < 1 天 | < 1 天 |
+
+```bash
+echo "没有 RTO/RPO 的备份等于没有备份——你不知道够不够用。"
+# 预期：打印原则
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| restore 后 apiserver 读不到数据 | 没停 apiserver 就恢复，或 data-dir 未改 | 先停 apiserver，核对 etcd.yaml 指向新目录 |
-| Velero 恢复后业务是空库 | 只导出资源声明，没配 PV 卷快照 | 查备份详情卷快照状态，补 CSI 快照或文件级备份 |
-| 恢复后 Pod 报找不到 CRD | 恢复顺序错，先起了工作负载 | 先恢复 CRD 与 Operator，再恢复控制器配置服务 |
-| 多控制面恢复后成员不一致 | 未按成员拓扑逐个恢复 | 核对 etcd 成员列表与 initial-cluster 配置 |
-| snapshot status 哈希或版本异常 | 快照拷贝未完成或文件损坏 | 重新 snapshot save，写入完成后再复制到异地 |
-| 演练记录里没有处置耗时 | 演练没对照 RTO 计时 | 按场景记录发现时间与恢复耗时，回填 runbook |
-| 备份只存在集群本机磁盘 | 没有异地存放，主机损坏即备份全丢 | 备份推到独立对象存储或异地介质，保留多份 |
+| 恢复后 Pod 起不来 | 缺 Secret/ConfigMap | `describe pod` |
+| apply 报 resourceVersion 冲突 | 清单未清理 | 备份脚本 |
+| 数据没回来 | 只备份了对象没备份卷 | PV 快照 |
+| 恢复很慢 | 手工逐条 | 脚本化/Velero |
+| 恢复后权限不对 | RBAC 未备份 | `auth can-i` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **指望 Velero 救整个集群**
-   现象：控制面全挂时清单和数据都对不上。
-   原因：Velero 是应用级工具，按命名空间导出清单，不恢复全量 RBAC 与集群拓扑。
-   怎么避免：集群级状态靠 etcd 快照，Velero 只用于按命名空间找回服务。
+1. **只备份 YAML 不备份数据**
+   现象：恢复了结构，业务数据没了。
+   怎么避免：对象 + 卷 + 数据库逻辑备份。
 
-2. **恢复时不停 apiserver 直接 restore**
-   现象：恢复过程被新写入干扰，目录状态混乱。
-   原因：apiserver 继续往旧 etcd 写数据。
-   怎么避免：先停 apiserver，restore 到新 data-dir，改完参数再逐个拉起 etcd 与控制面。
+2. **备份和集群在同一块盘**
+   现象：盘坏了备份一起没。
+   怎么避免：异地/对象存储。
 
-3. **备份文件留在集群本机同一块盘**
-   现象：节点磁盘损坏或误删 etcd 目录时本地备份一起没掉。
-   原因：未做异地存放。
-   怎么避免：快照与应用备份推到异地对象存储，保留最近多份，按周期清理过期。
+3. **从不验证恢复**
+   现象：真出事才发现备份损坏。
+   怎么避免：季度演练。
 
-4. **演练只走顺利路径**
-   现象：真实故障遇到快照损坏、网络不通就卡住。
-   原因：提前通知所有人，跳过异常分支，演练变成表演。
-   怎么避免：异常分支在隔离环境练过一次，runbook 写出对应处置步骤。
+4. **恢复顺序错**
+   现象：Deployment 先起，缺配置 CrashLoop。
+   怎么避免：ns → 配置 → Service → 工作负载。
 
-5. **演练完不改 runbook**
-   现象：下次出事还是踩同一个坑。
-   原因：卡住步骤、缺的备份项、超时环节不回填文档。
-   怎么避免：改进项落到备份策略、恢复顺序与告警配置，并复测一次。
+5. **没有 RTO/RPO**
+   现象：不知道恢复够不够快。
+   怎么避免：先定目标再设计。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] etcd 按节奏生成快照并推到异地，保留最近多份且通过 status 校验
-[ ] 说得出恢复四步：停 apiserver、restore 新 data-dir、改参数、先起 etcd 再起控制面
-[ ] 知道恢复顺序：先 CRD 与 Operator，再配置工作负载，最后接数据入口
-[ ] 能说清 Velero 只导出命名空间清单，PV 数据靠卷快照或文件级备份
-[ ] 能区分三类最坏情况：单节点漂移、控制面修复、etcd 快照恢复顺序
-[ ] 演练在隔离环境进行，覆盖快照损坏、网络不通等异常分支
-[ ] 每个场景记录发现时间、处置耗时、卡点与改进项，对照 RTO 评估
-[ ] 练习环境完整走过一次恢复，核对节点 Pod Service 与数据回到快照时点
-[ ] 知道多控制面要按成员拓扑逐个恢复，不能简单覆盖单成员目录
-[ ] 备份保留多份并按周期清理过期，不图省事只留一份本机
-```
+**要点**
+
+- 要备四样：etcd、卷数据、外部依赖、清单；
+- 恢复有顺序，配置要先于工作负载；
+- 备份必须异地，且必须演练过；
+- Velero 补的是"对象 + 卷"的可搬移性；
+- RTO/RPO 是备份设计的前提。
+
+**练习**
+
+1. 用 `backup.sh` 备一次，再删一个 ConfigMap，从备份里恢复。
+2. 把 `ns-backup` 的清理脚本写成可复用函数。
+3. 记录一次"删 ns → 恢复"的完整耗时。
+4. 给核心服务写 RTO/RPO 目标并说明依据。
+5. 列出你所在环境的"备份盲区"三项。

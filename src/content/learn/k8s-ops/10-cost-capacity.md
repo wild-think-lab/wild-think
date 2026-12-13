@@ -1,174 +1,328 @@
 ---
-title: 第 10 章 · 成本与容量治理
+title: 成本与容量治理：把钱花在该花的地方（手把手）
 module: 进阶篇
-summary: 成本构成与利用率读法，六个"看起来忙其实浪费"的现象，以及季度治理节奏。
-minutes: 45
+summary: 从"账单涨了 40%，但没人说得清花在哪"讲起，先讲清集群成本的四块构成与三个利用率口径，再动手算出一份"谁在浪费"的账单：按命名空间分摊、找出 requests 严重超配的负载、识别空闲节点与僵尸 PVC，并给出可执行的治理动作。
+minutes: 140
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：全部基于 `kubectl` 与 Python 统计，**不需要成本平台**；有云账单时把单价替换成真实值即可。
 
-
-- 本章属于「k8s-ops」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-集群成本不只是买了多少机器，而是申请了多少、实际用了多少、有没有闲置超配。治理要先分清分配量与实际用量，再按装箱率找浪费，最后用弹性与标签把成本归因到业务。这一章讲 `requests`/`limits` 与装箱率、怎么用命令看分配与实际、HPA 与集群扩容的关系、闲置与超配识别、成本归因标签。容器基础在容器章节，调度与资源限制在对应章节。
-
-### requests 与 limits
-
-```
-requests：调度依据，节点按它预留资源，决定 Pod 落在哪
-limits：上限，CPU 超了限流，内存超了可能被驱逐
-```
-
-requests 决定预留，limits 决定上限。requests 填得过高，节点预留多、实际用得少，装箱率低；填得过低，多个 Pod 挤一起实际争抢。CPU 与内存要分开评估，两者瓶颈不同。
-
-### 装箱率怎么读
-
-装箱率是实际分配或使用占节点可分配资源的比例。预留装箱率看 requests 总和占节点容量；实际利用率看监控到的真实 CPU 内存。预留高但实际低，说明 requests 虚高；实际高但预留低，说明容易争抢或被驱逐。两个比率要对照看，单看一个会误判。
-
-### 看分配与实际的命令
-
-```
-kubectl top node：节点当前实际 CPU 与内存用量
-kubectl top pod：Pod 实际用量
-kubectl describe node：看节点可分配量与各 Pod requests 汇总
-```
-
-`describe node` 的 Allocated resources 列出已预留的 requests；`top` 给的是实时实际用量。两者对照才能看出预留与实际的差距。
-
-### HPA 与集群扩容
-
-HPA 按指标自动增减 Pod 副本数，解决单节点内负载波动；节点不够时要靠集群扩容（节点池自动伸缩）补机器。HPA 扩的是 Pod，集群扩容扩的是节点，两层配合。Pod 扩到节点放不下，需要节点池有足够余量或自动扩容；只配 HPA 不配节点扩容，副本会卡在 Pending。
-
-### 闲置与超配识别
-
-闲置：长期低用量的 Pod、已下线业务残留的工作负载、挂着不用的持久卷。超配：requests 远高于实际峰值、limits 与 requests 差距过大、长期占着资源的大内存规格。识别要结合一段时间的峰值与均值，而不是某一时刻快照；低峰期闲置更明显。
-
-### 成本归因标签
-
-成本要能归到团队、业务、环境，靠标签（如 team、app、env、cost-center）。资源账单按标签聚合，才知道钱花在哪个业务。标签要在部署模板里规范打上，避免后期补标不全；治理结论按业务维度复盘，而不是只看集群总量。同一个业务的测试与生产环境也要分开打标，避免不同环境成本混在一起归因。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 系统 | 需要 |
 | --- | --- |
-| requests | 调度预留的资源量 |
-| limits | 资源使用上限 |
-| 装箱率 | 分配或使用占节点容量的比例 |
-| 预留装箱率 | requests 总和占节点可分配量 |
-| 实际利用率 | 监控到的真实 CPU 内存用量 |
-| HPA | 按指标自动增减 Pod 副本 |
-| 集群扩容 | 节点池自动增减机器 |
-| 成本标签 | 归因到团队业务的资源标记 |
+| Rocky / Alma / CentOS 7 / Ubuntu / Debian | 可用的集群 + metrics-server |
 
-合格治理与只看总量的差别在分清预留与实际、对照两个比率、HPA 与节点扩容分层、闲置超配有依据、成本可归因：
+### 需要什么
 
-- 合格：requests 按峰值合理预留，对照 top 与 describe 看实际，HPA 配节点扩容，结合峰值均值识别闲置超配，标签按业务归因。
-- 不合格：requests 拍脑袋填高，只看总量不看利用率，只配 HPA 节点不扩容，闲置残留不清理，成本无法归到业务。
-
-**底线：requests 管预留调度、limits 管上限；预留率与实际利用率对照看；HPA 扩 Pod、节点池扩机器；闲置超配按峰值均值识别；成本靠标签归因。**
-
-## 二、动手：算出利用率并挑出浪费项
-
-1. 看节点实际用量：
+| 项目 | 说明 |
+| --- | --- |
+| 集群 | k3s/kind 均可 |
+| metrics-server | 取实际用量 |
+| 假设单价 | 1 核·月 100 元、1Gi·月 15 元 |
 
 ```bash
-kubectl top node
-# 预期：列出各节点 CPU 与内存实际用量占比；用量长期偏低先记为待查
+kubectl top pods -A 2>/dev/null | head -3
+mkdir -p ~/cn-lab/cost && cd ~/cn-lab/cost
+# 预期：能取到用量
 ```
 
-2. 看节点预留分配：
+## 一、先弄懂：四块成本与三个利用率
+
+### 成本四块
+
+| 块 | 内容 | 优化空间 |
+| --- | --- | --- |
+| 计算 | 节点 CPU/内存 | requests 不准导致超配 |
+| 存储 | PV 容量/IOPS | 僵尸 PVC、超额申请 |
+| 网络 | 出网流量/NAT | 跨区调用、镜像拉取 |
+| 平台 | 控制面/可观测 | 采样与保留期 |
+
+### 三个利用率
+
+```text
+请求率 = requests / allocatable      ← 调度视角（决定要不要加节点）
+使用率 = usage / allocatable         ← 真实消耗
+配比   = usage / requests            ← 超配程度（<30% 就是浪费）
+```
+
+| 组合 | 结论 |
+| --- | --- |
+| 请求率高、使用率低 | requests 虚高，先调小 |
+| 请求率高、使用率高 | 真需要扩容 |
+| 请求率低、使用率高 | 超卖风险，调大 requests |
+
+### 六个"看起来忙其实浪费"
+
+| 现象 | 实质 |
+| --- | --- |
+| CPU 30% 却加不了 Pod | requests 占满 |
+| 内存 requests 4Gi 用 300Mi | 按峰值拍脑袋 |
+| 大量 Completed Pod | 没配清理 |
+| PVC 没人挂 | 僵尸存储 |
+| 镜像 2GB | 拉取慢、占盘 |
+| 三套环境常开 | 测试环境可缩零 |
+
+## 二、动手 A：算一份"谁在浪费"的账单
+
+### 第 1 步：按命名空间分摊
 
 ```bash
-kubectl describe node <node>
-# 预期：Allocated resources 列出各 Pod requests 汇总；对照容量看预留装箱率
+cat > charge.py <<'PY'
+import json, subprocess
+from collections import defaultdict
+
+CPU_PRICE, MEM_PRICE = 100.0, 15.0   # 元/核·月、元/Gi·月
+
+def sh(c): return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
+def cpu(v): return float(v[:-1])/1000 if str(v).endswith('m') else float(v)
+def mem(v):
+    v = str(v); u = v[-2:] if v[-2:] in ('Ki','Mi','Gi') else v[-1:]
+    n = float(v[:-len(u)])
+    return n * {'Ki':1/1024/1024,'Mi':1/1024,'Gi':1,'K':1/1024/1024/1024,'M':1/1024/1024,'G':1/1024}[u]
+
+pods = json.loads(sh("kubectl get pods -A -o json"))['items']
+req = defaultdict(lambda: [0.0, 0.0]); cnt = defaultdict(int)
+for p in pods:
+    ns = p['metadata']['namespace']
+    if p['status'].get('phase') != 'Running': continue
+    cnt[ns] += 1
+    for c in p['spec']['containers']:
+        r = (c.get('resources') or {}).get('requests') or {}
+        if 'cpu' in r: req[ns][0] += cpu(r['cpu'])
+        if 'memory' in r: req[ns][1] += mem(r['memory'])
+
+rows = []
+for ns, (c, m) in req.items():
+    cost = c*CPU_PRICE + m*MEM_PRICE
+    rows.append((cost, ns, c, m, cnt[ns]))
+rows.sort(reverse=True)
+print(f"{'命名空间':<20}{'CPU(核)':>8}{'内存(Gi)':>10}{'Pod':>6}{'月成本(元)':>12}")
+for cost, ns, c, m, n in rows[:10]:
+    print(f"{ns:<20}{c:>8.2f}{m:>10.2f}{n:>6}{cost:>12.0f}")
+print(f"合计 requests 成本: {sum(r[0] for r in rows):.0f} 元/月")
+PY
+python3 charge.py
+# 预期：按命名空间列出 requests 折算成本，找出最贵的三个
 ```
 
-预留总和接近容量但 top 实际很低，说明 requests 虚高。
-
-3. 看 Pod 实际用量：
+### 第 2 步：找出"超配"的负载
 
 ```bash
-kubectl top pod -A
-# 预期：按命名空间列出 Pod 用量；长期接近零的 Pod 标记为闲置候选
+cat > overprovision.py <<'PY'
+import json, subprocess
+def sh(c): return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
+def cpu(v): return float(v[:-1])/1000 if str(v).endswith('m') else float(v)
+def mem(v):
+    v=str(v); u=v[-2:] if v[-2:] in ('Ki','Mi','Gi') else v[-1:]
+    return float(v[:-len(u)])*{'Ki':1/1024/1024,'Mi':1/1024,'Gi':1,'K':1/1024/1024/1024,'M':1/1024/1024,'G':1/1024}[u]
+
+pods = json.loads(sh("kubectl get pods -A -o json"))['items']
+top = json.loads(sh("kubectl top pods -A -o json 2>/dev/null") or '{"items":[]}')['items']
+usage = {}
+for t in top:
+    key = (t['metadata']['namespace'], t['metadata']['name'])
+    usage[key] = (cpu(t['containers'][0]['usage']['cpu']), mem(t['containers'][0]['usage']['memory']))
+
+print(f"{'命名空间/Pod':<42}{'req CPU':>9}{'use CPU':>9}{'req Mem':>9}{'use Mem':>9}")
+for p in pods:
+    if p['status'].get('phase') != 'Running': continue
+    key = (p['metadata']['namespace'], p['metadata']['name'])
+    if key not in usage: continue
+    rc = sum(cpu(((c.get('resources') or {}).get('requests') or {}).get('cpu', 0)) for c in p['spec']['containers'])
+    rm = sum(mem(((c.get('resources') or {}).get('requests') or {}).get('memory', 0)) for c in p['spec']['containers'])
+    uc, um = usage[key]
+    if rc > 0 and (uc / rc < 0.3 or (rm > 0 and um / rm < 0.3)):
+        print(f"{key[0]+'/'+key[1]:<42}{rc:>9.2f}{uc:>9.2f}{rm:>9.2f}{um:>9.2f}")
+PY
+python3 overprovision.py
+# 预期：列出 usage/requests < 30% 的 Pod（这些 requests 可以下调）
 ```
 
-4. 核对 HPA 与节点余量：
+### 第 3 步：找僵尸资源
 
 ```bash
-kubectl get hpa
-kubectl get nodes
-# 预期：看副本伸缩目标与节点可分配余量；HPA 扩容前确认节点池能接住
+echo "== 未挂载的 PVC =="
+for p in $(kubectl get pvc -A -o name | cut -d/ -f2-); do
+  ns=${p%%/*}
+  used=$(kubectl get pods -n "$ns" -o json | grep -c "${p##*/}" || true)
+  [ "$used" -eq 0 ] && echo "  $p 未被任何 Pod 使用"
+done
+echo "== Completed 的 Pod =="
+kubectl get pods -A --field-selector=status.phase=Succeeded | head -5
+echo "== 空闲节点（requests < 20%）=="
+python3 - <<'PY'
+import json, subprocess
+def sh(c): return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
+nodes = json.loads(sh("kubectl get nodes -o json"))['items']
+pods = json.loads(sh("kubectl get pods -A -o json --field-selector=status.phase=Running"))['items']
+def cpu(v): return float(v[:-1])/1000 if str(v).endswith('m') else float(v)
+used = {}
+for p in pods:
+    n = p['spec'].get('nodeName')
+    s = sum(cpu(((c.get('resources') or {}).get('requests') or {}).get('cpu', 0)) for c in p['spec']['containers'])
+    used[n] = used.get(n, 0) + s
+for nd in nodes:
+    name = nd['metadata']['name']; cap = cpu(nd['status']['allocatable']['cpu'])
+    r = used.get(name, 0)
+    print(f"{name}: {r:.2f}/{cap:.0f} 核 ({r/cap:.0%})")
+PY
+# 预期：列出僵尸 PVC、已完成 Pod、低负载节点
 ```
 
-HPA 能扩 Pod，但节点不足时副本会 Pending，需要节点池自动扩容兜底。
+## 三、动手 B：把浪费变成动作
 
-5. 检查成本标签覆盖：
+### 第 1 步：下调 requests（要留余量）
 
 ```bash
-kubectl get pods -A -L team -L app -L env
-# 预期：关键标签齐全；缺标签的工作负载回到部署模板补标
+kubectl create deployment tune --image=nginx:1.27-alpine --replicas=1 \
+  --dry-run=client -o yaml > tune.yaml
+python3 - <<'PY'
+import re
+t = open('tune.yaml', encoding='utf-8').read()
+t = t.replace("      containers:\n      - image: nginx:1.27-alpine",
+ "      containers:\n      - image: nginx:1.27-alpine\n        resources:\n          requests: {cpu: 500m, memory: 512Mi}")
+open('tune.yaml','w',encoding='utf-8').write(t)
+PY
+kubectl apply -f tune.yaml
+kubectl set resources deploy/tune --requests=cpu=50m,memory=64Mi
+kubectl get deploy tune -o jsonpath='{.spec.template.spec.containers[0].resources}'; echo
+# 预期：requests 从 500m/512Mi 降到 50m/64Mi，可调度空间变大
 ```
 
-标签齐全后，账单才能按团队与业务聚合复盘。
+| 下调依据 | 做法 |
+| --- | --- |
+| P95 用量 | requests ≈ P95 × 1.2 |
+| 突发型 | requests 低 + limits 高 |
+| 延迟敏感 | 留 1.5 倍余量 |
 
-## 三、判据表
+### 第 2 步：给测试环境缩零
+
+| 环境 | 策略 |
+| --- | --- |
+| 生产 | 常开 + HPA |
+| 预发 | 工作时间开，夜间缩到 0 |
+| 测试 | 按需起（KEDA cron / 手动） |
+| Demo | 用完就删 |
+
+```bash
+kubectl create namespace demo --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n demo create deployment idle --image=nginx:1.27-alpine
+kubectl -n demo scale deploy/idle --replicas=0
+kubectl -n demo get deploy idle
+# 预期：副本 0（夜间/空闲时段的默认做法）
+```
+
+### 第 3 步：治理节奏
+
+| 周期 | 动作 |
+| --- | --- |
+| 每周 | 清理 Completed Pod、无用镜像 |
+| 每月 | 复核 requests 与超配清单 |
+| 每季度 | 容量评审 + 成本复盘 + 缩容决策 |
+
+```bash
+cat > cost-review.md <<'MD'
+# 成本评审（2026-12）
+- 集群 requests 成本：约 4200 元/月
+- 使用率：CPU 18%、内存 34% → 明显超配
+- Top 浪费：shop（requests 12 核，使用 2.1 核）
+- 动作：把 shop 的 requests 从 4 核降到 1 核（P95 0.8 核 ×1.2）
+- 预期节省：约 900 元/月
+- 风险：大促前复核，必要时临时上调
+MD
+head -7 cost-review.md
+# 预期：评审结论可执行
+```
+
+## 四、动手 C：别把成本优化做成事故
+
+### 第 1 步：三条红线
+
+| 红线 | 原因 |
+| --- | --- |
+| 不给核心服务降 requests 到 P99 以下 | 会被限流/驱逐 |
+| 不删来源不明的 PVC | 可能是唯一数据副本 |
+| 不对有状态服务做激进缩容 | 恢复慢、可能丢数据 |
+
+### 第 2 步：变更前的检查
+
+```bash
+cat > safe-change.sh <<'SH'
+#!/usr/bin/env bash
+D="${1:-tune}"
+echo "当前 requests/limits:"
+kubectl get deploy "$D" -o jsonpath='{.spec.template.spec.containers[0].resources}{"\n"}'
+echo "近 1 小时实际用量（usage）:"
+kubectl top pod -l app="$D" 2>/dev/null | head -3
+echo "近 1 小时重启数:"
+kubectl get pods -l app="$D" -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{" "}{end}{"\n"}'
+SH
+chmod +x safe-change.sh && ./safe-change.sh tune
+# 预期：变更前有数据支撑
+```
+
+### 第 3 步：把成本指标纳入监控
+
+| 指标 | 采集 |
+| --- | --- |
+| 每 ns requests 成本 | 定时跑 `charge.py` |
+| 超配 Pod 数 | `overprovision.py` |
+| 僵尸 PVC 数 | 巡检脚本 |
+| 镜像总量 | `crictl images` |
+
+```bash
+echo "原则：先看使用率，再谈单价；先把 requests 调准，再谈买预留实例。"
+# 预期：打印原则
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 节点预留高实际低 | requests 虚高预留过多 | 对照 describe 预留与 top 实际，下调 requests |
-| Pod 频繁被驱逐 | 内存 limits 过低或超配争抢 | 看实际峰值与 limits，核对内存限制 |
-| 副本一直 Pending | 节点资源不足或无匹配节点池 | 查节点可分配量与节点池扩容配置 |
-| HPA 扩容后仍起不来 | 只扩 Pod 未配节点扩容 | 确认节点池自动伸缩有足够余量 |
-| 长期低用量 Pod 占资源 | 业务下线残留或闲置工作负载 | 结合均值峰值确认闲置，清理或缩容 |
-| 成本归不到业务 | 工作负载缺归因标签 | 检查 team/app/env 标签并在模板补齐 |
-| CPU 频繁限流 | requests 或 limits 偏紧 | 看 CPU  throttling 与实际峰值调整 |
-| 大内存规格长期用不满 | 规格超配 | 对照实际内存峰值下调规格与 limits |
+| 账单涨但负载没涨 | 僵尸资源/超配 | `charge.py` + PVC 巡检 |
+| 加不了 Pod | requests 满 | `overprovision.py` |
+| 成本降了但频繁 OOM | requests 降过头 | `kubectl top` + 重启数 |
+| 存储费用高 | 未清理快照/僵尸卷 | `get pvc,pv` |
+| 网络费用高 | 跨区/出网 | 流量监控 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **requests 拍脑袋填高**
-   现象：节点预留很满，实际用量却很低。
-   原因：按经验高估预留，未参考真实峰值。
-   怎么避免：用一段时间的实际峰值定 requests，定期复核下调。
+1. **按峰值拍 requests**
+   现象：使用率 10%，钱白花。
+   怎么避免：P95 × 1.2。
 
-2. **只看实际用量不看预留**
-   现象：以为利用率低就是浪费，忽略已被预留锁住的资源。
-   原因：没区分预留装箱率与实际利用率。
-   怎么避免：describe 看预留、top 看实际，两个比率对照判断。
+2. **一上来买预留实例**
+   现象：先固化浪费。
+   怎么避免：先调准 requests。
 
-3. **只配 HPA 不配节点扩容**
-   现象：负载升高副本扩不上去，卡在 Pending。
-   原因：Pod 扩容后节点池没有可调度资源。
-   怎么避免：HPA 与节点池自动伸缩配套，确认节点余量与扩容策略。
+3. **删 PVC 前不看引用**
+   现象：删掉唯一数据。
+   怎么避免：先查 Pod/备份。
 
-4. **按单时刻快照判断闲置**
-   现象：把低峰期正常业务误删，或漏掉长期闲置负载。
-   原因：未结合峰值与均值观察一段时间。
-   怎么避免：取一段时间的峰值均值，确认长期低用量再清理。
+4. **对所有环境一视同仁**
+   现象：测试环境烧生产级别的钱。
+   怎么避免：分环境策略。
 
-5. **成本标签事后补不全**
-   现象：账单只能看集群总量，归不到团队业务。
-   原因：部署模板未规范打标签，事后补标遗漏。
-   怎么避免：在部署模板固化 team/app/env 标签，上线前校验标签齐全。
+5. **优化不看业务**
+   现象：省了钱，SLA 掉了。
+   怎么避免：红线 + 灰度。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 分得清 requests 预留调度与 limits 上限的作用
-[ ] 知道 CPU 超了限流、内存超了可能被驱逐
-[ ] 会用 kubectl top 看节点与 Pod 实际用量
-[ ] 会用 describe node 看预留 requests 汇总
-[ ] 理解预留装箱率与实际利用率要对照看
-[ ] 知道 HPA 扩 Pod、节点池扩机器是两层
-[ ] 会结合峰值与均值识别闲置与超配
-[ ] 理解成本归因靠 team/app/env 等标签
-[ ] 能区分 CPU 限流与内存驱逐的不同表现
-[ ] 有练习目录，敢在集群里对照预留与实际挑出浪费项
-```
+**要点**
+
+- 成本四块：计算、存储、网络、平台；
+- 三个利用率：请求率、使用率、配比；
+- 超配是最常见的浪费，用 usage/requests 找；
+- 僵尸 PVC、Completed Pod、超大镜像是三大隐形支出；
+- 优化要留红线，别把成本治理做成事故。
+
+**练习**
+
+1. 跑 `charge.py`，写出成本前三的命名空间与原因。
+2. 找一个 usage/requests < 20% 的 Pod 并给出新值。
+3. 清理所有 Completed Pod 并记录释放的资源。
+4. 给测试环境写一个"夜间缩零"的方案。
+5. 写三条成本优化红线。

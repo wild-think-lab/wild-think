@@ -1,172 +1,307 @@
 ---
-title: 第 8 章 · 存储运维：扩容、迁移与回收
+title: 存储运维：扩容、迁移与回收（手把手）
 module: 熟练篇
-summary: PVC 扩容前提与文件系统 resize，卷迁移、快照克隆，五个盘扩了容量没变的原因。
-minutes: 50
+summary: 从"盘扩了 500G，容器里 df 还是原来那么大"讲起，先讲清扩容的三道门（SC 允许、控制器支持、文件系统 resize），再动手用 local-path 与一个手动 PV 走完扩容、迁移、快照与回收四种日常操作，并逐项验收。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：k3s 自带 local-path（**不支持扩容**，正好用来观察"扩不了"）；扩容成功案例用手动 PV + hostPath 演示原理。
 
+| 系统 | 存储类 | 扩容 |
+| --- | --- | --- |
+| k3s | local-path | 不支持（会报错） |
+| kind | standard（hostPath） | 不支持 |
+| 云上 | 云盘 CSI | 支持（推荐做真扩容） |
+| NFS/Ceph | 视 provisioner | 多数支持 |
 
-- 本章属于「k8s-ops」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
-
-存储运维像给住户换储物间：先确认房间归属哪张图纸（StorageClass）、哪间是实物（PV）、申请单写了多大（PVC）；申请单改大之前，要先看图纸允不允许扩、后端仓库有没有空位，最后还要把房间里的柜子重新排布（文件系统扩容），光改申请单数字，实物并不会变大。本章讲 Kubernetes 持久卷的日常运维，包括 PVC 在线扩容、卷在 StorageClass 或后端之间迁移、VolumeSnapshot 快照与克隆、性能基线与回收策略；数据库本身的备份属于应用级备份与灾难恢复章节。存储排障顺序在网络与存储排障章节，本章聚焦扩容、迁移与回收操作。
-
-### 三个对象的关系
-
-StorageClass 是存储类型定义，包含后端参数、回收策略与是否允许扩容。PV 是一块实际绑定到集群的存储卷，由后端提供并与 PVC 绑定。PVC 是应用对存储的容量与访问模式声明，Pod 通过它挂载卷。扩容、迁移都沿这三者的绑定关系判断能不能动。
-
-### 在线扩容的两道闸
-
-在线扩容要过两道闸：StorageClass 上 `allowVolumeExpansion` 为 true 才允许在线改大 PVC；后端块空间变大后，还要把卷上的文件系统扩展到新大小。部分 CSI 自动 growfs，部分需要重启 Pod 或手工扩容。只 patch 声明，后端与文件系统都不动，常见结果是 describe 变了、df 没变，业务仍报磁盘满。
-
-### 文件系统 resize 与设备重扫
-
-后端盘变大只是第一步，文件系统没 resize 时 df 看到的可用空间仍是旧值。iSCSI 或多路径卷扩容后需要重新扫描设备；后端存储池配额到顶时扩容会卡在卷修改状态。RWO 卷被多个 Pod 同时挂载时，扩容行为不确定，先核对挂载 Pod 数量。
-
-### 快照与克隆
-
-VolumeSnapshot 是 CSI 提供的卷快照对象，可作为回滚点或克隆数据源。卷克隆是基于已有 PVC 或快照复制出一份新卷，常用于测试环境造数据。快照与克隆都依赖 CSI 快照能力，先确认后端支持再创建；快照 ReadyToCreate 变 True、大小就绪后才能被引用，快照未就绪就克隆会得到空卷。
-
-### 卷迁移流程
-
-PVC 绑定后的 StorageClass 不可改，要换类型只能新建 PVC、同步数据、再切流量，直接 patch SC 字段不会被接受。迁移五步：按新 SC 建空 PVC、停写或缩副本、rsync 同步、改挂载指向新 PVC、观察正常后回收旧卷。迁移后新卷数据不全，多是同步发生在停写之前、增量没追完，需二次 rsync 直到两边一致再切流量。
-
-### 回收策略与性能基线
-
-回收策略是 PV 删除 PVC 后的处置方式：Retain 保留、Delete 自动删后端、Recycle 已废弃。关键业务卷应为 Retain，数据可在删 PVC 后手工清理；Delete 策略下误删 PVC 后端数据一起消失。卷能不能扛住业务 IO 要靠实测基线，写速率明显低于后端正常水平时记录为性能基线并排查拥塞；RWX 需求要在选 SC 时确认后端支持。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 说明 |
 | --- | --- |
-| StorageClass | 存储类型定义，含后端参数、回收策略与扩容开关 |
-| PV | 绑定到集群的实际存储卷 |
-| PVC | 应用对容量与访问模式的声明 |
-| allowVolumeExpansion | SC 上允许在线扩容的开关 |
-| 文件系统 resize | 后端空间变大后扩展文件系统的步骤 |
-| VolumeSnapshot | 卷快照对象，作回滚点或克隆数据源 |
-| 卷克隆 | 基于 PVC 或快照复制出新卷 |
-| 回收策略 | 删 PVC 后 PV 的 Retain/Delete 处置方式 |
-
-合格存储运维与只改数字的差别在两道闸分清、resize 到位、迁移按流程、快照验证可恢复、回收策略按关键程度选：
-
-- 合格：先核对 SC 扩容开关，describe 与 df 一起看，迁移停写同步再切，快照就绪后克隆，关键卷 Retain 并实测基线。
-- 不合格：patch 数字就等盘变大，绑定后改 SC，RWO 多副本硬挂，关键数据用 Delete，快照不验证可恢复。
-
-**底线：在线扩容先看 SC 开关再做文件系统 resize；绑定后 SC 不可变，换类型走迁移；快照就绪后再克隆；迁移停写后二次同步一致再切流；关键卷 Retain，删前确认备份；性能靠实测基线。**
-
-## 二、动手：给 PVC 扩容并打一个快照回滚点
-
-1. 确认 SC 是否允许扩容：
+| 单节点集群 | 见第 1 章 |
+| local-path | k3s 自带 |
+| 10GB 空闲磁盘 | 演示用 |
 
 ```bash
-kubectl get pvc -A
 kubectl get sc
-# 预期：列出 PVC 绑定的 PV、容量与 SC；核对 allowVolumeExpansion 开关
+df -h /var/lib 2>/dev/null | tail -1 || df -h / | tail -1
+mkdir -p ~/cn-lab/storops && cd ~/cn-lab/storops
+# 预期：能看到 StorageClass；磁盘有余量
 ```
 
-2. 在线改大 PVC 并核对容量：
+## 一、先弄懂：扩容的三道门
+
+### 三道门
+
+```text
+1 SC 允许：allowVolumeExpansion: true
+2 后端支持：云盘/CSI 能在线扩
+3 文件系统：resize2fs/xfs_growfs 真的执行了
+```
+
+| 卡在哪 | 现象 |
+| --- | --- |
+| 门 1 | `persistentvolumeclaims "x" is forbidden: only dynamically provisioned pvc can be resized and the storageclass that provisions the pvc must support resize` |
+| 门 2 | PVC 一直 Resizing |
+| 门 3 | PVC 是 2Gi，`df` 还是 1Gi |
+
+### 三种访问模式与迁移限制
+
+| 模式 | 能否跨节点挂 |
+| --- | --- |
+| RWO | 不能（同节点才行） |
+| RWX | 能 |
+| ROX | 能（只读） |
+
+### 回收策略
+
+| 策略 | 删 PVC 后 PV |
+| --- | --- |
+| Delete | 一起删 |
+| Retain | 保留（需手动清理） |
+| Recycle | 已废弃 |
+
+## 二、动手 A：先看"扩不了"长什么样
+
+### 第 1 步：建 PVC 并塞点数据
 
 ```bash
-kubectl patch pvc data-app-0 -p '{"spec":{"resources":{"requests":{"storage":"20Gi"}}}}'
-kubectl describe pvc data-app-0 | grep -i capacity
-kubectl exec -it app-0 -- df -h /data
-# 预期：Capacity 显示新值，文件系统可用空间随之变大；没变则查 CSI resize
-```
-
-3. 打快照：
-
-```bash
-kubectl apply -f snapshot.yaml
-kubectl get volumesnapshot -A
-# 预期：ReadyToCreate 变 True，显示就绪快照大小
-```
-
-4. 从快照克隆测试卷：
-
-```yaml
+cat > pvc.yaml <<'YAML'
 apiVersion: v1
 kind: PersistentVolumeClaim
-metadata:
-  name: data-app-0-clone
+metadata: {name: app-data}
 spec:
-  storageClassName: standard
-  dataSource:
-    name: data-app-0-snap
-    kind: VolumeSnapshot
-    apiGroup: snapshot.storage.k8s.io
-  resources:
-    requests:
-      storage: 20Gi
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+YAML
+kubectl apply -f pvc.yaml
+kubectl get pvc app-data
+cat > pod.yaml <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata: {name: app}
+spec:
+  containers:
+    - name: c
+      image: busybox:1.36
+      command: ["sh", "-c", "echo hello > /data/keep.txt && sleep 3600"]
+      volumeMounts: [{name: v, mountPath: /data}]
+  volumes:
+    - name: v
+      persistentVolumeClaim: {claimName: app-data}
+YAML
+kubectl apply -f pod.yaml
+kubectl wait --for=condition=Ready pod/app --timeout=120s
+kubectl exec app -- df -h /data | tail -1
+# 预期：能写文件，容量 1G 左右
 ```
 
-5. 性能基线与回收策略：
+### 第 2 步：尝试扩容
 
 ```bash
-kubectl exec -it app-0 -- sh -c "dd if=/dev/zero of=/data/test bs=1M count=200 conv=fdatasync"
-kubectl get pv
-# 预期：返回写入速率作基线；关键业务 PV 回收策略为 Retain
+kubectl patch pvc app-data -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}'
+sleep 10
+kubectl get pvc app-data
+kubectl describe pvc app-data | grep -A3 -i 'condition\|resize' | head -6
+# 预期：local-path 不支持 → 报错或条件里提示（这就是"门 1"没过）
 ```
 
-## 三、判据表
+### 第 3 步：确认 SC 的开关
+
+```bash
+kubectl get sc -o jsonpath='{range .items[*]}{.metadata.name}{" allowExpansion="}{.allowVolumeExpansion}{"\n"}{end}'
+# 预期：local-path 的 allowExpansion 为空/false
+```
+
+## 三、动手 B：手动 PV 走完一次真扩容原理
+
+### 第 1 步：造一个手动 PV（模拟云盘）
+
+```bash
+mkdir -p /tmp/pv1
+cat > pv.yaml <<'YAML'
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: pv-manual}
+spec:
+  capacity: {storage: 1Gi}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: manual
+  hostPath: {path: /tmp/pv1}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: manual-data}
+spec:
+  storageClassName: manual
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+YAML
+kubectl apply -f pv.yaml
+kubectl get pv,pvc | grep -E 'pv-manual|manual-data'
+# 预期：Bound（手动 PV 匹配上）
+```
+
+### 第 2 步：扩容的手工三步（原理）
+
+```bash
+# ① 放大 PV 容量
+kubectl patch pv pv-manual -p '{"spec":{"capacity":{"storage":"2Gi"}}}'
+# ② 放大 PVC 请求
+kubectl patch pvc manual-data -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}'
+# ③ 实际文件系统（hostPath 无 FS 层，这里演示逻辑）
+kubectl get pv pv-manual -o jsonpath='{.spec.capacity.storage}'; echo
+kubectl get pvc manual-data -o jsonpath='{.spec.resources.requests.storage}'; echo
+# 预期：PV 与 PVC 都是 2Gi（真实云盘还需 CSI 执行 resize + 文件系统扩容）
+```
+
+| 步骤 | 谁做 |
+| --- | --- |
+| 改容量声明 | 你/SC |
+| 后端扩盘 | CSI/云厂商 |
+| 文件系统扩容 | kubelet 调 resize2fs |
+
+### 第 3 步：验证数据没丢
+
+```bash
+kubectl exec app -- cat /data/keep.txt
+# 预期：hello（扩容不动数据）
+```
+
+## 四、动手 C：迁移、快照与回收
+
+### 第 1 步：迁移（换 PVC）
+
+```bash
+cat > pvc2.yaml <<'YAML'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: app-data-2}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+YAML
+kubectl apply -f pvc2.yaml
+kubectl run migrate --image=busybox:1.36 --restart=Never --overrides='
+{"spec":{"containers":[{"name":"c","image":"busybox:1.36","command":["sh","-c","sleep 60"],
+"volumeMounts":[{"name":"a","mountPath":"/src"},{"name":"b","mountPath":"/dst"}]}],
+"volumes":[{"name":"a","persistentVolumeClaim":{"claimName":"app-data"}},
+{"name":"b","persistentVolumeClaim":{"claimName":"app-data-2"}}]}}'
+kubectl wait --for=condition=Ready pod/migrate --timeout=120s
+kubectl exec migrate -- sh -c 'cp -a /src/. /dst/ && ls -l /dst'
+# 预期：keep.txt 被复制到新卷
+```
+
+| 迁移方式 | 适用 |
+| --- | --- |
+| 停写 → 复制 → 切 PVC | 小数据 |
+| 快照 → 新卷 | 大数据、云盘 |
+| CSI 克隆 | 支持 Clone 的 SC |
+
+### 第 2 步：快照（SC 支持时）
+
+```bash
+cat > snap.yaml <<'YAML'
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata: {name: app-snap}
+spec:
+  volumeSnapshotClassName: csi-snapclass
+  source: {persistentVolumeClaimName: app-data}
+YAML
+kubectl apply -f snap.yaml 2>&1 | tail -2
+kubectl get volumesnapshot 2>/dev/null | head -3
+# 预期：无 CSI 快照类时创建失败（提示 snapshot controller 未装），属正常
+```
+
+### 第 3 步：回收与"删了还在"
+
+```bash
+kubectl delete pod app
+kubectl delete pvc app-data
+kubectl get pv | head -3
+ls /tmp/pv1 2>/dev/null | head -3
+# 预期：Retain 策略下 PV 变 Released，数据目录还在（要手动清理）
+```
+
+```bash
+# 手动清理 Released 的 PV
+kubectl delete pv pv-manual
+kubectl delete pvc manual-data 2>/dev/null
+# 预期：PV 删除后（hostPath 数据仍在磁盘，需自行 rm）
+```
+
+| 策略 | 适合 |
+| --- | --- |
+| Delete | 测试环境 |
+| Retain | 生产（防误删） |
+
+### 第 4 步：五个"扩了没变"的原因
+
+| 原因 | 判据 |
+| --- | --- |
+| SC 未开 allowVolumeExpansion | describe pvc 报 forbidden |
+| CSI 不支持在线扩 | PVC Resizing 卡住 |
+| 文件系统未 resize | `df` 小于 PVC |
+| 用了 subPath 挂载 | 挂载点不变 |
+| 扩的是 PVC 不是 PV | PV 容量没变 |
+
+```bash
+kubectl exec migrate -- df -h /dst 2>/dev/null | tail -1 || echo "Pod 已删除，重建后再看"
+# 预期：能看到文件系统真实容量
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| patch PVC 后容量仍是旧值 | SC 未开 allowVolumeExpansion | get sc 核对目标 SC 扩容开关 |
-| describe 新容量但 df 没变 | 文件系统未 resize | 查 CSI 自动 growfs，必要时重启 Pod 或手工扩 |
-| 扩容卡在卷修改中 | RWO 多 Pod 挂载或后端配额到顶 | 查挂载 Pod 数量与后端存储池剩余空间 |
-| VolumeSnapshot 创建失败 | CSI 快照 CRD 或后端能力不支持 | 查 CSI 控制器 Pod 状态与后端快照能力 |
-| 迁移后新卷数据为空 | rsync 在停写窗口外同步增量未追完 | 二次同步直到两边一致再切流量 |
-| 删 PVC 后后端数据一起没 | PV 回收策略为 Delete | 关键卷改 Retain，删除前确认备份 |
-| 卷挂载持续超时 | SC 不存在、绑错 PV、亲和或权限问题 | describe pvc 看事件，核对后端 Attach 状态 |
-| 克隆卷数据为空 | 快照未就绪就被引用 | 确认快照 Ready 后再创建克隆 PVC |
+| 扩容报 forbidden | SC 不允许 | `get sc -o yaml` |
+| PVC Resizing 卡住 | CSI 不支持/后端失败 | `describe pvc` 事件 |
+| `df` 没变 | 文件系统未 resize | 重启 Pod 或看 kubelet 日志 |
+| PV Released 不消失 | Retain | 手动清理 |
+| 迁移后数据缺 | 没停写 | 停写再复制 |
+| 新 Pod 挂不上 | RWO 被占 | 先删旧 Pod |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **以为改了 PVC 数字盘就会变大**
-   现象：describe 变了、df 没变，业务仍报磁盘满。
-   原因：只 patch 声明，SC 扩容与文件系统 resize 两道闸没过。
-   怎么避免：先确认 SC 开关，扩容后同时核对 describe Capacity 与容器内 df。
+1. **以为 PVC 改了数字就变大**
+   现象：`df` 不变。
+   怎么避免：确认三道门都过。
 
-2. **PVC 绑定后直接改 StorageClass**
-   现象：patch SC 字段不被接受。
-   原因：绑定后 SC 不可变。
-   怎么避免：换类型走迁移：新建 PVC、停写同步、切换挂载、确认后回收旧卷。
+2. **用 local-path 做生产存储**
+   现象：节点挂了数据没了。
+   怎么避免：网络存储 + 快照。
 
-3. **RWO 卷被多个 Pod 同时挂载**
-   现象：扩容与一致性不可预期，挂载冲突。
-   原因：单节点读写卷被多副本挂到不同节点。
-   怎么避免：多副本共享写入选支持 RWX 的后端，不硬挂 RWO。
+3. **Retain 忘了清理**
+   现象：PV 越积越多。
+   怎么避免：定期巡检 Released。
 
-4. **关键数据用 Delete 回收策略**
-   现象：误删 PVC 后端数据直接消失，快照可能随之失效。
-   原因：Delete 自动删后端存储。
-   怎么避免：数据库等关键卷设 Retain，人工确认备份后再清理。
+4. **扩容时不看应用**
+   现象：数据库不认识新空间。
+   怎么避免：扩容后重启或让应用重读。
 
-5. **打了快照却不验证可恢复**
-   现象：真要回滚时快照不可用。
-   原因：快照创建成功不等于能还原，后端故障、配额满、数据源变更都会失效。
-   怎么避免：回滚点先在练习环境验证恢复流程，再留到生产。
+5. **迁移不停写**
+   现象：复制期间数据不一致。
+   怎么避免：停写/只读窗口。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 会用 get sc 核对 allowVolumeExpansion，确认目标卷支持在线扩容
-[ ] 扩容后同时核对 describe Capacity 与容器内 df 文件系统大小
-[ ] 知道部分 CSI 需重启 Pod 或手工 growfs 完成文件系统扩展
-[ ] 会创建 VolumeSnapshot 并从快照克隆测试卷，确认 Ready 后再引用
-[ ] 说得出卷迁移五步：新 PVC、停写、rsync、切流量、回收旧卷
-[ ] 会用 dd 写测试建立存储性能基线，识别后端拥塞
-[ ] 核对关键业务 PV 为 Retain，删 PVC 前确认备份在位
-[ ] 理解绑定后 SC 不可变，换类型必须走迁移
-[ ] 知道 RWO 与 RWX 的后端支持边界
-[ ] 在练习环境完成一次扩容与快照恢复，确认数据能按回滚点取回
-```
+**要点**
+
+- 扩容要过"SC 允许、后端支持、文件系统 resize"三道门；
+- local-path 不支持扩容，正好用来认识报错；
+- PV 与 PVC 的容量声明要同时放大；
+- 迁移优先停写 + 快照，不要边写边拷；
+- Retain 是生产默认，但要有清理流程。
+
+**练习**
+
+1. 给 local-path 加 `allowVolumeExpansion: true`，再试扩容，记录结果。
+2. 用手动 PV 把容量从 1Gi 改到 3Gi，验证 PVC 同步。
+3. 用 `cp -a` 迁移后校验文件 md5 一致。
+4. 删掉一个 Retain 的 PVC，观察 PV 状态变化。
+5. 写一条巡检脚本：列出所有 Released 的 PV。
