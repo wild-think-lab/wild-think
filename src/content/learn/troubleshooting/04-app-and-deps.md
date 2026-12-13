@@ -1,173 +1,441 @@
 ---
-title: 应用与依赖层排错：日志、线程、数据库
+title: 应用与依赖层排错：日志、线程、数据库（手把手）
 module: 入门篇
-summary: 区分应用自己慢还是下游拖慢，从日志、线程栈、连接池与下游超时四个角度逐项定位问题归属。
-minutes: 26
+summary: 从"接口 P99 突然 3 秒，服务自己说没毛病"讲起，先讲清"应用自己慢还是下游拖慢"的切分方法，再动手复现四类应用侧问题：线程卡死、连接池耗尽、慢 SQL、下游超时，每类都给一条定位命令与判据。
+minutes: 180
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：全章 Python 标准库 + `sqlite3`，**不需要真实 MySQL**；D 节给 MySQL 侧的对照命令。
 
-
-- 本章属于「troubleshooting」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-**生活类比**：餐厅出餐慢，要先分清是后厨炒菜慢，还是等买菜、等隔壁窗口传菜。应用层排错就是把服务慢拆成两段：应用自身代码与线程，以及数据库、缓存、第三方接口等下游依赖。
-
-**应用日志**：程序运行留下的记录，包含错误类型、耗时与请求标识；结构化日志带字段，便于按条件检索。**线程与协程**：程序执行任务的最小单位；线程全部卡在等待上，进程仍存活却不产出结果。**连接池**：预先建好复用的下游连接集合，避免每次重新建连；池满后新请求只能排队。**下游超时**：调用外部依赖约定的最长等待时间；没设超时，依赖卡住就会把应用线程一起拖住。
-
-**排错证据链**按顺序走：错误日志（出了什么错、哪类错刷屏）→ 线程栈（线程卡在运行、等待还是锁上）→ 连接池（连接借没借光、归还是否正常）→ 下游超时（依赖是否响应、重试是否放大）。证据链断在哪一层，问题就归属在哪一层，跳过中间环节直接改代码，容易改错地方。
-
-常见四类问题，先记住各自的现场特征：
-
-| 类别 | 现场特征 | 归属层 |
+| 系统 | python3 | 说明 |
 | --- | --- | --- |
-| 线程池打满 | 工作线程全被占用，新任务排队，接口变慢 | 应用自身 |
-| 连接池耗尽 | 池内连接全被借走未归还，请求等连接 | 应用与下游之间 |
-| 慢 SQL | 单条查询耗时长，占住连接与线程 | 数据库 |
-| 下游重试风暴 | 下游抖动，重试无上限无退避，流量放大数倍 | 下游与调用编排 |
+| Rocky 9/8 | 自带 | 推荐 |
+| CentOS 7 | `yum install -y python3` | 可用 |
+| Ubuntu/Debian | 自带 | 推荐 |
 
-状态码反推归属：499 客户端先放弃，502 网关连不上后端进程，503 后端过载被摘除，504 后端处理超时，500 应用自身异常，429 被限流。
+### 需要什么
 
-一条合格排查与一条不合格排查，差别在归属是否分清：
-
-- 合格：先看线程栈等待位置与下游耗时，确认线程在等数据库返回，再去查慢 SQL。
-- 不合格：接口一慢就反复优化本侧代码，下游数据库和第三方一直没查。
-
-**底线：归属没分清之前不动代码；先沿证据链把问题落到具体一层，再谈优化。**
-
-## 二、动手：从日志到线程栈再到依赖调用
-
-**第一组：读日志，先归类错误。**
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 实验 |
+| sqlite3 | Python 内置 |
+| 端口 | 8601 |
 
 ```bash
-$ journalctl -u <app> --since "10 min ago" -p err
-Dec 03 10:12:01 app[8123]: ERROR timeout waiting for db connection
-Dec 03 10:12:04 app[8123]: ERROR timeout waiting for db connection
-Dec 03 10:12:09 app[8123]: ERROR timeout waiting for db connection
+python3 -V; python3 -c "import sqlite3; print(sqlite3.sqlite_version)"
+mkdir -p ~/cn-lab/ts4 && cd ~/cn-lab/ts4
+# 预期：Python 3.9+；sqlite 版本可见
 ```
 
-预期：按时间窗取出最近错误；同一类错误刷屏指向单个根因，多种错误混杂更可能是过载或资源不足引发的连锁失败；能用请求标识串起跨服务日志。
+## 一、先弄懂：先切分"谁的锅"
 
-**第二组：看线程栈，判断卡在哪。**
+### 三步切分
+
+| 步 | 问题 | 手段 |
+| --- | --- | --- |
+| 1 | 是本服务慢还是调用慢 | 埋点分段计时 |
+| 2 | 是等下游还是自己算 | 线程栈 / 火焰图 |
+| 3 | 下游哪一类慢 | 连接池 / 慢查询 / 网络 |
+
+### 四类症状对照
+
+| 症状 | 典型原因 | 证据 |
+| --- | --- | --- |
+| 线程数涨满、CPU 低 | 全部阻塞在 IO/锁 | 线程栈同一位置 |
+| 连接池等待时间长 | 池太小/连接泄漏 | 池指标 + 未归还栈 |
+| 单条 SQL 慢 | 缺索引/数据量大 | 慢查询日志 + EXPLAIN |
+| 下游超时 | 依赖抖动/超时设置不合理 | 依赖侧 P99 |
+
+### 分段计时模板
+
+```text
+总耗时 = 排队 + 自身计算 + 下游调用 + 序列化
+只要四段都测了，就不用猜
+```
+
+## 二、动手 A：分段计时，先定位到"哪一段"
+
+### 第 1 步：写一个带分段的接口
 
 ```bash
-$ jstack <pid> | grep -A 20 "http-nio"
-"http-nio-8080-exec-3" #45 daemon prio=5 os_prio=0
-   java.lang.Thread.State: WAITING (parking)
-    at jdk.internal.misc.Unsafe.park
-    - parking to wait for 0x00000007
-    at java.util.concurrent.locks.LockSupport.park
-    at org.apache.tomcat.util.net.NioEndpoint$SocketProcessor.doRun
+cat > app.py <<'PY'
+import json, time, threading, sqlite3, random
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DB = 'shop.db'
+MODE = {'slow_sql': False, 'slow_downstream': False, 'leak': False}
+LOCK = threading.Lock()
+
+def init_db():
+    con = sqlite3.connect(DB)
+    con.execute('CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, user TEXT, amount INT)')
+    if con.execute('SELECT COUNT(*) FROM orders').fetchone()[0] == 0:
+        con.executemany('INSERT INTO orders(user, amount) VALUES(?,?)',
+                        [(f'user{i}', random.randint(1, 999)) for i in range(5000)])
+    con.commit(); con.close()
+
+def query():
+    con = sqlite3.connect(DB, timeout=2)
+    try:
+        if MODE['slow_sql']:
+            # 故意全表扫描 + 排序，制造慢查询
+            return con.execute('SELECT * FROM orders ORDER BY amount DESC LIMIT 10').fetchall()
+        return con.execute('SELECT * FROM orders WHERE id = ?', (random.randint(1, 5000),)).fetchall()
+    finally:
+        if not MODE['leak']:
+            con.close()
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith('/mode'):
+            for k in MODE:
+                if k in self.path:
+                    MODE[k] = 'on' in self.path
+            body = json.dumps(MODE).encode()
+            self.send_response(200); self.send_header('Content-Length', str(len(body)))
+            self.end_headers(); self.wfile.write(body); return
+
+        t0 = time.time()
+        t_queue = 0.0
+        rows = query()
+        t_db = time.time() - t0
+        t_down = 0.0
+        if MODE['slow_downstream']:
+            t1 = time.time(); time.sleep(1.2); t_down = time.time() - t1
+        total = time.time() - t0
+        body = json.dumps({'db_ms': round(t_db*1000), 'down_ms': round(t_down*1000),
+                           'total_ms': round(total*1000), 'rows': len(rows)}).encode()
+        self.send_response(200); self.send_header('Content-Length', str(len(body)))
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+
+init_db()
+ThreadingHTTPServer(('127.0.0.1', 8601), H).serve_forever()
+PY
+python3 app.py &
+sleep 1
+curl -s http://127.0.0.1:8601/ ; echo
+# 预期：返回 db_ms 很小、total_ms 很小
 ```
 
-预期：大量线程阻塞在同一把锁上，是锁竞争或死锁；大量线程停在同一个下游读取等待上，是依赖不响应；线程处于运行态且 CPU 高，是在重复计算或死循环。
-
-**第三组：查连接池与下游连接。**
+### 第 2 步：分别打开三种"慢"
 
 ```bash
-$ ss -s
-Total: 128 (kernel 150)
-TCP:   96 (estab 72, closed 12, orphaned 3, timewait 9)
+echo "--- 慢 SQL ---"; curl -s 'http://127.0.0.1:8601/mode?slow_sql=on' >/dev/null; curl -s http://127.0.0.1:8601/; echo
+curl -s 'http://127.0.0.1:8601/mode?slow_sql=off' >/dev/null
+echo "--- 慢下游 ---"; curl -s 'http://127.0.0.1:8601/mode?slow_downstream=on' >/dev/null; curl -s http://127.0.0.1:8601/; echo
+curl -s 'http://127.0.0.1:8601/mode?slow_downstream=off' >/dev/null
+# 预期：慢 SQL 时 db_ms 大；慢下游时 down_ms≈1200，db_ms 正常
 ```
 
-预期：`ss -s` 给出连接总数与状态分布；应用排队但日志无明显报错、数据库连接数偏高而请求量不高，优先怀疑连接池打满；总连接数应控制在数据库连接上限的八成以内。
+| 分段结果 | 结论 |
+| --- | --- |
+| db_ms 大 | 数据库/查询 |
+| down_ms 大 | 下游服务 |
+| 两者都小但 total 大 | 排队/序列化/GC |
+| 只有高并发时才慢 | 池/线程/锁 |
 
-**第四组：查数据库里正在跑的语句。**
-
-MySQL：
+### 第 3 步：看"线程都在哪"
 
 ```bash
-$ mysql -e "show processlist;"
-+----+------+------+----------+---------+------+-------+------------------+
-| Id | User | Host | db       | Command | Time | State | Info             |
-+----+------+------+----------+---------+------+-------+------------------+
-| 88 | app  | ...  | order_db | Query   |  120 | Sending data | select ... |
-+----+------+------+----------+---------+------+-------+------------------+
+cat > threads.py <<'PY'
+import threading, time, sys
+
+def io_wait():
+    time.sleep(30)
+
+def lock_wait(lock):
+    with lock:
+        time.sleep(30)
+
+lock = threading.Lock()
+ts = [threading.Thread(target=io_wait, daemon=True) for _ in range(3)]
+ts += [threading.Thread(target=lock_wait, args=(lock,), daemon=True) for _ in range(2)]
+for t in ts: t.start()
+time.sleep(0.5)
+
+print(f'线程数 {threading.active_count()}')
+frames = sys._current_frames()
+for t in ts:
+    f = frames.get(t.ident)
+    if f:
+        # 取最内层调用
+        while f.f_back:
+            f = f.f_back
+        print(f'{t.name:<16} 卡在 {f.f_code.co_filename.split("/")[-1]}:{f.f_lineno} {f.f_code.co_name}')
+PY
+python3 threads.py
+# 预期：多数卡在 time.sleep（io_wait/lock_wait），说明是阻塞型
 ```
 
-PostgreSQL：
+| 栈特征 | 结论 |
+| --- | --- |
+| 大量卡在 socket read | 等下游 |
+| 大量卡在 lock acquire | 锁竞争 |
+| 大量卡在 CPU 函数 | 计算密集 |
+| 线程数持续涨 | 泄漏/无池化 |
 
-```sql
-SELECT pid, state, now() - query_start AS dur, query
-FROM pg_stat_activity
-WHERE state <> 'idle'
-ORDER BY dur DESC;
-```
+## 三、动手 B：连接池耗尽与泄漏
 
-预期：能看到耗时长的会话与正在执行的语句；`Time` 或 `dur` 明显偏大的那条就是慢 SQL，再拿语句去看执行计划。
-
-**第五组：核对下游超时与重试。**
+### 第 1 步：用信号量模拟池
 
 ```bash
-$ curl -v http://<下游接口>/health
-* Connected to downstream (10.0.0.8) port 8080
-< HTTP/1.1 200 OK
-* Connection #0 to host downstream left intact
+cat > pool.py <<'PY'
+import threading, time, random
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+POOL = threading.Semaphore(4)
+STATS = {'wait_ms': [], 'timeout': 0, 'inflight': 0}
+LEAK = {'on': False}
+
+def get_conn():
+    t0 = time.time()
+    ok = POOL.acquire(timeout=0.5)
+    STATS['wait_ms'].append((time.time() - t0) * 1000)
+    return ok
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/stats':
+            waits = STATS['wait_ms'][-50:]
+            body = (f"inflight={STATS['inflight']} timeout={STATS['timeout']} "
+                    f"avg_wait={sum(waits)/len(waits) if waits else 0:.1f}ms\n").encode()
+            self.send_response(200); self.send_header('Content-Length', str(len(body)))
+            self.end_headers(); self.wfile.write(body); return
+        if self.path == '/leak?on':
+            LEAK['on'] = True
+        STATS['inflight'] += 1
+        if not get_conn():
+            STATS['timeout'] += 1; STATS['inflight'] -= 1
+            self.send_response(503); self.end_headers(); return
+        try:
+            time.sleep(0.3)                    # 模拟查询
+            if not LEAK['on']:
+                POOL.release()                 # 正常归还
+        finally:
+            STATS['inflight'] -= 1
+        body = b'ok'
+        self.send_response(200); self.send_header('Content-Length', '2')
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+
+ThreadingHTTPServer(('127.0.0.1', 8602), H).serve_forever()
+PY
+python3 pool.py &
+sleep 1
+curl -s http://127.0.0.1:8602/stats
+# 预期：inflight=0
 ```
 
-预期：下游调用能看到连接与响应各阶段；无超时配置时会一直挂住，重试无上限无退避会在抖动时放大流量，写请求重试还需幂等标识防重复下单。
+### 第 2 步：打满池并观察等待
 
-**演练要求**：先用状态码初步反推归属层；日志按时间窗统计错误类型分布；线程栈看过阻塞、等待与运行态；连接总数与数据库上限做过核算；所有下游调用都核对过超时与重试配置。
+```bash
+cat > pressure.py <<'PY'
+import concurrent.futures, urllib.request, collections, sys
 
-## 三、判据表
+def one(_):
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:8602/', timeout=3) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return 'ERR'
 
-**怎么读这张表**：左边是现场看到的症状，中间是最可能的原因，右边是先看什么。
+with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+    print(collections.Counter(ex.map(one, range(100))))
+PY
+python3 pressure.py
+curl -s http://127.0.0.1:8602/stats
+# 预期：大量 503；avg_wait 接近 500ms（等池超时）
+```
+
+| 指标 | 判读 |
+| --- | --- |
+| avg_wait 高 | 池太小或占用久 |
+| timeout 多 | 等不到连接 |
+| inflight 长期满 | 泄漏或慢查询 |
+
+### 第 3 步：造泄漏，看"永不归还"
+
+```bash
+python3 pool.py >/dev/null 2>&1 &   # 确保在跑
+curl -s 'http://127.0.0.1:8602/leak?on' >/dev/null
+python3 pressure.py
+curl -s http://127.0.0.1:8602/stats
+# 预期：第一轮后池被占死不还；后续全 503，inflight 回落但无可用连接
+```
+
+> 真实环境查泄漏：连接数持续增长且不随流量下降；看 `SHOW PROCESSLIST` 里 Sleep 很久的连接。
+
+### 第 4 步：修复方式（三选一或组合）
+
+| 手段 | 说明 |
+| --- | --- |
+| 用上下文管理器保证归还 | 根治 |
+| 设连接最大存活时间 | 兜底 |
+| 池大小按并发公式 | 防打满 |
+
+```bash
+cat > fix_pool.py <<'PY'
+import contextlib
+
+class Pool:
+    def __init__(self, n):
+        import threading
+        self.sem = threading.Semaphore(n)
+    @contextlib.contextmanager
+    def conn(self):
+        ok = self.sem.acquire(timeout=0.5)
+        if not ok:
+            raise TimeoutError('pool exhausted')
+        try:
+            yield object()
+        finally:
+            self.sem.release()          # 无论异常都归还
+
+p = Pool(2)
+with p.conn() as c:
+    print('拿到连接', c)
+print('已归还，信号量可用数正常')
+PY
+python3 fix_pool.py
+# 预期：异常路径也能归还
+```
+
+## 四、动手 C：慢 SQL 与下游超时
+
+### 第 1 步：用 EXPLAIN 看执行计划（sqlite 版）
+
+```bash
+python3 - <<'PY'
+import sqlite3, time
+con = sqlite3.connect('shop.db')
+
+def timed(sql, params=()):
+    t0 = time.time()
+    rows = con.execute(sql, params).fetchall()
+    return (time.time()-t0)*1000, len(rows)
+
+ms1, n1 = timed('SELECT * FROM orders WHERE id = ?', (2500,))
+ms2, n2 = timed('SELECT * FROM orders ORDER BY amount DESC LIMIT 10')
+print(f'主键查 {ms1:.2f}ms {n1} 行；全表排序 {ms2:.2f}ms {n2} 行')
+
+for sql in ('SELECT * FROM orders WHERE id = 2500',
+            'SELECT * FROM orders ORDER BY amount DESC LIMIT 10'):
+    print('\nEXPLAIN:', sql)
+    for r in con.execute('EXPLAIN QUERY PLAN ' + sql):
+        print('  ', r)
+PY
+# 预期：主键查走 INTEGER PRIMARY KEY；排序查询出现 SCAN + USE TEMP B-TREE
+```
+
+| 执行计划关键词 | 含义 |
+| --- | --- |
+| SEARCH ... USING INDEX | 走索引，好 |
+| SCAN table | 全表扫 |
+| USE TEMP B-TREE | 额外排序 |
+| 预估行数巨大 | 需要限制范围 |
+
+### 第 2 步：加索引看差异
+
+```bash
+python3 - <<'PY'
+import sqlite3, time
+con = sqlite3.connect('shop.db')
+def t(sql):
+    t0=time.time(); con.execute(sql).fetchall(); return (time.time()-t0)*1000
+before = t('SELECT * FROM orders ORDER BY amount DESC LIMIT 10')
+con.execute('CREATE INDEX IF NOT EXISTS idx_amount ON orders(amount)'); con.commit()
+after = t('SELECT * FROM orders ORDER BY amount DESC LIMIT 10')
+print(f'加索引前 {before:.2f}ms → 后 {after:.2f}ms')
+for r in con.execute('EXPLAIN QUERY PLAN SELECT * FROM orders ORDER BY amount DESC LIMIT 10'):
+    print(' ', r)
+PY
+# 预期：耗时下降，计划改为走索引
+```
+
+> MySQL 对照：`EXPLAIN SELECT ...`、`SHOW INDEX FROM t`、`SHOW PROCESSLIST` 看长事务；慢查询日志 `slow_query_log=ON, long_query_time=1`。
+
+### 第 3 步：下游超时的正确姿势
+
+| 设置 | 错误做法 | 正确做法 |
+| --- | --- | --- |
+| 超时 | 不设/设 30s | 按 P99 设（如 800ms） |
+| 重试 | 无限重试 | 1–2 次 + 退避 |
+| 熔断 | 无 | 连续失败即断开 |
+| 降级 | 无 | 返回缓存/默认值 |
+
+```bash
+cat > timeout_demo.py <<'PY'
+import time, urllib.request, socket
+
+def call(url, timeout):
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return 'OK', (time.time()-t0)*1000
+    except (socket.timeout, urllib.error.URLError) as e:
+        return f'FAIL({type(e).__name__})', (time.time()-t0)*1000
+
+# 下游故意慢 1.2s，客户端超时 0.8s
+print(call('http://127.0.0.1:8601/', 0.5))
+print('结论：超时必须小于上游给你的时间预算，并留重试余量')
+PY
+python3 timeout_demo.py
+# 预期：超时在 500ms 左右返回 FAIL，而不是等 1.2s
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 网关返回 502 | 后端进程不在、崩溃或连接被拒 | 进程状态、端口监听与最近错误日志 |
-| 网关返回 504 | 后端处理超时，多为下游拖慢 | 应用日志中的下游调用耗时 |
-| 499 占比偏高 | 应用响应太慢，用户先放弃 | 接口首字节耗时与排队长度 |
-| 日志同一错误反复刷屏 | 单点依赖故障引发连锁失败 | 该错误对应的下游依赖状态 |
-| 大量线程等待同一读取点 | 下游依赖不响应拖住线程 | 线程栈等待位置与超时配置 |
-| 连接排队但日志无报错 | 连接池打满或数据库连接上限不足 | 连接数、池配置与运行连接数 |
-| 单条 SQL 占住连接几十秒 | 慢 SQL 缺索引或扫描范围过大 | processlist / pg_stat_activity 长耗时语句 |
-| 下游一抖动，应用请求量翻几倍 | 重试无上限、无退避 | 同一请求重试次数与重试间隔 |
+| CPU 低但响应慢 | 阻塞在 IO/锁 | 线程栈 |
+| 线程数持续增长 | 无池化/泄漏 | 线程数与栈 |
+| 长尾延迟 | 连接池等待 | avg_wait |
+| 单接口慢其余正常 | 慢 SQL/缺索引 | EXPLAIN |
+| 下游抖动放大 | 无超时/重试风暴 | 超时与重试配置 |
+| 内存涨但无 OOM | 缓存无上限 | 缓存大小 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把下游慢当成应用代码慢**
-   现象：接口耗时高，反复优化本侧代码，下游数据库或第三方一直没查。
-   原因：线程多数时间在等下游返回，本侧并无重计算。
-   怎么避免：先看线程栈等待位置与下游耗时，归属清楚再优化。
+1. **只看总耗时**
+   现象：永远定位不到段。
+   怎么避免：分段计时。
 
-2. **依赖调用不设超时**
-   现象：下游偶发卡住，应用线程跟着全部挂住，随后雪崩。
-   原因：没有约定最长等待时间，线程被无限期占用。
-   怎么避免：连接与读取阶段分别设超时，超时后快速失败并降级。
+2. **连接不归还**
+   现象：跑一段时间后全 503。
+   怎么避免：上下文管理器。
 
-3. **重试没有上限和退避**
-   现象：下游抖动一次，应用反复重试，流量放大数倍，下游更抖。
-   原因：重试无上限、无退避，把小故障推成雪崩。
-   怎么避免：重试控制在少量次数内，按指数退避加随机间隔，并配熔断。
+3. **超时设得比上游还长**
+   现象：上游已放弃，下游还在跑。
+   怎么避免：逐层递减。
 
-4. **连接池配置超过数据库上限**
-   现象：多实例上线后数据库报连接数耗尽，接口排队失败。
-   原因：单实例池大小乘以实例数超过总连接数。
-   怎么避免：总连接数按上限八成反推，再分配到各实例与池。
+4. **重试不带退避**
+   现象：故障时流量翻倍。
+   怎么避免：指数退避 + 熔断。
 
-5. **写请求重试不带幂等标识**
-   现象：下单或扣款超时后重试，产生重复订单或扣款。
-   原因：写操作重复执行不抵消，没有唯一标识去重。
-   怎么避免：写请求携带唯一标识，服务端按标识去重后执行。
+5. **加索引不看写放大**
+   现象：读快了写慢了。
+   怎么避免：评估写入量。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 已用状态码初步反推故障归属层
-[ ] 日志按时间窗检索过，并统计过错误类型分布
-[ ] 能用请求标识串起同一笔请求的跨服务日志
-[ ] 已抓线程栈看过阻塞、等待与运行态
-[ ] 长耗时 SQL 在 processlist 或 pg_stat_activity 里定位到
-[ ] 连接总数量与数据库连接上限做过核算
-[ ] 所有下游调用都配置了连接与读取超时
-[ ] 重试有次数上限、退避间隔与熔断保护
-[ ] 写请求重试携带幂等标识，服务端可去重
-[ ] 归属层分清后再动代码，未先改本侧逻辑
-```
+**要点**
+
+- 先切分：排队 / 自身 / 下游 / 序列化；
+- 线程栈是判断阻塞类型最快的证据；
+- 池问题看 avg_wait 与 inflight；
+- 慢 SQL 先看执行计划再加索引；
+- 超时与重试必须逐层设计。
+
+**练习**
+
+1. 给 `app.py` 加"排队耗时"（用信号量模拟并发限制）并复现。
+2. 把连接池改成泄漏模式，写出三条排查命令。
+3. 用 EXPLAIN 对比"有索引/无索引"的计划差异。
+4. 给 `timeout_demo.py` 加指数退避重试。
+5. 写出你服务里最可能慢的三条 SQL 及优化方向。

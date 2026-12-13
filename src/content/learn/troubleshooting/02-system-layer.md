@@ -1,180 +1,300 @@
 ---
-title: 系统层排错：CPU、内存、磁盘、进程
+title: 系统层排错：CPU、内存、磁盘、进程（手把手）
 module: 入门篇
-summary: 系统层四类资源各给一条入门命令与异常判读依据，看清 CPU、内存、磁盘、进程分别卡在哪一类问题上。
-minutes: 24
+summary: 从"机器卡到 SSH 都登不上"讲起，先讲清四类资源各自的典型症状与判读依据，再动手复现四类问题：CPU 跑满、内存被吃、磁盘写满、进程僵死，每个都用一条命令定位并给出处置。
+minutes: 170
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：`top`/`free`/`df`/`ps` 各发行版都有；`iostat`/`pidstat` 需装 sysstat；`fallocate` 在 CentOS 7 与 Ubuntu 都可用。
 
+| 系统 | 装 sysstat |
+| --- | --- |
+| Rocky 9/8 | `dnf install -y sysstat` |
+| CentOS 7 | `yum install -y sysstat` |
+| Ubuntu/Debian | `apt install -y sysstat` |
 
-- 本章属于「troubleshooting」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| Linux（可用云主机） | 2C2G 即可 |
+| sysstat（可选） | iostat/pidstat |
+| 磁盘空间 | 至少 1GB 空闲（会造大文件，注意清理） |
 
-给服务器做体检，就像看体检报告：心率、血项、胸片、步态各看一项。CPU、内存、磁盘、进程是四个科室，各自有一项基础指标，异常再去对应科室深查。这一章站在**主机资源视角**，看四类资源各自的典型证据；主机视角的网络连通性在网络层排错那一章，应用与依赖在应用与依赖层那一章，这里不复述。
-
-- **CPU 负载**：等待 CPU 运行的任务数量，负载高不等于 CPU 忙，还要区分是在计算还是在等 IO。
-- **内存可用量**：除去程序占用，内核与缓存可回收后实际还能分配给新程序的大小。
-- **磁盘容量**：既看字节占用，也看 inode，也就是文件系统给每个文件分配的编号表是否耗尽。
-- **进程状态**：进程是程序运行的实例；进程存在不代表能正常处理请求，线程可能全部卡住。
-
-配合判断：负载高加计算占比低加 IO 等待高，查磁盘；负载高加计算占比高，查进程；负载高加换页频繁，查内存。
-
-### 四类资源的典型证据
-
-| 资源 | 看什么指标 | 典型异常证据 | 先怀疑 |
-| --- | --- | --- | --- |
-| CPU | 运行队列、us/wa 占比 | r 列大于核数且 us 高 | CPU 真不够 |
-| 内存 | available、换页 si/so | available 低且持续换出 | 内存不足 |
-| 磁盘 | 字节、inode、await/%util | 写盘排队、inode 打满 | IO 饱和或文件耗尽 |
-| 进程 | 线程栈、系统调用 | 线程卡在同一等待点 | 锁竞争或依赖不响应 |
-
-### 压力感知（PSI）
-
-除了传统指标，`/proc/pressure` 提供压力感知：任务在等待 CPU、内存或 IO 的时间占比。它比单一计数器更早反映"资源已经在拖慢整体"，适合判断是不是资源瓶颈引发的连锁卡顿。
-
-一套合格的系统层排查与一套不合格的，差别在指标对照完整、不靠单一数字定性：
-
-- 合格：CPU 分清 us/wa，内存看 available，磁盘同时查字节与 inode，进程抓线程栈。
-- 不合格：负载高就扩 CPU，free 剩一点就重启，只删大日志不查 inode。
-
-**底线：负载高先区分 us 还是 wa；内存以 available 为准；字节与 inode 同时查；进程在运行也要确认线程没卡死。**
-
-## 二、动手：四类资源各跑一遍体检命令
-
-第一组：CPU，先分清是在算还是在等。
-
-```
-$ vmstat 1 5
-procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
- r  b   swpd   free  buff  cache   si   so    bi    bo   in   cs us sy id wa st
- 2  0      0 1824320 31204 4921104    0    0    12   180  312  841 28  6  62  4  0
- 4  1      0 1819904 31204 4921220    0    0   180  2400  521 1204 41  9  31 19  0
+```bash
+python3 -V; free -m | head -2; df -h / | tail -1
+mkdir -p ~/cn-lab/ts2 && cd ~/cn-lab/ts2
+# 预期：能看到内存与根分区使用率
 ```
 
-预期：`r` 列大于核数且 `us` 偏高，说明 CPU 真不够；`b` 列大于 0 且 `wa` 偏高，说明在等 IO，不是 CPU 不够。
+> ⚠️ 本章会故意占 CPU/内存/磁盘，**请在自己可控的机器上做**，做完按每节的清理步骤删除。
 
-```
-$ pidstat -u 1 5
-10:22:01   UID       PID    %usr %system  %guest   %wait    %CPU   CPU  Command
-10:22:02  1000      8123    21.4    3.1    0.0    1.2   24.5    1  order-svc
-```
+## 一、先弄懂：四类资源与判读
 
-预期：按进程看 CPU 占用，前列进程对应到具体服务；再用 `-r` 看内存、`-d` 看写盘。
+### 四类资源
 
-第二组：内存，先看还能用多少。
+| 资源 | 满了会怎样 | 第一命令 |
+| --- | --- | --- |
+| CPU | 响应变慢、负载高 | `top` / `uptime` |
+| 内存 | OOM Killer 杀进程 | `free -m` |
+| 磁盘 | 写失败、日志中断 | `df -h` / `df -i` |
+| 进程 | 僵死/僵尸/卡 D 状态 | `ps` / `top` |
 
-```
-$ free -m
-               total        used        free      shared  buff/cache   available
-Mem:          15867        7214         412         280        8241        7903
-Swap:          2047           0        2047
-```
+### 关键判读
 
-预期：`available` 列才是当前还能分配的内存；available 很低且换出持续，说明内存不足；available 充足但应用报内存错误，问题在应用自身堆或容器配额。
+| 指标 | 正常 | 异常含义 |
+| --- | --- | --- |
+| load average | ≤ 核数 | 远大于核数 = 排队严重 |
+| `si/so` | 接近 0 | 非 0 = 在用 swap，性能骤降 |
+| `%wa` | < 5% | 高 = 磁盘 IO 慢 |
+| `available` | 有余量 | 接近 0 = 即将 OOM |
+| inode 使用率 | < 80% | 满 = 无法创建新文件 |
+| D 状态进程 | 无 | 有 = 卡在 IO |
 
-第三组：磁盘，容量、inode、占用大小一起看。
+### 一条判断链
 
-```
-$ df -i /var
-Filesystem     Inodes  IUsed  IFree IUse% Mounted on
-/dev/sdb1      5.2M    4.9M   312K   94% /var
-
-$ df -h /var
-Filesystem      Size  Used Avail Use% Mounted on
-/dev/sdb1       200G   121G   79G  61% /var
-```
-
-预期：`df -h` 看字节占用是否接近满；`df -i` 看 inode 是否打满；本例字节有余量但 inode 已用 94%，大量小文件会耗尽编号表。
-
-```
-$ pidstat -d 1 5
-10:22:05   UID       PID   kB_rd/s   kB_wr/s kB_ccwr/s  Command
-10:22:06  1000      8123      0.0    1824.0      12.0  order-svc
+```text
+感觉卡 → uptime 看 load → top 看 %wa 与 %us
+  %us 高：应用算得多（查进程）
+  %wa 高：磁盘慢（iostat）
+  内存不足：free + dmesg 看 OOM
 ```
 
-预期：写盘最多的进程定位到具体服务；再结合 iostat 的 await 与 %util 判断磁盘是否饱和。
+## 二、动手 A：CPU 跑满
 
-第四组：进程与内核事件，确认活着的进程是否真在干活。
+### 第 1 步：制造单核 100%
 
-```
-$ dmesg -T | tail -50
-[Wed Dec  3 10:18:41 2026] oom-kill: constraint: UID 1000, order-svc invoked oom-killer
-[Wed Dec  3 10:18:41 2026] Memory cgroup out of memory: Killed process 8123 (order-svc)
-```
-
-预期：内核日志里有 OOM、磁盘错误、硬件告警等事件；进程被回收要回到内存占用曲线定位。
-
-```
-$ cat /proc/pressure/cpu
-some avg10=12.34 avg60=8.71 avg300=6.02 total=482103
-$ cat /proc/pressure/memory
-some avg10=2.10 avg60=1.44 avg300=0.88 total=91204
-$ cat /proc/pressure/io
-some avg10=38.92 avg60=21.05 avg300=12.33 total=221087
+```bash
+cat > burn_cpu.py <<'PY'
+import time
+t0 = time.time()
+x = 0
+while time.time() - t0 < 60:
+    x = (x * 1103515245 + 12345) % (2**31)
+PY
+python3 burn_cpu.py &
+sleep 5
+uptime
+top -b -n1 | head -12
+# 预期：load 上升到接近核数；top 里 python3 占 ~100% 单核
 ```
 
-预期：某类压力近 10 秒均值持续偏高，说明该资源在拖慢整体；io 压力高再回到磁盘 IO 那一组命令定位。
+### 第 2 步：定位到进程与线程
 
-**演练要求**：CPU 看过占用与等待分布；负载高时区分 us 还是 wa；内存以 available 为准；磁盘同时检查字节与 inode；进程存在时抓线程栈确认没卡死。
+```bash
+ps -eo pid,ppid,pcpu,pmem,etime,cmd --sort=-pcpu | head -5
+top -b -H -n1 -p $(pgrep -f burn_cpu.py | head -1) | head -12
+# 预期：能找到具体 PID；-H 显示线程级占用
+```
 
-## 三、判据表
+| 现象 | 结论 |
+| --- | --- |
+| 单进程 100% 单核 | 单线程瓶颈 |
+| 多进程各 100% | 并发模型正常，需扩容 |
+| %sy 高 | 系统调用多（锁/网络） |
+| %wa 高 | 不是 CPU 问题，查磁盘 |
+
+### 第 3 步：处置与清理
+
+```bash
+kill %1 2>/dev/null; pkill -f burn_cpu.py
+sleep 1; uptime
+# 预期：负载回落
+```
+
+| 处置 | 场景 |
+| --- | --- |
+| 限流/降级 | 流量型 |
+| 调线程数 | 线程过多上下文切换 |
+| 加核/扩容 | 长期高 |
+| 查死循环 | 单核持续 100% |
+
+## 三、动手 B：内存被吃与 OOM
+
+### 第 1 步：看清内存构成
+
+```bash
+free -m
+cat /proc/meminfo | grep -E 'MemTotal|MemAvailable|Cached|SwapTotal|SwapFree'
+# 预期：available 才是"真能用"；cached 大不算问题
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| total | 总内存 |
+| available | 应用还能拿到的 |
+| cached | 页缓存，可回收 |
+| swap used | 已换出，性能敏感 |
+
+### 第 2 步：制造内存压力并观察
+
+```bash
+cat > eat_mem.py <<'PY'
+import time
+chunks = []
+try:
+    for i in range(400):
+        chunks.append(bytearray(5 * 1024 * 1024))   # 每块 5MB，目标约 2GB
+        if i % 40 == 0:
+            print(f'已占 {(i+1)*5}MB', flush=True)
+        time.sleep(0.02)
+    time.sleep(30)
+except MemoryError:
+    print('MemoryError')
+PY
+python3 eat_mem.py &
+sleep 6
+free -m
+ps -eo pid,rss,cmd --sort=-rss | head -4
+# 预期：available 快速下降；RSS 最大的就是 eat_mem
+```
+
+### 第 3 步：看 OOM 记录（关键证据）
+
+```bash
+dmesg -T 2>/dev/null | grep -i -E 'out of memory|killed process' | tail -5 || echo "无 OOM（内存够）"
+journalctl -k --since '10 min ago' 2>/dev/null | grep -i oom | tail -5 || true
+# 预期：内存不足时能看到被杀进程名与 RSS
+```
+
+| 现象 | 结论 |
+| --- | --- |
+| 有 OOM 记录 | 内存真不够或被泄漏吃光 |
+| 无 OOM 但慢 | 可能在 swap 抖动（看 si/so） |
+| RSS 持续涨不回落 | 泄漏 |
+
+### 第 4 步：清理
+
+```bash
+pkill -f eat_mem.py; sleep 1; free -m | head -2
+# 预期：available 恢复
+```
+
+## 四、动手 C：磁盘写满与进程僵死
+
+### 第 1 步：分清"空间满"还是"inode 满"
+
+```bash
+df -h / | tail -1
+df -i / | tail -1
+# 预期：两个使用率都要看；inode 满时 df -h 可能还有空间
+```
+
+### 第 2 步：造一个 500MB 文件
+
+```bash
+fallocate -l 500M big.bin 2>/dev/null || dd if=/dev/zero of=big.bin bs=1M count=500 status=none
+ls -lh big.bin; df -h / | tail -1
+# 预期：可用空间减少约 500MB
+```
+
+### 第 3 步：找"谁在吃磁盘"
+
+```bash
+du -xh --max-depth=1 / 2>/dev/null | sort -rh | head -6
+du -xh --max-depth=1 ~ 2>/dev/null | sort -rh | head -6
+# 预期：能定位到具体目录；/var/log 常见
+```
+
+| 常见位置 | 说明 |
+| --- | --- |
+| `/var/log` | 日志未轮转 |
+| `/var/lib/docker` | 镜像/容器层 |
+| `/tmp` | 临时文件未清 |
+| 已删除但被占用 | `lsof +L1` |
+
+```bash
+lsof +L1 2>/dev/null | head -5 || echo "无 lsof 或没有已删除占用文件"
+# 预期：能发现"删了但空间没释放"的文件
+```
+
+### 第 4 步：进程僵死三态
+
+```bash
+ps -eo pid,stat,etime,cmd | awk '$2 ~ /Z|D/ {print}' | head -5
+# 预期：无输出说明正常；Z=僵尸，D=不可中断睡眠
+```
+
+| 状态 | 含义 | 处置 |
+| --- | --- | --- |
+| Z | 僵尸，父进程未回收 | 处理父进程 |
+| D | 卡在 IO | 查磁盘/NFS |
+| T | 被暂停 | `kill -CONT` |
+| R 但无 CPU | 等锁 | 看线程栈 |
+
+```bash
+# 造一个僵尸进程观察（父进程不 wait）
+cat > zombie.py <<'PY'
+import os, time
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+print('子进程', pid, '已退出，父进程不回收，观察 20 秒')
+time.sleep(20)
+PY
+python3 zombie.py &
+sleep 2
+ps -eo pid,ppid,stat,cmd | awk '$3 ~ /Z/ {print}'
+# 预期：能看到 stat=Z 的子进程；父进程退出后消失
+```
+
+### 第 5 步：清理
+
+```bash
+rm -f big.bin; pkill -f zombie.py; df -h / | tail -1
+# 预期：空间恢复
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 负载很高但 us 低、wa 偏高 | 磁盘 IO 等待拖慢进程 | iostat 的 await 与 %util |
-| free 剩余不多但 buff/cache 很大 | 缓存可回收，并非真缺内存 | `free -m` 的 available 列 |
-| df 已满但 du 汇总很小 | 已删除文件仍被占用或 inode 耗尽 | `df -i` 与已删除占用清单 |
-| 进程存在但请求无响应 | 线程卡死、死锁或全部等待下游 | 线程状态分布与等待点 |
-| 内存占用持续上涨不回落 | 内存泄漏或缓存未释放 | 间隔观察进程 RSS 变化 |
-| 磁盘写入缓慢、请求排队 | 磁盘饱和或大量小文件刷盘 | `pidstat -d` 写盘最多的进程 |
-| 内核日志出现 oom-killer | 内存超限被回收 | cgroup 内存上限与进程 RSS |
-| 整体变慢但单项指标不高 | 资源压力在累积 | `/proc/pressure` 三类压力均值 |
+| load 高但 CPU 闲 | 大量 D 状态/IO 等待 | `%wa`、`iostat -x 1` |
+| 内存 available 骤降 | 泄漏/大对象 | RSS Top、OOM 日志 |
+| si/so 非 0 | 内存不足在用 swap | `vmstat 1` |
+| df -h 有空间但写失败 | inode 满 | `df -i` |
+| 删文件空间不释放 | 被进程持有 | `lsof +L1` |
+| 进程杀不掉 | D 状态 | 查挂载点/NFS |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **拿负载数字直接判断 CPU 不够**
-   现象：负载十几就认定要扩容，实际 us 不高、wa 很高。
-   原因：等待 IO 的任务同样计入负载。
-   怎么避免：先看 us 与 wa 的比例，再决定扩 CPU 还是查磁盘。
+1. **看到 cached 高就清缓存**
+   现象：误判内存不足。
+   怎么避免：看 available。
 
-2. **只看 free 剩余总量判断内存危险**
-   现象：free 剩几百兆就准备重启，其实缓存占大头可回收。
-   原因：buff/cache 是内核保留的读写缓存，紧张时可回收。
-   怎么避免：以 available 列为准，结合换页 si/so 列判断。
+2. **只看 df -h**
+   现象：inode 满了还在找空间。
+   怎么避免：`df -i` 一起看。
 
-3. **磁盘满了只删大日志，不查 inode**
-   现象：字节还有余量却报写盘失败，大量小文件耗尽编号表。
-   原因：inode 与字节数是两套计数，前者满了同样无法新建文件。
-   怎么避免：同时跑 `df -h` 与 `df -i` 核对。
+3. **load 高就加 CPU**
+   现象：IO 瓶颈加核无效。
+   怎么避免：先看 `%wa`。
 
-4. **进程在运行就认为服务正常**
-   现象：进程列表能看到主进程，端口却不响应请求。
-   原因：线程可能全部阻塞在锁、下游连接或死循环上。
-   怎么避免：抓线程栈看状态分布，再用系统调用跟踪看在等什么。
+4. **直接 `kill -9`**
+   现象：数据未落盘、锁未释放。
+   怎么避免：先 TERM，观察再 KILL。
 
-5. **重启恢复后不追内存与泄漏**
-   现象：重启后内存回落，过几天又涨上来，每次靠重启顶住。
-   原因：泄漏点或未释放缓存还在，重启只是清空占用。
-   怎么避免：间隔采样进程 RSS，确认是否持续上涨再定位代码路径。
+5. **不清理实验文件**
+   现象：磁盘被自己占满。
+   怎么避免：每节带清理。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 已用 vmstat、pidstat 看过 CPU 占用与等待分布
-[ ] 负载高时已区分 us 偏高还是 wa 偏高
-[ ] 内存判断以 available 为准，并核对过换页列
-[ ] 磁盘已同时检查字节占用与 inode 占用
-[ ] 已用 pidstat -d 定位写盘最多的进程
-[ ] IO 压力看过 await 与 %util
-[ ] dmesg 内核事件已核对，排查过 OOM 与硬件告警
-[ ] /proc/pressure 三类压力均值看过趋势
-[ ] 进程存在时已抓线程栈确认没有卡死
-[ ] 内存持续上涨时已做间隔采样而非直接重启
-```
+**要点**
+
+- 四类资源四种判据，别混着看；
+- `available` 才是可用内存，cached 不是问题；
+- `%wa` 高说明是磁盘不是 CPU；
+- inode 满与空间满是两件事；
+- D 状态杀不掉，要先查挂载。
+
+**练习**
+
+1. 用 `pidstat -p <pid> 1 5` 观察 CPU 密集型进程的上下文切换。
+2. 把 `eat_mem.py` 改成"缓慢泄漏"，用监控发现拐点。
+3. 制造 10 万个空文件耗 inode，再用 `df -i` 观察。
+4. 用 `vmstat 1 5` 判断机器是否在 swap。
+5. 写出你机器上"磁盘满"的三步应急流程。

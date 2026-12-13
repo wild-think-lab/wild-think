@@ -1,183 +1,281 @@
 ---
-title: 网络层排错：从 ping 到抓包
+title: 网络层排错：从 ping 到抓包（手把手）
 module: 入门篇
-summary: 按连通性、端口、路由、丢包、队头阻塞的顺序逐层验证，讲清每一步看什么结果，以及什么时候需要抓包。
-minutes: 26
+summary: 从"服务在本机 curl 正常，别人访问不通"讲起，先讲清连通性、端口、路由、丢包、队列五步顺序，再动手复现五类故障：DNS 解析失败、端口未监听、防火墙拦截、路由不通、丢包与队列堆积，并各给一条定位命令。
+minutes: 180
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 部分命令需要 root**：`ss`/`ip`/`tcpdump` 需装 iproute2 与 tcpdump；`firewalld` 与 `ufw` 不同；CentOS 7 用 `firewall-cmd`，Ubuntu 用 `ufw`，Debian 12 默认无防火墙。
 
-
-- 本章属于「troubleshooting」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-快递出问题，先看包裹在不在始发站，再看分拣中心、干线、末端派送，最后看签收。网络排错同理，从本机到对端一段段走，哪一段断就在哪一段查。这一章站在**主机视角**：从这台机器出发能看到什么——本机地址、选路、连接状态、解析、会话表、本机防火墙计数。路由表理论在路由那一章，设备侧十种不通在设备排障那一章，这里不复述。
-
-- **连通性**：两台机器能不能互相到达，通常用 ping 探测；很多环境禁掉 ICMP，ping 不通不代表服务不可用。
-- **端口可达性**：在连通基础上确认目标端口是否开放、服务是否监听。
-- **路由与丢包**：数据包经过的每一跳；中途丢包表现为重传、延迟抖动。
-- **队头阻塞**：慢请求或堵死的连接占住队列，后面请求排队等待，整体变慢但带宽未必满。
-
-### 主机视角的检查顺序
-
-| 步骤 | 命令 | 从本机看到什么 |
+| 系统 | 装工具 | 防火墙 |
 | --- | --- | --- |
-| 本机地址 | `ip addr` | 网卡 IP、掩码、是否拿到地址 |
-| 选路 | `ip route get` | 去目的地址走哪个接口、下一跳 |
-| 连接状态 | `ss -s` / `ss -tnp state established` | 连接总数、 established 与等待队列 |
-| 连通与丢包 | `ping` / `mtr` | 往返时间与逐跳丢包率 |
-| 解析 | `dig +trace` | 域名在哪一跳解析出错 |
-| 会话与防火墙 | `conntrack -S` / 规则计数 | 会话表是否满、本机规则是否丢弃 |
+| Rocky 9/8 | `dnf install -y iproute tcpdump bind-utils` | firewalld |
+| CentOS 7 | `yum install -y iproute tcpdump bind-utils` | firewalld |
+| Ubuntu | `apt install -y iproute2 tcpdump dnsutils` | ufw |
+| Debian 12 | `apt install -y iproute2 tcpdump dnsutils` | 默认无 |
 
-### 连通性不等于端口可达
+### 需要什么
 
-ICMP 与业务端口是两条通道，防火墙可能只放行前者；ping 通不代表端口开，ping 不通也不代表网络断。先分开通不通、端口可达不可达，再往下查。抓包是最后一步：上面的命令定位到可疑段落后，再用抓包确认握手、RST、重传与窗口。
+| 项目 | 说明 |
+| --- | --- |
+| Linux（可 root） | 实验用 |
+| 本地回环 | 大部分实验不需外网 |
+| 端口 | 8501 |
 
-一套合格的主机视角排错与一套不合格的，差别在按顺序验证、结论区分层级：
-
-- 合格：先看本机地址与选路，再测端口与丢包，慢请求分段计时，最后才抓包。
-- 不合格：ping 通就当服务可用，ping 不通就判网络全断，应用慢误当成网络慢。
-
-**底线：连通性与端口分开测；路径问题用 mtr 持续观察；慢请求先分段计时再决定要不要抓包。**
-
-## 二、动手：从本机到对端逐级验证
-
-第一组：本机地址与选路。
-
-```
-$ ip addr show eth0
-2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500
-    inet 10.0.2.10/24 brd 10.0.2.255 scope global eth0
-
-$ ip route get 8.8.8.8
-8.8.8.8 via 10.0.2.1 dev eth0 src 10.0.2.10 uid 1000
+```bash
+id -u; ss -V 2>/dev/null | head -1; ip -V 2>/dev/null | head -1
+mkdir -p ~/cn-lab/ts3 && cd ~/cn-lab/ts3
+# 预期：root 为 0；ss/ip 可用
 ```
 
-预期：本机拿到正确网段地址；`ip route get` 给出下一跳与出接口。地址缺失或选路错误，先回到本机网络配置。
+## 一、先弄懂：五步顺序
 
-第二组：连接与端口。
+### 五步
 
-```
-$ ss -s
-Total: 128 (TCP: 116, UDP: 12)
-TCP:   ESTAB 42, TIME-WAIT 58, CLOSE-WAIT 9, LISTEN 7
+| 步 | 验什么 | 命令 |
+| --- | --- | --- |
+| 1 名字 | DNS 能否解析 | `getent hosts` / `dig` |
+| 2 连通 | 能不能到 | `ping` / `nc -zv` |
+| 3 端口 | 服务在不在听 | `ss -ltnp` |
+| 4 路径 | 走了哪条路由 | `ip route get` / `traceroute` |
+| 5 质量 | 丢包/延迟/队列 | `ping -c`、`ss -s`、`tc` |
 
-$ ss -tnp state established '( dport = :443 or sport = :443 )'
-ESTAB 0 0  10.0.2.10:51332  8.8.8.8:443  users:(("order-svc",pid=8123,fd=7))
-```
+### 判读表（先记结论）
 
-预期：`ss -s` 看连接总量与各状态分布；CLOSE-WAIT 堆积说明本端没正常关闭连接。`ss -tnp` 看 established 连接对应的进程与对端。
+| 现象 | 指向 |
+| --- | --- |
+| 解析失败 | DNS |
+| ping 通、端口不通 | 服务未监听 / 防火墙 |
+| 本机通、外部不通 | 安全组 / 绑定地址 |
+| 通但慢 | 路由绕远 / 丢包 |
+| 偶发超时 | 队列满 / conntrack 满 |
 
-第三组：连通性与逐跳丢包。
+### 一个易错点
 
-```
-$ ping -c 3 8.8.8.8
-PING 8.8.8.8: 56 data bytes
-64 bytes from 8.8.8.8: seq=1 ttl=117 time=12.4 ms
-64 bytes from 8.8.8.8: seq=2 ttl=117 time=12.1 ms
-
-$ mtr -rwzbc 20 8.8.8.8
-HOST: host.example          Loss%   Snt   Last   Avg  Best  Wrst
- 1.|-- 10.0.2.1             0.0%    20    0.4   0.5   0.3   0.9
- 2.|-- 203.0.113.7          15.0%   20   18.4  17.9  12.1  24.6
- 3.|-- 8.8.8.8              15.0%   20   12.6  13.0  11.8  15.2
-```
-
-预期：收到回包且往返稳定；无回包不能直接判故障，继续端口探测。mtr 持续统计每跳丢包率，某一跳开始持续丢包即为故障点；中间跳偶尔丢包而后续正常，多为路由器限速，不是真故障。
-
-第四组：DNS 解析。
-
-```
-$ dig +trace api.example.com | tail -15
-...
-api.example.com.  300  IN  A  10.0.4.21
+```text
+服务监听 127.0.0.1 时，外部永远连不上——不是防火墙问题。
+ss -ltnp 里 Local Address 是 127.0.0.1:8501 就是这个问题。
 ```
 
-预期：解析链一路到最终 A 记录；在某一跳开始无响应或返回错误，定位是递归解析还是权威记录问题。
+## 二、动手 A：DNS 与端口
 
-第五组：会话表与本机防火墙计数。
+### 第 1 步：复现"解析失败"
 
-```
-$ conntrack -S
-entries 481, maxentries 65536
-new 18204, insert_failed 0, drop 0, early-drop 0
-
-$ iptables -L INPUT -n -v
- pkts bytes target     prot opt source     destination
-  120  8412 ACCEPT     tcp  --  0.0.0.0/0  0.0.0.0/0  tcp dpt:22
-  18   1204 DROP       all  --  0.0.0.0/0  0.0.0.0/0
+```bash
+getent hosts localhost
+getent hosts no-such-host-abc.internal || echo "解析失败（预期）"
+cat /etc/resolv.conf 2>/dev/null | head -5
+# 预期：localhost 正常；不存在域名失败
 ```
 
-预期：会话表用量远低于上限；`insert_failed`、`drop` 增长说明会话表打满或被限。INPUT 链 DROP 条目有计数，确认本机防火墙有没有丢自己的包。
+| 检查 | 命令 |
+| --- | --- |
+| 用哪个 DNS | `cat /etc/resolv.conf` |
+| 指定 DNS 查 | `dig @8.8.8.8 example.com` |
+| 只看解析顺序 | `getent hosts <name>` |
 
-第六组：分段耗时与抓包兜底。
+### 第 2 步：复现"只监听本地"
 
+```bash
+cat > srv.py <<'PY'
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+BIND = sys.argv[1] if len(sys.argv) > 1 else '127.0.0.1'
+PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8501
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'ok'
+        self.send_response(200); self.send_header('Content-Length', '2')
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+HTTPServer((BIND, PORT), H).serve_forever()
+PY
+python3 srv.py 127.0.0.1 8501 &
+sleep 1
+ss -ltnp | grep 8501
+IP=$(hostname -I | awk '{print $1}'); echo "本机 IP: $IP"
+curl -s -m 2 -o /dev/null -w '回环: %{http_code}\n' http://127.0.0.1:8501/
+curl -s -m 2 -o /dev/null -w '外部IP: %{http_code}\n' http://$IP:8501/ || echo "外部IP: 连接失败（预期）"
+# 预期：127.0.0.1 通；本机 IP 不通
 ```
-$ curl -o /dev/null -s -w 'dns=%{time_namelookup} conn=%{time_connect} tls=%{time_appconnect} first=%{time_starttransfer} total=%{time_total}\n' https://api.example.com/
-dns=0.012 conn=0.048 tls=0.112 first=0.384 total=0.401
+
+### 第 3 步：改成监听全部再测
+
+```bash
+pkill -f 'srv.py 127.0.0.1'; sleep 0.3
+python3 srv.py 0.0.0.0 8501 & sleep 1
+ss -ltnp | grep 8501
+curl -s -m 2 -o /dev/null -w '外部IP: %{http_code}\n' http://$IP:8501/
+# 预期：Local Address 变 0.0.0.0，外部 IP 可通
 ```
 
-预期：输出解析、建连、握手、首字节、总耗时五段；dns 大是解析问题，conn 大是链路往返或丢包，tls 大是握手协商慢，first 大是服务端处理慢，total 减 first 大是响应体传输慢。需要确认报文细节时再抓包，限定主机、端口与包数。
+| Local Address | 外部可达 |
+| --- | --- |
+| 127.0.0.1 | 否 |
+| 0.0.0.0 | 是（还要过防火墙） |
+| 具体 IP | 仅该网卡 |
 
-**演练要求**：本机地址与选路先核对；端口探测独立于 ping；路径问题用 mtr 持续观察；慢请求分段计时；会话表与本机防火墙计数看过。
+## 三、动手 B：防火墙与路由
 
-## 三、判据表
+### 第 1 步：看清本机防火墙状态（三发行版不同）
+
+```bash
+if command -v firewall-cmd >/dev/null; then
+  firewall-cmd --state 2>/dev/null; firewall-cmd --list-ports 2>/dev/null
+elif command -v ufw >/dev/null; then
+  ufw status 2>/dev/null | head -5
+else
+  echo "无 firewalld/ufw；看 iptables/nftables"
+  iptables -S 2>/dev/null | head -5 || nft list ruleset 2>/dev/null | head -10
+fi
+# 预期：能看到当前策略与开放端口
+```
+
+### 第 2 步：临时拒绝一个端口（实验后务必删）
+
+```bash
+if command -v firewall-cmd >/dev/null && firewall-cmd --state 2>/dev/null | grep -q running; then
+  firewall-cmd --add-port=8501/tcp >/dev/null 2>&1 && echo "已放行 8501（firewalld）"
+  firewall-cmd --remove-port=8501/tcp >/dev/null 2>&1 && echo "已撤销（实验）"
+elif command -v ufw >/dev/null; then
+  ufw allow 8501/tcp >/dev/null 2>&1 && echo "已放行 8501（ufw）"
+  ufw delete allow 8501/tcp >/dev/null 2>&1 && echo "已撤销（实验）"
+else
+  echo "无防火墙，跳过"
+fi
+# 预期：放行/撤销各打印一行
+```
+
+### 第 3 步：路由看"走哪条路"
+
+```bash
+ip route
+ip route get 8.8.8.8
+ip route get 127.0.0.1
+# 预期：默认路由指向网关；到 8.8.8.8 走默认路由
+```
+
+| 检查 | 结论 |
+| --- | --- |
+| 无默认路由 | 出网不可能 |
+| 多默认路由 | 可能走错 |
+| `ip route get` 与预期不符 | 策略路由/多网卡 |
+
+```bash
+# 看是否存在策略路由（问题高发区）
+ip rule 2>/dev/null | head -8
+# 预期：一般只有 local/main/default 三条
+```
+
+## 四、动手 C：丢包、队列与抓包
+
+### 第 1 步：测丢包与延迟
+
+```bash
+ping -c 5 -i 0.2 127.0.0.1 | tail -3
+ping -c 5 -i 0.2 8.8.8.8 2>/dev/null | tail -3 || echo "无外网，跳过"
+# 预期：回环 0% 丢包；外网看实际
+```
+
+### 第 2 步：看连接队列与统计
+
+```bash
+ss -s | head -8
+ss -lnt | head -6
+cat /proc/sys/net/core/somaxconn
+cat /proc/sys/net/ipv4/ip_local_port_range
+# 预期：能看到 TIME-WAIT 数量、监听队列上限、端口范围
+```
+
+| 指标 | 异常含义 |
+| --- | --- |
+| `Send-Q` 持续 > 0（监听） | accept 队列满，应用处理慢 |
+| TIME-WAIT 极多 | 短连接多/主动关闭多 |
+| 端口范围耗尽 | 无法新建连接 |
+
+### 第 3 步：抓包确认"包到没到"
+
+```bash
+which tcpdump >/dev/null 2>&1 && echo "tcpdump 可用" || echo "无 tcpdump（可跳过，用 ss 判断）"
+timeout 5 tcpdump -i lo -nn -c 5 'tcp port 8501' 2>/dev/null &
+sleep 1
+curl -s -o /dev/null http://127.0.0.1:8501/
+wait
+# 预期：能看到三次握手与请求包
+```
+
+| 抓包看到 | 结论 |
+| --- | --- |
+| SYN 有、SYN-ACK 无 | 服务未监听/被拦 |
+| SYN 反复重传 | 链路丢包/对端不回 |
+| 握手成功但无响应 | 应用卡住 |
+| RST | 端口关闭/被拒 |
+
+### 第 4 步：常见队列问题
+
+```bash
+# conntrack 表是否接近上限（NAT 场景常见）
+cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null
+cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null
+# 预期：count 远小于 max 为正常
+```
+
+| 现象 | 原因 | 处置 |
+| --- | --- | --- |
+| 新连接随机失败 | conntrack 满 | 调大 max 或减短连接 |
+| 大量 TIME-WAIT | 短连接 | 连接复用 |
+| accept 队列满 | 应用 accept 慢 | 提升并发/加实例 |
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| ping 不通但端口可连 | 环境禁 ICMP，服务本身正常 | `nc -zv` 端口探测结果 |
-| 本机端口通，同网段不通 | 防火墙、安全组或绑定地址限制 | `ss -lnt` 监听地址与边界规则 |
-| mtr 某一跳之后持续丢包 | 该跳设备或链路故障 | mtr 逐跳丢包率与运营商边界 |
-| curl 首字节耗时远高于建连 | 服务端应用或下游依赖处理慢 | 服务端日志与下游调用耗时 |
-| 抓包看到大量重传 | 链路质量差或中间设备丢包 | 重传计数与链路利用率 |
-| 接收窗口为零且后续变慢 | 接收方处理不过来形成队头阻塞 | 对端 CPU、线程数与排队情况 |
-| CLOSE-WAIT 大量堆积 | 本端应用没正常关闭连接 | `ss -tnp` 连接与进程状态 |
-| conntrack drop 计数增长 | 会话表打满或规则丢弃 | `conntrack -S` 与防火墙规则计数 |
+| 域名解析失败 | DNS/搜索域 | `getent hosts` |
+| 本机通外部不通 | 绑定 127.0.0.1 | `ss -ltnp` |
+| ping 通端口不通 | 防火墙/服务 | `firewall-cmd`/`ufw` |
+| 外部全不通 | 安全组/默认路由 | `ip route` |
+| 偶发超时 | 队列/conntrack | `ss -s` |
+| 传输大包卡住 | MTU | `ping -M do -s 1472` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **ping 通了就认为服务可用**
-   现象：ping 有回包就跳过端口检查查应用，实际端口根本没监听。
-   原因：ICMP 与业务端口是两条通道，防火墙可能只放行前者。
-   怎么避免：连通性与端口分开测，端口用 `nc -zv` 单独验证。
+1. **只 ping 不测端口**
+   现象：ping 通就以为服务正常。
+   怎么避免：`nc -zv` 或 `curl`。
 
-2. **ping 不通就判定网络全断**
-   现象：目标禁 ICMP，探测无回包，却花很久查路由和防火墙。
-   原因：很多云环境默认丢弃 ICMP，业务流量仍可通行。
-   怎么避免：先做端口探测，端口通则继续分层，不通再查链路。
+2. **忽略绑定地址**
+   现象：查半天防火墙。
+   怎么避免：先看 `ss -ltnp`。
 
-3. **只用 traceroute 单次采样判断丢包**
-   现象：某一跳超时一次就判定设备故障，其实后续跳正常。
-   原因：单次探测受限速与瞬时拥塞影响。
-   怎么避免：用 `mtr` 持续观察，看丢包是否从某一跳开始持续存在。
+3. **改完防火墙不重载**
+   现象：规则看着对但不生效。
+   怎么避免：`--reload` / `ufw reload`。
 
-4. **把应用慢误当成网络慢**
-   现象：页面转圈就去扩带宽，瓶颈其实在服务端处理。
-   原因：首字节之前与之后的耗时分属不同层。
-   怎么避免：先用 `curl -w` 分段计时，first 大就进应用层查。
+4. **把 MTU 问题当丢包**
+   现象：小包通、大包卡。
+   怎么避免：`ping -M do -s 1472`。
 
-5. **抓包不限范围与数量**
-   现象：抓包文件迅速膨胀打不开，关键包淹没在海量流量里。
-   原因：未限定主机、端口与包数。
-   怎么避免：tcpdump 加 host、port 与 `-c` 包数限制，留存时再写文件。
+5. **抓包不过滤**
+   现象：刷屏看不出重点。
+   怎么避免：明确 host/port。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 已确认本机地址、掩码与选路正常
-[ ] 端口探测用 nc -zv，没有只靠 ping 下结论
-[ ] ss 连接状态分布看过，CLOSE-WAIT 无异常堆积
-[ ] 同网段与公网分别验证过连通性
-[ ] 路径问题用 mtr 持续观察丢包率
-[ ] DNS 解析用 dig +trace 核对过解析链
-[ ] conntrack 会话表用量与 drop 计数看过
-[ ] 本机防火墙规则计数核对过，没有丢自己的包
-[ ] 慢请求用 curl -w 拆成五段分别计时
-[ ] 抓包限定了主机、端口与包数，看过握手、RST、重传与窗口
-```
+**要点**
+
+- 五步：名字 → 连通 → 端口 → 路径 → 质量；
+- 绑定 127.0.0.1 是最常见的"外部不通"；
+- ping 通不代表端口通；
+- 队列满与 conntrack 满是偶发超时的常见原因；
+- 抓包只用于验证假设，不用于"看看有啥"。
+
+**练习**
+
+1. 用 `nc -zv 127.0.0.1 8501` 与 `nc -zv <外网IP> 8501` 对比。
+2. 用 `ping -M do -s 1472` 探测路径 MTU。
+3. 制造 1000 个短连接，观察 TIME-WAIT 增长。
+4. 用 `tcpdump` 抓一次"服务未监听"的握手过程。
+5. 写出你环境里"外部访问不通"的五步检查清单。
