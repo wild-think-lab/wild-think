@@ -1,176 +1,376 @@
 ---
-title: 第 6 章 · 把安全变成日常：每月一次的六件事
+title: 把安全变成日常：每月一次的六件事（手把手）
 module: 熟练篇
-summary: 安全不靠突击检查，靠每月固定轮过补丁、权限、备份、日志、暴露面与演练这六件事。
-minutes: 16
+summary: 从"安全只在出事和等保检查时才想起"讲起，先讲清月度安全例程的六件事与各自判据，再动手写一个能真跑的月度巡检脚本：补丁、权限、备份、日志、暴露面、演练，输出一份可交差的报告。
+minutes: 170
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 需要 root**：补丁检查两系命令不同（`dnf check-update`/`yum check-update` vs `apt list --upgradable`）；备份工具本章用 `tar`，通用。
 
-
-- 本章属于「security-basics」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-类比物业每月例行巡检：水泵、门禁、监控各看一遍，而不是等检查前一周才临时打扫。安全例行也是把容易忘的检查项排成固定节奏，由固定的人按月轮完。这一章讲**每月固定的六件事**，每件给一条可执行命令与判读口径；资产怎么分类分级、脱敏与留存策略，是数据保护那一章的内容，加固基线与检测体系在防御视角那一章，这里不重复。
-
-安全例行要解决的头号问题不是攻击，而是**忘**：开了端口、留了账号、堆了补丁，时间一长全变成隐患。几个词先说明：
-
-- **暴露面**：能被他人摸到的端口、接口、服务与账号，面越大入口越多。
-- **补丁**：修复已知缺陷的软件更新包，系统包和应用包都算。
-- **台账**：登记资产归属、负责人、版本、状态的记录表。
-- **演练**：按预案实际走一遍恢复或应急处置，验证流程真能跑通。
-
-突击检查只在当天有效。月度例行把六件固定事项排进日程，整改项落到负责人和期限：
-
-| 事项 | 核对什么 | 产出 |
+| 系统 | 检查补丁 | 包列表 |
 | --- | --- | --- |
-| 补丁轮次 | 系统包与关键应用有无未装的安全更新 | 待升级清单 |
-| 账号与权限复核 | 账号是否在用、管理员权限是否收敛 | 停用回收记录 |
-| 备份可恢复性 | 备份能否读取，抽样恢复是否成功 | 校验结果 |
-| 日志巡检 | 认证日志有无异常时段登录、失败后成功、新增账号 | 异常跟进记录 |
-| 证书与域名到期 | 证书剩余天数、域名与解析是否有效 | 到期清单 |
-| 演练 | 按预案走一次恢复或应急流程 | 演练记录与改进项 |
+| Rocky 9/8 | `dnf check-update` | `rpm -qa` |
+| CentOS 7 | `yum check-update` | `rpm -qa` |
+| Ubuntu/Debian | `apt list --upgradable` | `dpkg -l` |
 
-每月登记四个数：高危暴露点数量、未修复高危组件数量、异常被发现的快慢、备份恢复演练通过率，目标是高危点逐月收敛。
+### 需要什么
 
-### 六件事的节奏与分工
+| 项目 | 说明 |
+| --- | --- |
+| root | 检查类操作 |
+| 200MB 空间 | 备份实验 |
+| 30 分钟 | 跑完六件事 |
 
-补丁与权限在变更窗口处理；备份校验选非高峰时段在临时环境做；日志巡检按月挑若干天回放；证书到期按月扫一遍，留出更换提前量；演练每季度走一次完整流程，其余月份补桌面推演。每件事都有责任人、核对口径与产出记录，不靠记忆驱动。
-
-一套合格的例行安全与一套不合格的，差别在有固定节奏、每条异常闭环：
-
-- 合格：六件事排进月度日程，命令与口径固定，异常落到责任人与期限，下月先复查遗留项。
-- 不合格：巡检做成填表走过场，补丁只看不装，备份只看文件在不在，演练停在纸面。
-
-**底线：例行不是填表，要核对结果并闭环；备份必须验证可恢复；内外网暴露面都对账；上月遗留本月先复查。**
-
-## 二、动手：按月轮过六件事并逐条留记录
-
-1. **补丁核查**：列出待更新包，安全相关包进入本月升级排期：
-
-```
-$ dnf check-update --security 2>/dev/null | tail -15
-kernel-utils.x86_64          6.1.0-158.el9
-openssl.x86_64               1:3.0.7-30.el9
+```bash
+id -u; command -v dnf yum apt 2>/dev/null | head -3
+mkdir -p ~/cn-lab/sec6 && cd ~/cn-lab/sec6
+# 预期：root；包管理器路径
 ```
 
-预期：输出安全相关待更新包；无可更新包时清单为空。安全包本月进灰度窗口，非紧急包排下一周期，台账更新状态。
+## 一、先弄懂：六件事与判据
 
-2. **账号与权限复核**：看长期未登录账号、多余 UID 0 与普通账号清单：
+### 六件事
 
-```
-$ lastlog | grep -v 'Never' | head -20
-deploy     pts/0   10.10.4.22    Tue Nov 18 09:12:11 +0800 2026
-guest01    *Never logged in*
+| # | 事项 | 目标 | 判据 |
+| --- | --- | --- | --- |
+| 1 | 补丁 | 高危漏洞不过月 | 高危补丁 0 未装 |
+| 2 | 权限 | 账号与 sudo 干净 | 无未知 UID0/无过宽 sudo |
+| 3 | 备份 | 能恢复 | 每月一次真实恢复演练 |
+| 4 | 日志 | 有留、有人看 | 关键日志连续、告警有处理 |
+| 5 | 暴露面 | 无多余端口 | 公网端口 = 白名单 |
+| 6 | 演练 | 流程可用 | 每季一次，月度查预案是否更新 |
 
-$ awk -F: '($3==0){print $1}' /etc/passwd
-root
-```
+### 为什么是"每月"
 
-预期：除 root 外没有其它 UID 0 账号；长期未登录、已离职或临时账号列入停用候选；再用 `sudo -l <user>` 核对每条管理员权限收窄到业务必需。
-
-3. **备份可恢复性验证**：先校验备份完整性，再抽一份小数据恢复到临时环境读出：
-
-```
-$ restic -r /backup/orderdb snapshots | tail -3
-abc12345  2026-12-02  daily  orderdb
-def67890  2026-12-01  daily  orderdb
-
-$ restic -r /backup/orderdb restore def67890 --target /tmp/restore-check
-restore def67890
+```text
+每周太频繁（噪音大、没人看）
+每季太稀疏（漏洞窗口太长）
+每月：与补丁节奏、合规检查、复盘周期都对得上
 ```
 
-预期：备份能在临时环境读出数据；只拷贝过、从未恢复过的备份不算合格备份，发现损坏记入改进项。
+### 输出的三样东西
 
-4. **日志巡检**：抽查近期认证日志，找非常规时段登录、连续失败后成功、新增账号：
+| 产物 | 给谁 |
+| --- | --- |
+| 巡检报告 | 自己/lead |
+| 问题清单（带责任人） | 相关团队 |
+| 下月重点 | 自己 |
 
+## 二、动手 A：补丁与权限
+
+### 第 1 步：检查补丁
+
+```bash
+cat > check_patch.sh <<'SH'
+#!/usr/bin/env bash
+echo "=== 系统 ==="; (. /etc/os-release 2>/dev/null; echo "$PRETTY_NAME")
+echo "=== 可更新数量 ==="
+if command -v dnf >/dev/null; then
+  n=$(dnf -q check-update 2>/dev/null | grep -c '^[a-zA-Z0-9]' || true); echo "dnf: $n 个可更新"
+  dnf -q check-update --security 2>/dev/null | head -10 || true
+elif command -v yum >/dev/null; then
+  n=$(yum -q check-update 2>/dev/null | grep -c '^[a-zA-Z0-9]' || true); echo "yum: $n 个可更新"
+  echo "（CentOS 7 需装 yum-plugin-security 才有安全更新分类）"
+elif command -v apt >/dev/null; then
+  n=$(apt list --upgradable 2>/dev/null | grep -c upgradable || true); echo "apt: $n 个可更新"
+  apt list --upgradable 2>/dev/null | grep -i security | head -5 || true
+fi
+echo "=== 内核版本与运行版本 ==="
+uname -r
+rpm -q kernel 2>/dev/null | tail -2 || dpkg -l 'linux-image*' 2>/dev/null | tail -2
+SH
+chmod +x check_patch.sh && ./check_patch.sh
+# 预期：给出可更新数量与内核版本（若内核与运行不一致 → 需重启）
 ```
-$ journalctl _COMM=sshd --since "7 days ago" --no-pager | grep -i "accepted\|failed\|new user" | tail -20
-Dec 02 03:14:51 sshd[8812]: Accepted password for deploy from 10.10.4.22 port 51234
-Dec 02 03:15:02 sshd[8830]: Failed password for invalid user admin from 203.0.113.9
+
+| 判据 | 动作 |
+| --- | --- |
+| 高危补丁 > 0 | 本月内装 |
+| 内核更新未重启 | 安排窗口重启 |
+| EOL 系统 | 上迁移计划（CentOS 7 已 EOL） |
+
+### 第 2 步：检查权限
+
+```bash
+cat > check_perm.sh <<'SH'
+#!/usr/bin/env bash
+echo "=== UID 0 账号 ==="
+awk -F: '$3==0 {print $1}' /etc/passwd
+echo "=== 可登录账号 ==="
+awk -F: '$7 !~ /(nologin|false)$/ {printf "%s ", $1}' /etc/passwd; echo
+echo "=== sudo 组 ==="
+getent group wheel sudo 2>/dev/null | cut -d: -f4
+echo "=== 过宽 sudo ==="
+grep -rhE 'NOPASSWD: *ALL|ALL=\(ALL' /etc/sudoers /etc/sudoers.d/ 2>/dev/null | head -5 || echo "无"
+echo "=== root 公钥数 ==="
+wc -l < /root/.ssh/authorized_keys 2>/dev/null || echo 0
+echo "=== 空口令账号 ==="
+awk -F: '($2==""){print $1}' /etc/shadow 2>/dev/null || echo "无权限"
+SH
+chmod +x check_perm.sh && ./check_perm.sh
+# 预期：五项现状
 ```
 
-预期：异常来源、时间与近期操作记录一并核对；失败后成功、非常用账号登录都要有跟进结论。
+### 第 3 步：把结果记成对比基线
 
-5. **证书与域名到期**：拉取对外站点证书有效期，临近到期列入更换清单：
+```bash
+cat > baseline.py <<'PY'
+import json, datetime
 
+baseline = {
+    'month': '2026-12',
+    'uid0': ['root'],
+    'login_users': 3,
+    'sudo_members': 2,
+    'wide_sudo': 0,
+    'empty_pw': 0,
+    'public_ports': [22, 80, 443],
+}
+print('本月基线:', json.dumps(baseline, ensure_ascii=False))
+print('下月对比：任何一项数值上升都要说明原因')
+PY
+python3 baseline.py
+# 预期：形成可比对的快照
 ```
-$ openssl s_client -connect shop.example.com:443 -servername shop.example.com </dev/null \
-  | openssl x509 -noout -enddate
-notAfter=Jan 28 00:00:00 2027 GMT
+
+## 三、动手 B：备份、日志、暴露面
+
+### 第 1 步：备份并**真的恢复一次**
+
+```bash
+cat > backup_restore.sh <<'SH'
+#!/usr/bin/env bash
+set -eu
+SRC=/etc
+BKP=backup-$(date +%Y%m%d).tar.gz
+tar czf "$BKP" "$SRC" 2>/dev/null || { echo "备份失败"; exit 1; }
+echo "备份: $BKP $(du -h "$BKP" | cut -f1)"
+sha256sum "$BKP" > "$BKP.sha256"
+# 恢复演练（恢复到临时目录，不动系统）
+TMP=$(mktemp -d)
+tar xzf "$BKP" -C "$TMP"
+diff -r "$SRC" "$TMP/etc" >/dev/null 2>&1 && echo "恢复校验: 一致" || echo "恢复校验: 有差异（检查权限/文件类型）"
+du -sh "$TMP" | cut -f1
+rm -rf "$TMP"
+SH
+chmod +x backup_restore.sh && sudo ./backup_restore.sh
+# 预期：备份成功 + 恢复校验一致
 ```
 
-预期：`notAfter` 距今不足三十天的证书安排更换；同时核对域名注册与解析是否有效，避免证书没到期域名先过期。
+> 只有"恢复成功"才算备份有效；备份文件损坏是常见坑。
 
-6. **暴露面对账与演练**：监听端口与台账逐项比对；按预案走一次恢复或应急流程：
+| 判据 | 说明 |
+| --- | --- |
+| 能解压 | 压缩包完整 |
+| 内容一致 | 关键文件齐全 |
+| 耗时可知 | 恢复要多久 |
+| 有异地副本 | 不与本机同盘 |
 
+### 第 2 步：日志连续性
+
+```bash
+cat > check_logs.sh <<'SH'
+#!/usr/bin/env bash
+LOG=/var/log/secure; [ -f "$LOG" ] || LOG=/var/log/auth.log
+echo "日志文件: $LOG"
+[ -f "$LOG" ] && echo "大小: $(du -h "$LOG" | cut -f1)  行数: $(wc -l < "$LOG")" || echo "缺失"
+echo "=== 最近记录时间 ==="
+tail -1 "$LOG" 2>/dev/null | cut -c1-60
+echo "=== 轮转配置 ==="
+ls /etc/logrotate.d/ 2>/dev/null | head -5
+echo "=== auditd ==="
+systemctl is-active auditd 2>/dev/null || echo "未运行"
+auditctl -l 2>/dev/null | wc -l
+echo "=== 时间同步 ==="
+timedatectl 2>/dev/null | grep -E 'synchronized|NTP' || chronyc tracking 2>/dev/null | head -3 || echo "无 chrony"
+SH
+chmod +x check_logs.sh && sudo ./check_logs.sh
+# 预期：日志在写、审计在跑、时间同步正常
 ```
-$ ss -tulnp | awk 'NR==1 || /LISTEN|UNCONN/'
-Netid State  Recv-Q Local Address:Port  Process
-tcp   LISTEN 0      0.0.0.0:443        users:(("nginx",pid=7710))
+
+| 判据 | 不合格表现 |
+| --- | --- |
+| 日志连续 | 中间断档（重启/磁盘满） |
+| 轮转生效 | 单文件几个 GB |
+| 时间同步 | `synchronized: no` |
+| 审计规则 | 0 条 |
+
+### 第 3 步：暴露面
+
+```bash
+cat > check_surface.py <<'PY'
+import subprocess, json
+
+out = subprocess.run('ss -ltn', shell=True, capture_output=True, text=True).stdout
+ports = set()
+for line in out.splitlines()[1:]:
+    p = line.split()
+    if len(p) >= 4 and (p[3].startswith('0.0.0.0') or p[3].startswith('[::]') or p[3].startswith('*')):
+        ports.add(int(p[3].rpartition(':')[2]))
+
+ALLOW = {22, 80, 443}
+extra = sorted(ports - ALLOW)
+print('公网绑定端口:', sorted(ports))
+print('不在白名单:', extra if extra else '无')
+if extra:
+    print('处理：改绑 127.0.0.1 或加防火墙白名单')
+print(json.dumps({'public_ports': sorted(ports), 'extra': extra}, ensure_ascii=False))
+PY
+python3 check_surface.py
+# 预期：不在白名单的端口被列出
 ```
 
-预期：台账之外新出现的端口先查归属与用途，非必要的关闭；演练记录卡住的步骤，反推修改预案。
+## 四、动手 C：演练与月报
 
-**演练要求**：六件事都有命令与产出；异常落到责任人与期限；备份做过抽样恢复；证书剩余天数有清单；演练记录改进项；上月遗留本月先复查。
+### 第 1 步：月度演练（15 分钟桌演）
 
-## 三、判据表
+| 场景 | 问题 |
+| --- | --- |
+| 弱口令被登 | 怎么发现？多久发现？ |
+| 密钥泄露 | 怎么轮换？影响哪些系统？ |
+| 备份损坏 | 还有别的副本吗？ |
+| 主机被控 | 谁有权隔离？ |
+
+```bash
+cat > drill.md <<'MD'
+# 本月桌演记录
+场景：运维账号口令泄露，攻击者凌晨登录
+Q1 发现：失败登录告警 + 异常时段登录规则 → 预计 10 分钟内
+Q2 处置：禁用账号 + 隔离主机 + 轮换所有共享密钥
+Q3 缺口：__（本次发现）
+改进项：__（责任人/截止）
+MD
+cat drill.md
+# 预期：一次桌演产出至少一条改进项
+```
+
+### 第 2 步：一键月度巡检
+
+```bash
+cat > monthly_all.sh <<'SH'
+#!/usr/bin/env bash
+set -u
+OUT="sec-report-$(date +%Y%m).md"
+{
+echo "# 安全月度巡检 $(date +%F)"
+echo
+echo "## 1 补丁"; ./check_patch.sh 2>&1 | head -12
+echo
+echo "## 2 权限"; ./check_perm.sh 2>&1 | head -16
+echo
+echo "## 3 备份"; ./backup_restore.sh 2>&1 | tail -4
+echo
+echo "## 4 日志"; ./check_logs.sh 2>&1 | head -14
+echo
+echo "## 5 暴露面"; python3 check_surface.py 2>&1
+echo
+echo "## 6 演练"; head -6 drill.md 2>/dev/null
+} > "$OUT" 2>&1
+echo "报告已生成: $OUT"
+grep -c '^##' "$OUT"
+SH
+chmod +x monthly_all.sh && sudo ./monthly_all.sh
+# 预期：生成六段报告
+```
+
+### 第 3 步：月报怎么写得有用
+
+| 段落 | 内容 |
+| --- | --- |
+| 结论 | 本月风险等级与三件最该做的事 |
+| 数据 | 六项指标与上月对比 |
+| 问题 | 带责任人与截止 |
+| 下月 | 一项重点改进 |
+
+```bash
+cat > report_template.md <<'MD'
+# 2026-12 安全月报
+## 结论
+本月整体可控；最需处理：高危急补丁 3 个、公网 8080 未收敛。
+
+## 数据（与 11 月对比）
+| 项 | 11 月 | 12 月 | 变化 |
+| --- | --- | --- | --- |
+| 高危补丁未装 | 5 | 3 | ↓ |
+| 超宽 sudo | 1 | 0 | ↓ |
+| 公网非白名单端口 | 2 | 1 | ↓ |
+| 恢复演练 | 未做 | 通过 | ✅ |
+
+## 问题与责任人
+| 问题 | 责任人 | 截止 |
+| --- | --- | --- |
+| 8080 改绑内网 | 水野亚美 | 12-20 |
+| 3 个高危补丁 | 火野丽 | 12-18 |
+
+## 下月重点
+完成 CentOS 7 剩余机器的迁移评估。
+MD
+cat report_template.md
+# 预期：四段，可直接套用
+```
+
+### 第 4 步：排进日历
+
+```bash
+cat > schedule.md <<'MD'
+- 每月 1 日：跑 monthly_all.sh，生成报告
+- 每月 5 日：问题清单过一遍，确认责任人与截止
+- 每季末：一次真实恢复演练 + 一次安全桌演
+- 每年：EOL 评估、证书与密钥轮换计划
+MD
+cat schedule.md
+# 预期：四项固定节奏
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 台账里某台机器没人认领 | 登记不及时，离职交接后未更新 | 台账负责人字段与最近登录记录 |
-| 待升级包越积越多 | 补丁没有固定轮次，拖到月末才处理 | 本月补丁清单与上次更新时间 |
-| 离职人员账号仍可登录 | 注销流程没接入人事变动 | lastlog 记录与账号归属人状态 |
-| 端口比台账多出几个 | 新服务未登记，或调试端口忘记关 | ss -tulnp 输出与台账逐项比对 |
-| 备份文件在但恢复失败 | 只拷贝过，没校验可恢复性 | 备份完整性校验与抽样恢复结果 |
-| 日志出现非常规时段登录 | 账号凭据可能泄露或被他人使用 | 登录来源、时间与近期操作记录 |
-| 证书临期才发现 | 没做按月到期扫描 | 证书 notAfter 与域名注册时间 |
-| 演练步骤实际跑不通 | 预案只写在纸面，没按流程动手 | 演练记录中卡住的环节 |
+| 补丁长期不装 | 无窗口/怕影响业务 | 分批 + 回滚 |
+| 备份从未恢复过 | 只备不验 | 月度恢复演练 |
+| 日志断档 | 磁盘满/轮转错 | `df`、logrotate |
+| 端口越开越多 | 无上线检查 | 暴露面台账 |
+| 巡检报告没人看 | 只有数据没结论 | 三件最该做的事 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **巡检做成填表走过场**
-   现象：表格每月照填，问题清单长期不变，异常无人跟进。
-   原因：只核对有无记录，不核对结果与整改闭环。
-   怎么避免：每条异常落到负责人和期限，下月先复查上月遗留项。
+1. **只打补丁不重启**
+   现象：内核漏洞仍在。
+   怎么避免：记录待重启项。
 
-2. **补丁只看不装**
-   现象：待更新包导出存档后再没人处理。
-   原因：补丁没排进日程，被当成可拖延的杂事。
-   怎么避免：安全包本月进灰度窗口，非紧急包排下一周期，台账更新状态。
+2. **备份不验证**
+   现象：真需要时恢复不了。
+   怎么避免：每月恢复一次。
 
-3. **只看备份文件在不在**
-   现象：备份目录有文件，恢复时才发现损坏或不完整。
-   原因：从未做读取与恢复校验，失败环节被掩盖。
-   怎么避免：每次备份后做完整性校验，每月抽样恢复一次到临时环境。
+3. **巡检做成截图大赛**
+   现象：没人看。
+   怎么避免：结论 + 三件事。
 
-4. **暴露面对账只看公网**
-   现象：公网端口干净，内网却有大量未登记服务互相可达。
-   原因：默认假设内网安全，忽略横向扩散路径。
-   怎么避免：台账同时登记内外网可达范围，两边都对账。
+4. **问题无责任人**
+   现象：永远不修。
+   怎么避免：责任人 + 截止。
 
-5. **演练从没真正跑过**
-   现象：流程写在文档里，实际执行时步骤跑不通。
-   原因：演练只停留在纸面，没人按预案动手验证。
-   怎么避免：每季度走一次完整演练，记录卡住的步骤并反推修改预案。
+5. **CentOS 7 继续硬撑**
+   现象：无补丁可用。
+   怎么避免：迁移计划。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 资产台账完整，每台机器有负责人与对外标记
-[ ] 每月跑一次补丁核查，安全包进入升级排期
-[ ] 长期未登录账号与多余 UID 0 账号已复核
-[ ] sudo 权限按命令收窄，无全员免密管理员
-[ ] 监听端口与台账对账，新增端口有归属说明
-[ ] 认证日志按月抽查，异常记录有跟进结论
-[ ] 备份做过完整性校验并抽样恢复成功
-[ ] 证书与域名到期按月扫描，临期有更换计划
-[ ] 每季度有一次恢复或应急演练记录
-[ ] 上月遗留问题在本月例会上复查闭环
-```
+**要点**
+
+- 六件事：补丁、权限、备份、日志、暴露面、演练；
+- 每月一次，与补丁/合规/复盘节奏对齐；
+- 备份必须恢复验证；
+- 巡检输出要"结论 + 数据 + 问题 + 下月重点"；
+- 每个问题必须有责任人和截止。
+
+**练习**
+
+1. 跑 `check_patch.sh`，列出你机器的高危待装补丁。
+2. 用 `backup_restore.sh` 做一次 `/etc` 备份与恢复校验。
+3. 用 `check_surface.py` 找出不在白名单的公网端口。
+4. 用 `monthly_all.sh` 生成一份完整月报。
+5. 给你的团队定一份"每月安全例程"日历。

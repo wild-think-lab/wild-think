@@ -1,173 +1,340 @@
 ---
-title: 第 3 章 · 暴露面收敛：把不用的门都关上
+title: 暴露面收敛：把不用的门都关上（手把手）
 module: 入门篇
-summary: 盘点公网端口与内网横移路径，关掉不用的门，清理默认口令与示例页，让资产和端口账实相符。
-minutes: 18
+summary: 从"一台测试机开着 3306，两年没人用"讲起，先讲清暴露面 = 端口 × 可达范围 × 谁能访问，再动手盘点本机监听端口与公网可达性、关掉多余服务、清默认页与弱口令、把防火墙默认策略改成拒绝，最后做账实核对。
+minutes: 160
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 需要 root**：防火墙三套（firewalld / ufw / nftables），CentOS 7 与 Rocky 9 用 firewalld，Ubuntu 用 ufw，Debian 12 常见 nftables。**改防火墙前务必确认 SSH 端口已放行，否则会把自己关在门外。**
 
-
-- 本章属于「security-basics」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-一栋楼有多少扇对外的门、哪些通着楼道、哪些窗没关，安保先得数清楚；不用的门该锁就锁。攻击面建模做的是前半段：把能被接触到的入口按"资产→暴露→可达→影响"列清楚并排优先级，至于逐条关停、补丁闭环的处置流程在专门的收敛闭环文章里，这一章不展开。
-
-**攻击面**指从外部或内网能接触到系统的所有入口：端口、后台页面、服务接口、可访问示例内容。**暴露**指资产上开放了某个监听或功能；**可达**指攻击者从其所在网络位置真的能连上；**影响**指连上后能摸到什么数据或权限。三者不是一回事。
-
-### 四步建模
-
-```
-① 资产：有哪些主机、域名、数据库、缓存、中间件、后台，归属哪个团队
-② 暴露：每个资产开了哪些端口、服务、页面、接口，版本与认证状态
-③ 可达：从公网、办公网、内网分区分别能否连通，受防火墙/安全组/NAT 约束
-④ 影响：可达之后能读什么数据、能否改配置、能否横向到其它资产
-```
-
-判据：建模产出一张"资产—入口—可达性—影响—优先级"的表，而不是一张纯端口清单；优先级按可达性乘以影响排序。
-
-### 外部视角与内部视角
-
-```
-外部视角：从公网/不可信网络发起探测，看到的开放入口与响应
-内部视角：本机 ss、netstat 看到的监听，以及内网分区之间的连通
-```
-
-判据：本机在监听不等于外部能连，中间还有防火墙、NAT、安全组；两个视角必须对上，缺一个都会误判暴露面。
-
-### 暴露但不可达 / 可达但无权限
-
-```
-暴露但不可达：服务监听 0.0.0.0，但安全组/防火墙只放通可信源，公网连不上
-可达但无权限：端口能连通，但无认证或鉴权挡住，读不到敏感数据
-```
-
-判据：前者风险在"一旦规则放开即暴露"，要跟踪规则变更；后者风险在"鉴权可能被绕过或配置漂移"，要核对认证是否真实生效。
-
-### 不该出现在公网的入口类型
-
-| 入口类型 | 典型情况 | 建模标注重点 |
+| 系统 | 防火墙 | 查看状态 |
 | --- | --- | --- |
-| 数据库 | MySQL、PostgreSQL 直连 | 监听地址、是否有公网路由、账号范围 |
-| 缓存存储 | Redis 类无认证开放 | 是否绑内网、是否启用认证 |
-| 检索引擎 | ES 类无鉴权开放 | 前置认证代理状态 |
-| 容器管理接口 | Docker API 开放 | 绑定地址与访问来源 |
-| 管理后台 | Grafana、Kibana、运维控制台 | 访问来源、是否走 VPN/堡垒机 |
+| Rocky 9/8 | firewalld | `firewall-cmd --state` |
+| CentOS 7 | firewalld | 同上 |
+| Ubuntu | ufw | `ufw status` |
+| Debian 12 | nftables（常见） | `nft list ruleset` |
 
-### 清单怎么建
+### 需要什么
 
-先从资产台账取主机与域名，再用本机监听与外部探测补齐端口服务，逐条记录服务、监听地址、来源限制、认证方式、负责人；清单要能和实际运行状态对账，临时开口留到期记录。建模表的一行长这样，每个字段都要能填出具体值：
+| 项目 | 说明 |
+| --- | --- |
+| root | 必须 |
+| 可回滚的机器 | ⚠️ 云主机请先确认控制台可登 |
+| 端口 | 9101（实验用） |
 
-```
-资产：order-db-01（10.0.1.15，订单组）
-入口：MySQL 3306，监听 10.0.1.15
-可达：公网不可达，仅应用网段 10.0.2.0/24 可连
-影响：可读订单与用户数据；账号受限为只读
-优先级：中（内网可达、数据敏感）
-负责人：@order-team
-```
-
-横移面也要进模型：一台被攻陷机器能访问哪些网段、哪些其它资产的管理端口；内网分区之间没有访问控制的链路，即使都不对外，也是攻击面的一部分。
-
-一套合格的攻击面建模与一套不合格的，差别在四步分开、两个视角核对、可达与权限分清：
-
-- 合格：资产/暴露/可达/影响逐行列清，内外视角对账，暴露不可达与可达无权限分别标注，按可达性乘影响排优先级。
-- 不合格：只存本机端口清单，把监听当可达，能连就算失守，无归属人，无优先级，新增入口不追溯。
-
-**底线：先建资产清单再标入口；暴露、可达、影响分开判；内外两个视角对账；分清暴露不可达与可达无权限；按可达性乘影响排优先级；每条入口有负责人与变更记录。**
-
-## 二、动手：盘点端口并逐条收敛
-
-1. 列本机监听并记暴露项：
-
-```
-$ ss -lnt
-LISTEN 0 128 0.0.0.0:22    0.0.0.0:*
-LISTEN 0 128 127.0.0.1:8088 0.0.0.0:*
-LISTEN 0 128 10.0.0.10:6379 0.0.0.0:*
+```bash
+id -u; ss -ltn | head -5
+mkdir -p ~/cn-lab/sec3 && cd ~/cn-lab/sec3
+# 预期：root；当前监听端口
 ```
 
-预期：每条记下监听地址与对应进程；绑 `0.0.0.0` 的先标为待核对外可达性。
+> ⚠️ **安全护栏**：本章所有防火墙操作都先"放行 SSH"，再改默认策略，并用 `timeout` 自动回滚演练。
 
-2. 外部视角探测可达性：从公网与内网分别探测清单端口，核对防火墙、安全组、监听配置三者一致。
+## 一、先弄懂：暴露面三要素
 
+### 三要素
+
+| 要素 | 问题 |
+| --- | --- |
+| 端口 | 开了哪些 |
+| 可达范围 | 0.0.0.0 还是 127.0.0.1；有无公网 IP |
+| 谁能访问 | 安全组/防火墙/白名单 |
+
+### 收敛顺序
+
+```text
+1 盘点（有哪些门）
+2 判定（该不该开）
+3 关闭（停服务 → 关端口 → 改绑定）
+4 加固（默认拒绝 + 白名单）
+5 核对（账实一致）
 ```
-$ nmap -sS -Pn -p 22,80,443,3306,6379 <公网IP>
-PORT     STATE  SERVICE
-22/tcp   open   ssh
-80/tcp   open   http
-443/tcp  open   https
-3306/tcp closed mysql
-6379/tcp closed redis
+
+### 三条原则
+
+| 原则 | 说明 |
+| --- | --- |
+| 默认拒绝 | 只放行必要 |
+| 最小绑定 | 能 127.0.0.1 就不 0.0.0.0 |
+| 内外分离 | 管理口不暴露公网 |
+
+## 二、动手 A：盘清"有哪些门"
+
+### 第 1 步：列出所有监听
+
+```bash
+echo "=== TCP 监听 ==="
+ss -ltnp | head -20
+echo "=== UDP 监听 ==="
+ss -lunp | head -10
+# 预期：能看到 Local Address 与进程名
 ```
 
-预期：每条公网可达入口都有登记和负责人；监听了但规则未放通的标"暴露但不可达"；closed/filtered 与本机 ss 结果逐条对上。
+| Local Address | 含义 |
+| --- | --- |
+| `127.0.0.1:x` | 仅本机可访问（安全） |
+| `0.0.0.0:x` | 所有网卡（需防火墙） |
+| `[::]:x` | IPv6 全网卡 |
 
-3. 核对鉴权与影响：对可达入口确认是否要求认证、能读到什么数据、能否横移。预期：可达但无权限的条目标注鉴权方式与待验证点；影响高的排到前面。
+### 第 2 步：区分"公网可达"与"仅内网"
 
-4. 清理默认口令与示例页：逐台核对新装应用初始口令是否已改、示例页与演示接口是否还能打开。预期：生产找不到默认口令入口与可访问示例页面。
+```bash
+IP=$(hostname -I | awk '{print $1}')
+echo "本机 IP: $IP"
+# 从外部视角确认（在另一台机器执行）：nc -zv <公网IP> <端口>
+echo "本机自测（只能证明本机通）:"
+curl -s -m 1 -o /dev/null -w "9101 未启动时应失败\n" http://$IP:9101/ || echo "9101 当前不可达（预期）"
+# 预期：明确"本机自测 ≠ 公网可达"，公网需从外部验证
+```
 
-5. 定期对账：每周把当前端口清单与上周对比，新增端口追溯来源与责任人。预期：每个新开口对应变更记录，临时开放已按时关闭。
+### 第 3 步：找出"应该关"的服务
 
-**演练要求**：四步建模表完整；内外视角对账；暴露不可达与可达无权限分清；入口有负责人；优先级按可达性乘影响；新增入口可追溯。
+| 类型 | 例子 | 处置 |
+| --- | --- | --- |
+| 测试遗留 | 临时起的 python -m http.server | 停掉 |
+| 默认示例 | Tomcat 管理页、Nginx 默认页 | 删除/改配置 |
+| 数据库直连 | 3306/6379 对 0.0.0.0 | 改内网/白名单 |
+| 调试端口 | 9229、5005 | 关闭 |
+| 不必要服务 | telnet、ftp | 卸载 |
 
-## 三、判据表
+```bash
+cat > audit_ports.py <<'PY'
+import subprocess, re
+
+out = subprocess.run('ss -ltnp', shell=True, capture_output=True, text=True).stdout
+rows = []
+for line in out.splitlines()[1:]:
+    parts = line.split()
+    if len(parts) < 4: continue
+    local = parts[3]
+    proc = parts[-1] if 'users:' in parts[-1] else '-'
+    host, _, port = local.rpartition(':')
+    public = host in ('0.0.0.0', '*', '[::]', '::')
+    rows.append((int(port), host, public, proc))
+
+RISK = {3306: '数据库', 6379: '缓存', 9200: 'ES', 27017: 'Mongo', 2375: 'Docker API', 22: 'SSH'}
+print(f"{'端口':<6}{'绑定':<12}{'公网':<6}{'风险'}")
+for port, host, public, proc in sorted(rows):
+    risk = RISK.get(port, '')
+    flag = '⚠️' if public and risk else ''
+    print(f'{port:<6}{host:<12}{"是" if public else "否":<6}{risk} {flag}')
+PY
+python3 audit_ports.py
+# 预期：公网绑定的数据库/缓存端口会被标记
+```
+
+## 三、动手 B：关掉多余的门
+
+### 第 1 步：先关服务，再关端口
+
+```bash
+# 示例：起一个不该对外暴露的 HTTP 服务，再改成仅本机
+cat > toy.py <<'PY'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.send_header('Content-Length','2'); self.end_headers(); self.wfile.write(b'ok')
+    def log_message(self, *a): pass
+HTTPServer(('0.0.0.0', 9101), H).serve_forever()
+PY
+python3 toy.py & sleep 1
+ss -ltn | grep 9101
+# 预期：0.0.0.0:9101
+```
+
+```bash
+pkill -f toy.py; sleep 0.3
+sed -i "s/'0.0.0.0'/'127.0.0.1'/" toy.py
+python3 toy.py & sleep 1
+ss -ltn | grep 9101
+# 预期：127.0.0.1:9101（外部不可达）
+```
+
+| 手法 | 效果 |
+| --- | --- |
+| 改绑定地址 | 最彻底（端口不开） |
+| 停服务 | 简单直接 |
+| 防火墙拦 | 兜底 |
+
+### 第 2 步：关闭不用的系统服务
+
+```bash
+# 先看（不要直接 disable 你不认识的服务）
+systemctl list-unit-files --state=enabled 2>/dev/null | head -15 || echo "无 systemd"
+# 常见可关：telnet.socket、vsftpd、rpcbind（无用即关）
+for s in telnet.socket vsftpd rpcbind; do
+  systemctl is-enabled $s 2>/dev/null && echo "  ↑ $s 已启用，评估后 systemctl disable --now $s"
+done
+# 预期：列出已启用服务，并提示可关项
+```
+
+### 第 3 步：清默认页与默认口令
+
+| 项 | 检查 |
+| --- | --- |
+| Nginx/Apache 默认页 | 首页是否还是 "Welcome to nginx" |
+| Tomcat manager | 是否可访问、是否默认口令 |
+| Redis 无密码 | `redis-cli ping` 是否直接 PONG |
+| 数据库空口令 | 是否可用空密码连 |
+
+```bash
+# 自查（只在本机做，不要对他人系统执行）
+echo "=== 默认页检查 ==="
+ls /usr/share/nginx/html/index.html /var/www/html/index.html 2>/dev/null || echo "无常见默认页路径"
+echo "=== 弱口令自查清单 ==="
+cat > weak_check.md <<'MD'
+- [ ] 数据库 root 是否可用空口令/弱口令登录（仅本机自查）
+- [ ] Redis 是否 requirepass
+- [ ] 管理后台是否默认 admin/admin
+- [ ] 示例应用是否还在运行
+- [ ] 是否残留 .git / .svn 目录可下载
+MD
+cat weak_check.md
+# 预期：五项自查清单
+```
+
+## 四、动手 C：默认拒绝 + 账实核对
+
+### 第 1 步：安全地改防火墙（先放行 SSH）
+
+```bash
+SSH_PORT=$(ss -ltnp 2>/dev/null | awk '/sshd/ {print $4}' | head -1 | awk -F: '{print $NF}')
+SSH_PORT=${SSH_PORT:-22}
+echo "检测到 SSH 端口: $SSH_PORT"
+
+if command -v firewall-cmd >/dev/null && firewall-cmd --state 2>/dev/null | grep -q running; then
+  firewall-cmd --permanent --add-port=${SSH_PORT}/tcp >/dev/null
+  firewall-cmd --reload >/dev/null
+  echo "firewalld: 已确保 ${SSH_PORT}/tcp 放行"
+  firewall-cmd --list-all | head -8
+elif command -v ufw >/dev/null; then
+  ufw allow ${SSH_PORT}/tcp >/dev/null 2>&1
+  ufw status | head -6
+else
+  echo "nftables/iptables 环境，先确认规则再改（见下）"
+  nft list ruleset 2>/dev/null | head -10 || iptables -S 2>/dev/null | head -10
+fi
+# 预期：SSH 端口处于放行状态（务必确认后再继续）
+```
+
+> 云主机还有一层**安全组**，主机防火墙放行不等于公网可达；两层都要看。
+
+### 第 2 步：加一条"临时放行 + 自动回滚"的演练
+
+```bash
+cat > safe_window.sh <<'SH'
+#!/usr/bin/env bash
+# 演示：临时放行 9101，60 秒后自动撤销
+PORT=9101
+if command -v firewall-cmd >/dev/null && firewall-cmd --state 2>/dev/null | grep -q running; then
+  firewall-cmd --add-port=${PORT}/tcp >/dev/null && echo "已临时放行 ${PORT}"
+  ( sleep 60; firewall-cmd --remove-port=${PORT}/tcp >/dev/null 2>&1; echo "已自动撤销 ${PORT}" ) &
+elif command -v ufw >/dev/null; then
+  ufw allow ${PORT}/tcp >/dev/null && echo "已临时放行 ${PORT}"
+  ( sleep 60; ufw delete allow ${PORT}/tcp >/dev/null 2>&1; echo "已自动撤销 ${PORT}" ) &
+else
+  echo "无 firewalld/ufw，跳过"
+fi
+SH
+chmod +x safe_window.sh
+./safe_window.sh
+# 预期：放行并提示 60 秒后撤销（等它撤销）
+```
+
+### 第 3 步：账实核对
+
+```bash
+cat > reconcile.py <<'PY'
+import json, subprocess
+
+# 1 实际：本机监听
+out = subprocess.run('ss -ltn', shell=True, capture_output=True, text=True).stdout
+actual = set()
+for line in out.splitlines()[1:]:
+    p = line.split()
+    if len(p) >= 4:
+        actual.add(int(p[3].rpartition(':')[2]))
+
+# 2 账面：资产清单里的端口（示例）
+declared = {22, 80, 443}
+
+print('实际监听:', sorted(actual))
+print('账面登记:', sorted(declared))
+unknown = sorted(actual - declared)
+missing = sorted(declared - actual)
+print('未登记端口（需解释或关闭）:', unknown)
+print('登记但未监听（需更新台账）:', missing)
+PY
+python3 reconcile.py
+# 预期：列出差异，逐条解释
+```
+
+### 第 4 步：收敛后的自检表
+
+| 检查 | 通过标准 |
+| --- | --- |
+| 公网暴露端口 | 仅 80/443（或按需） |
+| 数据库/缓存 | 不绑 0.0.0.0 |
+| 管理口 | 仅内网/VPN |
+| 默认页/示例 | 已删除 |
+| 默认口令 | 已改 |
+| 台账 | 与实际一致 |
+| 安全组 | 与主机防火墙一致 |
+
+```bash
+pkill -f toy.py 2>/dev/null; echo "实验进程已清理"
+# 预期：清理完成
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 数据库端口公网能连 | 绑 0.0.0.0 且安全组未限源 | 监听地址与安全组入站规则 |
-| 管理后台初始口令可进 | 未改默认口令且后台在公网 | 口令策略与后台是否应在内网 |
-| 进一台机器能连很多服务器 | 内网未分区横移面过大 | 网段划分与主机间访问策略 |
-| 端口清单周周对不上 | 临时调试端口忘关或新服务未登记 | 近期变更记录与监听进程归属 |
-| 页面返回软件版本号 | 未关版本标识便于对照已知问题 | 响应头与版本展示开关 |
-| 监听了却从公网连不上 | 规则未放通，属暴露不可达 | 防火墙/NAT/安全组规则 |
-| 端口能连但读不到数据 | 鉴权生效，属可达无权限 | 认证是否真实生效、有无绕过 |
-| 示例文档演示页仍可访问 | 安装后未清理自带示例 | 站点路径与示例页残留 |
+| 外部能连数据库 | 绑定 0.0.0.0 + 无防火墙 | `ss -ltnp` |
+| 台账对不上 | 无核对机制 | 差异脚本 |
+| 改了防火墙连不上 | 先改策略后放 SSH | 云控制台 VNC |
+| 默认页被利用 | 未删示例 | 首页内容 |
+| 内网横向 | 管理口暴露 | 端口 + 网段 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把本机监听清单当最终结论**
-   现象：只看本机 ss 输出，以为端口都在内网。
-   原因：忽略防火墙、NAT、安全组放行，本机视角不代表外部可达。
-   怎么避免：本机监听与外部可达两个视角都核对，规则逐条登记。
+1. **先改默认拒绝再放 SSH**
+   现象：把自己关在门外。
+   怎么避免：先放行再改策略。
 
-2. **管理后台图省事挂公网**
-   现象：为随时访问把运维控制台直接绑公网。
-   原因：少数人服务被当成公开服务，弱口令风险随之暴露。
-   怎么避免：管理面放内网，远程走 VPN 或堡垒机，不对公网开放。
+2. **只看主机防火墙**
+   现象：云安全组还开着。
+   怎么避免：两层都查。
 
-3. **只关端口不查默认口令**
-   现象：端口收住了，残留示例页和初始口令仍能登录。
-   原因：把暴露面等同于网络端口，忽略应用自带凭据。
-   怎么避免：新装服务清单化检查改口令、删示例、关文档页。
+3. **用 127.0.0.1 以为安全**
+   现象：本机被 SSRF 打穿。
+   怎么避免：加上认证与最小权限。
 
-4. **把版本号当主要防线**
-   现象：隐藏 banner 就觉得安全，补丁长期不打。
-   原因：混淆提高识别门槛与修复真实缺陷。
-   怎么避免：版本标识可关，补丁窗口不能省，关键组件单独跟踪。
+4. **台账一年不更新**
+   现象：账实不符。
+   怎么避免：月度核对。
 
-5. **临时开口不回关**
-   现象：排查问题临时开放的端口用完一直留着。
-   原因：临时变更无到期记录也无复查机制。
-   怎么避免：临时端口登记开放时间与责任人，到期回收，每周对账。
+5. **删默认页不删示例应用**
+   现象：示例漏洞被利用。
+   怎么避免：卸载不用的组件。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 资产台账覆盖主机/域名/数据库/中间件/后台
-[ ] 每条入口标注服务、监听地址、认证方式、负责人
-[ ] 外部视角与本机监听已对账一致
-[ ] 暴露但不可达的条目已标注规则依赖
-[ ] 可达但无权限的条目已核对鉴权是否生效
-[ ] 数据库/缓存/检索/容器接口未监听公网
-[ ] 管理后台在内网，远程走 VPN 或堡垒机
-[ ] 新装服务已改初始口令，示例页演示接口已删
-[ ] 优先级按可达性乘影响排序
-[ ] 每周端口对账，新增入口可追溯变更
-```
+**要点**
+
+- 暴露面 = 端口 × 可达范围 × 谁能访问；
+- 收敛顺序：盘点 → 判定 → 关闭 → 加固 → 核对；
+- 能绑 127.0.0.1 就不要 0.0.0.0；
+- 改防火墙先放行 SSH，最好带自动回滚；
+- 账实核对必须常态化。
+
+**练习**
+
+1. 用 `audit_ports.py` 列出你机器上所有公网绑定端口。
+2. 把一个 0.0.0.0 的服务改成 127.0.0.1 并验证外部不可达。
+3. 用 `safe_window.sh` 做一次"临时放行 + 自动撤销"演练。
+4. 用 `reconcile.py` 找出你环境的未登记端口。
+5. 写出你环境下"管理口不暴露公网"的三条做法。

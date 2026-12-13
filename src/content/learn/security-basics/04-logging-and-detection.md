@@ -1,178 +1,348 @@
 ---
-title: 第 4 章 · 日志与检测：出了事多久能知道
+title: 日志与检测：出了事多久能知道（手把手）
 module: 入门篇
-summary: 明确该留哪些日志、留多久、集中到哪里，识别哪些异常信号值得报警，缩短出事以后的发现时间。
-minutes: 18
+summary: 从"被登录了 11 天才发现"讲起，先讲清"该留哪些日志、留多久、集中到哪"，再动手开启关键审计、用脚本识别四类异常信号（爆破、异常时段登录、提权、异常外连），并算出你的平均发现时间。
+minutes: 170
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 需要 root**：`auditd` 在 RHEL 系默认安装，Debian 系需 `apt install auditd`；日志路径两系不同（RHEL：`/var/log/secure`，Debian：`/var/log/auth.log`）。
 
-
-- 本章属于「security-basics」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-小区的值班记录本和监控是一回事：事后能查，前提是本子记得清楚、录像存在值班室而不是楼道里，并且有人盯着异常动静。日志与检测解决的是出事以后多久能知道、知道之后能不能查明白。这一章讲日志留存与集中采集、关键事件与 auditd 规则、行为链检测写法与误报治理；日志管道的采集缓冲与成本在日志管道那一章，这里不展开。
-
-**认证日志**记录谁在何时从哪里登录成功或失败、做了哪些提权操作。**变更日志**记录配置改动、软件安装、账号与权限调整。**访问日志**记录 Web 请求、API 调用、数据库访问。**集中采集**指把分散在各机器的日志汇总到独立日志服务器。**留存周期**指日志保存多久后才允许清理。**告警**指出现值得值班确认的异常信号时通知到人。
-
-### 三类必须留的日志
-
-| 类型 | 记录内容 | 建议留存 |
+| 系统 | 认证日志 | 装 auditd |
 | --- | --- | --- |
-| 认证日志 | 登录成功与失败、sudo 提权、多因素验证结果 | 不少于 6 个月 |
-| 变更日志 | 配置改动、软件安装、账号与权限变更 | 不少于 1 年 |
-| 访问日志 | Web 请求、API 调用、数据库访问记录 | 3 至 6 个月 |
+| Rocky 9/8 | `/var/log/secure` | 自带 |
+| CentOS 7 | `/var/log/secure` | 自带 |
+| Ubuntu | `/var/log/auth.log` | `apt install -y auditd` |
+| Debian 12 | `/var/log/auth.log` | `apt install -y auditd` |
 
-合规基线一般不少于 6 个月；留得略久一点，出事后才够回溯。日志不能只放本机，要集中到独立日志服务器，产生日志的账号没有删除远端日志的权限，关键日志再留一份异地副本。
+### 需要什么
 
-### Windows 关键事件 ID
-
-```
-4624  登录成功
-4625  登录失败
-4688  新进程创建
-7045  新服务安装
-```
-
-判据：横向看同一账号 4625 连串后接 4624 是爆破后得手；4688 与 7045 用于追踪落地进程与持久化服务。
-
-### auditd 规则片段
-
-Linux 侧用 auditd 监控关键文件与提权动作：
+| 项目 | 说明 |
+| --- | --- |
+| root | 看审计日志 |
+| 一台机器 | 实验 |
+| 30 分钟 | 观察窗口 |
 
 ```bash
-# /etc/audit/rules.d/hardening.rules
--w /etc/passwd -p wa -k account_modify
--w /etc/sudoers -p wa -k sudo_modify
--w /etc/ssh/sshd_config -p wa -k ssh_config
--w /usr/bin/sudo -F perm=x -k privilege_sudo
+id -u; ls /var/log/secure /var/log/auth.log 2>/dev/null; systemctl is-active auditd 2>/dev/null || echo "auditd 未运行"
+mkdir -p ~/cn-lab/sec4 && cd ~/cn-lab/sec4
+# 预期：能看到认证日志路径与 auditd 状态
 ```
 
-`-w` 监控路径，`-p wa` 记写与属性变更，`-k` 打标签便于检索。规则覆盖账号文件、sudoers、SSH 配置、计划任务与公钥目录。
+## 一、先弄懂：日志三问
 
-### 行为链写法，不靠单条特征
+### 三问
 
-单条特征容易被噪声淹没，检测要按行为链串起多个事件：
+| 问 | 答法 |
+| --- | --- |
+| 留什么 | 认证、提权、关键文件变更、网络连接、应用错误 |
+| 留多久 | 热 30 天可查，冷 180 天合规 |
+| 放哪里 | 集中存储，本机只做缓冲 |
 
-```
-失败登录多次（4625/认证失败）→ 短时内成功登录（4624）→ 新进程（4688）→ 外联陌生地址
-```
+### 必留的五类
 
-判据：规则描述"哪几个事件在多长时间内按什么顺序出现"，而不是匹配某一个恶意字符串；单条特征绕过容易，行为链复刻成本高。
+| 类 | 来源 | 用途 |
+| --- | --- | --- |
+| 登录 | sshd、console | 谁进来了 |
+| 提权 | sudo、su | 谁变 root |
+| 账号变更 | useradd/usermod | 谁加了后门账号 |
+| 关键文件 | auditd watch | 配置被改 |
+| 外连 | 防火墙/conntrack | 数据外传 |
 
-### 误报治理
+### 四类异常信号
 
-```
-先落三五条高价值规则，每条写明来源日志、判定条件、通知对象
-上线后按误报率复核：噪声大就收紧条件或加白名单
-规则命中后留样本，定期回看是真异常还是正常业务
-```
+| 信号 | 特征 |
+| --- | --- |
+| 口令爆破 | 同 IP 短时间大量 Failed |
+| 异常时段登录 | 凌晨 3 点从非常用 IP 登录成功 |
+| 提权异常 | 非运维账号执行 sudo |
+| 异常外连 | 服务器主动连陌生 IP/端口 |
 
-一套合格的日志检测与一套不合格的，差别在日志可追溯、规则按行为链、误报有闭环：
+### 发现时间的算法
 
-- 合格：三类日志集中留存，关键事件可检索，规则串行为链，误报定期复核，权限分级脱敏。
-- 不合格：日志只存本机，什么都记查不动，规则堆砌靠单条特征，告警天天响被忽略，日志服务器权限宽松。
-
-**底线：日志集中独立留存；关键文件纳入完整性监控；规则按行为链写；误报定期复核；日志服务器单独加固分级授权。**
-
-## 二、动手：把基础日志与检测规则配起来
-
-1. 核对三类日志是否在写入：Linux 看 `journalctl` 与 `secure`/`auth.log`，Windows 取安全日志事件：
-
-```
-$ journalctl _COMM=sudo --since "1 hour ago" --no-pager | tail -10
-Dec 03 10:12:03 web-01 sudo: backup : TTY=pts/0 ; COMMAND=/usr/bin/rsync ...
-```
-
-```powershell
-Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4624,4625} -MaxEvents 20 |
-  Format-Table TimeCreated, Id, Message -AutoSize
+```text
+MTTD = 从"事件发生"到"有人知道"的平均时长
+多数团队的 MTTD 是"天"级，因为没人看日志
+把 MTTD 压到小时级，靠的是"自动规则 + 有人接"
 ```
 
-预期：认证、变更、访问三类日志都有来源且非空；Windows 安全日志在写入，4624/4625 可按时间检索。
+## 二、动手 A：把该留的日志打开
 
-2. 检查集中采集：确认日志已发送到独立服务器，本机账号无法删除远端副本：
+### 第 1 步：确认认证日志正在写
 
-```
-$ # rsyslog 客户端：把所有级别转发到独立日志服务器
-$ grep -E "^\*.\*" /etc/rsyslog.conf
-*.* @@10.0.0.30:514
-```
-
-预期：日志服务器上能按主机检索到当天记录；远端副本不可由业务账号删除。
-
-3. 落 auditd 规则并按标签检索：
-
-```
-$ sudo augenrules --load
-$ ausearch -k account_modify
-time->Dec 03 09:41:22 2026
-type=PATH msg=audit(1733200882.112): item=0 name="/etc/passwd"
+```bash
+LOG=/var/log/secure; [ -f "$LOG" ] || LOG=/var/log/auth.log
+echo "使用日志: $LOG"
+tail -3 "$LOG" 2>/dev/null || echo "读不到（需 root 或日志未产生）"
+echo "=== 登录成功记录 ==="
+grep -c 'Accepted' "$LOG" 2>/dev/null || echo 0
+echo "=== 登录失败记录 ==="
+grep -c 'Failed password' "$LOG" 2>/dev/null || echo 0
+# 预期：能看到两类计数
 ```
 
-预期：规则加载后，改动账号文件能按 `account_modify` 标签查到记录；基线库初始化后定期比对被改文件。
+### 第 2 步：开启 auditd 关键规则
 
-4. 写一条行为链检测规则：失败多次后成功，再关联新进程与外联。规则写明来源日志、时间窗、事件顺序与通知对象；上线后统计命中样本，误报多就收紧条件或加白名单。
+```bash
+cat > /etc/audit/rules.d/cn-lab.rules <<'EOF'
+# 监控关键账号文件变更
+-w /etc/passwd -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/sudoers -p wa -k privilege
+-w /etc/sudoers.d/ -p wa -k privilege
+# 监控 SSH 配置
+-w /etc/ssh/sshd_config -p wa -k sshd
+# 记录提权执行
+-a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -k root_cmd
+EOF
+augenrules --load 2>/dev/null || service auditd restart 2>/dev/null || systemctl restart auditd 2>/dev/null || echo "加载失败，检查 auditd 是否安装"
+auditctl -l 2>/dev/null | head -6
+# 预期：能看到刚加的规则
+```
 
-**演练要求**：三类日志来源齐全在写入；日志集中独立、远端不可删；留存周期明确；auditd 关键路径规则生效；检测规则按行为链写；误报有样本与复核；查询权限分级脱敏。
+| 规则 | 监控什么 |
+| --- | --- |
+| `-w file -p wa` | 文件写/属性变更 |
+| `-k key` | 便于检索的标签 |
+| `execve + euid=0` | root 执行的命令 |
 
-## 三、判据表
+### 第 3 步：制造一次变更并验证
+
+```bash
+touch /etc/sudoers.d/.cn-lab-test && rm -f /etc/sudoers.d/.cn-lab-test
+sleep 1
+ausearch -k privilege -ts recent 2>/dev/null | tail -10 || echo "无 ausearch 或无记录"
+# 预期：能看到对 sudoers.d 的操作记录
+```
+
+## 三、动手 B：写四类异常检测规则
+
+### 第 1 步：爆破检测
+
+```bash
+cat > detect.py <<'PY'
+import re, collections, sys, os
+
+LOG = '/var/log/secure' if os.path.exists('/var/log/secure') else '/var/log/auth.log'
+
+def scan(path, top=5):
+    fails = collections.Counter()
+    ok = []
+    pat_fail = re.compile(r'Failed password for (?:invalid user )?(\S+) from ([\d.]+)')
+    pat_ok = re.compile(r'Accepted \S+ for (\S+) from ([\d.]+)')
+    try:
+        with open(path, errors='ignore') as f:
+            for line in f:
+                m = pat_fail.search(line)
+                if m:
+                    fails[m.group(2)] += 1
+                m2 = pat_ok.search(line)
+                if m2:
+                    ok.append((m2.group(1), m2.group(2)))
+    except PermissionError:
+        print('需要 root 读取', path); return
+    print('失败次数 Top:', fails.most_common(top))
+    for ip, n in fails.most_common(3):
+        if n >= 10:
+            print(f'  ⚠️ ALERT 疑似爆破: {ip} 失败 {n} 次')
+    print('最近成功登录:', ok[-3:])
+
+scan(LOG)
+PY
+sudo python3 detect.py 2>/dev/null || python3 detect.py
+# 预期：输出失败 Top 与成功登录；若你是 root 会有真实数据
+```
+
+| 阈值 | 建议 |
+| --- | --- |
+| 单 IP 5 分钟 ≥ 10 次失败 | 告警 |
+| 单账号 10 分钟 ≥ 20 次 | 告警 + 临时锁 |
+| 失败后紧跟成功 | 高危（可能已突破） |
+
+### 第 2 步：异常时段与非常用 IP
+
+```bash
+cat > anomaly.py <<'PY'
+import re, datetime, os, collections
+
+LOG = '/var/log/secure' if os.path.exists('/var/log/secure') else '/var/log/auth.log'
+pat = re.compile(r'^(\w{3}\s+\d+ \d{2}:\d{2}:\d{2}).*Accepted \S+ for (\S+) from ([\d.]+)')
+
+rows = []
+try:
+    for line in open(LOG, errors='ignore'):
+        m = pat.search(line)
+        if m:
+            rows.append((m.group(1), m.group(2), m.group(3)))
+except PermissionError:
+    print('需要 root')
+    raise SystemExit
+
+if not rows:
+    print('无成功登录记录（本机可能无人登录）'); raise SystemExit
+
+hours = collections.Counter(r[0].split()[2].split(':')[0] for r in rows)
+print('登录小时分布:', dict(sorted(hours.items())))
+ips = collections.Counter(r[2] for r in rows)
+common = {ip for ip, n in ips.items() if n >= 2}
+print('常见 IP:', common)
+for t, user, ip in rows[-5:]:
+    flag = '⚠️ 非常用IP' if ip not in common else ''
+    night = '⚠️ 凌晨时段' if int(t.split()[2].split(':')[0]) in (1, 2, 3, 4, 5) else ''
+    print(f'{t} {user:<10}{ip:<16}{flag}{night}')
+PY
+sudo python3 anomaly.py 2>/dev/null || python3 anomaly.py
+# 预期：给出小时分布与非常用 IP 提示
+```
+
+### 第 3 步：提权与外连
+
+```bash
+echo "=== 非 root 提权记录 ==="
+LOG=/var/log/secure; [ -f "$LOG" ] || LOG=/var/log/auth.log
+grep -E 'sudo:.*COMMAND' "$LOG" 2>/dev/null | tail -5 || echo "无 sudo 记录"
+echo "=== auditd 提权命令 ==="
+ausearch -k root_cmd -ts today 2>/dev/null | grep -E 'exe=|comm=' | tail -5 || echo "无记录"
+# 预期：能看到谁执行了什么命令
+```
+
+```bash
+echo "=== 异常外连（当前连接） ==="
+ss -tnp state established 2>/dev/null | awk 'NR>1 {print $5}' | sort | uniq -c | sort -rn | head -8
+# 预期：列出已建立连接的远端地址，陌生 IP 需核对
+```
+
+| 信号 | 判据 |
+| --- | --- |
+| 服务器主动连陌生 443/80 | 可能是 C2 或数据外传 |
+| 连非常见端口（4444/6667） | 高危 |
+| 夜间大量外连 | 高危 |
+
+## 四、动手 C：集中、保留与响应
+
+### 第 1 步：集中化最小方案
+
+| 方案 | 组成 | 适合 |
+| --- | --- | --- |
+| rsyslog 转发 | 各机 → 中心 rsyslog | 小规模 |
+| Filebeat → ES/Loki | 采集 + 检索 | 中等 |
+| 云日志服务 | 托管 | 无自建 |
+
+```bash
+cat > rsyslog-client.conf <<'CONF'
+# 放在 /etc/rsyslog.d/50-remote.conf（客户端）
+*.* @@log-center.example.com:514
+CONF
+cat rsyslog-client.conf
+# 预期：所有日志转发到中心（@@ 表示 TCP）
+```
+
+> 注意：转发要加密（TLS）与鉴权，否则中心端可能被伪造日志污染。
+
+### 第 2 步：保留策略
+
+| 层 | 时长 | 位置 |
+| --- | --- | --- |
+| 热 | 30 天 | 中心可查 |
+| 温 | 90 天 | 压缩存储 |
+| 冷 | 180 天+ | 对象存储（合规） |
+
+```bash
+cat > retention.md <<'MD'
+- 认证日志：热 30 天、冷 180 天
+- auditd：热 30 天（量大，可用 `max_log_file` 控制）
+- 应用错误日志：热 14 天
+- 外连/防火墙：热 30 天
+- 合规要求（等保）：≥ 180 天，且不可篡改
+MD
+cat retention.md
+# 预期：五类日志的保留期
+```
+
+### 第 3 步：从"看见"到"有人接"
+
+```bash
+cat > alert_flow.md <<'MD'
+# 检测到告警后的 15 分钟
+1 确认（0–3 分钟）：是否真实？影响哪台/哪个账号
+2 判定（3–8 分钟）：是误报、扫描、还是已突破
+3 动作（8–15 分钟）：
+   - 爆破：封 IP + 确认无成功登录
+   - 已突破：隔离主机（不关机）、保留内存与磁盘证据、上报
+   - 提权异常：冻结账号、查其执行命令
+4 记录：时间点、判据、动作、结论
+MD
+cat alert_flow.md
+# 预期：四段，含"不关机"关键动作
+```
+
+### 第 4 步：算你的 MTTD
+
+```bash
+cat > mttd.py <<'PY'
+cases = [
+    ('爆破', 0.2, 6),      # 事件耗时 0.2h，发现耗时 6h
+    ('异常登录', 0.1, 26),
+    ('提权', 0.1, 72),
+    ('外连', 0.5, 240),
+]
+tot_ev = sum(c[1] for c in cases); tot_de = sum(c[2] for c in cases)
+for name, ev, det in cases:
+    print(f'{name:<8}发现耗时 {det:>4}h')
+print(f'平均 MTTD ≈ {tot_de/len(cases):.0f} 小时（目标：< 2 小时）')
+PY
+python3 mttd.py
+# 预期：看到"天"级 MTTD 的现实与目标差距
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 事后本机日志已缺失 | 只存本机，进入后可被清理 | 是否集中采集、本机账号有无删除权限 |
-| 日志量大却查不到登录记录 | 认证日志未开启或级别过低 | secure/auth.log 与安全日志是否在写入 |
-| 告警很多没人看 | 规则把噪声也报出，未分级 | 按来源与频率过滤，保留可确认异常 |
-| 日志磁盘写满影响业务 | 无轮转策略与容量告警 | 轮转配置、磁盘占用与告警阈值 |
-| 查到异常账号不知何时创建 | 变更日志留存不足或未记录 | 留存周期与账号创建事件 |
-| 日志里见明文口令证件号 | 敏感字段未脱敏 | 采集与存储环节的字段过滤 |
-| 规则只命中单条特征易绕过 | 未串行为链 | 是否把多事件按时序拼成规则 |
-| auditd 查不到文件改动 | 规则未加载或标签用错 | augenrules 状态与 ausearch 标签 |
+| 出了事查不到 | 日志没留/已轮转 | 保留期与轮转 |
+| 爆破没告警 | 无规则 | 失败计数 |
+| 告警太多没人看 | 阈值太低/无误报处理 | 分级与抑制 |
+| 中心日志缺失 | 转发中断 | rsyslog 队列 |
+| 审计日志被改 | 未设不可变 | 远程存储/append-only |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **日志只留本机**
-   现象：事后排查发现本机记录被清空或改坏。
-   原因：产生日志的机器一旦失守，日志随之失去可信性。
-   怎么避免：日志集中到独立服务器，远端副本不可由业务账号删除。
+1. **只留应用日志**
+   现象：登录与提权看不到。
+   怎么避免：认证 + 审计必开。
 
-2. **什么都记，结果查不动**
-   现象：日志堆积如山，关键登录事件淹没在噪声里。
-   原因：没有分级与保留策略，正常访问和异常信号混在一起。
-   怎么避免：按认证、变更、访问分类定级别与周期，查询先按来源与时间过滤。
+2. **日志只在本机**
+   现象：主机被控后日志被删。
+   怎么避免：实时转发。
 
-3. **规则堆砌，不做分诊**
-   现象：告警天天响，值班人员全部忽略。
-   原因：规则未验证能否命中真实异常，误报过多。
-   怎么避免：先落三五条高价值规则，每条明确条件与通知对象，定期复核误报。
+3. **不做时间同步**
+   现象：多机日志对不上。
+   怎么避免：chrony/ntp。
 
-4. **日志服务器当成普通机器**
-   现象：日志服务器权限宽松，所有人可读全量。
-   原因：集中后日志成为高价值目标，却没单独加固与分级授权。
-   怎么避免：日志服务器单独加固，查询权限分级，敏感字段脱敏。
+4. **告警无处理人**
+   现象：看见等于没看见。
+   怎么避免：告警接值班。
 
-5. **留存贴着最低要求，没有余量**
-   现象：回溯事件时最早几天记录已被清理。
-   原因：留存周期贴着最低要求设，轮转不留余量。
-   怎么避免：按合规基线再留余量，认证与变更日志优先延长留存。
+5. **保留期不足**
+   现象：合规审计拿不出。
+   怎么避免：按 180 天设计。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 认证、变更、访问三类日志都有明确来源且持续写入
-[ ] Windows 4624/4625/4688/7045 可按时间检索
-[ ] auditd 关键路径规则已加载并按标签可查
-[ ] 日志集中到独立服务器，业务账号无法删远端副本
-[ ] 各类留存周期明确，认证日志不少于 6 个月
-[ ] 日志有轮转与容量告警，不会写满挤垮业务
-[ ] 检测规则按行为链写，事件顺序与时间窗明确
-[ ] 每条告警有通知对象与确认流程，误报定期复核
-[ ] 账号文件、SSH 配置、计划任务纳入完整性监控
-[ ] 日志查询权限分级，敏感字段已脱敏
-```
+**要点**
+
+- 五类必留：登录、提权、账号变更、关键文件、外连；
+- 四类信号：爆破、异常时段、提权异常、异常外连；
+- MTTD 是检测能力的核心指标；
+- 日志必须集中 + 时间同步 + 不可篡改；
+- 告警必须有人接，否则等于没有。
+
+**练习**
+
+1. 用 `detect.py` 统计你机器的失败登录 Top IP。
+2. 给 `sshd` 制造 3 次失败登录（本机），观察日志变化。
+3. 用 `ausearch` 查一次对 `/etc/passwd` 的修改。
+4. 用 `anomaly.py` 找出非常用 IP 登录。
+5. 写出你的日志保留策略表（五类 + 时长 + 位置）。

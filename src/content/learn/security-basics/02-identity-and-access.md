@@ -1,168 +1,300 @@
 ---
-title: 第 2 章 · 账号与权限：把"谁能做什么"管住
+title: 账号与权限：把"谁能做什么"管住（手把手）
 module: 入门篇
-summary: 按最小权限把账号生命周期管起来，覆盖入职转岗离职、多因素认证、共享账号与特权账号的日常治理。
-minutes: 18
+summary: 从"一个离职同事的账号还能登生产"讲起，先讲清账号生命周期与最小权限的四条边界，再动手查清本机所有可登录账号、造一个"只读运维"账号并验证权限边界、审计 sudo 与 SSH 免密登录，最后写出一份账号盘点表。
+minutes: 160
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 需要 root**：`useradd`/`usermod` 各发行版参数略有差异（CentOS 7 默认 `useradd` 行为与 Ubuntu 不同）；`sudo` 组在 RHEL 系是 `wheel`，Debian 系是 `sudo`。
 
+| 系统 | sudo 组 | 加用户到 sudo |
+| --- | --- | --- |
+| Rocky 9/8 | wheel | `usermod -aG wheel user` |
+| CentOS 7 | wheel | 同上 |
+| Ubuntu/Debian | sudo | `usermod -aG sudo user` |
 
-- 本章属于「security-basics」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| root 权限 | 必须 |
+| 一台可实验的机器 | 云主机/虚拟机 |
+| 不要在生产上改 | ⚠️ |
 
-一栋楼的钥匙串是这样管的：不能人人拿总钥匙，换锁要登记，离职要收回钥匙，公共钥匙谁拿的查不清就是隐患。账号与权限治理面对的是同一套问题。这一章讲身份与授权模型、MFA 降级绕过、最小权限落地与定期复核；攻击面建模在暴露面那一章，日志检测在日志与检测那一章，这里不展开。
-
-**最小权限**指一个账号只拿到完成本职工作所必需的权限。**账号生命周期**指从入职开通、转岗调整到离职回收的全过程。**MFA**指登录时除密码外再要一项只有本人能提供的验证。**特权账号**指能改系统配置、管理其它账号或接触高价值数据的账号。**共享账号**指多人共用同一登录名，出事无法追到个人。
-
-### 认证与授权分离
-
-```
-认证（Authentication）：你是谁 —— 登录、验密码/令牌/证书
-授权（Authorization）：你能做什么 —— 角色、策略、资源归属
-```
-
-判据：登录成功不等于有权访问；每个资源访问都要在服务端再判授权，不能把认证通过当成授权通过。
-
-### RBAC 与 ABAC 的边界
-
-```
-RBAC：权限挂在角色上（运维、只读、管理员），人员进角色继承权限，规则直观易管
-ABAC：按属性动态判定（部门、资源密级、时间段、网络位置），灵活但规则复杂
+```bash
+id -u; getent group wheel sudo 2>/dev/null; ls -l /etc/shadow
+mkdir -p ~/cn-lab/sec2 && cd ~/cn-lab/sec2
+# 预期：root；能看到 wheel/sudo 组；shadow 仅 root 可读
 ```
 
-判据：岗位稳定、权限按职能分用 RBAC；需要按密级、环境、时间动态约束的场景叠加 ABAC。两者不互斥，角色打底、属性补细。
+## 一、先弄懂：生命周期与四条边界
 
-### 最小权限落到条目
+### 账号生命周期
 
-口号式最小权限落不了地，必须写到授权条目：不给 root 直连，用个人账号加限定 sudo；数据库只读/读写分开；临时权限写明到期。
+| 阶段 | 动作 | 常见漏洞 |
+| --- | --- | --- |
+| 入职 | 建号 + 最小权限 + MFA | 直接给管理员 |
+| 在岗 | 定期复核 | 权限只增不减 |
+| 转岗 | 收回旧权限 | 旧项目权限未撤 |
+| 离职 | 当日禁用 + 取密钥 | 账号还在、密钥没换 |
+
+### 四条边界
+
+| 边界 | 含义 |
+| --- | --- |
+| 身份 | 谁在用（禁止共享账号） |
+| 授权 | 能做什么（最小权限） |
+| 认证 | 怎么证明（口令 + MFA + 密钥） |
+| 审计 | 做了什么（sudo 日志、登录记录） |
+
+### 最小权限三问
 
 ```text
-# /etc/sudoers.d/ops
-ops ALL=(root) NOPASSWD: /bin/systemctl restart nginx, /bin/systemctl status nginx
-Defaults logfile=/var/log/sudo.log
-Defaults log_input, log_output
+1 这个账号真的需要登录吗？（服务账号不需要 shell）
+2 需要 root 吗？（多数运维只需特定命令 sudo）
+3 需要长期有效吗？（临时权限应带过期）
 ```
 
-### MFA 的降级路径与绕过情形
+## 二、动手 A：查清现状
 
-```
-管理员账号优先开 MFA：堡垒机、VPN、云控制台、仓库管理员
-降级风险：备用码泄露、短信被劫持、MFA 令牌长期不轮换、API 令牌绕过第二因素
-```
+### 第 1 步：列出可登录账号
 
-判据：MFA 只挡登录入口，长期 API Key/令牌没有第二因素；特权操作还要单独审批与会话审计。
-
-### 账号生命周期三阶段
-
-- **入职**：按岗位开通，登记归属人，先申请后开通。
-- **转岗**：旧岗位权限收回，新岗位按需重授。
-- **离职**：当天禁用而非删除，记录留档；密钥、令牌、VPN 一并回收。
-
-一套合格的身份访问治理与一套不合格的，差别在认证授权分开、模型边界清楚、权限可复核：
-
-- 合格：认证授权分层，RBAC/ABAC 按场景选，权限落到条目，MFA 覆盖特权入口，定期复核清理僵尸与过度授权。
-- 不合格：登录过就算授权，权限按人堆，共享账号追不到人，临时权限无到期，特权账号只靠密码。
-
-**底线：认证是谁、授权做什么分开判；角色打底属性补细；权限落到具体条目；特权入口开 MFA；临时权限有到期；定期复核回收。**
-
-## 二、动手：盘点并收敛现有账号权限
-
-1. 盘点账号与登录状态：Linux 看最近登录与账号状态，Windows 核对本地账号：
-
-```
-$ lastlog | grep -v "Never logged in"
-$ passwd -S deploy
-deploy P 2026-11-20 99999 7 14 7 -1
+```bash
+echo "=== 可登录账号 ==="
+awk -F: '$7 !~ /(nologin|false)$/ {printf "%-16s uid=%-6s shell=%s\n", $1, $3, $7}' /etc/passwd
+echo "=== 空口令账号（应无） ==="
+awk -F: '($2 == "" ) {print $1}' /etc/shadow 2>/dev/null || echo "无权限读 shadow"
+# 预期：可登录账号清单；空口令应为空
 ```
 
-```powershell
-Get-LocalUser | Select-Object Name, Enabled, PasswordLastSet, LastLogon
+| 检查 | 风险 |
+| --- | --- |
+| UID 0 的非 root 账号 | 隐形超管 |
+| 空口令 | 直接可登 |
+| 服务账号有 shell | 可被当作跳板 |
+
+```bash
+echo "=== UID 0 账号 ==="
+awk -F: '$3 == 0 {print $1}' /etc/passwd
+# 预期：只有 root（若多出其他名字要立刻查）
 ```
 
-预期：列出全部启用账号，标出长期未登录与特权账号。
+### 第 2 步：看谁在 sudo 组、sudo 有多宽
 
-2. 核对云策略权限范围，确认没有过度授权：
-
-```
-$ aws iam get-policy-version --policy-arn arn:aws:iam::123456:policy/order-read \
-  --version-id v3 --query 'PolicyVersion.Document.Statement'
-Effect: Allow
-Action: [orders:Get*, orders:List*]
-Resource: arn:aws:orders:::order/*
-```
-
-预期：策略动作与资源限定在业务必需；出现 `*` 通配动作或全资源条目即收敛。Windows 侧用 `Get-Acl` 核对目录与文件授权：
-
-```powershell
-(Get-Acl C:\app\config).Access | Format-Table IdentityReference, FileSystemRights
+```bash
+getent group wheel sudo 2>/dev/null
+echo "=== sudoers 中的 NOPASSWD ==="
+grep -rhn 'NOPASSWD' /etc/sudoers /etc/sudoers.d/ 2>/dev/null | head -5 || echo "无 NOPASSWD 规则"
+echo "=== 允许 ALL 的规则 ==="
+grep -rhnE 'ALL\s*=\s*\(ALL' /etc/sudoers /etc/sudoers.d/ 2>/dev/null | head -5 || echo "无"
+# 预期：能看到是否有免密 sudo 与全权 sudo
 ```
 
-3. 收敛 sudo 与数据库权限：sudoers 按具体命令授权；数据库只读账号只授 SELECT，应用账号按业务选库选表。预期：清单里无 ALL 全库授权与全域管理员条目。
+| 规则 | 风险 |
+| --- | --- |
+| `NOPASSWD: ALL` | 拿到账号即 root |
+| `ALL=(ALL) ALL` | 权限过宽 |
+| 特定命令白名单 | 推荐 |
 
-4. 清点共享账号与凭据：列出多人共用登录名，搜脚本、配置、仓库中的硬编码 key 与令牌。预期：每个可登录账号有归属人，共享凭据集中保管并有轮换记录。
+### 第 3 步：看认证方式
 
-5. 权限定期复核：按季度对照岗位与角色，回收转岗、离职与不再需要的权限；临时权限到期自动失效。
+```bash
+echo "=== SSH 关键配置 ==="
+grep -E '^\s*(PermitRootLogin|PasswordAuthentication|PubkeyAuthentication|MaxAuthTries)' /etc/ssh/sshd_config 2>/dev/null || echo "使用默认值（需确认）"
+echo "=== 授权密钥 ==="
+ls -l ~/.ssh/authorized_keys 2>/dev/null || echo "root 无 authorized_keys"
+wc -l ~/.ssh/authorized_keys 2>/dev/null
+# 预期：能看到是否允许 root 登录、是否允许口令登录、有几把公钥
+```
 
-**演练要求**：账号清单有归属人；认证授权分层核对；RBAC/ABAC 边界明确；云策略与文件 ACL 看过范围；特权入口 MFA 覆盖；共享凭据集中轮换；复核周期明确。
+| 配置 | 建议 |
+| --- | --- |
+| `PermitRootLogin` | `no` 或 `prohibit-password` |
+| `PasswordAuthentication` | 内网可 yes，公网建议 no |
+| `MaxAuthTries` | ≤ 3 |
 
-## 三、判据表
+## 三、动手 B：建一个"只读运维"账号并验证边界
+
+### 第 1 步：建号（禁用 shell 登录，只允许特定操作）
+
+```bash
+USER=ops-readonly
+id $USER >/dev/null 2>&1 || useradd -m -s /bin/bash $USER
+passwd -l $USER >/dev/null 2>&1 || true     # 锁定口令，只允许密钥
+id $USER
+# 预期：账号存在，口令被锁
+```
+
+> ⚠️ `passwd -l` 会锁定口令登录；生产应改用 SSH 密钥 + 禁止口令。
+
+### 第 2 步：给最小 sudo 权限（只允许看日志与状态）
+
+```bash
+cat > /etc/sudoers.d/ops-readonly <<'EOF'
+# 只允许只读诊断命令，禁止 shell 逃逸
+ops-readonly ALL=(root) NOPASSWD: /usr/bin/journalctl, /bin/systemctl status *, /usr/bin/ss, /bin/df, /usr/bin/free
+EOF
+chmod 440 /etc/sudoers.d/ops-readonly
+visudo -c 2>/dev/null | tail -2 || echo "无 visudo，跳过语法检查"
+# 预期：语法 OK
+```
+
+| 白名单写法 | 说明 |
+| --- | --- |
+| 具体二进制路径 | 必须绝对路径 |
+| 带 `*` 的参数 | 注意通配风险 |
+| 禁止 `ALL` | 避免逃逸 |
+
+### 第 3 步：验证"能做"与"不能做"
+
+```bash
+su -s /bin/bash -c 'sudo -n /usr/bin/free -m | head -2' $USER 2>&1 | head -3
+su -s /bin/bash -c 'sudo -n /bin/cat /etc/shadow' $USER 2>&1 | head -2
+# 预期：free 成功；cat /etc/shadow 被拒绝（不在白名单）
+```
+
+| 结果 | 说明 |
+| --- | --- |
+| 白名单内命令成功 | 权限生效 |
+| 白名单外被拒 | 边界有效 |
+| 能 `sudo su` | 配置有逃逸漏洞 |
+
+```bash
+# 检查是否存在逃逸（应全部被拒）
+for c in 'sudo -n su -' 'sudo -n bash' 'sudo -n vi /etc/passwd'; do
+  su -s /bin/bash -c "$c" $USER >/dev/null 2>&1 && echo "⚠️ 可逃逸: $c" || echo "已拒绝: $c"
+done
+# 预期：全部已拒绝
+```
+
+### 第 4 步：清理
+
+```bash
+userdel -r $USER 2>/dev/null; rm -f /etc/sudoers.d/ops-readonly
+id $USER 2>/dev/null || echo "账号已删除"
+# 预期：清理完成
+```
+
+## 四、动手 C：把账号治理做成制度
+
+### 第 1 步：账号盘点表
+
+```bash
+cat > accounts.md <<'MD'
+| 账号 | 类型 | 用途 | 责任人 | 权限 | 认证 | 上次复核 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| root | 特权 | 系统管理 | 水野亚美 | 全部 | 密钥+MFA | 2026-12-01 | 启用 |
+| ops-readonly | 运维 | 只读诊断 | 火野丽 | 白名单命令 | 密钥 | 2026-12-01 | 启用 |
+| deploy | 服务 | 发布 | 木野真琴 | 特定目录 | 密钥 | 2026-12-01 | 启用 |
+| www-data | 服务 | Web 运行 | 爱野美奈子 | 无登录 | — | 2026-12-01 | 无 shell |
+MD
+cat accounts.md
+# 预期：四类账号各一行，含复核日期
+```
+
+### 第 2 步：离职/转岗的检查单
+
+```bash
+cat > offboarding.md <<'MD'
+# 离职当日必做（按顺序）
+- [ ] 禁用账号（`usermod -L` / `passwd -l`），不要立刻删（保留审计）
+- [ ] 从所有 sudo/特权组移除
+- [ ] 撤销 SSH 公钥（authorized_keys 逐条确认）
+- [ ] 轮换该人知道的共享口令/密钥
+- [ ] 收回 VPN、堡垒机、云平台、代码仓库权限
+- [ ] 检查其创建的计划任务与定时脚本
+- [ ] 30 天后归档账号
+MD
+cat offboarding.md
+# 预期：七步，含"保留审计"与"轮换共享密钥"
+```
+
+### 第 3 步：MFA 与口令策略
+
+| 项 | 建议 |
+| --- | --- |
+| 特权账号 | 必须 MFA |
+| 口令长度 | ≥ 12，禁用常见口令 |
+| 轮换 | 泄露才换（强制频繁轮换反而弱化） |
+| 共享账号 | 禁止；用个人账号 + 提权 |
+
+```bash
+echo "=== 口令策略（两系不同） ==="
+grep -E '^(PASS_MAX_DAYS|PASS_MIN_LEN|minlen)' /etc/login.defs 2>/dev/null | head -4
+cat /etc/security/pwquality.conf 2>/dev/null | grep -vE '^#|^$' | head -5 || echo "无 pwquality（RHEL 系默认有）"
+# 预期：能看到最小长度与有效期
+```
+
+### 第 4 步：季度复核（脚本化）
+
+```bash
+cat > review.py <<'PY'
+import subprocess, datetime
+
+def sh(c):
+    return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
+
+print('== 季度权限复核 ==')
+print('1 可登录账号:', sh("awk -F: '$7 !~ /(nologin|false)$/ {print $1}' /etc/passwd").split())
+print('2 UID0 账号:', sh("awk -F: '$3==0 {print $1}' /etc/passwd").split())
+print('3 sudo 组成员:', sh('getent group wheel sudo 2>/dev/null').strip().replace('\n', ' | '))
+print('4 免密 sudo 规则数:', len(sh("grep -rh NOPASSWD /etc/sudoers /etc/sudoers.d/ 2>/dev/null").splitlines()))
+print('5 root 公钥数:', len(sh('wc -l < /root/.ssh/authorized_keys 2>/dev/null').strip() or '0'))
+print('复核时间:', datetime.date.today())
+PY
+python3 review.py
+# 预期：五项现状，可作为季度对比基线
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 离职人员仍能登生产 | 只退设备，账号令牌没回收 | 堡垒机/VPN/控制台/仓库账号状态 |
-| 开发账号能改所有服务器配置 | 权限按人给超出必要 | sudoers 范围与所属用户组 |
-| sudo 日志查不到是谁做的 | 共享账号或未开审计 | 登录名是否实名、sudo 输入输出日志 |
-| 密码长期不换弱口令可登 | 无有效期与复杂度策略 | chage 到期时间与 passwd 状态 |
-| 设备被盗即全盘失守 | 云账号未开 MFA | 控制台登录策略与管理员第二因素 |
-| 服务账号密码明文散落 | 凭据分散无人轮换 | 仓库配置硬编码口令与集中保管位置 |
-| 策略出现通配动作/全资源 | 授权未按条目收敛 | IAM 策略 Statement 动作与资源 |
-| 转岗后旧权限仍保留 | 转岗只加新权限未收旧的 | 角色变更记录与当前权限对照 |
+| 出事查不到是谁 | 共享账号 | 账号清单 |
+| 权限越用越大 | 无复核 | 季度盘点 |
+| 离职后仍能登 | 未禁用/密钥未撤 | authorized_keys |
+| 有人能 `sudo su` | sudoers 过宽 | NOPASSWD/ALL |
+| 服务被当跳板 | 服务账号有 shell | `/etc/passwd` 第 7 列 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **离职当天直接删账号**
-   现象：删除后历史日志对不上人，还可能拖垮依赖该账号的服务。
-   原因：删除后审计失去归属，服务依赖来不及梳理。
-   怎么避免：先禁用保留记录，确认无依赖后再归档删除。
+1. **共享 root**
+   现象：无法追责。
+   怎么避免：个人账号 + sudo + 审计。
 
-2. **临时权限不设到期**
-   现象：帮忙排查给的管理员权限，项目结束后一直留着。
-   原因：靠人记着回收，没有到期机制兜底。
-   怎么避免：临时账号与权限写明到期日，到期自动失效并定期复核。
+2. **离职直接删号**
+   现象：审计链断裂。
+   怎么避免：先禁用，30 天后归档。
 
-3. **关密码登录前没验密钥**
-   现象：关掉密码登录后自己也登不进服务器。
-   原因：密钥尚未验证可用就切换登录方式。
-   怎么避免：先用密钥成功登录一次，确认可用后再关密码登录。
+3. **只撤账号不撤密钥**
+   现象：免密仍可登。
+   怎么避免：密钥逐条核对。
 
-4. **共享图省事，出事查不到人**
-   现象：几个人共用运维账号，日志里只有同一个名字。
-   原因：共享账号抹掉个人身份，无法追责也无法回收。
-   怎么避免：一律改实名；必须共用的服务账号凭据集中保管、登记使用人。
+4. **NOPASSWD: ALL**
+   现象：账号即 root。
+   怎么避免：命令白名单。
 
-5. **特权账号只靠密码**
-   现象：管理员密码一旦泄露，入口直接失守。
-   原因：特权账号没有第二因素，API 令牌绕过 MFA。
-   怎么避免：堡垒机、控制台、仓库管理员开 MFA，长期令牌单独审批与轮换。
+5. **从不复核**
+   现象：权限腐化。
+   怎么避免：季度脚本 + 责任人签字。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 每个可登录账号有归属人，无查不到主人的公共登录名
-[ ] 认证与授权分层，资源访问服务端再判权限
-[ ] RBAC 打底，ABAC 按密级/环境/时间补充
-[ ] 不存在 UID 0 的非 root 账号与空密码账号
-[ ] sudo 按具体命令授权并开启审计日志
-[ ] 数据库账号只读/读写分离，无全库权限
-[ ] 特权账号与运维入口已开 MFA，备用码受控
-[ ] 入职/转岗/离职流程固定，离职当天禁用
-[ ] 私钥令牌集中保管有轮换，未散落仓库脚本
-[ ] 权限按季度复核，回收僵尸与过度授权
-```
+**要点**
+
+- 账号四阶段：入职、在岗、转岗、离职；
+- 四条边界：身份、授权、认证、审计；
+- 服务账号不应有登录 shell；
+- sudo 用命令白名单，禁用 `NOPASSWD: ALL`；
+- 离职先禁用后归档，密钥必须轮换。
+
+**练习**
+
+1. 用 `awk` 找出你机器上所有可登录账号并说明用途。
+2. 建一个只允许 `journalctl` 的账号并验证越权被拒。
+3. 检查 `sshd_config` 的四个关键项并给出建议值。
+4. 写一份离职检查单（含密钥轮换）。
+5. 用 `review.py` 建立你的季度复核基线。
