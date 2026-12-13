@@ -1,182 +1,351 @@
 ---
-title: 第 3 章 · 日志：结构化、采集与查询
+title: 日志：结构化、采集与查询（手把手）
 module: 入门篇
-summary: 日志先做到结构化可解析，再讲级别怎么分、怎么采集上来、怎么按字段把一条请求查清楚。
-minutes: 20
+summary: 从"grep 了半小时还是不知道谁把订单删了"讲起，先讲清日志分级与结构化字段的设计，再动手把一堆杂乱 print 改成 JSON 日志、按 trace_id 关联一条请求，最后用纯 Python 做一个可查询的小日志管道。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：全章用 Python 标准库 + `jq`，**不需要 ELK/Loki**；D 节给 journald 与 Loki 的对照。
 
-
-- 本章属于「observability」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-快递面单有固定格子，分拣员一眼归位；随手写的纸条只能靠猜。日志同理，写成固定字段才算能用好的日志。这一章讲**日志本身**：结构化字段怎么设计、采集端怎么配、查询时标签与全文怎么取舍、日志量成本与采样丢弃规则。指标怎么采集与组合在指标章节，告警怎么设计在告警章节，这里不展开。
-
-**日志是系统运行时写下的一条条事件记录，用来还原当时发生了什么、哪一步出问题。** 它和指标分工不同：指标回答"多少、多快、错没错"，日志回答"具体哪一步、带什么上下文"；需要统计成功率、计数的走指标，不要把日志当数据库聚合。
-
-### 为什么要结构化
-
-纯文本一行，人看得懂，机器要靠正则拆字段，改个顺序就全乱：
-
-```log
-2026-11-27 10:12:33 ERROR order service failed, userId=123, err=timeout
-```
-
-固定字段的 JSON 行：
-
-```json
-{"ts":"2026-11-27T10:12:33Z","level":"error","service":"order","traceId":"2f8a","msg":"create order failed","err":"context deadline exceeded","latency_ms":3001}
-```
-
-好处：按字段过滤聚合、顺序无关、跨服务统一。必备字段 `ts`、`level`、`service`、`traceId`、`msg`、`err`，对应时间、级别、来源、串联、说明与错误详情。敏感字段不进日志，请求/响应体只记长度与摘要。
-
-### 级别怎么定
-
-| 级别 | 白话定义 | 使用场合 |
+| 系统 | 装 jq | 说明 |
 | --- | --- | --- |
-| DEBUG | 排障细节，默认不看 | 临时定位问题时打开 |
-| INFO | 正常事件 | 请求进来、任务完成这类常态记录 |
-| WARN | 可以恢复的异常 | 重试成功、降级生效 |
-| ERROR | 需要人关注的失败 | 确实出错、不能自愈的环节 |
+| Rocky 9/8 | `dnf install -y jq` | 推荐 |
+| CentOS 7 | `yum install -y epel-release && yum install -y jq` | 可用 |
+| Ubuntu / Debian | `apt install -y jq` | 推荐 |
 
-纪律：ERROR 只在需要人看时打，能自愈的重试记 WARN；INFO 控制行数；错误原因写全，不出现"失败了"这类无信息条目。
+### 需要什么
 
-### 采集端做什么
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 生成/处理日志 |
+| jq | 命令行查 JSON |
+| 磁盘 | 几十 MB |
 
-应用把日志输出到标准输出或文件，采集 agent 读取后发到日志存储：负责续读位置、多行合并、附加环境标签、解析 JSON、加缓冲。规模上来后中间加缓冲，避免存储抖动反压到应用。采集配置要记录读取位置，重启后不重读历史。
-
-### 标签与全文的取舍
-
-查询分两类：**标签**是低基数、可枚举的字段（service、env、level、instance），用于先圈定范围；**全文检索**在圈定的范围内按关键词或字段值找。高基数值（userId、orderId、traceId）适合作为日志内容被检索，不适合做成标签，否则存储索引被撑爆。日志量成本与指标基数治理是两回事，这里只讲日志侧的裁剪。
-
-### 采样与丢弃规则
-
-```
-① 错误与慢请求全采，正常请求按比例采样
-② 固定模式的健康检查、心跳日志直接丢弃
-③ DEBUG 限时开启，自动回退，不长期保留
-④ 超大对象不整段打入，只记摘要
+```bash
+python3 -V; jq --version; mkdir -p ~/cn-lab/obs3 && cd ~/cn-lab/obs3
+# 预期：Python 3.9+；jq-1.6+
 ```
 
-一套合格的日志体系与一套不合格的，差别在结构化可解析、采集可控、查询有范围、量有裁剪：
+## 一、先弄懂：日志的四个要素
 
-- 合格：字段固定齐全，采集有续读与缓冲，标签低基数，错误全采正常采样，大对象不入库。
-- 不合格：纯文本靠正则拆，级别全打 ERROR，高基数值做成标签，整段请求体入日志，心跳刷屏无人删。
+### 一条好日志要有
 
-**底线：先结构化再谈查询；标签只放低基数枚举；错误慢请求全采、正常采样；日志还原经过，统计交给指标。**
+| 要素 | 例子 | 为什么 |
+| --- | --- | --- |
+| 时间 | ISO8601 带时区 | 跨时区对齐 |
+| 级别 | INFO/WARN/ERROR | 过滤 |
+| 位置 | service + 文件 | 定位 |
+| 上下文 | trace_id/order_id/user | 关联 |
 
-## 二、动手：把日志结构化、配采集并按字段查出来
+### 级别怎么用
 
-1. 对照两种写法：挑一条纯文本日志，拆出时间、级别、服务、消息、错误字段，改写成 JSON 行。先校验 JSON 可被解析：
+| 级别 | 用途 | 生产是否输出 |
+| --- | --- | --- |
+| DEBUG | 变量细节 | 默认关 |
+| INFO | 业务关键节点 | 是 |
+| WARN | 可自愈异常 | 是 |
+| ERROR | 需人处理 | 是 |
+| FATAL | 进程将退出 | 是 |
 
-```
-$ jq -c . <<'EOF'
-{"ts":"2026-11-27T10:12:33Z","level":"error","service":"order","traceId":"2f8a","msg":"create order failed","err":"context deadline exceeded","latency_ms":3001}
-EOF
-{"ts":"2026-11-27T10:12:33Z","level":"error","service":"order","traceId":"2f8a","msg":"create order failed","err":"context deadline exceeded","latency_ms":3001}
-```
+### 结构化 vs 文本
 
-预期：输出仍是完整 JSON 行，字段可按名取值；解析失败先修格式，不进采集管道。
+| 维度 | 文本日志 | JSON 日志 |
+| --- | --- | --- |
+| 人看 | 友好 | 一般 |
+| 机器查 | 靠正则，脆 | 按字段，稳 |
+| 聚合 | 难 | 易 |
+| 体积 | 小 | 略大 |
 
-2. 配 Fluent Bit 采集：tail 读目录、解析 JSON、附加环境标签、限制内存缓冲：
+### 打日志的三条纪律
 
-```toml
-[INPUT]
-    Name    tail
-    Path    /var/log/app/*.log
-    Parser  json
-    DB      /var/lib/flb/pos.db
-    Mem_Buf_Limit 64MB
-    Skip_Empty_Lines On
-
-[FILTER]
-    Name   modify
-    Match  app.*
-    Add    env prod
-
-[OUTPUT]
-    Name   loki
-    Match  app.*
-    Host   loki.internal
-    Labels service, env, level
+```text
+1 不打印密码/token/身份证（脱敏）
+2 一个请求一个 trace_id，全链路带上
+3 错误日志要包含"做了什么、参数关键字段、期望什么"
 ```
 
-预期：重启后从上次位置继续，不重读历史；内存占用有上限；JSON 字段被解析成可查询标签。
+## 二、动手 A：把杂乱 print 变成结构化日志
 
-3. 按字段查询：先按服务与级别圈定范围，再用 traceId 追同一条请求，最后包含与排除收窄：
+### 第 1 步：先看坏的写法
 
-```logql
-{service="order", level="error"} | json
-
-{env="prod"} |= "2f8a91c3d4e5"
-
-{service="order"} |= "deadline exceeded" != "retry succeeded"
+```bash
+cat > bad.py <<'PY'
+print("start")
+print("user=" + "mizuno-ami" + " order=" + str(1024) + " ok")
+print("error happened")
+PY
+python3 bad.py 2>&1 | tee bad.log
+grep -c 'error' bad.log
+# 预期：能 grep 到，但不知道哪个服务、什么时间、哪个请求
 ```
 
-预期：第一条返回错误日志并解析字段；第二条按 traceId 找出跨服务记录；第三条排除已成功重试条目。先标签圈范围、再全文检索，避免在全量日志里做关键词扫描。
+| 坏在哪 | 后果 |
+| --- | --- |
+| 无时间 | 无法排序 |
+| 无级别 | 无法过滤 |
+| 字符串拼接 | 无法按字段查 |
+| 无 ID | 无法关联 |
 
-4. 核对采样与丢弃：健康检查、心跳等固定模式日志在采集侧丢弃；正常请求按比例采样，错误与慢请求保留全量。
+### 第 2 步：改成 JSON 日志
 
-**演练要求**：日志是固定字段结构化格式；必备字段齐全；级别按定义使用；采集有续读位置、缓冲上限与多行合并；标签低基数；错误全采正常采样；大对象只记摘要。
+```bash
+cat > good.py <<'PY'
+import json, logging, sys, uuid, datetime, os
 
-## 三、判据表
+class JsonFmt(logging.Formatter):
+    def format(self, r):
+        rec = {
+            'ts': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds'),
+            'level': r.levelname,
+            'service': 'order-api',
+            'msg': r.getMessage(),
+            'trace_id': getattr(r, 'trace_id', '-'),
+        }
+        if r.exc_info:
+            rec['exc'] = self.formatException(r.exc_info)
+        return json.dumps(rec, ensure_ascii=False)
+
+h = logging.StreamHandler(sys.stdout)
+h.setFormatter(JsonFmt())
+log = logging.getLogger('order'); log.addHandler(h); log.setLevel(logging.DEBUG)
+
+def handle(order_id, user):
+    tid = uuid.uuid4().hex[:12]
+    log.info('收到下单请求', extra={'trace_id': tid})
+    try:
+        if order_id <= 0:
+            raise ValueError('order_id 非法')
+        log.info(f'订单创建成功 order={order_id} user={user}', extra={'trace_id': tid})
+    except ValueError as e:
+        log.error(f'订单创建失败 order={order_id} reason={e}', extra={'trace_id': tid}, exc_info=True)
+
+handle(1024, '水野亚美')
+handle(-1, '火野丽')
+PY
+python3 good.py 2>&1 | tee good.log
+jq -c '{level,msg,trace_id}' good.log | head -5
+# 预期：每行是合法 JSON；ERROR 行带 trace 与异常堆栈
+```
+
+### 第 3 步：按字段查询
+
+```bash
+jq -r 'select(.level=="ERROR") | "\(.ts) \(.service) \(.trace_id) \(.msg)"' good.log
+jq -r 'select(.trace_id=="'$(jq -r 'select(.level=="ERROR")|.trace_id' good.log | head -1)'") | .msg' good.log
+# 预期：先列出错误，再用 trace_id 拿到同一请求的全部日志
+```
+
+| 查询 | 命令 |
+| --- | --- |
+| 只看错误 | `jq 'select(.level=="ERROR")'` |
+| 按 trace | `jq 'select(.trace_id=="xxx")'` |
+| 统计各级别 | `jq -r .level good.log \| sort \| uniq -c` |
+| 时间窗 | `jq 'select(.ts>"2026-12-13T00:00:00")'` |
+
+## 三、动手 B：脱敏与采样
+
+### 第 1 步：加脱敏
+
+```bash
+cat > mask.py <<'PY'
+import re, json
+
+RULES = [
+    (re.compile(r'(\d{11})'), lambda m: m.group(1)[:3] + '****' + m.group(1)[-4:]),
+    (re.compile(r'(token=)([A-Za-z0-9\-_]{8,})'), lambda m: m.group(1) + '***'),
+    (re.compile(r'([\w.\-]+)@([\w.\-]+)'), lambda m: m.group(1)[:2] + '***@' + m.group(2)),
+]
+
+def mask(s):
+    for pat, rep in RULES:
+        s = pat.sub(rep, s)
+    return s
+
+for line in open('good.log', encoding='utf-8'):
+    rec = json.loads(line)
+    rec['msg'] = mask(rec['msg'])
+    print(json.dumps(rec, ensure_ascii=False))
+PY
+echo '{"msg":"手机 13812345678 token=abcdEFGH1234 mail mizuno@ami.jp"}' > pii.log
+python3 -c "
+import json
+from mask import mask
+print(mask(json.loads(open('pii.log').read())['msg']))
+" 2>/dev/null || python3 - <<'PY'
+import re, json
+s = json.loads(open('pii.log').read())['msg']
+s = re.sub(r'(\d{11})', lambda m: m.group(1)[:3]+'****'+m.group(1)[-4:], s)
+s = re.sub(r'(token=)([A-Za-z0-9\-_]{8,})', r'\1***', s)
+s = re.sub(r'([\w.\-]+)@([\w.\-]+)', lambda m: m.group(1)[:2]+'***@'+m.group(2), s)
+print(s)
+PY
+# 预期：手机中间打码、token 打码、邮箱前缀打码
+```
+
+### 第 2 步：按级别采样
+
+```bash
+cat > sample.py <<'PY'
+import json, random
+
+kept = 0; total = 0
+with open('good.log', encoding='utf-8') as f, open('sampled.log', 'w', encoding='utf-8') as o:
+    for line in f:
+        total += 1
+        rec = json.loads(line)
+        # ERROR 全留，INFO 留 20%
+        if rec['level'] != 'INFO' or random.random() < 0.2:
+            o.write(line); kept += 1
+print(f'输入 {total} 行，保留 {kept} 行（{kept/total:.0%}）')
+PY
+python3 sample.py
+# 预期：ERROR 全部保留，INFO 抽样
+```
+
+| 策略 | 适用 |
+| --- | --- |
+| ERROR 全留 | 永远 |
+| 高频 INFO 抽样 | 高 QPS |
+| DEBUG 开窗口 | 排障期临时 |
+
+### 第 3 步：日志轮转（不撑爆磁盘）
+
+```bash
+cat > rot.py <<'PY'
+import os, glob
+
+MAX_SIZE = 20 * 1024      # 演示用 20KB，生产 100MB
+KEEP = 3
+
+def rotate(path):
+    if not os.path.exists(path) or os.path.getsize(path) < MAX_SIZE:
+        return
+    for i in range(KEEP - 1, 0, -1):
+        src, dst = f'{path}.{i}', f'{path}.{i+1}'
+        if os.path.exists(src): os.replace(src, dst)
+    os.replace(path, path + '.1')
+    print('rotated', path)
+
+with open('big.log', 'a') as f:
+    for i in range(2000):
+        f.write('{"level":"INFO","msg":"' + 'x'*50 + '"}\n')
+for _ in range(3):
+    rotate('big.log')
+    with open('big.log', 'a') as f:
+        f.write('{"level":"INFO","msg":"after"}\n')
+print(sorted(os.path.basename(p) for p in glob.glob('big.log*')))
+PY
+python3 rot.py
+# 预期：big.log / .1 / .2 / .3，总量受控
+```
+
+## 四、动手 C：日志管道与系统日志
+
+### 第 1 步：一个最小"采集-存储-查询"管道
+
+```bash
+cat > pipeline.py <<'PY'
+import json, os, sqlite3, datetime
+
+os.makedirs('store', exist_ok=True)
+con = sqlite3.connect('store/logs.db')
+con.execute('CREATE TABLE IF NOT EXISTS logs(ts TEXT, level TEXT, service TEXT, msg TEXT, trace_id TEXT)')
+con.execute('CREATE INDEX IF NOT EXISTS idx_trace ON logs(trace_id)')
+
+n = 0
+for line in open('good.log', encoding='utf-8'):
+    r = json.loads(line)
+    con.execute('INSERT INTO logs VALUES(?,?,?,?,?)',
+                (r['ts'], r['level'], r['service'], r['msg'], r['trace_id'])); n += 1
+con.commit()
+print('写入', n)
+
+for row in con.execute("SELECT level, COUNT(*) FROM logs GROUP BY level"):
+    print(row)
+print('--- 按 trace 查 ---')
+for row in con.execute("SELECT ts,msg FROM logs WHERE trace_id=(SELECT trace_id FROM logs WHERE level='ERROR' LIMIT 1)"):
+    print(row)
+PY
+python3 pipeline.py
+# 预期：写入行数、级别统计、按 trace 还原一条请求
+```
+
+### 第 2 步：journald（系统层日志）
+
+```bash
+journalctl -n 5 --no-pager 2>/dev/null || echo "无 systemd（容器内常见），用 /var/log 下的文件"
+journalctl -u k3s -n 5 --no-pager 2>/dev/null || echo "本机无 k3s"
+# 预期：能看到最近几条系统日志
+```
+
+| 系统 | 日志位置 | 命令 |
+| --- | --- | --- |
+| Rocky/Ubuntu/Debian（systemd） | journald | `journalctl -u x` |
+| CentOS 7 | journald + `/var/log/messages` | 两者都可 |
+| 容器 | stdout | `docker logs` / `kubectl logs` |
+
+### 第 3 步：容器日志的三个注意点
+
+| 问题 | 处置 |
+| --- | --- |
+| 日志写文件不写 stdout | 改为 stdout，交采集器 |
+| 多行堆栈被拆行 | 用 multiline 规则 |
+| 日志无轮转撑爆磁盘 | 配 max-size/max-file |
+
+```bash
+echo 'docker run --log-opt max-size=50m --log-opt max-file=3 ...'
+# 预期：打印轮转参数（CentOS 7 的 Docker 同样支持）
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 日志能翻到但没法按条件筛 | 纯文本没有固定字段 | 字段结构与采集解析配置 |
-| 满屏 ERROR 大多可自愈 | 级别用错，可恢复异常记成 ERROR | 各级别计数与典型条目 |
-| 跨服务追不到上下文 | 日志里没带 traceId | 抽样请求核对两端标识 |
-| 堆栈被拆成好几行 | 多行事件没有合并 | 采集侧多行合并规则 |
-| agent 重启后历史日志刷屏 | 没记录读取位置 | 位置记录文件与续读配置 |
-| 索引被高基数值撑爆 | userId/orderId 被做成标签 | 标签列表是否含高基数字段 |
-| 单行日志又长又难读 | 整段请求体被打入一行 | 是否只记长度与摘要 |
-| 日志量随请求线性暴涨 | 正常请求未采样、心跳未丢弃 | 采样比例与丢弃规则配置 |
+| 查不到某请求日志 | 没有 trace_id | 是否注入 |
+| 日志量暴涨 | DEBUG 未关/循环打日志 | 级别配置 |
+| 磁盘满 | 无轮转 | `du -sh /var/log` |
+| 多行堆栈断开 | 未配 multiline | 采集器配置 |
+| 时间对不上 | 本地时区/无时区 | 统一 UTC |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **把整段请求体塞进一行**
-   现象：单行又长又难读，字段被淹没。
-   原因：完整对象直接打印，没拆字段。
-   怎么避免：只记必要字段，请求体留长度与摘要，敏感内容不入库。
+1. **打日志不带 ID**
+   现象：出问题只能按时间猜。
+   怎么避免：trace_id 贯穿。
 
-2. **级别全打 ERROR 制造噪音**
-   现象：错误日志一大堆，真问题被淹没。
-   原因：重试、降级也记成 ERROR。
-   怎么避免：对照级别定义复核，能自愈归 WARN，ERROR 只留给需人看的失败。
+2. **把密码打进日志**
+   现象：合规事故。
+   怎么避免：统一脱敏函数。
 
-3. **跨服务日志不带 traceId**
-   现象：出问题只能按时间戳猜，逐条翻找。
-   原因：请求标识没在各服务落下。
-   怎么避免：每个服务日志带同一个 traceId，入口到出口贯穿。
+3. **ERROR 里只有"失败"**
+   现象：无法定位。
+   怎么避免：带关键参数与原因。
 
-4. **把日志当数据库做统计**
-   现象：想从日志数订单量、算成功率，一查就慢。
-   原因：日志面向事件记录，不擅长聚合。
-   怎么避免：计数与成功率走指标，日志用来还原经过。
+4. **生产开 DEBUG**
+   现象：IO 打满、磁盘爆。
+   怎么避免：默认 INFO，临时开窗。
 
-5. **堆栈没合并，一行一条**
-   现象：一个异常占十几行，上下文断开。
-   原因：采集侧没配多行合并。
-   怎么避免：同一异常堆栈按规则合并成一条发送。
+5. **日志只留本地**
+   现象：节点挂了两手空空。
+   怎么避免：集中采集 + 保留策略。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 应用日志是固定字段的结构化格式，JSON 可被解析
-[ ] 每条日志带时间、级别、服务、traceId、消息、错误
-[ ] 级别按定义使用，ERROR 只留给需人看的失败
-[ ] 错误原因写全，不出现只说失败了的条目
-[ ] 采集 agent 有读取位置记录，重启不重读
-[ ] 采集侧配了缓冲上限与多行合并
-[ ] 标签只放低基数枚举，高基数值走全文检索
-[ ] 能按服务加级别过滤，能用 traceId 跨服务追请求
-[ ] 错误与慢请求全采，正常请求按比例采样
-[ ] 心跳、健康检查等固定模式日志已在采集侧丢弃
-```
+**要点**
+
+- 好日志四要素：时间、级别、位置、上下文；
+- 结构化日志让"查"从正则变成字段；
+- 脱敏、采样、轮转是上线三件套；
+- trace_id 是关联全链路的钥匙；
+- 日志量大时要靠采样与保留策略控成本。
+
+**练习**
+
+1. 给 `good.py` 增加 `duration_ms` 字段并统计 P95。
+2. 把 `mask.py` 扩展到身份证与银行卡。
+3. 用 `jq` 统计每小时的 ERROR 数。
+4. 给 `pipeline.py` 加一个按时间范围查询的函数。
+5. 说明为什么容器里日志应该写 stdout。

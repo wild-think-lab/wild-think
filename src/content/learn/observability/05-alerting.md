@@ -1,180 +1,363 @@
 ---
-title: 第 5 章 · 告警设计：怎么让人愿意半夜起来
+title: 告警设计：怎么让人愿意半夜起来（手把手）
 module: 熟练篇
-summary: 讲清什么情况才该叫醒人、阈值与时长怎么定、告警分组抑制，以及值班轮转与升级路径。
-minutes: 18
+summary: 从"一晚上 200 条告警，真故障被埋了"讲起，先讲清"什么值得叫人起床"的三条判定，再动手把阈值告警改成"错误率 + 持续时间 + 影响面"三条件的规则，并实现分组、抑制与升级路径。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：全章用 Python 处理指标 CSV + 手写规则引擎，**不需要 Alertmanager**；D 节给 Prometheus 规则与 Alertmanager 配置示例。
 
-
-- 本章属于「observability」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-保安半夜敲门必须是真出事；天天敲门报鸡毛蒜皮，保安先学会不理。告警就是把需要立刻处理的异常送达到责任人的机制，核心是保住被叫醒人的信任。这一章讲**告警本身的设计**：什么情况才叫醒人、阈值与持续时长怎么定、怎么分组抑制、通知怎么路由到能行动的人。指标怎么采集、基数怎么治理在指标与成本章节，故障发生后怎么按流程处置在故障流程那一章，这里不展开。
-
-### 症状告警优先于原因告警
-
-告警分两类：**症状告警**是用户能直接感知的结果（错误率、不可用、排队积压）；**原因告警**是某个内部指标偏离（CPU 高、连接池接近上限、单台机器重启）。值班第一时间要看到的是症状：用户有没有受影响。原因指标先进看板，作为下钻线索，不直接半夜叫醒人。反过来，一条告警如果只说"某指标偏高"却讲不出用户影响，就是原因告警，不该进叫醒通道。
-
-### 什么情况才该叫醒人
-
-上线前先回答三个问题，都答是才发叫醒通知：
-
-```
-① 用户已经或即将受影响，而不只是资源使用率变高
-② 收到通知的人能采取行动，不能行动的不发
-③ 现在不处理会造成更大损失，不紧急的走日报或看板
-```
-
-不该叫醒人：CPU 偏高但用户无感、磁盘离满还远、单次失败重试可成、后台任务跑久无影响。该叫醒人：核心链路不可用、错误率偏离基线并持续、下游健康检查失败、队列积压持续增长、证书临近到期需要人工更换。
-
-### 阈值与持续时长
-
-阈值从历史基线来：先看正常时段数值范围，再定偏离多少算异常，不拍固定数字。阈值之外配**持续时长**（`for`），过滤 GC 停顿、网络抖动这类瞬时波动；不可用类告警时长要短，慢变量不需要时长过滤。
-
-| 指标类型 | 持续时长参考 | 说明 |
+| 系统 | Python | 说明 |
 | --- | --- | --- |
-| 错误率 | 3–5m | 先排除瞬时重试失败 |
-| 延迟分位 | 5m 左右 | 等长尾稳定偏离基线 |
-| 资源饱和度 | 10–15m | 短时冲高不打扰 |
-| 服务不可达 | 2–3m | 再长用户等太久 |
-| 证书到期 | 不设时长 | 慢变量，按剩余天数触发 |
+| Rocky 9/8 | 3.9+ | 推荐 |
+| CentOS 7 | `yum install -y python3` | 可用 |
+| Ubuntu/Debian | 3.10+ | 推荐 |
 
-### 分级、分组、抑制与路由
+### 需要什么
 
-**分级**区分叫醒与不打扰：P1 电话叫醒，P2 值班群通知，P3 进日报汇总。**分组**把同类告警按告警名与服务合并成一条，避免一次故障刷几十条。**抑制**在故障期间压住下游同类通知：上游挂了，下游跟着报的同类错误不再单独弹出。**路由**按服务或团队把通知送到对应频道与值班人。
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 规则引擎 |
+| 一份指标数据 | 脚本生成 |
+| 端口 | 不需要 |
 
-### 值班体验：可执行性
-
-一条能行动的告警至少带：发生了什么、影响哪个服务/实例、第一步判断什么、执行哪些命令、手册链接、多久没恢复升级给谁。收到通知不知道第一步做什么，等于把排障成本转嫁给值班人，久而久之告警就被静音。
-
-一套合格的告警体系与一套不合格的，差别在症状优先、分级清楚、通知可执行：
-
-- 合格：叫醒的都是用户可感知且能行动的症状，阈值带时长，分组抑制到位，通知带手册与升级路径。
-- 不合格：原因指标也半夜响，阈值拍脑袋，一次故障刷屏，通知无人认领也没有步骤。
-
-**底线：先问用户是否受影响；叫醒的必须能行动；瞬时波动用时长过滤；每条通知带手册与升级路径。**
-
-## 二、动手：写一条可上线的告警规则并验证
-
-1. 写规则：表达式、持续时长、注解与手册链接：
-
-```yaml
-- alert: CheckoutErrorRateHigh
-  expr: sum by (service) (rate(http_requests_total{service="checkout",code=~"5.."}[5m]))
-        / sum by (service) (rate(http_requests_total{service="checkout"}[5m])) > 0.02
-  for: 5m
-  labels:
-    severity: P1
-  annotations:
-    summary: "结算错误率持续超过 2%，实例 {{ $labels.instance }}"
-    runbook: "https://wiki/runbooks/checkout-error-rate"
+```bash
+python3 -V; mkdir -p ~/cn-lab/obs5 && cd ~/cn-lab/obs5
+# 预期：Python 3.9+
 ```
 
-预期：连续满足 5 分钟才触发，瞬时抖动不响；通知带实例标识、级别与手册链接。
+## 一、先弄懂：什么才值得叫醒人
 
-2. 用 promtool 离线校验规则语法与取值：
+### 三条判定
 
-```
-$ promtool check rules alert.rules.yml
-Checking alert.rules.yml
-  SUCCESS: 1 rules found
-```
+| 判定 | 问题 | 不满足就 |
+| --- | --- | --- |
+| 有用户影响 | 用户能感知吗 | 降级为工单 |
+| 需立即动作 | 等白天处理会更糟吗 | 降级为日报 |
+| 有明确动作 | 值班知道做什么吗 | 先补文档 |
 
-预期：输出 SUCCESS 与规则数量；语法错误、标签缺失或表达式不合法会在这里报出，不带到线上。
+### 告警质量四指标
 
-3. 配抑制与分组：上游不可用时压住下游同类错误告警，同类按服务合并：
+| 指标 | 含义 | 目标 |
+| --- | --- | --- |
+| 准确率 | 真故障 / 全部告警 | > 80% |
+| 召回率 | 被发现故障 / 全部故障 | > 95% |
+| 平均响应 | 发出到有人接手 | < 5min |
+| 噪音比 | 无效告警 / 总告警 | < 20% |
 
-```yaml
-inhibit_rules:
-- source_matchers: [alertname="ServiceDown"]
-  target_matchers: [alertname="CheckoutErrorRateHigh"]
-  equal: [service]
+### 为什么阈值告警会失效
 
-route:
-  group_by: [alertname, service]
-  group_wait: 30s
-  group_interval: 5m
-  receiver: oncall-team
-```
-
-预期：上游故障期间下游错误告警不再单独弹出；同类通知合并成一条，不逐条刷屏。
-
-4. 用 amtool 核对路由与当前静默，确认通知能送到对应值班组：
-
-```
-$ amtool routes
-Route: default
-  receiver: oncall-team
-  group_by: alertname, service
-
-$ amtool silence list
-ID        Matchers                     Creator  Starts
-c01f2     service="checkout"           zhang    2026-12-03 09:00
+```text
+CPU > 80% 告警 → 夜间批处理也 80% → 每晚 30 条 → 没人看 → 真故障漏掉
+改成：CPU > 80% 且 持续 10 分钟 且 业务错误率上升 → 才叫
 ```
 
-预期：告警按服务路由到对应值班组；长期静默的规则要确认是否还需要保留，避免真故障被盖住。
+### 分级
 
-**演练要求**：每条叫醒告警回答过用户影响、能否行动、是否紧急；阈值对照基线；规则配了匹配类型的时长；抑制与分组到位；通知带手册、值班人与升级路径。
+| 级别 | 响应 | 通道 |
+| --- | --- | --- |
+| P0 | 立即 | 电话 + 群 |
+| P1 | 15 分钟 | 群 + 值班 |
+| P2 | 当天 | 工单 |
+| P3 | 本周 | 日报 |
 
-## 三、判据表
+## 二、动手 A：先造一份"坏数据"
+
+### 第 1 步：生成一天的指标
+
+```bash
+cat > gen.py <<'PY'
+import csv, random, datetime
+
+start = datetime.datetime(2026, 12, 13, 0, 0)
+rows = []
+# 00:00-06:00 夜间批处理 CPU 高（噪音源）
+# 14:00-14:30 真实故障：错误率抬升 + 延迟翻倍
+for i in range(24 * 60):
+    t = start + datetime.timedelta(minutes=i)
+    hour = t.hour
+    cpu = 85 + random.uniform(-3, 3) if hour < 6 else 35 + random.uniform(-8, 8)
+    err = 0.003 + random.uniform(0, 0.002)
+    lat = 80 + random.uniform(-10, 10)
+    if hour == 14 and 5 <= t.minute <= 25:
+        err += 0.06 + random.uniform(0, 0.03)
+        lat += 400 + random.uniform(0, 150)
+    rows.append([t.isoformat(), round(cpu, 1), round(err, 4), round(lat, 1)])
+
+with open('metrics.csv', 'w', newline='') as f:
+    w = csv.writer(f); w.writerow(['ts', 'cpu', 'err_rate', 'latency_ms']); w.writerows(rows)
+print('生成', len(rows), '行')
+PY
+python3 gen.py
+head -3 metrics.csv
+# 预期：1440 行；夜间 cpu 约 85，故障时段 err_rate 抬高
+```
+
+### 第 2 步：用最朴素的阈值告警
+
+```bash
+cat > naive.py <<'PY'
+import csv
+
+alerts = []
+for r in csv.DictReader(open('metrics.csv')):
+    if float(r['cpu']) > 80:
+        alerts.append((r['ts'], 'CPU_HIGH'))
+print('告警条数:', len(alerts))
+print('其中夜间批处理:', sum(1 for a in alerts if a[0][11:13] < '06'))
+print('真实故障是否被抓到:', any(a[1] == 'CPU_HIGH' and a[0][11:13] == '14' for a in alerts))
+PY
+python3 naive.py
+# 预期：约 360 条，绝大多数是夜间噪音；14 点故障根本没被告警
+```
+
+| 问题 | 后果 |
+| --- | --- |
+| 单一静态阈值 | 夜间噪音 |
+| 不看业务指标 | 真故障漏报 |
+
+## 三、动手 B：三条件告警
+
+### 第 1 步：写规则引擎
+
+```bash
+cat > rules.py <<'PY'
+import csv, json
+from collections import deque
+
+ROWS = list(csv.DictReader(open('metrics.csv')))
+
+def sliding(rows, key, minutes):
+    """滑动窗口：返回每分钟窗口内的值列表（此处简化为单值序列）"""
+    return [(r['ts'], float(r[key])) for r in rows]
+
+def sustained(series, pred, minutes):
+    """连续 N 分钟满足条件才触发"""
+    hits, out = 0, []
+    for ts, v in series:
+        if pred(v):
+            hits += 1
+        else:
+            hits = 0
+        if hits == minutes:
+            out.append(ts)
+            hits = 0
+    return out
+
+def evaluate():
+    fired = []
+    for key, pred, mins, name in [
+        ('cpu', lambda v: v > 80, 10, 'CPU_SATURATED'),
+        ('err_rate', lambda v: v > 0.02, 3, 'ERROR_RATE_HIGH'),
+        ('latency_ms', lambda v: v > 300, 3, 'LATENCY_HIGH'),
+    ]:
+        for ts in sustained(sliding(ROWS, key, mins), pred, mins):
+            fired.append({'ts': ts, 'alert': name})
+    return fired
+
+if __name__ == '__main__':
+    fired = evaluate()
+    print('规则触发次数:', len(fired))
+    for f in fired[:12]:
+        print(f['ts'], f['alert'])
+    json.dump(fired, open('fired.json', 'w'), ensure_ascii=False, indent=1)
+PY
+python3 rules.py
+# 预期：CPU 只在长时间高负载时触发；错误率/延迟在 14:05 左右触发
+```
+
+### 第 2 步：加"影响面"作为第三条件
+
+```bash
+cat > impact.py <<'PY'
+import json
+
+fired = json.load(open('fired.json'))
+# 只有业务指标（错误率/延迟）同时命中，CPU 类才算 P0
+ts_err = {f['ts'] for f in fired if f['alert'] in ('ERROR_RATE_HIGH', 'LATENCY_HIGH')}
+p0, p2 = [], []
+for f in fired:
+    (p0 if f['ts'] in ts_err else p2).append(f)
+print('P0（有业务影响）:', len(p0))
+for f in p0[:6]: print(' ', f['ts'], f['alert'])
+print('P2（仅资源高，白天处理）:', len(p2))
+PY
+python3 impact.py
+# 预期：P0 集中在 14:0x；夜间 CPU 归为 P2
+```
+
+| 条件组合 | 级别 |
+| --- | --- |
+| 资源高 + 业务坏 | P0 |
+| 仅资源高 | P2 |
+| 仅业务坏 | P0/P1 |
+| 单次抖动 | 不告警 |
+
+### 第 3 步：分组、抑制、静默
+
+```bash
+cat > grouping.py <<'PY'
+import json
+from collections import defaultdict
+
+fired = json.load(open('fired.json'))
+
+# 1) 分组：同一分钟内同类只发一条
+groups = defaultdict(list)
+for f in fired:
+    minute = f['ts'][:16]
+    groups[(minute, f['alert'])].append(f)
+print('原始', len(fired), '→ 分组后', len(groups))
+
+# 2) 抑制：有 P0 时抑制同源的资源告警
+p0_minutes = {f['ts'][:16] for f in fired if f['alert'].startswith(('ERROR', 'LATENCY'))}
+suppressed = [f for f in fired if f['alert'].startswith('CPU') and f['ts'][:16] in p0_minutes]
+print('被抑制的 CPU 告警:', len(suppressed))
+
+# 3) 静默：维护窗口
+SILENCE = ('2026-12-13T03:00', '2026-12-13T04:00')
+kept = [f for f in fired if not (SILENCE[0] <= f['ts'][:16] <= SILENCE[1])]
+print('维护窗口内静默:', len(fired) - len(kept))
+PY
+python3 grouping.py
+# 预期：条数下降；同类合并；维护窗口不打扰
+```
+
+## 四、动手 C：升级路径与值班
+
+### 第 1 步：定义升级链
+
+```bash
+cat > escalate.yml <<'YAML'
+routes:
+  - match: severity="P0"
+    steps:
+      - wait: 0m
+        notify: [phone, oncall-primary]
+      - wait: 5m
+        notify: [phone, oncall-secondary]
+      - wait: 15m
+        notify: [phone, team-lead, incident-channel]
+  - match: severity="P1"
+    steps:
+      - wait: 0m
+        notify: [im, oncall-primary]
+      - wait: 15m
+        notify: [im, oncall-secondary]
+YAML
+cat escalate.yml
+# 预期：P0 三级升级，P1 两级
+```
+
+### 第 2 步：值班与交接
+
+| 项 | 做法 |
+| --- | --- |
+| 轮转 | 一周一换，主备双岗 |
+| 交接 | 未闭环告警 + 已知风险 + 变更计划 |
+| 补偿 | 夜班次日调休 |
+| 复盘 | 每次 P0 必写 |
+
+```bash
+cat > handover.md <<'MD'
+# 值班交接模板
+- 在办告警：<编号/状态/下一步>
+- 已知风险：<例如 某节点磁盘 85%>
+- 近期变更：<发布/扩容/证书>
+- 需关注：<阈值临时调整/静默到期时间>
+MD
+cat handover.md
+# 预期：四段式，接班 5 分钟能看懂
+```
+
+### 第 3 步：Prometheus 规则对照
+
+```bash
+cat > alert.rules.yml <<'YAML'
+groups:
+  - name: slo
+    rules:
+      - alert: ErrorRateHigh
+        expr: |
+          sum(rate(http_requests_total{code=~"5.."}[5m]))
+          / sum(rate(http_requests_total[5m])) > 0.02
+        for: 5m
+        labels: {severity: P1}
+        annotations:
+          summary: "错误率 {{ $value | humanizePercentage }} 超过 2%"
+      - alert: LatencyP99High
+        expr: histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[5m])) by (le)) > 1
+        for: 5m
+        labels: {severity: P1}
+YAML
+cat alert.rules.yml
+# 预期：`for` 就是"持续时间"条件；severity 决定升级链
+```
+
+### 第 4 步：告警评审表
+
+| 检查项 | 通过标准 |
+| --- | --- |
+| 能否叫醒人 | 是 P0/P1 吗 |
+| 有没有动作 | 文档里第一步是什么 |
+| 会不会重复 | 是否与已有告警同源 |
+| 会不会误报 | 近 7 天触发过几次、几次真 |
+| 谁负责 | 有 owner 吗 |
+
+```bash
+echo "上线前用这张表过一遍：5 项里有一项不过，就先别开。"
+# 预期：打印评审要求
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 半夜频繁响，起来看没事 | 阈值太紧或没加持续时长 | 规则 `for` 时长与历史波动范围 |
-| 一次故障涌出几十条通知 | 没做抑制与分组 | 抑制规则、分组依据与等待参数 |
-| 告警在群里无人认领 | 没定值班人与处理路径 | 告警归属、值班表与升级对象 |
-| 收到告警不知第一步做什么 | 缺处理手册 | 通知里的手册链接与判断步骤 |
-| 长期没人看的老告警还在响 | 规则下线清理不及时 | 近期告警记录与是否有人处理 |
-| 资源指标也被半夜叫醒 | 把原因告警当成症状告警 | 该指标是否对用户可感知 |
-| 同类故障各服务重复通知 | 抑制未按共同标签匹配 | 抑制规则的 equal 标签是否一致 |
-| 升级后仍无人接手 | 升级路径与后备人缺失 | 多久未恢复找谁、后备是否在岗 |
+| 夜间被吵醒 | 静态阈值无时长 | 加 `for` |
+| 真故障没人管 | 只监控资源 | 加业务指标 |
+| 一次故障 50 条告警 | 无分组 | group_by |
+| 同类重复告警 | 无抑制 | inhibit_rules |
+| 升级没人接 | 无升级链 | 主备 + lead |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **资源使用率高就叫醒**
-   现象：CPU、磁盘一到阈值就响，用户没受影响。
-   原因：把机器状态异常当成用户故障，发了原因告警。
-   怎么避免：资源指标先进看板，影响业务、且值班能行动时再进叫醒通道。
+1. **阈值拍脑袋**
+   现象：噪音与漏报并存。
+   怎么避免：两周基线 + 分位数。
 
-2. **不设持续时长**
-   现象：GC 停顿、网络闪断都触发告警。
-   原因：规则只看瞬时值，没等异常持续。
-   怎么避免：按指标类型配 `for`，错误率先观察 3–5 分钟再触发。
+2. **没有 `for`**
+   现象：一次抖动就响。
+   怎么避免：至少 3–5 分钟。
 
-3. **上游故障引发告警风暴**
-   现象：网关一挂，几十个下游告警同时弹出。
-   原因：没有抑制规则，各服务各自上报同类错误。
-   怎么避免：配抑制规则，按共同服务标签压住下游同类通知。
+3. **告警不带动作**
+   现象：接了也不知道干啥。
+   怎么避免：annotations 写第一步。
 
-4. **通知不带手册与责任人**
-   现象：被叫醒的人不知道看什么、做什么。
-   原因：通知只有一句描述，缺步骤、命令与归属人。
-   怎么避免：每条告警附手册链接、第一步操作、值班人与升级对象。
+4. **所有告警都 P0**
+   现象：等级失去意义。
+   怎么避免：按影响面分级。
 
-5. **告警只增不减**
-   现象：三个月后告警全部被静音，只接电话。
-   原因：规则不断增加，长期无人处理的老规则不下线。
-   怎么避免：定期回看告警处理记录，无人行动、无用户影响的规则下线或降级。
+5. **静默忘记取消**
+   现象：真故障被静默。
+   怎么避免：静默必须带到期时间。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 每条叫醒告警回答过用户影响、能否行动、是否紧急
-[ ] 叫醒通道只放症状告警，原因指标进看板
-[ ] 阈值对照历史基线，不拍固定数字
-[ ] 每条规则配了匹配指标类型的持续时长
-[ ] 上游故障有抑制规则，不引发告警风暴
-[ ] 同类告警按服务与告警名分组合并
-[ ] 告警按级别路由到对应值班组与频道
-[ ] 每条告警有值班人、交接节奏与升级路径
-[ ] 通知带手册，写清第一步判断与命令
-[ ] 定期清理长期无人处理的告警规则
-```
+**要点**
+
+- 只叫醒"有影响、需立即、有动作"的人；
+- 阈值 + 持续时长 + 影响面 = 可用告警；
+- 分组降噪、抑制去重、静默限时；
+- 升级链要主备 + lead；
+- 每条告警必须有 owner 和第一步动作。
+
+**练习**
+
+1. 把 `rules.py` 的错误率阈值改成 1%，看误报增加多少。
+2. 给 CPU 规则加"仅工作时间"条件。
+3. 用 `grouping.py` 实现"同 trace 只发一条"。
+4. 写一条 SLO 燃烧率告警表达式。
+5. 为你的系统列 5 条 P0 告警与对应第一步动作。

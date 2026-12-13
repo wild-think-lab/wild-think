@@ -1,194 +1,349 @@
 ---
-title: 第 2 章 · 指标采集：Prometheus 的四个基本概念
+title: 指标采集：Prometheus 的四个基本概念（手把手）
 module: 入门篇
-summary: 用指标名、标签、样本、抓取目标四个概念看懂一条指标，理解拉取模型怎么把数据收进来。
-minutes: 20
+summary: 从"一条 node_cpu_seconds_total 到底在说什么"讲起，先把指标名/标签/样本/抓取目标四个概念拆开，再动手写一个能被抓取的 exporter、手算 rate() 的含义，最后用 Prometheus 拉起来验证抓取与查询。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：A/B 节只用 Python 标准库；C 节的 Prometheus 给「二进制包」与「Docker」两条路线，**任选其一**。
 
+| 系统 | 装 Prometheus（二进制） | 装 Docker |
+| --- | --- | --- |
+| Rocky 9 / Rocky 8 | 下载 tar.gz + systemd | `dnf install -y docker-ce` |
+| CentOS 7 | 下载 tar.gz + systemd | `yum install -y docker-ce` |
+| Ubuntu / Debian | 下载 tar.gz + systemd | `apt install -y docker.io` |
+| 无外网 | 跳过 C 节 | — |
 
-- 本章属于「observability」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 写 exporter |
+| curl | 验证 |
+| 端口 | 8093（exporter）、9090（Prometheus） |
 
-把 Prometheus 想成上门抄水表的物业：住户不用报数，物业隔段记读数，抄表就是指标采集。**指标就是对系统状态的数字测量，按固定间隔记成随时间变化的数值。** 这一章只讲指标怎么来、怎么算；日志采集、告警规则、成本基数与组合查询分别在对应章节，这里不展开。
-
-先认四个概念：
-
+```bash
+python3 -V; mkdir -p ~/cn-lab/obs2 && cd ~/cn-lab/obs2
+# 预期：Python 3.9+
 ```
-指标名（metric）：这是什么测量，如 http_requests_total
-标签（label）：哪个维度，如方法、状态码、处理函数
-样本（sample）：某一时刻一条数值，指标名加标签加读数
-抓取目标（target）：被 Prometheus 定期访问的地址
+
+## 一、先弄懂：四个概念
+
+### 一条样本长什么样
+
+```text
+node_cpu_seconds_total{cpu="0",mode="idle"} 12345.67 1718000000000
+└──── 指标名 ────┘ └─── 标签 ───┘└── 值 ──┘ └─ 时间戳 ─┘
 ```
+
+| 概念 | 含义 | 例子 |
+| --- | --- | --- |
+| 指标名 | 什么量 | `http_requests_total` |
+| 标签 | 维度 | `{path="/api",code="200"}` |
+| 样本 | 某时刻的值 | `12345` |
+| 抓取目标 | 从哪拉 | `127.0.0.1:9093` |
+
+### 四种指标类型
+
+| 类型 | 特点 | 例子 | 常用函数 |
+| --- | --- | --- | --- |
+| Counter | 只增不减 | `*_total` | `rate()` |
+| Gauge | 可增可减 | 内存、连接数 | 直接看/`avg_over_time` |
+| Histogram | 分桶 | 请求延迟 | `histogram_quantile()` |
+| Summary | 客户端分位 | 延迟 | `_sum/_count` 或直接分位 |
 
 ### 拉取模型
 
-```
-Prometheus  ──GET /metrics──▶  目标（node_exporter 或应用）
-            ◀── 文本格式指标 ──
-```
-
-Prometheus 主动拉：它知道谁该在线，目标不响应本身就是异常；目标必须能被它访问。反过来推，被动上报（push）是另一种模型，只适合短生命周期任务。
-
-### 一条指标长什么样
-
-```
-http_requests_total{method="GET", status="200", handler="/api/order"} 1024
-└─ 指标名 ─────────┘└─ 标签，描述维度 ──────────────────────────────┘└ 读数 ┘
+```text
+Prometheus ── GET /metrics ──> exporter（每 15s 一次）
+           <── 文本格式 ──
+推送模型的问题：应用要感知后端；拉取模型：Prometheus 主动、目标无状态。
 ```
 
-同一指标名下标签组合不同就是不同时间序列。标签只放取值有限的维度，用户编号、请求编号这类高基数取值不能放——基数治理在成本那一章，这里只记住"标签别塞枚举外的值"。
+### 标签的两条铁律
 
-### 四种指标类型各自适用
+| 铁律 | 原因 |
+| --- | --- |
+| 不要放高基数（用户 ID、请求 ID） | 时序爆炸，内存崩 |
+| 只放"要按它查询/聚合"的维度 | 维度越多，越难用 |
 
+## 二、动手 A：手写一个 exporter
+
+### 第 1 步：输出合法文本格式
+
+```bash
+cat > exp.py <<'PY'
+import random, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+START = time.time()
+REQ = {'200': 0, '500': 0}
+BUCKETS = [0.05, 0.1, 0.25, 0.5, 1.0]   # 秒
+HIST = {b: 0 for b in BUCKETS}
+HIST_SUM = 0.0
+HIST_CNT = 0
+
+def render():
+    out = []
+    out.append('# HELP demo_uptime_seconds 进程运行时长')
+    out.append('# TYPE demo_uptime_seconds gauge')
+    out.append(f'demo_uptime_seconds {time.time()-START:.1f}')
+    out.append('# HELP demo_requests_total 请求数')
+    out.append('# TYPE demo_requests_total counter')
+    for code, v in REQ.items():
+        out.append(f'demo_requests_total{{code="{code}"}} {v}')
+    out.append('# HELP demo_latency_seconds 延迟直方图')
+    out.append('# TYPE demo_latency_seconds histogram')
+    for b in BUCKETS:
+        out.append(f'demo_latency_seconds_bucket{{le="{b}"}} {HIST[b]}')
+    out.append(f'demo_latency_seconds_bucket{{le="+Inf"}} {HIST_CNT}')
+    out.append(f'demo_latency_seconds_sum {HIST_SUM:.4f}')
+    out.append(f'demo_latency_seconds_count {HIST_CNT}')
+    return '\n'.join(out) + '\n'
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        global HIST_SUM, HIST_CNT
+        if self.path == '/metrics':
+            body = render().encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain; version=0.0.4')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body); return
+        # 模拟一次请求
+        lat = random.choice([0.01, 0.02, 0.05, 0.08, 0.12, 0.3, 0.9])
+        code = '500' if random.random() < 0.05 else '200'
+        REQ[code] += 1
+        HIST_SUM += lat; HIST_CNT += 1
+        for b in BUCKETS:
+            if lat <= b: HIST[b] += 1
+        body = b'ok'
+        self.send_response(200)
+        self.send_header('Content-Length', '2')
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+
+HTTPServer(('127.0.0.1', 8093), H).serve_forever()
+PY
+python3 exp.py &
+sleep 1
+for i in $(seq 1 50); do curl -s -o /dev/null http://127.0.0.1:8093/; done
+curl -s http://127.0.0.1:8093/metrics | head -20
+# 预期：counter 递增；histogram 的 bucket 累加、+Inf 等于 count
 ```
-Counter   只增不减的累计计数，如请求总数；查询前先套 rate()
-Gauge     可上可下的瞬时值，如内存、连接数、队列长度
-Histogram 分桶统计分布，如请求延迟，服务端聚合后可算分位数
-Summary   客户端算好分位数，跨实例聚合易失真，少用
+
+### 第 2 步：检查"直方图必须单调"
+
+```bash
+curl -s http://127.0.0.1:8093/metrics | python3 -c "
+import sys, re
+buckets = []
+for l in sys.stdin:
+    m = re.match(r'demo_latency_seconds_bucket\{le=\"([^\"]+)\"\} (\d+)', l)
+    if m: buckets.append((m.group(1), int(m.group(2))))
+print(buckets)
+vals = [v for _, v in buckets]
+print('单调不减:', all(vals[i] <= vals[i+1] for i in range(len(vals)-1)))
+"
+# 预期：单调不减: True
 ```
 
-判据：累计数字选 Counter，瞬时状态选 Gauge，延迟分布选 Histogram；分位数需要跨实例汇总时不用 Summary。
+### 第 3 步：算 P95
 
-### up 指标与 target 健康
-
-每个抓取目标对应一条 `up{instance=...,job=...}` 序列：能抓到记 1，抓不到记 0。`up == 0` 先看目标是否起、端口是否通、路径是否对；它本身不代表应用内部报错，只代表抓取链路通不通。
-
-### rate() 的语义陷阱
-
+```bash
+curl -s http://127.0.0.1:8093/metrics | python3 -c "
+import sys, re
+bs = []
+for l in sys.stdin:
+    m = re.match(r'demo_latency_seconds_bucket\{le=\"([^\"]+)\"\} (\d+)', l)
+    if m and m.group(1) != '+Inf':
+        bs.append((float(m.group(1)), int(m.group(2))))
+    m2 = re.match(r'demo_latency_seconds_count (\d+)', l)
+    if m2: total = int(m2.group(1))
+target = 0.95 * total
+for b, c in bs:
+    if c >= target:
+        print(f'P95 ≈ {b}s（{c}/{total}）'); break
+"
+# 预期：P95 落在 0.25 或 0.5 桶
 ```
-Counter 是启动至今的累计值，不能直接当速率
-rate(x[5m]) 算区间内每秒平均增量，区间至少要含两个采样点
-Counter 重启归零后，rate 会正确识别断点，不会把归零当负增长
+
+| 概念 | 说明 |
+| --- | --- |
+| 桶是"小于等于" | 累加计数 |
+| P95 只能落在桶边界 | 桶越细越准 |
+| 生产桶要按业务定 | 别用默认 |
+
+## 三、动手 B：Prometheus 把它抓起来
+
+### 第 1 步：装 Prometheus（二选一）
+
+```bash
+# 路线 1：二进制（不需要 Docker）
+V=2.53.0
+curl -sSLO "https://github.com/prometheus/prometheus/releases/download/v${V}/prometheus-${V}.linux-amd64.tar.gz" 2>/dev/null \
+  && tar xzf "prometheus-${V}.linux-amd64.tar.gz" && ln -sfn "$PWD/prometheus-${V}.linux-amd64" prom && echo "二进制就绪" \
+  || echo "下载失败（无外网），改用路线 2 或跳过"
+ls prom/prometheus 2>/dev/null
+# 预期：出现 prometheus 可执行文件
 ```
 
-常见陷阱：对 Gauge 套 `rate()` 没有意义；区间写得比抓取间隔还短会取不到点；`increase()` 与 `rate()` 同理，都是基于 Counter 的增量换算。
+```bash
+# 路线 2：Docker（没有 Docker 就只用路线 1）
+docker --version 2>/dev/null || echo "无 Docker"
+# 预期：Docker version ... 或提示无 Docker
+```
 
-一套合格的指标地基理解与一套不合格的，差别在类型选对、拉取模型清楚、速率换算有据：
+> CentOS 7 注意：二进制要求 glibc 2.17+，CentOS 7 可用但建议用 `2.45` 及更早版本，避免新特性依赖。
 
-- 合格：四种类型按语义选，标签只放枚举，Counter 套 rate，up 先判抓取链路。
-- 不合格：累计值当速率，标签塞用户编号，Histogram 桶边界不覆盖延迟，空结果以为是指标坏了。
+### 第 2 步：最小配置
 
-**底线：指标名定测量、标签定维度；Counter 先套 rate；up 只代表抓取链路；区间至少两个采样点；标签不放高基数取值。**
-
-## 二、动手：在 Prometheus 里抓一条指标
-
-1. 校验抓取配置，确认 `scrape_configs` 语法与目标地址：
-
-```yaml
-# prometheus.yml
+```bash
+cat > prom.yml <<'YAML'
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
 scrape_configs:
-  - job_name: 'order-svc'
-    metrics_path: /metrics
-    scrape_interval: 15s
-    scrape_timeout: 10s
+  - job_name: demo
     static_configs:
-      - targets: ['10.0.2.15:9101', '10.0.2.16:9101']
+      - targets: ['127.0.0.1:8093']
+YAML
+cat prom.yml
+# 预期：targets 指向 8093
 ```
 
-```
-$ promtool check config prometheus.yml
-Checking prometheus.yml
-SUCCESS: 1 rule files found
-```
+### 第 3 步：启动并验证 target 是 UP
 
-预期：配置语法通过；`scrape_timeout` 不超过 `scrape_interval` 一半；目标地址与端口和实际服务一致。
-
-2. 查看抓取目标健康状态：
-
-```
-$ curl -s localhost:9090/api/v1/targets | jq '.data.activeTargets[] | {health, scrapeUrl}'
-{
-  "health": "up",
-  "scrapeUrl": "http://10.0.2.15:9101/metrics"
-}
+```bash
+./prom/prometheus --config.file=prom.yml --storage.tsdb.path=./data --web.listen-address=:9090 > prom.log 2>&1 &
+sleep 10
+curl -s http://127.0.0.1:9090/-/healthy; echo
+curl -s 'http://127.0.0.1:9090/api/v1/targets' | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+for t in d['data']['activeTargets']:
+    print(t['labels'].get('job'), t['scrapeUrl'], t['health'])
+"
+# 预期：Healthy；demo http://127.0.0.1:8093/metrics up
 ```
 
-预期：目标 `health` 为 `up`；异常条目给出上次失败原因（连接拒绝、路径 404、证书错误）。
+### 第 4 步：跑三条查询
 
-3. 用 `promtool query instant` 查 up 与速率，避免记混指标名：
-
-```
-$ promtool query instant localhost:9090 up
-up{instance="10.0.2.15:9101",job="order-svc"} 1
-up{instance="10.0.2.16:9101",job="order-svc"} 1
-
-$ promtool query instant localhost:9090 'sum(rate(http_requests_total[5m]))'
-{job="order-svc"} 38.72
-```
-
-预期：`up` 全为 1；速率返回每秒增量而不是累计总数；result 为空先核对指标名与标签值。
-
-4. 算延迟分位，核对桶分布：
-
-```
-$ promtool query instant localhost:9090 \
-  'histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))'
-{le="1"} 0.184
+```bash
+q(){ curl -s "http://127.0.0.1:9090/api/v1/query" --data-urlencode "query=$1" | python3 -c "
+import sys, json
+d=json.load(sys.stdin)
+for r in d['data']['result'][:3]:
+    print(r['metric'], r['value'][1])
+"; }
+q 'rate(demo_requests_total[1m])'
+q 'sum(rate(demo_requests_total{code="500"}[1m])) / sum(rate(demo_requests_total[1m]))'
+q 'histogram_quantile(0.95, sum(rate(demo_latency_seconds_bucket[1m])) by (le))'
+# 预期：QPS 约 0.8；错误率约 5%；P95 在 0.25~0.5
 ```
 
-预期：p99 返回延迟数值；分位长期落在最大桶上，说明桶边界覆盖不了真实延迟，需要补桶。
+| 查询 | 含义 |
+| --- | --- |
+| `rate(counter[1m])` | 每秒增量 |
+| 分子/分母 | 比例 |
+| `histogram_quantile` | 分位数 |
 
-**演练要求**：`scrape_configs` 过 `promtool check config`；目标 up 状态核对过；Counter 查询套 rate；Histogram 能算分位；空结果先查指标名与标签；超时不超间隔一半。
+## 四、动手 C：抓取失败的四种原因
 
-## 三、判据表
+### 第 1 步：造一个 DOWN
+
+```bash
+# 把 exporter 停掉
+pkill -f 'python3 exp.py' 2>/dev/null; sleep 7
+curl -s 'http://127.0.0.1:9090/api/v1/targets' | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+for t in d['data']['activeTargets']:
+    print(t['health'], t.get('lastError',''))
+"
+# 预期：down ... connection refused
+```
+
+### 第 2 步：对照原因
+
+| 现象 | 原因 | 处置 |
+| --- | --- | --- |
+| connection refused | 进程没起/端口错 | 起服务、改 targets |
+| context deadline exceeded | 网络/防火墙 | 查安全组、`curl` |
+| 400/500 | /metrics 报错 | 看 exporter 日志 |
+| UP 但没数据 | 指标名/标签不匹配 | 核对名称 |
+
+### 第 3 步：恢复并确认
+
+```bash
+python3 exp.py & sleep 8
+curl -s 'http://127.0.0.1:9090/api/v1/targets' | grep -o '"health":"[a-z]*"' | head -3
+# 预期：重新 up
+```
+
+### 第 4 步：标签基数的代价
+
+| 写法 | 时序数 | 评价 |
+| --- | --- | --- |
+| `http_requests_total{code}` | 2 | 好 |
+| `{code,path}`（10 路径） | 20 | 可接受 |
+| `{user_id}`（10 万用户） | 10 万 | 禁用 |
+
+```bash
+echo "估算：时序数 = 指标数 × 每个标签值组合数；单机 Prometheus 千万级就开始吃内存。"
+# 预期：打印估算方法
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| up 序列为 0 | 目标没起、端口不通或路径不对 | targets 页面地址与上次失败原因 |
-| 查询返回空结果 | 指标名拼错或标签值不匹配 | 按指标名分组统计找真实名字 |
-| 计数器曲线一直上涨 | 直接看累计值，没换算速率 | 是否对 Counter 套了 rate() |
-| 分位数失真落在最后桶 | 桶边界覆盖不了真实延迟 | 各延迟桶计数分布 |
-| 序列数随用户量暴涨 | 标签放进高基数取值 | 按标签组合统计序列数 |
-| rate 结果为 NaN 或空 | 区间内采样点不足 | 抓取间隔与区间长度 |
-| 延迟指标用了 Summary | 跨实例聚合分位失真 | 指标类型是否应为 Histogram |
-| 抓取频繁超时出空洞 | 超时过长或间隔太短 | scrape_timeout 与 interval 配比 |
+| Target DOWN | 目标不可达 | `lastError` |
+| 查询没数据 | 时间窗太短/名称错 | `up{job=...}` |
+| 直方图分位失真 | 桶太粗 | 桶边界 |
+| Prometheus 内存暴涨 | 高基数标签 | `/api/v1/status/tsdb` |
+| rate 结果 0 | 窗口内样本不足 | 拉长窗口 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **拿累计值当速率**
-   现象：曲线单调上涨，看不出每秒处理多少。
-   原因：Counter 记的是启动至今总数。
-   怎么避免：计数指标查询先套 `rate()`，区间至少两个采样点。
+1. **把用户 ID 当标签**
+   现象：内存爆、查询超时。
+   怎么避免：高基数指标拆到日志。
 
-2. **标签塞高基数取值**
-   现象：序列数随用户量暴涨，内存吃紧。
-   原因：用户编号、请求编号进了标签。
-   怎么避免：标签只留有限枚举，高基数放日志与链路。
+2. **Counter 用 `delta` 直接看**
+   现象：重启后归零，出现负值。
+   怎么避免：一律 `rate/increase`。
 
-3. **对 Gauge 套 rate()**
-   现象：瞬时值曲线算出来的"速率"无意义。
-   原因：Gauge 可上可下，不存在累计增量语义。
-   怎么避免：瞬时值直接取值或做变化幅度对比，不套 rate。
+3. **直方图桶用默认值**
+   现象：P99 永远等于最大桶。
+   怎么避免：按 SLO 定桶。
 
-4. **只看集群平均值**
-   现象：整体正常，个别实例已出错。
-   原因：聚合把单实例问题平均掉。
-   怎么避免：关键指标按实例、任务分组，再做聚合。
+4. **抓取间隔 1s**
+   现象：自己把自己压垮。
+   怎么避免：15s 起，特殊需求再降。
 
-5. **超时与间隔配比失衡**
-   现象：频繁抓取超时，指标出空洞。
-   原因：超时过长或间隔太短，目标来不及响应。
-   怎么避免：超时不超过间隔一半，间隔按指标更新频率定。
+5. **只抓应用不抓主机**
+   现象：应用正常但节点磁盘满。
+   怎么避免：node_exporter 一起。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 能分清指标名、标签、样本、抓取目标
-[ ] 说得出 Prometheus 主动拉取模型与访问地址
-[ ] scrape_configs 通过 promtool check config
-[ ] Counter 查询前都套 rate()
-[ ] 标签只含有限枚举维度
-[ ] 关键指标保留实例与任务维度
-[ ] 延迟用 Histogram 并能算分位数
-[ ] up 为 0 先查抓取链路而非应用内部
-[ ] 超时不超过抓取间隔一半
-[ ] 自定义指标少而准，不埋碎指标
-```
+**要点**
+
+- 一条样本 = 指标名 + 标签 + 值 + 时间；
+- Counter 只能 `rate/increase`；
+- 直方图桶必须单调、边界按业务定；
+- 拉取模型：Prometheus 主动抓，目标无状态；
+- 标签基数是最常见的成本爆炸源。
+
+**练习**
+
+1. 给 `exp.py` 加一个 `demo_queue_depth` gauge 并随机波动。
+2. 把延迟桶改成 `[0.01,0.05,0.1,0.2]`，比较 P95 精度。
+3. 用 `increase(demo_requests_total[5m])` 算 5 分钟请求数。
+4. 故意写一个非法文本格式，看 Prometheus 报什么错。
+5. 列出你负责系统里最该被采集的 5 个指标与标签。

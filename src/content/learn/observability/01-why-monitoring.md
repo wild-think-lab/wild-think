@@ -1,176 +1,316 @@
 ---
-title: 第 1 章 · 监控到底要解决什么问题
+title: 监控到底要解决什么问题（手把手）
 module: 入门篇
-summary: 监控先回答发现、定位、判断三件事，定清楚为谁监控、监控到什么程度，再选工具。
-minutes: 16
+summary: 从"用户比你先知道系统挂了"讲起，先讲清监控要回答的发现/定位/判断三件事与四个黄金信号，再动手用 30 行 Python 起一个带指标的应用，亲手看到"没监控时只能猜、有监控时能定位"的差别。
+minutes: 130
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：主路线用 Python 标准库（零依赖），**不需要 Prometheus**；第 C 节给 Prometheus 的选做安装。
 
+| 系统 | Python | 说明 |
+| --- | --- | --- |
+| Rocky 9 / Rocky 8 | 自带 3.9+ | 推荐 |
+| CentOS 7 | `yum install -y python3` | 可用 |
+| Ubuntu / Debian | 自带 3.10+ | 推荐 |
 
-- 本章属于「observability」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 标准库够用 |
+| curl | 拉指标 |
+| 500MB 内存 | 全部本地 |
 
-把系统想成小区：物业不光看电表，还得知道住户能不能用水、电梯能不能用。监控也一样，先想清替谁盯什么，再装探头。这一章不写告警怎么配、指标怎么采，那是后面"看什么指标"和告警配置的章节；这里先回答**监控到底要解决什么问题、按什么顺序判断、谁对哪一段负责**。
-
-**监控就是让系统主动把异常报告给人，而不是等用户上门投诉。** 它依次回答三个目的：
-
+```bash
+python3 -V && curl --version | head -1
+mkdir -p ~/cn-lab/obs1 && cd ~/cn-lab/obs1
+# 预期：Python 3.9+；curl 可用
 ```
-① 发现：现在是不是坏了
-② 定位：坏在哪一段、哪一层
-③ 判断：要不要叫醒人、要不要动手
-```
 
-### 症状与原因要分开
+## 一、先弄懂：监控的三件事
 
-**症状**是用户或指标直接看到的表现，比如延迟升高、错误率上涨；**原因**是背后哪一段出了问题，比如下游慢、连接池打满、磁盘写满。监控先看到症状，再靠指标、日志、追踪往下追原因。把症状当原因下结论，是排错里最常见的弯路：看到接口慢就优化接口代码，实际瓶颈在下游。
+### 三件事
+
+| 问题 | 靠什么 | 没有会怎样 |
+| --- | --- | --- |
+| 发现（有故障吗） | 指标 + 告警 | 用户先知道 |
+| 定位（哪里坏了） | 指标下钻 + 日志 + 追踪 | 逐个服务猜 |
+| 判断（要不要动手） | 阈值 + 历史基线 | 误报疲劳 or 漏报 |
 
 ### 四个黄金信号
 
-判断一个服务健康度，先看四个信号：**延迟**（请求有多慢，分快慢两类分别看）、**流量**（请求速率有多高）、**错误**（失败比例是多少）、**饱和度**（资源还剩多少余量，队列、连接数、CPU 水位）。前三个描述行为，饱和度描述还有多少余地。
-
-### 三种手段是接力，不是重复
-
-```
-指标告诉你有问题 → 链路告诉你哪一段慢 → 日志告诉你为什么
-```
-
-指标是聚合后的曲线，适合发现和看趋势；追踪按请求串起各段耗时，适合定位卡在哪一段；日志带上下文和异常栈，适合解释为什么出错。只上指标排障抓瞎，只上日志成本高难聚合，三者配合才走得通。
-
-### 为谁监控、到什么程度、谁负责
-
-为谁看：业务方关心目标动作成没成，值班关心有没有要立刻处理的异常，研发关心哪层出问题。到什么程度：哪些必须立刻叫人，哪些只进汇总报表。没想清就装工具，只会得到没人看的曲线。职责分工跟着目的走：业务成败指标归业务方与 PM 一起定，应用与系统指标归服务负责人，告警认领与升级路径归值班。
-
-三层监控从上往下设计：
-
-| 层 | 关注什么 | 典型指标 |
+| 信号 | 含义 | 典型指标 |
 | --- | --- | --- |
-| 业务层 | 用户能不能完成目标动作 | 下单成功率、支付成功率、搜索有结果率 |
-| 应用层 | 服务处理请求的健康度 | 请求速率、错误率、延迟分位、队列积压 |
-| 系统层 | 机器资源是否够用 | CPU、内存、磁盘、网络、连接数 |
+| 延迟 | 多快 | P50/P95/P99 |
+| 流量 | 多少 | QPS |
+| 错误 | 错多少 | 5xx 率 |
+| 饱和度 | 多满 | CPU/内存/连接池 |
 
-先有业务指标，再有应用指标，最后才是系统指标；反过来先堆机器指标，就会机器全绿、业务已崩。
+### 为谁监控
 
-一套合格的监控设计与一套不合格的，差别在目的是否前置：
+| 对象 | 关心什么 | 粒度 |
+| --- | --- | --- |
+| 用户 | 能不能用 | 分钟级 |
+| 值班 | 哪里坏了 | 秒级 |
+| 老板 | 稳定性趋势 | 周/月 |
+| 容量 | 什么时候要扩 | 天 |
 
-- 合格：先定为谁监控、到什么程度，每条指标对应发现、定位、判断之一。
-- 不合格：先堆工具和曲线，指标很多但没人说清回答什么问题。
+### 监控到什么程度
 
-**底线：没想清目的和责任人，不先装探头；业务指标缺失时，补的是业务成败计数，而不是再补一条 CPU 曲线。**
-
-## 二、动手：给一个服务列出监控清单并区分症状与原因
-
-1. **写业务成败指标**：选一个目标动作，比如下单，写清成功失败怎么计数。预期：能说出指标名字、含义和回答的问题。
-
-2. **查应用层黄金信号**：在 Prometheus 查错误率、延迟分位与在线目标数：
-
-```
-$ curl -sG localhost:9090/api/v1/query --data-urlencode \
-  'query=sum(rate(http_requests_total{status=~"5.."}[5m]))' | jq '.data.result'
-[
-  {
-    "metric": {},
-    "value": [1764204727.0, "0.021"]
-  }
-]
+```text
+不是"全都监控"，而是"每个关键路径上至少有一个能发现问题的信号"。
 ```
 
-预期：`data.result` 有结果，错误率数值对得上当前状态；结果为空先确认指标是否在采，而不是急着调阈值。
+## 二、动手 A：先体验"没有监控"的痛
 
+### 第 1 步：起一个会变慢的服务
+
+```bash
+cat > slow_app.py <<'PY'
+import random, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        # 10% 概率慢 1 秒，5% 概率返回 500
+        if random.random() < 0.10:
+            time.sleep(1.0)
+        code = 500 if random.random() < 0.05 else 200
+        body = b'ok' if code == 200 else b'err'
+        self.send_response(code)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+
+HTTPServer(('127.0.0.1', 8091), H).serve_forever()
+PY
+python3 slow_app.py &
+sleep 1
+curl -s -o /dev/null -w '%{http_code} %{time_total}\n' http://127.0.0.1:8091
+# 预期：返回 200 与耗时；偶尔 500 或 1 秒
 ```
-$ curl -sG localhost:9090/api/v1/query --data-urlencode \
-  'query=histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))' \
-  | jq '.data.result[0].value[1]'
-"0.318"
+
+### 第 2 步：用"盲测"方式判断健康
+
+```bash
+cat > blind.sh <<'SH'
+#!/usr/bin/env bash
+# 没有指标时，人只能"打几次看看"
+for i in $(seq 1 10); do
+  curl -s -o /dev/null -w '%{http_code} ' http://127.0.0.1:8091
+done
+echo
+SH
+chmod +x blind.sh && ./blind.sh
+# 预期：一串 200/500 混杂——你能看出"好像有问题"，但说不出错误率与延迟分布
 ```
 
-预期：p99 延迟有具体数值；再看流量与饱和度，判断慢是被流量压的还是下游拖的。
+| 盲测能回答 | 盲测回答不了 |
+| --- | --- |
+| 现在通不通 | 错误率是多少 |
+| 大概快不快 | P99 是多少 |
+| — | 什么时候开始坏的 |
 
+## 三、动手 B：给应用加上指标
+
+### 第 1 步：暴露 /metrics
+
+```bash
+cat > app_metrics.py <<'PY'
+import random, time, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from collections import Counter
+
+REQ = Counter()          # 请求总数（按状态码）
+DUR = []                 # 延迟样本（演示用，生产用直方图）
+LOCK = threading.Lock()
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/metrics':
+            with LOCK:
+                total = sum(REQ.values())
+                # 简化版 Prometheus 文本格式
+                lines = [
+                    '# HELP app_requests_total 请求总数',
+                    '# TYPE app_requests_total counter',
+                    f'app_requests_total{{code="200"}} {REQ.get(200,0)}',
+                    f'app_requests_total{{code="500"}} {REQ.get(500,0)}',
+                    '# TYPE app_request_duration_seconds summary',
+                    f'app_request_duration_seconds_sum {sum(DUR):.3f}',
+                    f'app_request_duration_seconds_count {len(DUR)}',
+                    f'app_requests_inflight 1',
+                ]
+                body = ('\n'.join(lines) + '\n').encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain; version=0.0.4')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        t0 = time.time()
+        if random.random() < 0.10:
+            time.sleep(1.0)
+        code = 500 if random.random() < 0.05 else 200
+        with LOCK:
+            REQ[code] += 1
+            DUR.append(time.time() - t0)
+        body = b'ok' if code == 200 else b'err'
+        self.send_response(code)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a): pass
+
+HTTPServer(('127.0.0.1', 8092), H).serve_forever()
+PY
+python3 app_metrics.py &
+sleep 1
+for i in $(seq 1 40); do curl -s -o /dev/null http://127.0.0.1:8092; done
+curl -s http://127.0.0.1:8092/metrics
+# 预期：能看到 app_requests_total{code="200"} 与 {code="500"} 的计数
 ```
-$ curl -sG localhost:9090/api/v1/query --data-urlencode \
-  'query=count by (job) (up)' | jq '.data.result'
-[
-  { "metric": { "job": "order-svc" }, "value": [1764204727.0, "3"] }
-]
+
+### 第 2 步：算错误率与平均延迟
+
+```bash
+curl -s http://127.0.0.1:8092/metrics | python3 -c "
+import sys, re
+d = {}
+for line in sys.stdin:
+    m = re.match(r'app_requests_total\{code=\"(\d+)\"\} (\d+)', line)
+    if m: d[m.group(1)] = int(m.group(2))
+    m2 = re.match(r'app_request_duration_seconds_sum ([\d.]+)', line)
+    if m2: s = float(m2.group(1))
+    m3 = re.match(r'app_request_duration_seconds_count (\d+)', line)
+    if m3: c = int(m3.group(1))
+total = sum(d.values()) or 1
+print('错误率: %.1f%%' % (d.get('500',0)/total*100))
+print('平均延迟: %.0fms' % (s/c*1000 if c else 0))
+"
+# 预期：错误率约 5%，平均延迟约 100ms（被 10% 的 1 秒拖高）
 ```
 
-预期：在线实例数与预期副本数一致；实例数掉了先看发布与资源，再看业务指标。
+| 指标 | 回答 |
+| --- | --- |
+| `_total{code}` | 错误率 |
+| `_sum/_count` | 平均延迟 |
+| 分位数 | 需要直方图（第 2 章） |
 
-3. **区分症状与原因**，照空表填：
+### 第 3 步：加一条最朴素的告警判断
 
-| 看到的症状 | 属于哪一层 | 可能的原因 | 用哪种手段追 |
-| --- | --- | --- | --- |
-| | | | |
+```bash
+cat > alert.py <<'PY'
+import re, subprocess, sys
+txt = subprocess.run(['curl','-s','http://127.0.0.1:8092/metrics'], capture_output=True, text=True).stdout
+nums = {m.group(1): int(m.group(2)) for m in re.finditer(r'app_requests_total\{code="(\d+)"\} (\d+)', txt)}
+total = sum(nums.values()) or 1
+err_rate = nums.get('500', 0) / total
+print(f'错误率 {err_rate:.1%}')
+if err_rate > 0.02:
+    print('ALERT: 错误率超过 2%'); sys.exit(1)
+print('OK')
+PY
+python3 alert.py; echo "退出码=$?"
+# 预期：错误率约 5% → ALERT，退出码 1
+```
 
-填满后的样子：
+## 四、动手 C：Prometheus 与"监控成熟度"
 
-| 看到的症状 | 属于哪一层 | 可能的原因 | 用哪种手段追 |
-| --- | --- | --- | --- |
-| 下单成功率下跌 | 业务层 | 支付下游超时 | 追踪看支付段耗时，日志看超时栈 |
-| p99 延迟升高 | 应用层 | 连接池打满排队 | 指标看队列与连接数，线程栈定位 |
-| 实例反复重启 | 系统层 | 内存不足被回收 | 日志看 OOM 记录，系统指标看内存曲线 |
+### 第 1 步：起一个 Prometheus（选做，Docker）
 
-4. **盘点缺口**：把已有指标分三层，标出哪层是空的。预期：能指出缺的是业务成败指标，而不是再补 CPU 曲线；每条异常有归属人、入口和升级对象。
+```bash
+cat > prom.yml <<'YAML'
+global: {scrape_interval: 5s}
+scrape_configs:
+  - job_name: app
+    static_configs: [{targets: ['host.docker.internal:8092']}]
+YAML
+docker run -d --name prom -p 9090:9090 -v "$PWD/prom.yml:/etc/prometheus/prometheus.yml" prom/prometheus:v2.53.0 2>/dev/null || echo "无 Docker 时跳过（不影响本章）"
+sleep 8
+curl -s http://127.0.0.1:9090/-/healthy 2>/dev/null || echo "Prometheus 未起"
+# 预期：Healthy
+```
 
-**演练要求**：能说清服务为谁监控、各自关心什么；业务层至少一条成败类指标；应用层覆盖错误率、延迟、速率与积压；每条指标对应发现、定位、判断之一。
+### 第 2 步：三条 PromQL
 
-## 三、判据表
+| 目的 | 查询 |
+| --- | --- |
+| QPS | `rate(app_requests_total[1m])` |
+| 错误率 | `sum(rate(app_requests_total{code="500"}[1m])) / sum(rate(app_requests_total[1m]))` |
+| 平均延迟 | `rate(app_request_duration_seconds_sum[1m]) / rate(app_request_duration_seconds_count[1m])` |
+
+```bash
+curl -s 'http://127.0.0.1:9090/api/v1/query?query=sum(rate(app_requests_total%7Bcode%3D%22500%22%7D%5B1m%5D))%20%2F%20sum(rate(app_requests_total%5B1m%5D))' 2>/dev/null | head -c 300; echo
+# 预期：返回 JSON（有 Prometheus 时）
+```
+
+### 第 3 步：监控成熟度四级
+
+| 级别 | 特征 |
+| --- | --- |
+| L1 有日志 | 出事能查，但靠人发现 |
+| L2 有指标 | 能告警，知道"坏了" |
+| L3 有追踪 | 能定位到哪一跳 |
+| L4 有 SLO | 用错误预算驱动决策 |
+
+```bash
+echo "结论：先做到 L2（指标 + 告警 + 基线），再谈 L3/L4；别一上来就上全家桶。"
+# 预期：打印结论
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 机器全绿但用户已投诉 | 只监控内部状态，缺业务指标 | 业务成功率、下单与支付计数 |
-| 故障很晚才被发现 | 没有持续探测，只靠人工看看板 | 拨测结果、错误率时间曲线 |
-| 说不清坏在哪一段 | 只有汇总指标，没有分段数据 | 按服务拆分的指标、链路视图 |
-| 告警在群里无人认领 | 没定责任人与处理路径 | 告警归属人、值班表与升级方式 |
-| 指标很多但看板没人看 | 贪全覆盖，信噪比太低 | 看板告警清单，砍掉没人看的 |
-| 看到接口慢就改接口代码 | 把症状当成了原因 | 追踪各段耗时，先定位瓶颈段 |
-| 延迟升高分不清是故障还是波动 | 没有基线，缺正常范围对照 | 历史同时段曲线与饱和度余量 |
-| 日志和指标对不上时间 | 时间窗没对齐，时钟或口径不一致 | 两边时间戳与时区、计数口径 |
+| 用户先发现故障 | 没有告警 | 关键指标是否采集 |
+| 知道坏了不知哪坏 | 只有总览指标 | 加下钻维度 |
+| 告警天天响 | 阈值无基线 | 用 P95/历史对比 |
+| 指标查不到 | 路径/格式错 | `curl /metrics` |
+| 延迟平均值正常但用户慢 | 平均值掩盖长尾 | 看 P99 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **只采机器指标，不采业务指标**
-   现象：资源正常，用户却反馈用不了。
-   原因：机器指标易采，业务指标要埋点，于是先捡容易的做。
-   怎么避免：先列业务成败计数，再补应用系统指标。
+1. **只监控机器不监控业务**
+   现象：CPU 正常，错误率 20%。
+   怎么避免：四个黄金信号。
 
-2. **先堆工具再想目的**
-   现象：几十个指标，没人说清回答什么。
-   原因：把装工具当成监控本身。
-   怎么避免：先定发现、定位、判断三个目的，每条指标对应其一。
+2. **只看平均值**
+   现象：P99 已经 3 秒，平均还是 80ms。
+   怎么避免：直方图 + 分位数。
 
-3. **告警只发消息，不定责任人**
-   现象：告警刷屏没人认领，变成背景音。
-   原因：只完成送达，没指定谁看、谁升级。
-   怎么避免：每条告警带责任人、入口和升级对象。
+3. **告警阈值拍脑袋**
+   现象：误报疲劳。
+   怎么避免：先跑两周基线。
 
-4. **没有基线，分不清异常**
-   现象：数值升高，判不出是故障还是正常波动。
-   原因：上线初期没记录正常范围。
-   怎么避免：上线就记录正常时段指标范围，按基线上下浮动判断。
+4. **指标没有标签**
+   现象：无法按接口/实例下钻。
+   怎么避免：有限的高价值标签。
 
-5. **追求全覆盖，看板没人看**
-   现象：每个函数都埋点，看板积灰告警静音。
-   原因：以为指标越多越安全。
-   怎么避免：只留核心指标，定期清理无人看的曲线与规则。
+5. **一开始就上全套**
+   现象：维护成本高于收益。
+   怎么避免：先 L2。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 能说清服务为谁监控、各自关心什么
-[ ] 业务层至少一条成败类指标
-[ ] 应用层覆盖错误率、延迟、速率与积压四个黄金信号
-[ ] 系统层指标作为补充，不是主体
-[ ] 每条指标对应发现、定位、判断之一
-[ ] 症状与原因已分开记录，不把表现当根因
-[ ] 关键异常有持续探测，不靠人工翻看板
-[ ] 每条告警都有责任人与处理入口
-[ ] 记录过正常运行的基线范围
-[ ] 指标、追踪、日志分工明确，能接力定位
-```
+**要点**
+
+- 监控回答：发现、定位、判断；
+- 四个黄金信号：延迟、流量、错误、饱和度；
+- 平均值会掩盖长尾，要看分位数；
+- 告警阈值来自基线，不是感觉；
+- 先做到"能发现"，再谈"能定位"。
+
+**练习**
+
+1. 把 `app_metrics.py` 的慢请求比例改成 30%，再算错误率与平均延迟。
+2. 给 `/metrics` 加一个 `app_requests_inflight` 的真实计数。
+3. 用 `alert.py` 把阈值改成 10%，观察是否还告警。
+4. 用 PromQL 写"错误率 > 2% 持续 5 分钟"的表达式。
+5. 用一句话说明：为什么平均值不能代表用户体验。

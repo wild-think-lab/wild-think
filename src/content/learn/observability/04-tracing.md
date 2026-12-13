@@ -1,166 +1,361 @@
 ---
-title: 第 4 章 · 链路追踪：一次请求到底慢在哪
+title: 链路追踪：一次请求到底慢在哪（手把手）
 module: 入门篇
-summary: 看懂 trace 与 span 的父子树，理解请求怎么串起来，拿到慢链路先看哪几段。
-minutes: 18
+summary: 从"一次下单 2 秒，四个服务都说不慢"讲起，先讲清 trace/span/context 传播，再动手写一个带父子 span 的三服务调用链，把耗时拆到每一跳，最后从链路图反推瓶颈。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：全章用 Python 标准库（`http.server` + `urllib`），**不需要 Jaeger/OTel Collector**；D 节给 OTel 与 Jaeger 的对照。
 
+| 系统 | Python | 说明 |
+| --- | --- | --- |
+| Rocky 9 / 8 | 自带 3.9+ | 推荐 |
+| CentOS 7 | `yum install -y python3` | 可用 |
+| Ubuntu / Debian | 自带 3.10+ | 推荐 |
 
-- 本章属于「observability」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 三个小服务 |
+| curl | 触发请求 |
+| 端口 | 8101/8102/8103 |
 
-**生活类比**：寄快递每到一个中转站都会盖章：几点到、待多久、上一站是谁。链路追踪就是给请求盖这种章，慢在哪个中转一看就明白。指标只能告诉你慢了，链路能告诉你慢在哪一段。
-
-**链路追踪**：把一次请求拆成若干操作片段，记录每段耗时与上下级关系，用来定位慢在哪一段。**trace**：一次请求的整条链路，由一个全局标识贯穿所有服务。**span**：链路上的一个操作片段，如一次查询、一次下游调用，带开始时间、耗时和上级标识。**trace_id**：贯穿全链路的全局标识；**span_id**：单个片段标识，父子片段靠 span_id 串成树。
-
-一个 trace 由多个 span 组成一棵树：
-
-```
-trace（一次请求）
-├─ span A  网关：总耗时 3.2s
-│  ├─ span B  鉴权服务：20ms
-│  ├─ span C  订单服务：2.9s
-│  │  ├─ span D  查数据库：2.7s   ← 问题在这一段
-│  │  └─ span E  Redis：10ms
-│  └─ span F  序列化响应：30ms
+```bash
+python3 -V; mkdir -p ~/cn-lab/obs4 && cd ~/cn-lab/obs4
+# 预期：Python 3.9+
 ```
 
-**span 的粒度怎么切**：一个有明确边界的操作就切一段——跨进程边界必切；耗时占比大的内部逻辑单独切；同类操作命名保持一致。切得太粗，一段里混了数据库和 RPC，看不出归属；切得太细，满屏都是短片段，噪声盖过信号。
+## 一、先弄懂：trace、span 与传播
 
-**trace_id 怎么透传**：入口建根片段；调下游时把 trace_id 和当前 span_id 带过去（HTTP 请求头或消息体）；下游挂在上级片段下面建自己的片段。异步消息场景标识也要随消息带过去，否则链路在队列处断掉。
+### 三个词
 
-**采样对结论的影响**：**头部采样**在请求入口就决定采不采，全链路一致，成本低，但慢请求占比小的时候可能被丢；**尾部采样**先全量记录，再按结果挑慢的、错的保留，能留住异常请求，但存储成本高。采样率低时，手里的慢链路样本少，结论只能说明"采到的这批"，不能外推到全量流量。
+| 词 | 含义 | 例子 |
+| --- | --- | --- |
+| Trace | 一次完整请求 | 从网关到 DB |
+| Span | 一个操作（有起止） | 查订单、调支付 |
+| Context | 把 trace_id 传下去 | 请求头 |
 
-**用 trace 找瓶颈的三步**：先找自耗时最长的 span（这段时间花在自身计算上，不是等下游）；再看跨服务等待（子片段之间的空隙、排队）；最后看重试与串行（同一个下游被调多次、本该并行的调用排成了串）。
+### 一次请求的 span 树
 
-一条合格定位与一条不合格定位，差别在能不能落到具体操作：
-
-- 合格：根总耗时 3.2s，订单服务自耗 2.9s，其中查数据库 2.7s，定位到某条查询。
-- 不合格："系统有点慢"，指不出哪一段、哪段占多少。
-
-**底线：定位慢段之前先和同级兄弟片段对比，确认这段平时就该多久；不和兄弟段对比，容易把正常偏慢的一段当成根因。**
-
-## 二、动手：起本地环境，从一条慢链路定位最慢的一段
-
-先用一条命令起本地 Jaeger all-in-one，后端、存储、查询界面都在一个容器里：
-
-```
-$ docker run -d --name jaeger -p 16686:16686 -p 4317:4317 jaegertracing/all-in-one:latest
-4f9c2a1b8d3e
+```text
+gateway (120ms)
+├── order-api (110ms)
+│   ├── mysql query (85ms)   ← 慢在这
+│   └── cache get (2ms)
+└── auth-api (8ms)
 ```
 
-`-p 16686:16686` 暴露查询界面与 HTTP API，`-p 4317:4317` 接收 OTLP 上报。Collector 接收与导出配置片段：
+### 传播方式
 
-```yaml
-receivers:
-  otlp:
-    protocols:
-      grpc:
-        endpoint: 0.0.0.0:4317
-exporters:
-  jaeger:
-    endpoint: jaeger:14250
-    tls:
-      insecure: true
-service:
-  pipelines:
-    traces:
-      receivers: [otlp]
-      exporters: [jaeger]
+| 方式 | 场景 |
+| --- | --- |
+| HTTP Header（traceparent） | 服务间 |
+| MQ 消息属性 | 异步 |
+| 线程/协程本地变量 | 进程内 |
+
+### 要记录什么
+
+| 字段 | 用途 |
+| --- | --- |
+| trace_id | 全局唯一 |
+| span_id / parent_id | 还原树 |
+| start / duration | 找慢 |
+| status | 找错 |
+| attributes | 定位（db.statement、http.route） |
+
+## 二、动手 A：三个服务，一条链路
+
+### 第 1 步：写一个可复用的追踪库
+
+```bash
+cat > tracer.py <<'PY'
+import json, os, time, uuid, contextvars
+
+TRACE = contextvars.ContextVar('trace_id', default=None)
+SPAN = contextvars.ContextVar('span_id', default=None)
+OUT = 'spans.jsonl'
+
+def new_id():
+    return uuid.uuid4().hex[:16]
+
+def start(name, **attrs):
+    tid = TRACE.get() or new_id()
+    TRACE.set(tid)
+    parent = SPAN.get()
+    sid = new_id()
+    SPAN.set(sid)
+    return {'trace_id': tid, 'span_id': sid, 'parent_id': parent,
+            'name': name, 'start': time.time(), 'attrs': attrs}
+
+def end(span, status='OK'):
+    span['duration_ms'] = round((time.time() - span['start']) * 1000, 1)
+    span.pop('start')
+    span['status'] = status
+    with open(OUT, 'a', encoding='utf-8') as f:
+        f.write(json.dumps(span, ensure_ascii=False) + '\n')
+    SPAN.set(span['parent_id'])
+    return span
+
+def child_from_header(headers):
+    """从上游请求头恢复 trace_id / parent span"""
+    tid = headers.get('x-trace-id')
+    pid = headers.get('x-span-id')
+    if tid: TRACE.set(tid)
+    if pid: SPAN.set(pid)
+PY
+python3 -c "import tracer; print('ok')"
+# 预期：ok
 ```
 
-用 API 拉出某服务最近的慢链路：
+### 第 2 步：写三个服务
 
+```bash
+cat > svc.py <<'PY'
+import json, sys, time, urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import tracer
+
+NAME = sys.argv[1]; PORT = int(sys.argv[2])
+NEXT = sys.argv[3] if len(sys.argv) > 3 else None
+SLEEP = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        tracer.child_from_header(self.headers)
+        sp = tracer.start(f'{NAME}.handle', path=self.path)
+        time.sleep(SLEEP)                    # 模拟本服务耗时
+        body = {'svc': NAME}
+        if NEXT:
+            sp2 = tracer.start(f'{NAME}.call_next')
+            req = urllib.request.Request(NEXT, headers={
+                'x-trace-id': tracer.TRACE.get(), 'x-span-id': tracer.SPAN.get()})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    body['next'] = json.loads(r.read())
+                tracer.end(sp2)
+            except Exception as e:
+                tracer.end(sp2, status='ERROR')
+                body['err'] = str(e)
+                self.send_response(502); self.end_headers(); self.wfile.write(b'upstream error')
+                tracer.end(sp, status='ERROR'); return
+        tracer.end(sp)
+        out = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(out)))
+        self.end_headers(); self.wfile.write(out)
+    def log_message(self, *a): pass
+
+HTTPServer(('127.0.0.1', PORT), H).serve_forever()
+PY
+: > spans.jsonl
+python3 svc.py auth 8103 "" 0.01 &
+python3 svc.py order 8102 http://127.0.0.1:8103/ 0.30 &
+python3 svc.py gateway 8101 http://127.0.0.1:8102/ 0.02 &
+sleep 1
+curl -s http://127.0.0.1:8101/ ; echo
+# 预期：返回嵌套 JSON；spans.jsonl 出现 5 条左右 span
 ```
-$ curl -s "http://localhost:16686/api/traces?service=order-service&limit=5"
-{
-  "data": [
-    {
-      "traceID": "7a3f9c21b4d6",
-      "spans": [
-        {"operationName": "GET /order/create", "duration": 3200000},
-        {"operationName": "db.query:select_order", "duration": 2700000},
-        {"operationName": "redis.get:session", "duration": 10000}
-      ]
-    }
-  ]
-}
+
+### 第 3 步：看 span 树
+
+```bash
+cat > tree.py <<'PY'
+import json, collections
+
+spans = [json.loads(l) for l in open('spans.jsonl', encoding='utf-8')]
+by_parent = collections.defaultdict(list)
+for s in spans:
+    by_parent[s['parent_id']].append(s)
+roots = by_parent.get(None, [])
+
+def walk(pid, depth=0):
+    for s in sorted(by_parent[pid], key=lambda x: x['duration_ms'], reverse=True):
+        bar = '█' * max(1, int(s['duration_ms'] / 20))
+        print(f"{'  '*depth}├─ {s['name']:<24} {s['duration_ms']:>7.1f}ms {s['status']} {bar}")
+        walk(s['span_id'], depth + 1)
+
+total = sum(r['duration_ms'] for r in roots)
+print(f'trace 根耗时合计 {total:.0f}ms，span 数 {len(spans)}')
+for r in roots:
+    walk(r['span_id'], 1)
+PY
+python3 tree.py
+# 预期：网关 → 订单 → 认证 三层树，order.handle 的 300ms 最显眼
 ```
 
-`duration` 单位是微秒，2700000 即 2.7s。拿到链路后按三步往下走：
+| 看什么 | 结论 |
+| --- | --- |
+| 最长 span | 瓶颈所在 |
+| 并列子 span 之和 vs 父 | 差值是"自身开销" |
+| status=ERROR | 失败位置 |
 
-1. **挑出最慢的链路**：按总耗时或错误过滤，选总耗时最高的请求。
-   预期：看到若干 span 组成的调用树，根片段对应该请求入口。
+## 三、动手 B：定位"慢在哪一跳"
 
-2. **自上而下读耗时占比**：标出每段起止时刻、耗时和上下级，算出占总耗时比例。
-   预期：一眼指出占比最大的子片段，而不是对着总耗时猜。本例根 3.2s，`db.query` 占 2.7s。
+### 第 1 步：算自身耗时（self time）
 
-3. **沿慢段下钻并对日志**：看子片段属于数据库、缓存还是下游调用，拿 trace_id 和时间窗去日志里对细节。
-   预期：慢段落到具体操作，如某条查询、某次 RPC；日志和链路时间段对上，看到慢段前后的错误或排队。
+```bash
+cat > selftime.py <<'PY'
+import json, collections
 
-**演练要求**：定位慢段前先和同级兄弟片段对比；跨服务等待与重试次数在时间线上标出来；采样率低时注明结论只覆盖采到的样本。
+spans = [json.loads(l) for l in open('spans.jsonl', encoding='utf-8')]
+by_id = {s['span_id']: s for s in spans}
+children = collections.defaultdict(list)
+for s in spans:
+    children[s['parent_id']].append(s)
 
-## 三、判据表
+rows = []
+for s in spans:
+    child_sum = sum(c['duration_ms'] for c in children[s['span_id']])
+    rows.append((s['name'], s['duration_ms'], round(s['duration_ms'] - child_sum, 1)))
 
-**怎么读这张表**：左边是追踪现场看到的症状，中间是最可能的原因，右边是先查的地方。
+rows.sort(key=lambda r: r[2], reverse=True)
+print(f"{'span':<26}{'总耗时':>8}{'自身':>8}")
+for n, d, self_t in rows:
+    print(f'{n:<26}{d:>8.1f}{self_t:>8.1f}')
+PY
+python3 selftime.py
+# 预期：order.handle 自身约 300ms、auth.handle 自身约 10ms —— 慢在 order 自己
+```
+
+### 第 2 步：把 300ms 拆成"等待"和"计算"
+
+```bash
+cat > split.py <<'PY'
+import json
+spans = [json.loads(l) for l in open('spans.jsonl', encoding='utf-8')]
+o = [s for s in spans if s['name'] == 'order.handle'][0]
+c = [s for s in spans if s['name'] == 'order.call_next'][0]
+print(f"order 总 {o['duration_ms']}ms = 自身 sleep {round(o['duration_ms']-c['duration_ms'],1)}ms + 下游 {c['duration_ms']}ms")
+PY
+python3 split.py
+# 预期：自身约 300ms，下游（含 auth 的 10ms）约 10–20ms
+```
+
+### 第 3 步：模拟"下游变慢"再看结论
+
+```bash
+pkill -f 'svc.py auth' 2>/dev/null; sleep 0.3
+python3 svc.py auth 8103 "" 0.80 &      # 把认证拖到 800ms
+sleep 1
+: > spans.jsonl
+curl -s http://127.0.0.1:8101/ > /dev/null
+python3 tree.py
+python3 split.py
+# 预期：瓶颈变为 order.call_next → auth.handle 800ms
+```
+
+| 变化 | 结论 |
+| --- | --- |
+| 自身大 | 优化本服务（CPU/锁/序列化） |
+| 子 span 大 | 追下游 |
+| 子 span 之和 < 父 | 本服务有隐藏开销（排队/GC） |
+
+## 四、动手 C：采样、异步与工具对照
+
+### 第 1 步：头部采样
+
+```bash
+cat > sample_trace.py <<'PY'
+import json, random
+# 生产常用：按 trace_id 哈希固定采样，保证同一 trace 全留或全丢
+def keep(trace_id, ratio=0.2):
+    return (int(trace_id[:8], 16) % 100) < ratio * 100
+
+spans = [json.loads(l) for l in open('spans.jsonl', encoding='utf-8')]
+kept = [s for s in spans if keep(s['trace_id'])]
+print(f'{len(kept)}/{len(spans)} span 保留；trace 级一致：{len({s["trace_id"] for s in kept}) == 1}')
+PY
+python3 sample_trace.py
+# 预期：按比例保留，且同 trace 的 span 全部保留或全部丢弃
+```
+
+### 第 2 步：异步链路（MQ）
+
+| 场景 | 传播方式 |
+| --- | --- |
+| Kafka | message headers 带 traceparent |
+| RabbitMQ | headers 属性 |
+| 定时任务 | 新建 root trace + 业务 ID 关联 |
+
+```bash
+cat > async_demo.py <<'PY'
+import json
+# 模拟：生产消息时写入 trace 上下文，消费时恢复
+msg = {'trace_id': 'aabbccdd11223344', 'span_id': '00112233', 'payload': {'order': 1024}}
+headers = {'traceparent': f"00-{msg['trace_id']}-{msg['span_id']}-01"}
+print('produce headers:', headers)
+restored = headers['traceparent'].split('-')
+print('consume -> trace', restored[1], 'parent', restored[2])
+PY
+python3 async_demo.py
+# 预期：消费端恢复出同一 trace 与父 span
+```
+
+### 第 3 步：工具对照
+
+| 工具 | 特点 | 适合 |
+| --- | --- | --- |
+| Jaeger | 老牌，UI 好 | 自建 |
+| Tempo | 对象存储，便宜 | 大规模 |
+| Zipkin | 轻 | 小团队 |
+| OTel Collector | 标准协议汇聚 | 混合 |
+
+```bash
+echo "自建最小组合：应用 OTel SDK → Collector → Tempo/Jaeger；采样率 5%~20%，错误全采。"
+# 预期：打印组合建议
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 链路树在某服务处断掉 | 跨进程标识没透传，异步环节漏带 | 断口处请求头或消息体标识 |
-| 总耗时高但各子段都不长 | 存在等待排队，片段没覆盖等待段 | 根片段时间线与兄弟片段起止时刻 |
-| 分不清串行还是并行 | 只有日志时间排序，没有父子结构 | span 上下级关系与起止时间 |
-| 慢段名字看不出在做什么 | span 命名过粗 | 操作名是否按服务、资源分层 |
-| 只有全局标识没分段耗时 | 只做日志串联，没建立片段 | 是否记录每段开始时间与耗时 |
-| 采到的慢请求很少，不敢下结论 | 头部采样率低，慢请求被丢 | 采样策略与采样率，是否需尾部采样 |
-| 同一下游在一条链路里出现多次 | 重试无退避或调用编排重复 | 同一 span 名出现次数与重试间隔 |
-| 本该并行的两段排成串行 | 调用编排写成顺序等待 | 两个子片段的起止是否重叠 |
+| 只有一段 span | 未传播 context | 请求头 |
+| span 树断在 MQ | 消息未带 header | 生产端 |
+| 总耗时对不上 | 缺 span/采样不一致 | 采样策略 |
+| 找不到慢点 | 粒度太粗 | 拆 DB/缓存 span |
+| 追踪自身拖慢 | 同步上报 | 批量异步导出 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **只有 traceId，没有 span**
-   现象：能找同请求日志，算不出哪段占多少时间。
-   原因：只透传全局标识，没记分段起止与上下级。
-   怎么避免：关键操作建片段，记下耗时与上级标识，入口到下游逐跳核对。
+1. **只在网关打 trace**
+   现象：下游全是散点。
+   怎么避免：每跳都传 header。
 
-2. **异步环节断链**
-   现象：消息进队列后，消费端变成孤立新链路。
-   原因：消息体没带全局标识，消费端当成新请求。
-   怎么避免：异步消息固定带 trace_id，消费端沿用同一 trace 建片段。
+2. **span 粒度太粗**
+   现象："order 慢 500ms"，不知道为什么。
+   怎么避免：DB、缓存、外部调用各一段。
 
-3. **span 命名过粗**
-   现象：片段都叫笼统名字，看不出具体操作。
-   原因：命名没按层级和资源类型区分。
-   怎么避免：按入口、数据库、缓存、下游调用分层命名，同类操作保持一致。
+3. **采样按 span 随机**
+   现象：trace 缺胳膊少腿。
+   怎么避免：按 trace_id 决定。
 
-4. **采样策略选错，慢请求没留下**
-   现象：线上确实有慢请求，但追踪里一条都查不到。
-   原因：头部采样率低，慢请求入口就被丢弃。
-   怎么避免：异常与慢请求走尾部采样保留，采样结论注明覆盖范围。
+4. **把大对象塞 attributes**
+   现象：存储爆炸。
+   怎么避免：只放关键字段。
 
-5. **只盯最慢段，不和兄弟段对比**
-   现象：把正常偏慢一段当成根因，方向走偏。
-   原因：缺同级对比，不知道这段平时该多久。
-   怎么避免：先看同级片段耗时分布，再判断哪一段异常。
+5. **忽略自身开销**
+   现象：子 span 加起来 50ms，父 500ms 没人管。
+   怎么避免：算 self time。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 能说清 trace 与 span 的区别，span 带耗时与上下级
-[ ] span 粒度按操作边界切，跨进程边界必切
-[ ] 一次请求在各服务使用同一个全局标识
-[ ] 异步消息场景也带上全局标识，消费端沿用同一 trace
-[ ] 采样策略写清头部或尾部，结论注明样本覆盖范围
-[ ] 拿到慢链路先看根片段总耗时，再沿占比下钻
-[ ] 定位慢段前先和同级兄弟片段对比
-[ ] 慢段能落到数据库、缓存或下游调用的具体操作
-[ ] 跨服务等待、重试次数与串行/并行在时间线上标出
-[ ] 能用全局标识和时间窗在日志里对上细节
-```
+**要点**
+
+- trace 是树，span 是节点，context 是线；
+- 先看最长 span，再算 self time；
+- 父子耗时差 = 本服务隐藏开销；
+- 采样必须 trace 级一致；
+- 异步链路要显式把上下文塞进消息。
+
+**练习**
+
+1. 把 `svc.py` 的 SLEEP 改成随机 0–500ms，跑 20 次找 P95 最慢的 span。
+2. 给 `tracer.py` 加 `error` 属性记录异常类型。
+3. 用 `tree.py` 输出改成按 self time 排序。
+4. 设计一套采样规则：错误 100%、正常 10%。
+5. 画出你系统里一条真实请求应有哪些 span。
