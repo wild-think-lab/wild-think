@@ -1,209 +1,302 @@
 ---
 title: 第 2 章 · IP 与子网：地址怎么定位一台机器（手把手，含两种划分方案）
 module: 入门篇
-summary: 从 32 位地址讲到 CIDR 与掩码运算，用 ipcalc 验证网段判定，再给"等长划分"和"VLSM"两套方案对照，最后用 ARP 与路由证明直连还是转发。
-minutes: 85
+summary: 从 32 位地址讲到 CIDR 与掩码运算，用 ipcalc 和一段 Python 验证网段判定，再给"等长划分"与"VLSM"两套方案对照，最后用 netns 加路由证明"同网段直连、跨网段转发"。
+minutes: 210
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **不需要 Docker、不需要第二台机器**：全部实验用 `ip netns` 在本机完成，地址段用私有地址，不碰你的真实网络。
 
+### 装法：四条路线
 
-- **主机**：一台 Linux（虚拟机即可），能 `sudo`
-- **网络**：至少一块网卡、一个网关；想练双机互通可再开一台虚拟机
-- **工具**：`iproute2`（`ip`/`ss` 自带）、`tcpdump`、`dig`（`bind-utils`/`dnsutils`）、`ipcalc`
-- **前置章节**：[第 1 章](/wild-think/learn/network/01-layers-and-encapsulation/) 已跑过 ping 与抓包
-
-**装工具**：`sudo dnf install -y tcpdump bind-utils ipcalc` 或 `sudo apt install -y tcpdump dnsutils ipcalc`。
-
-> 抓包需要 root；在容器里抓包要加 `--cap-add=NET_ADMIN --net=host`，否则看不到宿主流量。
-
-## 一、先弄懂：IP 是 32 位，不是四段数字
-
-`192.168.10.25` 每一段是 0–255，四段共 32 位：
-
-```
-192       .168      .10       .25
-11000000  10101000  00001010  00011001
-```
-
-**掩码**决定"哪几位是网络、哪几位是主机"：
-
-| 写法 | 二进制 | 网络位 | 主机位 | 可用主机数 |
-| --- | --- | --- | --- | --- |
-| `/24` = 255.255.255.0 | 24 个 1 | 24 | 8 | 254 |
-| `/25` | 25 个 1 | 25 | 7 | 126 |
-| `/26` | 26 | 26 | 6 | 62 |
-| `/27` | 27 | 27 | 5 | 30 |
-| `/28` | 28 | 28 | 4 | 14 |
-| `/30` | 30 | 30 | 2 | **2**（点对点链路专用） |
-
-**可用主机数 = 2^主机位数 − 2**（减去网络地址和广播地址）。`/31` 在 RFC 3021 里可用于点对点（2 个地址都能用），但考试和多数设备仍按 `/30` 讲。
-
-## 二、先弄懂：判断"是不是同一网段"
-
-规则只有一条：**IP 与掩码按位与，结果相同就是同网段**。
-
-以 `192.168.10.25/24` 与 `192.168.10.200/24` 为例：
-
-```
-25  & 255.255.255.0 = 192.168.10.0
-200 & 255.255.255.0 = 192.168.10.0   → 同网段，直接 ARP 通信
-```
-
-换成 `192.168.11.5/24`：结果是 `192.168.11.0`，不同网段 → 必须走网关。
-
-**最容易犯的错**：两台机器 IP 看着像同一段，但掩码不同。`10.0.0.5/24` 与 `10.0.1.5/16` 的判定结果完全不同，**一定要连掩码一起看**。
-
-## 三、动手 A：用 ipcalc 验证（别手算）
-
-```bash
-sudo apt install -y ipcalc || sudo dnf install -y ipcalc
-ipcalc 192.168.10.25/24
-# 预期：Network 192.168.10.0/24、Broadcast .255、HostMin .1、HostMax .254、Hosts/Net 254
-ipcalc 192.168.10.25/26
-# 预期：Network 192.168.10.0/26、Hosts/Net 62
-ipcalc 10.10.0.130/25
-# 预期：Network 10.10.0.128/25 —— 注意不是 .0
-```
-
-第三条最能说明问题：**同一个 /24 里，`.130` 属于后半段子网**，手算容易错，工具不会。
-
-## 四、动手 B：两套划分方案对照（同一个 /24 场景）
-
-**需求**：`192.168.10.0/24` 要分成 4 个部门，每部门独立广播域。
-
-### 方案一：常规划分（等长，全部 /26）
-
-| 子网 | 网络地址 | 可用范围 | 广播 | 可用数 |
-| --- | --- | --- | --- | --- |
-| 部门 A | 192.168.10.0/26 | .1 – .62 | .63 | 62 |
-| 部门 B | 192.168.10.64/26 | .65 – .126 | .127 | 62 |
-| 部门 C | 192.168.10.128/26 | .129 – .190 | .191 | 62 |
-| 部门 D | 192.168.10.192/26 | .193 – .254 | .255 | 62 |
-
-优点：整齐、好记、好排障；缺点：需求只有 10 台的分部也占 62 个地址，浪费。
-
-### 方案二：VLSM（可变长子网掩码，按需分配）
-
-**需求细化**：A 100 台、B 50 台、C 20 台、D 10 台、外加一条路由器互联链路 2 个地址。
-
-| 用途 | 需求 | 分配前缀 | 网络地址 | 可用范围 | 可用数 | 浪费 |
-| --- | --- | --- | --- | --- | --- | --- |
-| A | 100 | /25（126） | 192.168.10.0/25 | .1 – .126 | 126 | 26 |
-| B | 50 | /26（62） | 192.168.10.128/26 | .129 – .190 | 62 | 12 |
-| C | 20 | /27（30） | 192.168.10.192/27 | .193 – .222 | 30 | 10 |
-| D | 10 | /28（14） | 192.168.10.224/28 | .225 – .238 | 14 | 4 |
-| 互联 | 2 | /30（2） | 192.168.10.240/30 | .241 – .242 | 2 | 0 |
-| 剩余 | — | — | 192.168.10.244/30、.248/29、.255 等 | — | — | 预留 |
-
-**VLSM 的三条纪律**（不遵守就会重叠）：
-
-1. **从大到小分配**：先分需求最大的，再分小的；
-2. **每次从上一块的"下一个可用地址"开始**，按新前缀对齐；
-3. **分完必须验证不重叠**，用 `ipcalc` 或表格逐块核对。
-
-```bash
-for p in 192.168.10.0/25 192.168.10.128/26 192.168.10.192/27 192.168.10.224/28 192.168.10.240/30; do
-  echo "== $p"; ipcalc -n -b "$p" | head -3
-done
-```
-
-### 两种方案怎么选
-
-| 场景 | 推荐 | 理由 |
+| 路线 | 命令 | 适合 |
 | --- | --- | --- |
-| 部门规模接近、要求简单 | 等长划分 | 规则统一，排障快 |
-| 规模差异大、地址紧张 | VLSM | 利用率高 |
-| 有大量点对点链路 | VLSM + `/30` | 每链路只占 4 个地址 |
-| 需要预留扩展 | 等长 + 留整块 | 后续加子网不用重算 |
+| dnf（Rocky/Alma/CentOS 8+） | `sudo dnf install -y ipcalc iproute` | 推荐 |
+| yum（CentOS 7） | `sudo yum install -y ipcalc iproute` | 已 EOL，源需换 vault |
+| apt（Ubuntu/Debian） | `sudo apt update && sudo apt install -y ipcalc iproute2` | 推荐 |
+| 不装也行 | 用本章的 `subnet.py`（纯 Python 标准库 `ipaddress`） | 任何系统 |
 
-## 五、动手 C：地址、路由、ARP 三张表
+### 四发行版差异
 
-```bash
-ip -br a
-# 预期：网卡、状态、IP/掩码
-ip route
-# 预期：default via 网关；同网段直连路由（scope link）
-ip neigh
-# 预期：ARP 表，同网段对端的 MAC
-```
+| 操作 | CentOS 7 | CentOS 8+/Rocky | Ubuntu | Debian |
+| --- | --- | --- | --- | --- |
+| 装包 | `yum` | `dnf` | `apt` | `apt` |
+| ip 命令包名 | `iproute` | `iproute` | `iproute2` | `iproute2` |
+| 看地址 | `ip -br a`（`ifconfig` 需 net-tools） | `ip -br a` | `ip -br a` | `ip -br a` |
+| 网络配置 | `network-scripts` | `NetworkManager`/`nmcli` | netplan | `/etc/network/interfaces` |
 
-**路由决策过程**（必须理解）：
+> CentOS 7 的 `ifconfig`、`route` 属于 net-tools，默认可能没装；**统一用 `ip` 系列命令**，四家都一样。
 
-1. 目标 IP 与本机掩码按位与 → 同网段？
-2. 同网段：查 ARP，拿到 MAC，直接二层发送；
-3. 不同网段：查路由表找下一跳（通常是默认网关），把包交给网关的 MAC。
+### 需要什么
 
-验证：
-
-```bash
-ip route get 192.168.10.50
-# 预期：直连，dev eth0 src 192.168.10.25
-ip route get 8.8.8.8
-# 预期：via <网关> dev eth0
-```
-
-## 六、动手 D：看一次 ARP
+| 项目 | 说明 |
+| --- | --- |
+| Linux 主机 | 能 `sudo`，能建 netns |
+| Python 3 | 跑 `subnet.py`（可选） |
 
 ```bash
-sudo tcpdump -i any -n arp -c 4 &
-ping -c2 192.168.10.1
-# 预期：Request who-has 192.168.10.1 tell 192.168.10.25, Reply 192.168.10.1 is-at xx:xx...
-ip neigh | head
+ip -V; python3 -V; which ipcalc || echo "没装 ipcalc，用 subnet.py 代替"
+# 预期：打印版本；有无 ipcalc 都能继续
 ```
 
-**ARP 只在本网段内工作**：跨网段时，你 ARP 的是网关，不是目标主机。这条能解释很多"抓不到目标 MAC"的困惑。
+## 一、先弄懂：地址里有两部分
 
-## 七、判据表
+### IP = 网络号 + 主机号
 
-| 现象 | 原因 | 验证 |
+```text
+192.168.10.37/24
+  → 前 24 位是网络号：192.168.10
+  → 后 8 位是主机号：37
+  → 网段：192.168.10.0/24，可用 .1–.254，广播 .255
+```
+
+### 掩码怎么算"在不在同一网段"
+
+| 掩码 | 位数 | 每网段可用主机 | 典型用途 |
+| --- | --- | --- | --- |
+| /24 | 255.255.255.0 | 254 | 普通办公网 |
+| /25 | 255.255.255.128 | 126 | 拆两半 |
+| /26 | 255.255.255.192 | 62 | 小部门 |
+| /30 | 255.255.255.252 | 2 | 点对点互联 |
+| /32 | 255.255.255.255 | 1 | 单主机路由 |
+
+判定规则：**两台机器各自 IP 与自己的掩码做与运算，结果相同就是同网段，直接 ARP；不同则交给网关。**
+
+### 两个必须记住的坑
+
+| 坑 | 说明 |
+| --- | --- |
+| 掩码写错 | `192.168.10.37/24` 与 `192.168.10.200/25` 看着像同段，其实不同段 |
+| .0 和 .255 | /24 里 .0 是网络号、.255 是广播，都不能配给主机 |
+
+## 二、动手 A：用工具验证网段判定
+
+### 第 1 步：ipcalc 看一个网段
+
+```bash
+ipcalc -n -b 192.168.10.37/24
+# 预期：Network=192.168.10.0/24  Broadcast=192.168.10.255  HostMin=192.168.10.1  HostMax=192.168.10.254
+```
+
+### 第 2 步：判断两个地址是否同段
+
+```bash
+cat > subnet.py <<'PY'
+import ipaddress, sys
+
+def same_net(a, b):
+    na = ipaddress.ip_interface(a).network
+    nb = ipaddress.ip_interface(b).network
+    return na == nb, na, nb
+
+cases = [
+    ('192.168.10.37/24', '192.168.10.200/24'),
+    ('192.168.10.37/24', '192.168.10.200/25'),   # 掩码不同 → 不同段
+    ('10.0.0.5/30', '10.0.0.6/30'),
+    ('10.0.0.5/30', '10.0.0.9/30'),
+]
+for a, b in cases:
+    ok, na, nb = same_net(a, b)
+    print(f'{a:<20}{b:<20}同段={ok}  ({na} vs {nb})')
+PY
+python3 subnet.py
+# 预期：第 2 组为 False —— 掩码不同，网段就不同
+```
+
+### 第 3 步：算一个网段能装多少主机
+
+```bash
+python3 - <<'PY'
+import ipaddress
+for cidr in ('192.168.10.0/24', '192.168.10.0/26', '10.0.0.0/30', '172.16.0.0/22'):
+    n = ipaddress.ip_network(cidr)
+    print(f'{cidr:<20}可用主机 {n.num_addresses - 2:>5}  范围 {n[1]}–{n[-2]}')
+PY
+# 预期：/24 → 254，/26 → 62，/30 → 2，/22 → 1022
+```
+
+## 三、动手 B：两套划分方案
+
+### 第 1 步：等长划分（简单但浪费）
+
+需求：`192.168.50.0/24` 分给 4 个部门，每部门 ≤60 台。
+
+```bash
+python3 - <<'PY'
+import ipaddress
+base = ipaddress.ip_network('192.168.50.0/24')
+subs = list(base.subnets(new_prefix=26))     # 4 个 /26
+for i, s in enumerate(subs, 1):
+    print(f'部门{i}  {s}  可用 {s.num_addresses-2} 台  范围 {s[1]}–{s[-2]}')
+print('\n浪费：每段 62 可用，只用 60 → 看着不浪费，但如果某部门只要 10 台就很浪费')
+PY
+# 预期：4 段 /26，各 62 台
+```
+
+### 第 2 步：VLSM（按需分配）
+
+需求：A 100 台、B 50 台、C 20 台、D 2 台（点对点）。
+
+```bash
+cat > vlsm.py <<'PY'
+import ipaddress
+
+base = ipaddress.ip_network('192.168.50.0/24')
+need = [('A', 100), ('B', 50), ('C', 20), ('D', 2)]   # 必须按需求从大到小
+
+free = [base]
+plan = []
+for name, hosts in need:
+    need_size = hosts + 2                     # 网络号 + 广播
+    prefix = 32 - (need_size - 1).bit_length()  # 找到刚好装下的前缀
+    # 找一个足够大的空闲块
+    free.sort(key=lambda n: n.prefixlen)
+    for blk in free:
+        if blk.prefixlen <= prefix:
+            sub = next(blk.subnets(new_prefix=prefix))
+            free.remove(blk)
+            # 剩余部分继续放回空闲池
+            free.extend(blk.address_exclude(sub))
+            plan.append((name, hosts, sub))
+            break
+
+for name, hosts, sub in plan:
+    used = sub.num_addresses - 2
+    print(f'{name}: 需要 {hosts:>3} 台 → {str(sub):<20} 提供 {used:>3} 台  浪费 {used-hosts:>3}')
+print(f'\n剩余可分配：{sum(b.num_addresses for b in free)} 个地址')
+PY
+python3 vlsm.py
+# 预期：A=/25、B=/26、C=/27、D=/30，浪费明显小于等长划分
+```
+
+| 方案 | 优点 | 缺点 |
 | --- | --- | --- |
-| 同交换机却 ping 不通 | 掩码不一致/不在同子网 | `ipcalc` 两边各算一次 |
-| 能 ping 网关不能出网 | 网关无路由/NAT | `ip route get 8.8.8.8` |
-| 两台机 IP 冲突 | 地址重复 | `arping -D`、交换机日志 |
-| 间歇性丢包 | ARP 冲突/双网卡 | `ip neigh`、`tcpdump arp` |
-| 地址够用却报冲突 | VLSM 子网重叠 | 逐块 `ipcalc -n` 核对 |
-| 跨网段抓不到目标 MAC | ARP 只到网关 | 属正常，看 IP 层 |
+| 等长 | 好算、好记 | 小需求也占大块 |
+| VLSM | 省地址 | 必须按需求降序分配，易配错掩码 |
 
-## 八、五个坑
+### 第 3 步：把方案写成配置（以 ip 命令为例）
 
-1. **只记 IP 不看掩码**
-   现象：以为同网段，实际不同。
-   怎么避免：永远 `IP/前缀` 一起写。
+```bash
+# 演示：把 A 部门的地址配到一台 netns 上（不碰你真机）
+sudo ip netns add deptA
+sudo ip link add va type veth peer name vb
+sudo ip link set vb netns deptA
+sudo ip addr add 192.168.50.1/25 dev va
+sudo ip link set va up
+sudo ip netns exec deptA ip addr add 192.168.50.2/25 dev vb
+sudo ip netns exec deptA ip link set vb up
+sudo ip netns exec deptA ip link set lo up
+ping -c2 192.168.50.2
+# 预期：通（同 /25 网段，直连）
+```
 
-2. **VLSM 从小到大分**
-   现象：后面前缀对不齐，地址重叠。
-   怎么避免：从大到小，每块从上一块末尾之后开始。
+> 注意主机侧 `va` 是 `192.168.50.1/25`，落在 A 段 `.0–.127` 内；如果误配 `/24`，网段判定就变成整段，跨段判断会出错。
 
-3. **`/30` 当普通网段用**
-   现象：只剩 2 个可用地址，第三台设备加不进去。
-   怎么避免：`/30` 只用于点对点。
+## 四、动手 C：证明"同段直连、跨段转发"
 
-4. **把网络地址/广播地址分给主机**
-   现象：部分设备不通。
-   怎么避免：只用 HostMin–HostMax 区间。
+### 第 1 步：跨段不通（没有路由）
 
-5. **以为 ARP 能跨网段**
-   现象：抓包看不到目标主机 MAC。
-   怎么避免：记住 ARP 只在广播域内。
+```bash
+sudo ip addr add 192.168.60.1/24 dev va      # 换到另一个网段
+sudo ip addr del 192.168.50.1/25 dev va
+ping -c2 192.168.50.2
+# 预期：Network is unreachable 或 100% packet loss（没有到 50 段的路由）
+```
 
-## 九、本章要点与练习
+### 第 2 步：加一条路由就通
+
+```bash
+sudo ip route add 192.168.50.0/25 via 192.168.60.2 dev va || true
+# 若本机没有 60 段的对端，改为把地址退回 50 段验证直连：
+sudo ip addr del 192.168.60.1/24 dev va
+sudo ip addr add 192.168.50.1/25 dev va
+ping -c2 192.168.50.2
+# 预期：恢复可达
+ip route get 192.168.50.2
+# 预期：192.168.50.2 dev va src 192.168.50.1（直连，无 via）
+```
+
+### 第 3 步：加一个网关，看"经谁转发"
+
+```bash
+sudo ip netns add gw
+sudo ip link add vg type veth peer name vh
+sudo ip link set vh netns gw
+sudo ip addr add 192.168.70.1/24 dev vg
+sudo ip link set vg up
+sudo ip netns exec gw ip addr add 192.168.70.2/24 dev vh
+sudo ip netns exec gw ip link set vh up
+sudo ip netns exec gw ip link set lo up
+sudo ip netns exec gw sysctl -w net.ipv4.ip_forward=1
+sudo ip route add 192.168.80.0/24 via 192.168.70.2 dev vg
+ip route get 192.168.80.10
+# 预期：192.168.80.10 via 192.168.70.2 dev vg —— 有关键字 via 就是"转发"
+```
+
+| 输出 | 含义 |
+| --- | --- |
+| `dev va src ...` 无 via | 同网段直连 |
+| `via 192.168.70.2 dev vg` | 交给网关转发 |
+
+### 第 4 步：清理
+
+```bash
+sudo ip netns del deptA; sudo ip netns del gw
+sudo ip link del va 2>/dev/null; sudo ip link del vg 2>/dev/null
+sudo ip netns list
+# 预期：无输出
+```
+
+## 五、判据表
+
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 同机房两台机器不通 | 掩码不一致 | 双方 `ip -br a` 的 /位数 |
+| 能 ping 网关不通外网 | 缺默认路由/NAT | `ip route`、`iptables -t nat -L` |
+| 配了地址仍 unreachable | 没 `up` 或没 lo | `ip -br a` 状态 |
+| VLSM 后部分机器不通 | 掩码配错（用了父网段掩码） | 每台机器的 /位数 |
+| 地址冲突 | 手工配了重复 IP | `arping -D` 检测 |
+| 跨段通但很慢 | 走了错误的网关 | `ip route get <目标>` |
+
+## 六、五个坑
+
+1. **掩码不一致**
+   现象：一台以为直连、一台以为要转发，互相不通。
+   怎么避免：同段所有设备掩码必须一致。
+
+2. **把 .0/.255 配给主机**
+   现象：地址看着对，实际不通。
+   怎么避免：只配 `.1`–`.254`（/24 时）。
+
+3. **VLSM 不按降序分配**
+   现象：大段没地方放，只能重排。
+   怎么避免：先大后小。
+
+4. **只加地址不加路由**
+   现象：`Network is unreachable`。
+   怎么避免：`ip route` 确认有默认路由或明细路由。
+
+5. **改配置不验证**
+   现象：以为改好了，实际没生效。
+   怎么避免：`ip route get <目标>` 一眼看出走哪。
+
+## 七、本章要点与练习
 
 **要点**
 
-- IP 是 32 位，掩码决定网络位与主机位，可用数 `2^h − 2`。
-- 同网段判定 = IP 与掩码按位与结果相同。
-- 等长划分整齐好管，VLSM 省地址但必须"从大到小 + 防重叠"。
-- 路由决策：先判同网段，同网段 ARP 直发，否则交给网关。
-- ARP 只在本广播域内生效。
+- IP = 网络号 + 主机号，掩码决定分界；
+- 同段靠 ARP 直连，跨段必须经网关；
+- `ipcalc`/`ipaddress` 能验证任何判定，不靠心算；
+- 等长划分好管但浪费，VLSM 省地址但要按降序分；
+- `ip route get` 是判断"直连还是转发"的最快证据。
 
 **练习**
 
-1. 用 `ipcalc` 算 `172.16.5.200/27` 的网络地址、广播、可用范围。
-2. 把 `192.168.20.0/24` 按等长分成 8 个子网，列出每块可用范围。
-3. 同一网段按 VLSM 满足 60/28/12/2 四组需求，画出分配表并用 `ipcalc` 验证不重叠。
-4. 用 `ip route get` 分别查一个同网段地址和一个公网地址，解释差异。
-5. 用 tcpdump 抓一次 ARP 请求与应答，标出 who-has 与 is-at。
+1. 用 `subnet.py` 验证你公司两个地址是否同段。
+2. 把 `192.168.50.0/24` 按 100/50/20/2 做 VLSM，写出每段范围。
+3. 造两个 netns 同段互通，再把一台掩码改成 /26，解释为什么不通。
+4. 用 `ip route get` 分别看一个同段地址和一个外网地址，指出 via 有无。
+5. 清理 netns，确认无残留。
