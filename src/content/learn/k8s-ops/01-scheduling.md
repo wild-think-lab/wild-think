@@ -1,208 +1,355 @@
 ---
-title: 第 1 章 · 调度、探针与资源
+title: 调度、探针与资源：为什么 Pod 落不到你想让它去的地方（手把手）
 module: 入门篇
-summary: 过滤与打分两阶段，三类探针差别，requests/limits 决定 QoS 档位与亲和性。
-minutes: 45
+summary: 从"新加的节点一台 Pod 都没上去"讲起，先讲清调度器的过滤与打分两阶段、taint/toleration 与亲和性的区别，再动手搭一个双节点集群，用标签、污点、亲和性、拓扑分布、requests 五组实验亲手控制 Pod 落在哪。
+minutes: 150
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：多节点实验用 kind（需 Docker）或两台 k3s；**只有单机**时用 kind 的多节点（一个容器当节点）或跳过第 C 节。
 
+| 系统 | 多节点方案 | 说明 |
+| --- | --- | --- |
+| Rocky 9 / Alma 9 | `kind create cluster --config kind-3n.yaml` | 需 Docker |
+| Rocky 8 / Alma 8 | 同上 | 需 Docker |
+| CentOS 7 | 两台 k3s（server + agent） | Docker CE 装不上 |
+| Ubuntu / Debian | kind 多节点 或 两台 k3s | 推荐 kind |
 
-- 本章属于「k8s-ops」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
-
-把集群想成一个快递分拣站：新包裹（Pod）进来后，调度员先看哪些格口（节点）放得下、符合要求，再从合格格口里挑最合适的放进去。调度是把 Pod 绑定到满足条件的节点上的过程，分过滤与打分两阶段；探针决定容器是否被重启或摘流量，requests/limits 决定节点紧张时谁先被驱逐。本章只讲单个工作负载的调度、探针与资源设置，QoS 三档分级细节不在本章展开。
-
-### 调度器过滤与打分两阶段
-
-调度器默认 kube-scheduler。过滤阶段（预选）先筛掉 requests 放不下、污点未容忍、选择器不匹配的节点；打分阶段在合格节点里按余量、亲和性加权排序取第一名。过滤后没有合格节点，Pod 长期 Pending。
-
-### 节点选择：nodeSelector、亲和、反亲和与污点容忍
-
-手段从简单到灵活依次是 nodeSelector、nodeAffinity、podAntiAffinity、污点容忍。nodeSelector 硬标签匹配，标签缺失直接 Pending；nodeAffinity 分 required 强制与 preferred 偏好；podAntiAffinity 把副本分散到不同节点。污点是节点侧排斥，容忍是 Pod 侧声明接受。硬匹配用 nodeSelector，偏好用 preferred，打散用反亲和。
-
-### 探针三兄弟：liveness、readiness、startup
-
-liveness 检查进程是否卡死，失败重启容器；readiness 检查能否接流量，失败从后端摘掉不重启；startup 给慢启动应用宽限时间，成功前不跑 liveness。liveness 误判会打成崩溃循环，readiness 失败只是摘流量，startup 缺失会让慢启动应用起好前被误杀。依赖可用性交给 readiness。
-
-### requests 影响调度，limits 影响运行
-
-requests 是调度时保证的资源量，调度器按它判断放不放得下；limits 是运行上限，CPU 超了被限流，内存超了被杀。requests 偏小会让节点超卖挤兑；limits 写过大让调度看起来有余量、实际放不下。内存 limit 是硬上限，超了直接 OOMKilled。
-
-### Pending 事件判读
-
-Pending 时 describe 事件段写明卡住原因：insufficient cpu/memory 是 requests 超节点可分配；didn't match node selector 先核对标签键值；污点未容忍指向污点与容忍不匹配；亲和性无法满足是合格节点少于副本数。
-
-### 多副本分布与节点余量
-
-反亲和生效后副本上不去，通常是合格节点少于副本数，先放宽 preferred 或增加节点。强制反亲和要求每副本落在不同节点，节点数少于副本数时新副本永远 Pending，强约束只给关键有状态服务。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 说明 |
 | --- | --- |
-| 调度器 | 给新 Pod 选节点的组件，默认 kube-scheduler |
-| 过滤阶段 | 先筛掉资源不够、约束不满足的节点，也叫预选 |
-| 打分阶段 | 在合格节点里按余量、亲和性加权排序取第一名 |
-| liveness 探针 | 检查进程是否卡死，失败重启容器 |
-| readiness 探针 | 检查能否接流量，失败从后端摘掉 |
-| startup 探针 | 给慢启动应用宽限时间，成功前不跑 liveness |
-| requests | 调度时保证的资源量，容量核算口径 |
-| limits | 运行上限，CPU 超限流，内存超被杀 |
-| podAntiAffinity | 让同一应用副本尽量分散到不同节点 |
-
-合格调度配置与凭感觉填参数的差别在两阶段理解、探针分工、资源口径与副本分布：
-
-- 合格：先看节点标签再写亲和，liveness 只探进程，readiness 查依赖，requests 按基线填，副本打散留余量。
-- 不合格：liveness 查依赖，requests 不写 limits 随手填大，nodeSelector 当唯一手段，慢启动省略 startup，反亲和配 required 不留余量。
-
-**底线：过滤先于打分；硬匹配、偏好、打散、容忍按场景选；探针分工清楚；requests 管调度 limits 管运行；Pending 读事件不删 Pod 硬解；强约束前确认节点规模。**
-
-## 二、动手：把工作负载提交到合适的节点上
-
-1. 前提：查看节点与标签，确认调度池：
-
-调度只能在已有节点上发生，先看清节点与标签。
+| 2 个节点（或 kind 模拟） | 才能演示亲和与打散 |
+| 4GB 内存 | 两节点各 2G |
 
 ```bash
-kubectl get nodes -o wide
-# 预期：列出全部节点与状态，每台 STATUS 应为 Ready；--show-labels 可看内置与自定义标签
+kubectl get nodes
+mkdir -p ~/cn-lab/sched && cd ~/cn-lab/sched
+# 预期：至少 1 个节点 Ready
 ```
 
-节点 NotReady 先排查节点健康；没有可用节点时 Pod 一律 Pending。
+## 一、先弄懂：调度器在做什么
 
-2. 提交一份带资源与三类探针的清单：
+### 两阶段
 
-```yaml
+```text
+过滤（Filter）：不满足硬条件的节点直接排除
+  - 资源够不够（requests）
+  - 污点能不能容忍
+  - 节点选择器/亲和是否匹配
+打分（Score）：剩下的节点排序
+  - 资源均衡（LeastAllocated）
+  - 亲和性权重
+  - 拓扑分布
+```
+
+### 四组易混概念
+
+| 概念 | 作用对象 | 语义 | 典型场景 |
+| --- | --- | --- | --- |
+| nodeSelector | Pod → 节点标签 | 硬匹配 | 指定机房/机型 |
+| nodeAffinity | Pod → 节点标签 | 硬/软匹配 | 更灵活的选择 |
+| taint/toleration | 节点排斥 Pod | 节点说"别来" | 专用节点、维护 |
+| podAffinity/AntiAffinity | Pod → Pod | 靠一起/分开 | 缓存就近、打散 |
+
+### QoS 与驱逐
+
+| QoS | 条件 | 驱逐顺序 |
+| --- | --- | --- |
+| Guaranteed | requests = limits | 最后 |
+| Burstable | 部分设置 | 中间 |
+| BestEffort | 都没设 | 最先 |
+
+## 二、动手 A：造一个双节点环境
+
+### 第 1 步：kind 三节点（1 控制面 + 2 工作节点）
+
+```bash
+cat > kind-3n.yaml <<'YAML'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+    labels: {disk: ssd, zone: a}
+  - role: worker
+    labels: {disk: hdd, zone: b}
+YAML
+kind create cluster --name sched --config kind-3n.yaml --wait 180s
+kubectl get nodes --show-labels | head -4
+# 预期：3 个节点，worker 带 disk/zone 标签
+```
+
+**CentOS 7 替代**：两台机器分别 `curl -sfL https://get.k3s.io | sh -`（server）与 `K3S_URL=... K3S_TOKEN=... sh -`（agent），然后：
+
+```bash
+kubectl label node <node2> disk=hdd zone=b
+kubectl label node <node1> disk=ssd zone=a
+# 预期：节点带上同样两组标签
+```
+
+### 第 2 步：确认"默认会乱跑"
+
+```bash
+kubectl create deployment any --image=nginx:1.27-alpine --replicas=4
+kubectl get pods -o wide | awk '{print $1, $7}'
+# 预期：4 个 Pod 分布到两个 worker（不一定均衡）
+```
+
+## 三、动手 B：五种手段控制落点
+
+### 第 1 步：nodeSelector（硬匹配）
+
+```bash
+cat > ns-ssd.yaml <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata: {name: on-ssd}
+spec:
+  nodeSelector: {disk: ssd}
+  containers: [{name: c, image: nginx:1.27-alpine}]
+YAML
+kubectl apply -f ns-ssd.yaml
+kubectl get pod on-ssd -o wide | awk '{print $1, $7}'
+kubectl get node -l disk=ssd -o name
+# 预期：Pod 落在带 disk=ssd 的节点上
+```
+
+### 第 2 步：nodeAffinity（软硬结合）
+
+```bash
+cat > aff.yaml <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata: {name: prefer-zone-a}
+spec:
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - {key: kubernetes.io/os, operator: In, values: [linux]}
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          preference:
+            matchExpressions:
+              - {key: zone, operator: In, values: [a]}
+  containers: [{name: c, image: nginx:1.27-alpine}]
+YAML
+kubectl apply -f aff.yaml
+kubectl get pod prefer-zone-a -o wide | awk '{print $1, $7}'
+# 预期：落在 zone=a 的节点（软偏好生效）
+```
+
+### 第 3 步：taint / toleration（节点拒绝）
+
+```bash
+NODE_B=$(kubectl get nodes -l zone=b -o jsonpath='{.items[0].metadata.name}')
+kubectl taint node $NODE_B dedicated=db:NoSchedule
+kubectl apply -f ns-ssd.yaml --dry-run=client -o yaml | sed 's/on-ssd/on-ssd-2/' | kubectl apply -f -
+kubectl get pod on-ssd-2 -o wide | awk '{print $1, $7}'
+# 预期：仍调度成功（不在 B 上即可），但若把 nodeSelector 改成 zone=b 就会 Pending
+
+cat > toleration.yaml <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata: {name: tolerate-db}
+spec:
+  tolerations:
+    - {key: dedicated, operator: Equal, value: db, effect: NoSchedule}
+  nodeSelector: {zone: b}
+  containers: [{name: c, image: nginx:1.27-alpine}]
+YAML
+kubectl apply -f toleration.yaml
+kubectl get pod tolerate-db -o wide | awk '{print $1, $7}'
+# 预期：能落在 B 节点（有容忍）
+kubectl taint node $NODE_B dedicated=db:NoSchedule-
+```
+
+| 效果 | 含义 |
+| --- | --- |
+| NoSchedule | 新 Pod 不上来，老 Pod 留着 |
+| PreferNoSchedule | 尽量不来 |
+| NoExecute | 老 Pod 也被赶走 |
+
+### 第 4 步：podAntiAffinity（打散）
+
+```bash
+cat > spread.yaml <<'YAML'
 apiVersion: apps/v1
 kind: Deployment
-metadata: {name: app}
+metadata: {name: spread}
 spec:
-  replicas: 3
-  selector: {matchLabels: {app: app}}
+  replicas: 4
+  selector: {matchLabels: {app: spread}}
   template:
-    metadata: {labels: {app: app}}
-    spec:
-      containers:
-      - name: app
-        image: registry.example.com/app:1.0.0
-        ports: [{containerPort: 8080}]
-        resources:
-          requests: {cpu: 100m, memory: 256Mi}
-          limits: {cpu: "1", memory: 512Mi}
-        livenessProbe: {httpGet: {path: /healthz, port: 8080}, initialDelaySeconds: 20, periodSeconds: 10, failureThreshold: 3}
-        readinessProbe: {httpGet: {path: /ready, port: 8080}, periodSeconds: 5, failureThreshold: 3}
-        startupProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 2, failureThreshold: 30}
-```
-
-apply 后 Deployment 创建成功，副本逐步变为 Running。
-
-探针立刻失败，先登容器 curl 本机健康端点确认端口与路径。
-
-3. 观察调度结果，读懂 Pending 事件：
-
-Pending 时 describe 事件段写明卡住原因。
-
-```bash
-kubectl get pods -o wide
-# 预期：3 个 Pod 分别落在节点上，NODE 列显示所在节点；Pending 时 describe 事件写清资源不足或约束不匹配
-```
-
-事件出现 insufficient cpu/memory，说明 requests 总量超节点可分配；didn't match node selector 先核对标签键值。
-
-4. 加节点亲和性与反亲和，控制副本分布：
-
-nodeAffinity 表达偏好，podAntiAffinity 把副本打散。
-
-```yaml
-spec:
-  template:
+    metadata: {labels: {app: spread}}
     spec:
       affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-            - matchExpressions:
-              - {key: disktype, operator: In, values: ["ssd"]}
         podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-          - weight: 100
-            podAffinityTerm:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {app: spread}
               topologyKey: kubernetes.io/hostname
-              labelSelector: {matchLabels: {app: app}}
+      containers: [{name: c, image: nginx:1.27-alpine}]
+YAML
+kubectl apply -f spread.yaml
+kubectl get pods -l app=spread -o wide | awk '{print $1, $7}' | sort -k2
+# 预期：只有 2 个节点 → 2 个 Running + 2 个 Pending（硬打散放不下）
 ```
-
-apply 后新副本优先落在 SSD 节点，同一节点不重复放置同应用 Pod。
-
-反亲和生效后副本上不去，通常是合格节点少于副本数；先放宽为 preferred 或增加节点。
-
-5. 故意把副本扩到超出余量，复现 Pending：
-
-亲手制造一次资源不足，记住事件长什么样。
 
 ```bash
-kubectl scale deploy app --replicas=10
-# 预期：副本开始增加；资源紧张时多余 Pod 进入 Pending，事件写明 insufficient cpu/memory 或无法满足亲和性
+# 改成软打散：允许超配但尽量分散
+kubectl patch deploy spread --type=json -p='[{"op":"replace","path":"/spec/template/spec/affinity/podAntiAffinity/requiredDuringSchedulingIgnoredDuringExecution","value":null},{"op":"add","path":"/spec/template/spec/affinity/podAntiAffinity/preferredDuringSchedulingIgnoredDuringExecution","value":[{"weight":100,"podAffinityTerm":{"labelSelector":{"matchLabels":{"app":"spread"}},"topologyKey":"kubernetes.io/hostname"}}]}]'
+kubectl rollout status deploy/spread --timeout=120s
+kubectl get pods -l app=spread -o wide | awk '{print $1, $7}'
+# 预期：4 个都 Running，尽量均分
 ```
 
-Pending 一直不消失，对照事件关键词；不要靠删 Pod 解决，删了调度器仍按同样约束再次卡住。
+### 第 5 步：拓扑分布（按 zone 均分）
 
-## 三、判据表
+```bash
+cat > tsc.yaml <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: tsc}
+spec:
+  replicas: 4
+  selector: {matchLabels: {app: tsc}}
+  template:
+    metadata: {labels: {app: tsc}}
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: {app: tsc}
+      containers: [{name: c, image: nginx:1.27-alpine}]
+YAML
+kubectl apply -f tsc.yaml
+kubectl get pods -l app=tsc -o wide --no-headers | awk '{print $7}' | sort | uniq -c
+# 预期：两个 zone 各 2 个（均衡）
+```
+
+### 第 6 步：requests 决定"能不能被调度"
+
+```bash
+cat > big.yaml <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata: {name: big}
+spec:
+  containers:
+    - name: c
+      image: nginx:1.27-alpine
+      resources:
+        requests: {cpu: "32", memory: "64Gi"}
+YAML
+kubectl apply -f big.yaml
+sleep 5
+kubectl get pod big
+kubectl describe pod big | grep -A3 'Events' | head -4
+# 预期：Pending，Events 里 Insufficient cpu
+kubectl delete pod big
+```
+
+## 四、动手 C：调度不理想时怎么查
+
+### 第 1 步：读调度事件
+
+```bash
+kubectl get events --field-selector reason=FailedScheduling | tail -3
+# 预期：能看到 "0/3 nodes are available: 3 Insufficient cpu" 这类具体原因
+```
+
+### 第 2 步：看清节点"还剩多少"
+
+```bash
+cat > nodefit.py <<'PY'
+import json, subprocess
+
+def sh(c): return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
+nodes = json.loads(sh("kubectl get nodes -o json"))
+pods = json.loads(sh("kubectl get pods -A -o json --field-selector=status.phase=Running"))
+
+def cpu(v): return float(v[:-1]) if v.endswith('m') else float(v)*1000
+def mem(v):
+    unit = v[-2:] if v[-2:] in ('Ki','Mi','Gi') else v[-1:]
+    return float(v[:-len(unit)]) * {'Ki':1/1024,'Mi':1,'Gi':1024,'K':1/1024/1024,'M':1/1024,'G':1}[unit]
+
+used = {}
+for p in pods['items']:
+    n = p['spec'].get('nodeName')
+    for c in p['spec']['containers']:
+        r = (c.get('resources') or {}).get('requests') or {}
+        if 'cpu' in r: used[n] = (used.get(n, (0,0))[0] + cpu(r['cpu']), used.get(n,(0,0))[1])
+        if 'memory' in r: used[n] = (used.get(n,(0,0))[0], used.get(n,(0,0))[1] + mem(r['memory']))
+
+for n in nodes['items']:
+    name = n['metadata']['name']; a = n['status']['allocatable']
+    uc, um = used.get(name, (0, 0))
+    print(f"{name}: cpu {uc:.0f}m/{cpu(a['cpu']):.0f}m ({(uc/cpu(a['cpu'])):.0%})  mem {um:.0f}Mi/{mem(a['memory']):.0f}Mi ({(um/mem(a['memory'])):.0%})")
+PY
+python3 nodefit.py
+# 预期：每个节点的 requests 水位，找出"看起来空但放不下"的节点
+```
+
+| 现象 | 原因 |
+| --- | --- |
+| 节点 CPU 使用率低但 Pending | requests 已占满（超卖被禁） |
+| 只有某节点能放 | 标签/污点/亲和限制 |
+| 全部打散不均 | 缺 topologySpread |
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 长期 Pending，事件写 insufficient cpu/memory | requests 总和超过节点可分配量 | describe node 看 Allocated resources |
-| 事件写 didn't match node selector | 标签键值与 nodeSelector/亲和性不一致 | get nodes --show-labels 逐字核对 |
-| 容器启动后反复重启 | liveness 把慢启动或依赖抖动误判为卡死 | logs 看启动过程，检查 startupProbe 与失败阈值 |
-| Running 但 Service 无流量 | readiness 未通过，实例被摘出 Endpoints | get endpoints 看后端，读 readiness 事件 |
-| CPU 响应延迟明显偏高 | 设了 CPU limit 被 CFS 限流 | top pod 对比用量与 limits，评估是否去掉 CPU limit |
-| 多副本挤在同一节点 | 只配了反亲和偏好，或合格节点太少 | describe Pod 看 topologyKey，核对节点数量与标签 |
-| 节点紧张时某 Pod 先被杀 | 资源档位低，requests 缺失或限额宽松 | describe pod 看 requests/limits，核对资源设置 |
+| Pod Pending | 资源/污点/亲和 | `FailedScheduling` 事件 |
+| 新节点无 Pod | 有污点 | `describe node` 的 Taints |
+| 想独占节点 | 没设 taint | 加 `NoSchedule` |
+| 副本挤在一台 | 无反亲和 | `podAntiAffinity` |
+| 硬反亲和导致 Pending | 节点数 < 副本数 | 改软反亲和 |
+| CPU 低但调度失败 | requests 过大 | `nodefit.py` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **liveness 探针拿去查依赖是否可用**
-   现象：数据库或下游抖动时反复重启自己，把可用实例打成崩溃循环。
-   原因：探针本意只看进程是否卡死，依赖可用性不该由 liveness 判定。
-   怎么避免：依赖可用性交给 readiness，liveness 只做进程级探活。
+1. **用 `nodeSelector` 却拼错标签**
+   现象：永远 Pending。
+   怎么避免：`kubectl get nodes -l` 先验证。
 
-2. **requests 不写，limits 随手填大**
-   现象：节点一紧张最先被驱逐；调度看起来有余量实际放不下。
-   原因：没有 requests 的 Pod 资源档位低，limits 写过大误导容量核算。
-   怎么避免：先按基线填 requests，limits 只对真实上限设置。
+2. **硬反亲和 + 副本数 > 节点数**
+   现象：一半 Pending。
+   怎么避免：软反亲和或加节点。
 
-3. **把 nodeSelector 当成唯一调度手段**
-   现象：节点标签缺失时直接 Pending，也无法表达优先但不强制。
-   原因：硬匹配缺少偏好与打散能力。
-   怎么避免：需要偏好用 nodeAffinity preferred，需要打散再加 podAntiAffinity。
+3. **忘了 toleration 要匹配 key/value/effect**
+   现象：加了容忍还是不上。
+   怎么避免：三要素核对。
 
-4. **startupProbe 省略，慢启动应用被误杀**
-   现象：还没起好就被重启，进入越重启越起不来的循环。
-   原因：启动超过 liveness 初始延迟与失败阈值，被当作卡死。
-   怎么避免：慢启动场景先配 startupProbe，成功后再交棒给 liveness。
+4. **requests 写得离谱**
+   现象：节点"空着"却调度不上。
+   怎么避免：按实测设。
 
-5. **反亲和配成 required 却不留节点余量**
-   现象：节点数少于副本数时新副本永远 Pending。
-   原因：强制反亲和要求每个副本落在不同节点。
-   怎么避免：先确认节点规模，强约束只给关键有状态服务使用。
+5. **以为 `kubectl top` 低就能调度**
+   现象：实际用量低但 requests 满。
+   怎么避免：看 allocated，不看 usage。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 提交工作负载前会先 get nodes 查看状态与标签
-[ ] 每个容器都写了 requests，limits 按真实上限设置
-[ ] liveness 只查进程健康，readiness 查依赖与可服务性，慢启动配 startupProbe
-[ ] 会用 describe Pod 的 Events 区分资源不足、标签不匹配与亲和性冲突
-[ ] 会写 nodeAffinity 与 podAntiAffinity，知道偏好与强制两种策略边界
-[ ] 能把多副本打散到不同节点，并在节点不足时判断是否该扩容
-[ ] 理解 requests 管调度放置、limits 管运行上限的分工
-[ ] 知道污点与容忍是节点侧排斥、Pod 侧声明接受的对应关系
-[ ] Pending 先读事件关键词，不靠删 Pod 硬解
-[ ] 强反亲和前确认节点规模，合格节点数不少于副本数
-```
+**要点**
+
+- 调度分过滤与打分，Pending 一定是过滤阶段失败；
+- nodeSelector 硬、nodeAffinity 可软可硬；
+- taint 是节点拒绝、toleration 是 Pod 请求豁免；
+- 打散用反亲和或拓扑分布，硬约束要留余量；
+- requests 决定调度，和实际用量是两回事。
+
+**练习**
+
+1. 给 `zone=b` 加 `NoExecute` 污点，观察已有 Pod 被驱逐。
+2. 用 `preferredDuringScheduling` 把 `spread` 往 ssd 节点偏。
+3. 把 `tsc` 的 `maxSkew` 改成 0，观察是否 Pending。
+4. 用 `nodefit.py` 找出最"满"的节点并解释原因。
+5. 写一条规则：数据库类 Pod 必须落在带 `disk=ssd` 的节点。
