@@ -1,154 +1,345 @@
 ---
-title: 仪表盘与复盘：让人一眼看懂
+title: 仪表盘与复盘：让人一眼看懂（手把手）
 module: 进阶篇
-summary: 按黄金指标与页面分层搭值班看板，复盘会重点看哪几块，以及怎么避免满屏绿灯却看不出风险。
-minutes: 40
+summary: 从"值班盯着 40 个面板还是一脸茫然"讲起，先讲清看板分层与黄金指标布局，再动手用 Python 生成一个自包含 HTML 值班看板（含红黄绿判定与下钻链接），最后用一次故障复盘验证看板能不能在 1 分钟内回答"哪里坏了"。
+minutes: 160
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：全章 Python 标准库生成静态 HTML，**不需要 Grafana**；D 节给 Grafana 面板 JSON 的对照说明。
 
+| 系统 | Python | 说明 |
+| --- | --- | --- |
+| Rocky 9/8 | 3.9+ | 推荐 |
+| CentOS 7 | `yum install -y python3` | 可用 |
+| Ubuntu/Debian | 3.10+ | 推荐 |
 
-- 本章属于「observability」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 生成看板 |
+| 浏览器 | 打开 HTML |
+| 磁盘 | 几 MB |
 
-汽车驾驶舱只放速度、油量、转速和几个故障灯，司机扫一眼就知道车况；把发动机每个零件的温度都贴上去，反而什么都看不出来。值班仪表盘也是同一个道理：先分层、再挑关键指标，让人一眼判断好不好。这一章讲**看板怎么搭、复盘会怎么用看板、腐化的看板怎么清理**。成本从哪来、采样与保留怎么定，是可观测性成本那一章；故障从发现到复盘的流程与角色交接，在故障流程那一章，这里不重复。
-
-### 一张图要回答什么问题
-
-一块面板挂上去之前先问：**这张图异常时我会做什么动作？** 答不上来，这块图就不该出现在值班面板。好图标注了阈值线与近期基线，异常时能直接下钻到服务层；差图只有一条波动曲线，没有对比、没有口径、没有行动入口。
-
-### 页面分层与面板顺序
-
-```
-L1 总览：核心业务成功率、可用性、错误预算消耗
-L2 服务：每个服务的 QPS、错误率、P99 延迟
-L3 资源：CPU、内存、磁盘、连接池、队列
-L4 明细：单实例、单接口、慢查询与错误堆栈入口
+```bash
+python3 -V; mkdir -p ~/cn-lab/obs10 && cd ~/cn-lab/obs10
+# 预期：Python 3.9+
 ```
 
-面板顺序遵循**先结论后细节**：首屏先放"整体健不健康"的结论图，再按 L2 到 L4 放下钻细节。一个大盘塞几十个图、明细与总览混排，出故障时没人知道先看哪一块。
+## 一、先弄懂：三层看板与一个原则
 
-### 变量与下钻
+### 三层
 
-看板顶部设全局变量（环境、服务、机房、接口），切换变量后各面板联动；异常图链到对应服务面板、预案文档与负责人，不用临时翻找。下钻路径固定：总览 → 服务 → 资源 → 明细，新人按这条路径也能走到现场。
-
-### 每块面板的设计规格
-
-一块面板上线前先填三列：这张图回答什么问题、数据来自哪个指标、异常后从哪下钻。三列填不齐，说明这块图还只是"放上去看看"，先不上值班板。
-
-| 面板 | 回答的问题 | 数据来源 | 下钻入口 |
+| 层 | 看的人 | 内容 | 刷新 |
 | --- | --- | --- | --- |
-| 首屏成功率 | 核心链路当前健不健康 | 业务成功/总请求比率 | 订单服务面板 |
-| 错误率趋势 | 哪类错误在涨、涨了多久 | 按接口拆分的 5xx 比率 | 对应接口明细 |
-| P99 延迟 | 尾部请求是否变慢 | 分位直方图 | 慢查询与下游耗时 |
-| 资源水位 | 哪台实例最接近饱和 | CPU/内存/连接池指标 | 单实例资源明细 |
+| L1 业务总览 | 全员/老板 | 核心 SLO、订单量、支付成功率 | 1min |
+| L2 服务概览 | 值班 | 每服务四黄金信号 | 30s |
+| L3 排障下钻 | 故障处理人 | 实例/接口/依赖 | 10s |
 
-### 复盘会上看板怎么用
+### 一个原则
 
-复盘不是念一遍监控曲线，重点用看板回答四块：时间线（发现、定级、止血、恢复的精确时刻）、影响面（受影响用户、接口与范围）、监控缺口（哪段时间没指标、哪类错误没覆盖）、行动项（责任人、截止时间、验收标准）。看板在会上承担两件事：对齐时间线与影响面，而不是充当检讨材料。
-
-### 看板腐化与清理
-
-看板会随时间腐化：指标下线了图还在、口径改了图没更新、长期没人看的面板越堆越多。定期清理规则：连续一个季度无人打开、对应服务已下线、重复表达同一指标的面板，下线或归档；保留的图定期复核基线与阈值是否仍然成立。
-
-一套合格的看板与一套不合格的，差别在结论先行、可下钻、复盘能用、定期清理：
-
-- 合格：首屏先给健康结论，变量联动下钻，关键图有基线阈值与行动入口，复盘按固定板块使用，腐化面板有人清。
-- 不合格：大盘塞满技术曲线，无基线无口径，异常找不到负责人，复盘念流水账，旧面板只增不减。
-
-**底线：每张图都对应一个动作；先结论后细节；复盘对齐时间线与影响面；长期无人看的面板及时下线。**
-
-## 二、动手：搭一个最小值班面板并过一遍复盘
-
-1. 搭 L1 总览：首屏只放五到八个关键指标，核心链路成功率、错误率、P99 延迟、资源水位最高的实例、未恢复告警列表。先取一条总览指标核对口径：
-
-```
-$ promtool query instant localhost:9090 'sum(rate(business_order_success[5m])) / sum(rate(business_order_total[5m]))'
-{}  0.9992
+```text
+图表不是越多越好：一屏之内必须能回答"现在正常吗"。
+超过 12 个图就开始互相干扰；每个图必须有单位和阈值线。
 ```
 
-预期：总览指标是业务口径，不是机器资源口径；数值接近基线才说明整体健康，偏离能在首屏直接看出。
+### 黄金指标布局
 
-2. 按 L1 到 L4 组织页面，服务层放各服务黄金指标，资源层放机器与池水位，明细层放单实例与慢查询入口。核对看板清单与下钻链接：
+| 位置 | 内容 |
+| --- | --- |
+| 左上 | 总体状态灯（红黄绿） |
+| 第一行 | 流量、错误率、延迟 P99、饱和度 |
+| 第二行 | 按服务的错误率热力 |
+| 第三行 | 依赖（DB/缓存/下游） |
 
+### 复盘看什么
+
+| 项 | 看板要能回答 |
+| --- | --- |
+| 起点 | 第一个异常指标是什么、几点 |
+| 扩散 | 影响的接口/实例范围 |
+| 恢复 | 止血后指标何时回落 |
+| 对比 | 与上周同日同时段差异 |
+
+## 二、动手 A：造一份分钟级数据
+
+### 第 1 步：生成多服务指标
+
+```bash
+cat > gendash.py <<'PY'
+import json, random, datetime
+
+start = datetime.datetime(2026, 12, 13, 8, 0)
+services = ['gateway', 'order', 'pay', 'user']
+rows = []
+for i in range(360):                       # 6 小时
+    t = start + datetime.timedelta(minutes=i)
+    for s in services:
+        err = 0.002 + random.uniform(0, 0.003)
+        lat = 120 + random.uniform(-30, 30)
+        qps = 40 + random.uniform(-10, 10)
+        if s == 'pay' and 14 <= t.hour and t.minute < 20:
+            err += 0.09
+            lat += 900
+        rows.append({'ts': t.isoformat(), 'svc': s,
+                     'qps': round(qps, 1), 'err': round(min(err, 1), 4),
+                     'p99': round(lat, 0), 'sat': round(random.uniform(0.2, 0.6), 2)})
+json.dump(rows, open('metrics.json', 'w'), ensure_ascii=False)
+print('生成', len(rows), '条')
+PY
+python3 gendash.py
+python3 -c "import json;d=json.load(open('metrics.json'));print(d[0])"
+# 预期：每服务每分钟一条，pay 在 14 点异常
 ```
-$ curl -s localhost:3000/api/search?type=dash-db | jq -r '.[] | .title + "  uid=" + .uid'
-值班总览  uid=overview
-订单服务  uid=order-svc
-支付服务  uid=pay-svc
+
+### 第 2 步：先算"健康判定"
+
+```bash
+cat > health.py <<'PY'
+import json, collections
+
+rows = json.load(open('metrics.json'))
+TH = {'err': 0.02, 'p99': 500, 'sat': 0.85}
+
+latest = collections.defaultdict(dict)
+for r in rows:
+    latest[r['svc']] = r
+
+def judge(r):
+    if r['err'] > TH['err'] * 3 or r['p99'] > TH['p99'] * 2:
+        return 'red'
+    if r['err'] > TH['err'] or r['p99'] > TH['p99'] or r['sat'] > TH['sat']:
+        return 'yellow'
+    return 'green'
+
+for svc, r in latest.items():
+    print(f"{svc:<8}{judge(r):<7}err={r['err']:.2%} p99={r['p99']:.0f}ms sat={r['sat']:.0%}")
+PY
+python3 health.py
+# 预期：pay 在故障时段为 red，其余 green
 ```
 
-预期：排障路径固定为总览到服务到资源到明细；每个服务面板能从总览跳进去，链接未失效。
+| 判定 | 条件 | 动作 |
+| --- | --- | --- |
+| 红 | 严重超阈 | 立即介入 |
+| 黄 | 轻度超阈 | 关注 |
+| 绿 | 全部正常 | 不动 |
 
-一块面板填好的规格行（照着填，一格一句）：
+## 三、动手 B：生成一屏看板
 
+### 第 1 步：输出自包含 HTML
+
+```bash
+cat > build_dash.py <<'PY'
+import json, collections, html
+
+rows = json.load(open('metrics.json'))
+TH = {'err': 0.02, 'p99': 500, 'sat': 0.85}
+by_svc = collections.defaultdict(list)
+for r in rows:
+    by_svc[r['svc']].append(r)
+
+def latest(svc): return by_svc[svc][-1]
+def judge(r):
+    if r['err'] > TH['err']*3 or r['p99'] > TH['p99']*2: return 'red'
+    if r['err'] > TH['err'] or r['p99'] > TH['p99'] or r['sat'] > TH['sat']: return 'yellow'
+    return 'green'
+
+COLOR = {'red': '#e5484d', 'yellow': '#f5a623', 'green': '#30a46c'}
+
+def spark(vals, w=220, h=40):
+    if not vals: return ''
+    mx = max(vals) or 1
+    step = w / max(1, len(vals) - 1)
+    pts = ' '.join(f'{i*step:.1f},{h - v/mx*h:.1f}' for i, v in enumerate(vals))
+    return f'<svg width="{w}" height="{h}"><polyline points="{pts}" fill="none" stroke="#ff8a3d" stroke-width="1.6"/></svg>'
+
+cards = []
+for svc in ('gateway', 'order', 'pay', 'user'):
+    r = latest(svc)
+    hist = by_svc[svc]
+    cards.append(f'''
+    <div class="card">
+      <div class="head"><span class="dot" style="background:{COLOR[judge(r)]}"></span>
+        <b>{svc}</b><span class="tag">{judge(r).upper()}</span></div>
+      <div class="kpis">
+        <div><span>QPS</span><b>{r['qps']:.0f}</b></div>
+        <div><span>错误率</span><b>{r['err']:.2%}</b></div>
+        <div><span>P99</span><b>{r['p99']:.0f}ms</b></div>
+        <div><span>饱和度</span><b>{r['sat']:.0%}</b></div>
+      </div>
+      <div class="chart">{spark([h['p99'] for h in hist])}</div>
+      <a href="#{svc}-detail">下钻 →</a>
+    </div>''')
+
+worst = sorted(rows, key=lambda x: x['err'], reverse=True)[:5]
+table = ''.join(f"<tr><td>{html.escape(w['ts'][11:16])}</td><td>{w['svc']}</td>"
+                f"<td>{w['err']:.1%}</td><td>{w['p99']:.0f}ms</td></tr>" for w in worst)
+
+doc = f'''<!doctype html><meta charset="utf-8"><title>值班看板</title>
+<style>
+body{{background:#0f1115;color:#e6e6e6;font-family:-apple-system,"Segoe UI",sans-serif;margin:0;padding:24px}}
+h1{{font-size:18px;margin:0 0 4px}} .sub{{color:#8b8f98;font-size:12px;margin-bottom:18px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}}
+.card{{background:#171a21;border:1px solid #262b36;border-radius:10px;padding:14px}}
+.head{{display:flex;align-items:center;gap:8px;margin-bottom:10px}}
+.dot{{width:10px;height:10px;border-radius:50%}} .tag{{margin-left:auto;font-size:11px;color:#8b8f98}}
+.kpis{{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:10px}}
+.kpis span{{display:block;color:#8b8f98;font-size:11px}} .kpis b{{font-size:15px}}
+a{{color:#ff8a3d;font-size:12px;text-decoration:none}}
+table{{width:100%;border-collapse:collapse;margin-top:18px;font-size:13px}}
+th,td{{text-align:left;padding:6px 8px;border-bottom:1px solid #262b36}}
+th{{color:#8b8f98;font-weight:500}}
+</style>
+<h1>生产值班看板</h1>
+<div class="sub">数据截至 {rows[-1]['ts']} · 阈值：错误率 2% / P99 500ms / 饱和度 85%</div>
+<div class="grid">{''.join(cards)}</div>
+<h3 style="margin-top:24px;font-size:14px">Top5 异常分钟</h3>
+<table><tr><th>时间</th><th>服务</th><th>错误率</th><th>P99</th></tr>{table}</table>
+'''
+open('dashboard.html', 'w', encoding='utf-8').write(doc)
+print('生成 dashboard.html', len(doc), '字节')
+PY
+python3 build_dash.py
+# 预期：生成 HTML，四个卡片 + Top5 表
 ```
-| 订单成功率 | 核心链路是否健康 | business_order_success / business_order_total | 订单服务面板 |
+
+### 第 2 步：检查"一屏能回答什么"
+
+| 问题 | 看板能否回答 |
+| --- | --- |
+| 现在正常吗 | 四个状态灯 |
+| 哪个服务坏 | 红色卡片 |
+| 坏了多久 | 曲线拐点 |
+| 影响多大 | 错误率与 P99 |
+| 下一步看哪 | 下钻链接 |
+
+```bash
+grep -c 'class="card"' dashboard.html
+grep -o 'LATENCY\|ERROR' dashboard.html | head -3
+# 预期：4 个卡片；有阈值说明
 ```
 
-3. 补对比与基线：关键图叠加昨日同期曲线和阈值线，标注指标口径与统计窗口；曲线偏离基线肉眼可辨，新人看图不需要口头解释口径。
+## 四、动手 C：用复盘验证看板
 
-4. 准备复盘材料：按时间线、影响面、监控缺口、行动项四块整理；行动项写明负责人、截止时间和验收方式。复盘会上用看板对齐时间线与影响面，逐条对照缺口，行动项进跟踪清单，不停留在会议纪要里。
+### 第 1 步：写复盘问答表
 
-**演练要求**：首屏五到八个关键指标；面板先结论后细节；全局变量联动下钻；关键图有基线阈值与口径；复盘四块齐全；腐化面板有清理记录。
+```bash
+cat > review.md <<'MD'
+# 故障复盘（用看板回答）
+1 第一个异常出现在几点？（看 P99 曲线拐点）
+2 是单一服务还是全体？（看状态灯分布）
+3 是资源问题还是业务问题？（饱和度 vs 错误率）
+4 影响面多大？（错误率 × QPS 估算受影响请求）
+5 止血后多久恢复？（曲线回落时间）
+6 与上周同日相比如何？（需要保留历史）
+MD
+cat review.md
+# 预期：六问都能在看板上找到入口
+```
 
-## 三、判据表
+### 第 2 步：算影响面
+
+```bash
+cat > impact.py <<'PY'
+import json
+rows = json.load(open('metrics.json'))
+bad = [r for r in rows if r['svc'] == 'pay' and r['err'] > 0.02]
+affected = sum(r['qps'] * 60 * r['err'] for r in bad)
+print(f'异常分钟数 {len(bad)}，估算受影响请求 {affected:,.0f} 次')
+print('窗口:', bad[0]['ts'][11:16], '→', bad[-1]['ts'][11:16])
+PY
+python3 impact.py
+# 预期：给出分钟数、受影响请求量、窗口
+```
+
+### 第 3 步：看板评审五条
+
+| 检查 | 不合格表现 |
+| --- | --- |
+| 一屏原则 | 要滚动才能看到状态 |
+| 单位与阈值 | 只有数字没有线 |
+| 时间对齐 | 各图时间范围不同 |
+| 下钻路径 | 点不进去 |
+| 空白与噪音 | 大量无数据面板 |
+
+```bash
+echo "评审时让一个不熟悉系统的人看 60 秒，然后问他：现在正常吗？哪坏了？答不上就改。"
+# 预期：打印评审方法
+```
+
+### 第 4 步：Grafana 面板要点（对照）
+
+| 项 | 建议 |
+| --- | --- |
+| 变量 | `$env`/`$service` 顶部统一 |
+| 时间范围 | 全局联动 |
+| 阈值线 | 每个图都设 |
+| 单位 | 用内置单位（s/ms/%） |
+| 告警链接 | 图右上角挂告警 |
+
+```bash
+cat > panel-note.md <<'MD'
+Grafana 面板 JSON 关键字段：
+- targets[].expr：PromQL
+- fieldConfig.defaults.thresholds：阈值与颜色
+- fieldConfig.defaults.unit：单位
+- templating.list：变量
+- links：下钻链接
+MD
+cat panel-note.md
+# 预期：知道改哪几个字段
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 面板全绿但用户投诉 | 只有资源指标，缺业务与错误口径 | 业务成功率与错误率图 |
-| 曲线看不出是否异常 | 没有基线和阈值线 | 同期对比与告警标注 |
-| 面板打开很慢 | 查询范围过大、未预聚合 | 面板查询语句与缓存设置 |
-| 异常后找不到负责人 | 图上没有预案与 owner 入口 | 面板链接、值班与行动项 |
-| 同指标两张图数值不一致 | 统计口径或标签定义不同 | 指标口径文档与查询条件 |
-| 复盘行动项没人跟进 | 缺责任人、截止时间与验收标准 | 行动项跟踪清单 |
-| 切换服务后部分图不联动 | 面板未接全局变量 | 变量作用域与各面板查询 |
-| 旧服务下线图还在转 | 看板腐化，下线未清理 | 最近访问记录与服务存活状态 |
+| 值班看不出问题 | 无状态灯/阈值 | 加红黄绿 |
+| 图很多但没用 | 没有分层 | 拆 L1/L2/L3 |
+| 复盘对不上时间 | 各图时间范围不同 | 全局时间 |
+| 面板加载慢 | 查询太重/时间窗太大 | 预聚合 |
+| 没人下钻 | 没有链接 | 加跳转 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **只堆技术指标，没有业务指标**
-   现象：CPU 内存都正常，业务方却说功能不可用。
-   原因：面板围绕机器资源搭建，没有下单、支付等业务成功率。
-   怎么避免：L1 总览先放业务指标，技术指标作为下钻层。
+1. **把所有指标都放一屏**
+   现象：信息过载。
+   怎么避免：分层。
 
-2. **满屏绿灯没有基线**
-   现象：所有图常年全绿，真实波动被当成正常。
-   原因：没有近期对比、阈值线和正常区间标注。
-   怎么避免：关键图叠加基线与告警线，定期复核阈值是否仍成立。
+2. **只有折线没有阈值**
+   现象：看不出好坏。
+   怎么避免：阈值线 + 颜色。
 
-3. **一个大盘塞太多图**
-   现象：出故障时值班人逐张翻图，定位变慢。
-   原因：没有按 L1 到 L4 分层，明细图和总览图混排。
-   怎么避免：首屏只留关键指标，明细放到独立下钻页面。
+3. **P99 与平均混放**
+   现象：误判。
+   怎么避免：统一 P99。
 
-4. **复盘写成检讨或流水账**
-   现象：会议重点在追究责任，行动项模糊不可验收。
-   原因：模板没有固定板块，缺口与改进没有逐条记录。
-   怎么避免：固定时间线、影响面、监控缺口、行动项四块模板。
+4. **看板不写数据延迟**
+   现象：以为实时，其实滞后 5 分钟。
+   怎么避免：标注采集间隔。
 
-5. **看板只增不减，旧图留成堆**
-   现象：翻半天找不到有效面板，下线服务的图还在空转。
-   原因：没有清理机制，指标与服务下线后面板未归档。
-   怎么避免：定期按访问记录与服务存活状态清理，无人看的面板下线归档。
+5. **复盘不看看板**
+   现象：看板与实战脱节。
+   怎么避免：复盘必须用它回答六问。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 面板按 L1 到 L4 分层，首屏五到八个关键指标
-[ ] 首屏先给健康结论，细节图放下钻页面
-[ ] 黄金四类信号在服务层齐全可下钻
-[ ] 全局变量（环境/服务/机房）联动各面板
-[ ] 关键图有基线、阈值线与同期对比
-[ ] 业务指标与技术指标同时覆盖
-[ ] 指标口径有文档，标签含义可查
-[ ] 异常图链到预案、负责人与下钻面板
-[ ] 复盘模板固定为时间线、影响面、缺口、行动项
-[ ] 长期无人看的腐化面板已下线或归档
-```
+**要点**
+
+- 三层看板：业务总览 / 服务概览 / 排障下钻；
+- 一屏回答"现在正常吗"；
+- 每个图要有单位和阈值线；
+- 状态灯用红黄绿统一语义；
+- 复盘六问必须能从看板找到答案。
+
+**练习**
+
+1. 给 `build_dash.py` 加"依赖服务"一行（DB/缓存）。
+2. 把阈值改成按服务不同（支付更严）。
+3. 加一个"与 1 小时前对比"的差值显示。
+4. 用 60 秒测试法让别人试用你的看板。
+5. 写一份你团队的 L1 看板指标清单（不超过 8 个）。

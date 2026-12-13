@@ -1,184 +1,377 @@
 ---
-title: 链路追踪落地：OpenTelemetry 接入、采样与上下文传播
+title: 链路追踪落地：OpenTelemetry 接入、采样与上下文传播（手把手）
 module: 进阶篇
-summary: OpenTelemetry 的三层接入、traceparent 上下文透传、头部与尾部采样的取舍，把追踪从概念落到能跑。
-minutes: 45
+summary: 从"三套追踪 SDK 各说各话"讲起，先讲清 OTel 的 API/SDK/Collector 三层与 OTLP 协议，再动手用纯 Python 实现 traceparent 透传、跑一遍 W3C 格式校验、做头部与尾部采样对比，最后给出接入清单与踩坑点。
+minutes: 170
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：A/B 节纯 Python；C 节的 OTel SDK 与 Collector 给 pip 与二进制两条路，装不上不影响本章结论。
 
+| 系统 | pip | 说明 |
+| --- | --- | --- |
+| Rocky 9/8 | `dnf install -y python3-pip` | 推荐 |
+| CentOS 7 | `yum install -y python3-pip`；pip 版本旧需 `python3 -m pip install -U pip` | 可用 |
+| Ubuntu/Debian | `apt install -y python3-pip` | 推荐 |
 
-- 本章属于「observability」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
-
-链路追踪把一次请求跨多个服务的调用串成一条 trace，方便定位慢在哪一跳、错在哪一环。这一章从落地角度讲 OpenTelemetry 的接入层次、trace 上下文怎么跨服务传播、头部采样与尾部采样的取舍，以及把追踪跑起来要核对什么。指标与日志在对应章节，这里聚焦追踪接入。
-
-### trace、span 与上下文
-
-```
-trace：一次完整请求的调用链，有唯一 trace ID
-span：链路中的一个操作，如一次接口、一次数据库调用
-上下文：携带 trace ID 与 span ID，跨服务传递
-```
-
-一条 trace 由多个 span 组成，父子关系连成树。每个 span 记录操作名、时间、状态与属性。没有上下文传播，跨服务的 span 就拼不成同一条链。
-
-### OpenTelemetry 三层接入
-
-```
-SDK：生成与处理 span、配置采样与导出
-Instrumentation：自动埋点框架、库产生 span
-Exporter：把 span 发到收集端或后端
-```
-
-接入通常是装 SDK、挂上对应框架的自动埋点、配置导出端点。自动埋点覆盖常见框架与数据库；自定义业务操作手动加 span。三层配齐，链路数据才能从产生到上报打通。
-
-### 上下文传播
-
-跨服务调用时，上下文通过请求头部传递，标准字段如 `traceparent`，携带 trace ID 与父 span ID。下游读取头部恢复上下文，新建的 span 挂到父 span 下。HTTP 调用、消息队列都要保证上下文透传；丢失上下文会让下游 span 变成新的孤立链。
-
-### 采样取舍
-
-```
-头部采样：在请求入口决定采不采，决定后全链一致，省资源但可能漏掉尾部才出错的请求
-尾部采样：先保留完整链路，结束后按错误、慢等条件决定是否保留，能留住问题链但占存储
-```
-
-头部采样实现简单、开销低；尾部采样按结果选链，问题链保留更全但需要缓冲与存储。实际常按级别组合：正常流量低比例采样，错误与慢请求提高采样率。
-
-### 埋点要带什么信息
-
-span 名称描述操作，属性补充分类信息（接口、服务、错误标记）。关键业务步骤手动加 span；不要把敏感信息写进属性。能从追踪里看出调用顺序、耗时与失败点，埋点才算有效。
-
-### 落地前核对项
-
-接入后先验证：trace ID 能否跨服务串起来、span 父子关系是否正确、采样后是否还能看到问题链、导出端点可达。追踪数据量大时先估算采样率与存储。链路打通后再补业务属性，而不是一开始堆满字段。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 说明 |
 | --- | --- |
-| trace | 一次请求完整调用链 |
-| span | 链路中的单个操作 |
-| traceparent | 跨服务传递上下文的标准头部 |
-| SDK | 生成处理 span 并配置导出 |
-| Instrumentation | 自动为框架库埋点 |
-| Exporter | 上报 span 到收集端 |
-| 头部采样 | 入口决定是否采样全链一致 |
-| 尾部采样 | 链路结束后按条件保留 |
-
-合格落地接入与只装 SDK 的差别在上下文透传打通、采样按场景选、埋点带有用属性、先验证链路再丰富：
-
-- 合格：SDK/埋点/导出三层配齐，traceparent 跨服务透传，按头部尾部采样取舍，span 带操作名与错误属性，先验证串联再补字段。
-- 不合格：只装 SDK 不透传上下文，下游 span 孤立，采样一刀切不考虑问题链，埋点无业务属性，链路没通就堆字段。
-
-**底线：trace 由 span 树组成；上下文靠头部跨服务传播；SDK、自动埋点、导出三层配齐；头部采样省资源、尾部采样留问题链；先验证串联与父子关系，再补业务属性。**
-
-## 二、动手：把 OTel 链路接起来
-
-1. 安装 SDK 与埋点包：
+| Python 3.9+ | 实验 |
+| pip（可选） | 装 OTel SDK |
+| 端口 | 8301/8302 |
 
 ```bash
-pip install opentelemetry-sdk opentelemetry-instrumentation-requests
-# 预期：SDK 与对应框架自动埋点就绪；按语言与框架选 instrumentation
+python3 -V; python3 -m pip --version 2>/dev/null || echo "无 pip（可选，不影响 A/B 节）"
+mkdir -p ~/cn-lab/obs9 && cd ~/cn-lab/obs9
+# 预期：Python 3.9+
 ```
 
-2. 初始化 TracerProvider 与导出：
+## 一、先弄懂：三层与一条协议
 
-```python
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor
-from opentelemetry.exporter.otlp.http import OTLPSpanExporter
+### 三层
 
-provider = TracerProvider()
-provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint="http://collector:4318")))
-# 预期：span 经批量处理器导出到收集端；端点不可达先核对网络
+| 层 | 作用 | 换它意味着 |
+| --- | --- | --- |
+| API | 埋点接口 | 业务代码 |
+| SDK | 采样、导出、资源 | 换实现不改代码 |
+| Collector | 接收、批处理、路由 | 后端可换 |
+
+### 一条协议
+
+```text
+OTLP（OpenTelemetry Protocol）：gRPC 4317 / HTTP 4318，protobuf 或 JSON
+好处：应用只对接 OTLP，后端换 Jaeger/Tempo/商业 APM 都不用改代码
 ```
 
-3. 自动埋点 HTTP 客户端：
+### traceparent 格式（W3C）
 
-```python
-from opentelemetry.instrumentation.requests import RequestsInstrumentor
-RequestsInstrumentor().instrument(tracer_provider=provider)
-# 预期：requests 调用自动产生 span，并把上下文放进请求头部
+```text
+00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+│  │                                │                │
+│  └ trace-id（32 hex）              └ parent-id（16） └ flags（01=采样）
+└ version
 ```
 
-4. 手动加业务 span：
+### 采样两派
 
-```python
+| 派别 | 时机 | 优点 | 缺点 |
+| --- | --- | --- | --- |
+| 头部采样 | 请求开始时决定 | 开销低 | 可能丢关键 trace |
+| 尾部采样 | 全部 span 收齐后决定 | 保留慢/错 | 需要 Collector 缓冲 |
+
+## 二、动手 A：手写 traceparent 透传
+
+### 第 1 步：生成与解析
+
+```bash
+cat > tp.py <<'PY'
+import os, re, random
+
+PAT = re.compile(r'^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$')
+
+def new_traceparent(sampled=True):
+    tid = os.urandom(16).hex()
+    pid = os.urandom(8).hex()
+    return f'00-{tid}-{pid}-{"01" if sampled else "00"}'
+
+def parse(tp):
+    m = PAT.match(tp or '')
+    if not m:
+        return None
+    ver, tid, pid, flags = m.groups()
+    if tid == '0' * 32 or pid == '0' * 16:
+        return None                      # 全零非法
+    return {'version': ver, 'trace_id': tid, 'parent_id': pid,
+            'sampled': bool(int(flags, 16) & 1)}
+
+tp = new_traceparent()
+print('生成:', tp)
+print('解析:', parse(tp))
+print('非法全零:', parse('00-' + '0'*32 + '-' + '0'*16 + '-01'))
+print('格式错误:', parse('00-abc-def-01'))
+PY
+python3 tp.py
+# 预期：能生成与解析；全零/短 ID 被判非法
+```
+
+### 第 2 步：两个服务透传
+
+```bash
+cat > svca.py <<'PY'
+import json, urllib.request, tp
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        incoming = self.headers.get('traceparent')
+        ctx = tp.parse(incoming) or tp.parse(tp.new_traceparent())
+        print('[A] 收到 trace', ctx['trace_id'][:8], 'parent', ctx['parent_id'][:8])
+        # A 生成自己的 span id 作为下游的 parent
+        child = f"00-{ctx['trace_id']}-{__import__('os').urandom(8).hex()}-{'01' if ctx['sampled'] else '00'}"
+        req = urllib.request.Request('http://127.0.0.1:8302/', headers={'traceparent': child})
+        with urllib.request.urlopen(req) as r:
+            body = r.read()
+        self.send_response(200); self.send_header('Content-Length', str(len(body)))
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+
+HTTPServer(('127.0.0.1', 8301), H).serve_forever()
+PY
+cat > svcb.py <<'PY'
+import json, tp
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        ctx = tp.parse(self.headers.get('traceparent'))
+        print('[B] 收到 trace', ctx['trace_id'][:8] if ctx else 'NONE', 'parent', ctx['parent_id'][:8] if ctx else '-')
+        body = json.dumps({'ok': True}).encode()
+        self.send_response(200); self.send_header('Content-Length', str(len(body)))
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+
+HTTPServer(('127.0.0.1', 8302), H).serve_forever()
+PY
+python3 svcb.py & python3 svca.py & sleep 1
+curl -s -H "traceparent: $(python3 -c 'import tp;print(tp.new_traceparent())')" http://127.0.0.1:8301/
+echo
+# 预期：A/B 打印同一个 trace_id，parent 依次传递
+```
+
+| 检查 | 通过标准 |
+| --- | --- |
+| trace_id 一致 | A 与 B 相同 |
+| parent 逐跳变 | B 的 parent = A 的新 span |
+| 无 header 时 | 新建 trace，不报错 |
+
+### 第 3 步：常见传播错误
+
+| 错误 | 现象 |
+| --- | --- |
+| 直接转发原 header | 两条 span 同 parent，树变平 |
+| 不传 header | 下游新建 trace，断链 |
+| 传了但大小写错 | 部分框架读不到（HTTP/2 全小写） |
+| 采样标志丢失 | 上游采了，下游不采 |
+
+```bash
+cat > badcase.py <<'PY'
+import os
+tid = os.urandom(16).hex()
+same = f'00-{tid}-{os.urandom(8).hex()}-01'
+print('错误做法：A 和 B 都用', same[:20], '... → 两 span 同 parent，层级丢失')
+print('正确做法：B 的 parent 应为 A 自己新生成的 span_id')
+PY
+python3 badcase.py
+# 预期：能说清"转发原 header"的问题
+```
+
+## 三、动手 B：头部采样 vs 尾部采样
+
+### 第 1 步：头部采样（一致性哈希）
+
+```bash
+cat > headsample.py <<'PY'
+import os
+
+def keep(trace_id, ratio):
+    # 取前 8 hex 转整数，按比例决定，保证同 trace 一致
+    return (int(trace_id[:8], 16) / 0xFFFFFFFF) < ratio
+
+ids = [os.urandom(16).hex() for _ in range(10000)]
+for ratio in (0.01, 0.1, 0.5):
+    kept = sum(keep(i, ratio) for i in ids)
+    print(f'比例 {ratio:.0%}: 实际 {kept/len(ids):.2%}')
+PY
+python3 headsample.py
+# 预期：实际比例接近设定值
+```
+
+### 第 2 步：尾部采样（保留慢与错）
+
+```bash
+cat > tailsample.py <<'PY'
+import json, random
+
+# 模拟 200 条 trace，每条带 duration 与 error
+traces = []
+for i in range(200):
+    traces.append({'trace_id': f'{i:032x}',
+                    'duration_ms': random.choice([20, 40, 80, 150, 900, 2500]),
+                    'error': random.random() < 0.05})
+
+def tail_keep(t, slow_ms=1000, err_rate=0.02):
+    if t['error']: return True                 # 错误全留
+    if t['duration_ms'] > slow_ms: return True  # 慢全留
+    return random.random() < err_rate           # 其余抽样
+
+kept = [t for t in traces if tail_keep(t)]
+print(f'输入 {len(traces)} → 保留 {len(kept)}（{len(kept)/len(traces):.0%}）')
+print('保留中的慢 trace:', sum(1 for t in kept if t['duration_ms'] > 1000))
+print('保留中的错误 trace:', sum(1 for t in kept if t['error']))
+print('被丢弃的慢 trace:', sum(1 for t in traces if t['duration_ms'] > 1000 and t not in kept))
+PY
+python3 tailsample.py
+# 预期：慢与错 100% 保留，总量可控
+```
+
+| 方案 | 适合 |
+| --- | --- |
+| 头部 1%–10% | 高 QPS、成本敏感 |
+| 尾部（慢+错全留） | 排障导向 |
+| 混合 | 头部粗筛 + 尾部精筛 |
+
+### 第 3 步：Collector 配置（尾部采样）
+
+```bash
+cat > otel-collector.yml <<'YAML'
+receivers:
+  otlp:
+    protocols:
+      grpc: {endpoint: 0.0.0.0:4317}
+      http: {endpoint: 0.0.0.0:4318}
+processors:
+  batch: {timeout: 5s, send_batch_size: 1024}
+  memory_limiter: {check_interval: 1s, limit_percentage: 75}
+  tail_sampling:
+    decision_wait: 10s
+    policies:
+      - name: errors
+        type: status_code
+        status_code: {status_codes: [ERROR]}
+      - name: slow
+        type: latency
+        latency: {threshold_ms: 1000}
+      - name: baseline
+        type: probabilistic
+        probabilistic: {sampling_percentage: 2}
+exporters:
+  otlphttp:
+    endpoint: http://tempo:4318
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, tail_sampling, batch]
+      exporters: [otlphttp]
+YAML
+cat otel-collector.yml
+# 预期：先限流、再尾采样、再批处理
+```
+
+## 四、动手 C：接入清单与排错
+
+### 第 1 步：接入六件事
+
+| 步骤 | 内容 | 常见遗漏 |
+| --- | --- | --- |
+| 1 资源属性 | service.name/env/version | 没 version 无法对比发布 |
+| 2 自动埋点 | HTTP/DB/Redis | 只埋入口 |
+| 3 手动埋点 | 业务关键步骤 | 全部自动，业务黑盒 |
+| 4 传播 | W3C traceparent | MQ 断链 |
+| 5 采样 | 头部或尾部 | 采样不一致 |
+| 6 导出 | OTLP + 重试 | 同步阻塞主流程 |
+
+```bash
+cat > checklist.md <<'MD'
+- [ ] service.name / service.version / deployment.environment 已设置
+- [ ] HTTP 客户端与服务端都注入 traceparent
+- [ ] 数据库调用有 span（含语句模板，不含参数值）
+- [ ] 异步消息带 trace 上下文
+- [ ] 采样策略文档化（比例/规则）
+- [ ] 导出异步 + 失败不阻塞业务
+- [ ] 与日志打通：日志里打印 trace_id
+MD
+cat checklist.md
+# 预期：七项可直接对号
+```
+
+### 第 2 步：OTel SDK 最小示例（可选）
+
+```bash
+python3 -m pip install -q opentelemetry-sdk opentelemetry-exporter-otlp 2>/dev/null \
+  && echo "SDK 就绪" || echo "装不上就跳过（不影响本章结论）"
+python3 - <<'PY' 2>/dev/null || echo "跳过 SDK 示例"
 from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor
+from opentelemetry.sdk.resources import Resource
 
-tracer = trace.get_tracer("demo")
-with tracer.start_as_current_span("order-create"):
-    # 业务逻辑
-    pass
-# 预期：该操作成为链路上一个 span，记录耗时与状态
+provider = TracerProvider(resource=Resource.create({'service.name': 'demo'}))
+provider.add_span_processor(SimpleSpanProcessor(ConsoleSpanExporter()))
+trace.set_tracer_provider(provider)
+t = trace.get_tracer('demo')
+with t.start_as_current_span('handle') as s:
+    with t.start_as_current_span('db.query'):
+        pass
+print('已导出两个 span（父子关系）')
+PY
+# 预期：打印 span JSON，parent_span_id 指向 handle
 ```
 
-5. 验证上下文串联：
+### 第 3 步：排错四问
+
+| 现象 | 先问 |
+| --- | --- |
+| 只有入口 span | 客户端是否注入 header |
+| trace 断在 MQ | 消息是否带 header |
+| 采样后 trace 不全 | 是否按 span 随机 |
+| 后端收不到 | Collector 是否 4317 通、exporter 报错 |
 
 ```bash
-# 发起一次跨两个服务的请求，在后端查 trace ID 是否一致
-# 预期：上下游 span 挂在同一 trace 下；上下文丢失会出现孤立新链
+echo "排错顺序：应用 → Collector（/metrics 看 refused）→ 后端 → 存储/保留"
+# 预期：打印排错链路
 ```
 
-## 三、判据表
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 下游 span 不在同一链路 | 上下文头部未透传 | 核对 traceparent 是否随请求传递 |
-| 只看到孤立 span | 父子关系未建立 | 检查上下文恢复与 span 挂载 |
-| 问题链路没被采到 | 头部采样率过低 | 错误慢请求提高采样率或改尾部采样 |
-| 导出无数据 | Exporter 端点或处理器问题 | 核对导出端点、网络与批量处理器状态 |
-| span 缺业务信息 | 未加自定义属性 | 在关键步骤补充操作名与属性 |
-| 追踪数据量过大 | 采样率过高或埋点过细 | 调整采样策略，裁剪低价值 span |
-| 自动埋点未生效 | instrumentation 未挂上 | 核对对应框架埋点包与初始化顺序 |
-| 属性含敏感信息 | 埋点写入了凭证等字段 | 清理敏感字段，只保留必要属性 |
+| 树变平 | 转发原 header | parent_id |
+| 断链 | 缺传播 | 中间件配置 |
+| 采样率不对 | 两处采样叠加 | 头部 + 尾部比例 |
+| Collector 内存涨 | 缺 memory_limiter | 处理器顺序 |
+| 追踪拖慢请求 | 同步导出 | 批处理 + 队列 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **不透传上下文导致链路断裂**
-   现象：下游服务 span 自成新链，拼不到上游。
-   原因：traceparent 等上下文未随请求传递。
-   怎么避免：HTTP 与消息通道都携带并恢复上下文，验证 trace ID 一致。
+1. **只做自动埋点**
+   现象：业务步骤是黑盒。
+   怎么避免：关键业务手动 span。
 
-2. **只装 SDK 不配导出**
-   现象：本地生成 span 但后端看不到数据。
-   原因：缺 Exporter 或端点配置。
-   怎么避免：配齐 SDK、埋点、导出三层，先验证数据能上报。
+2. **采样在两处各做一次**
+   现象：实际 0.1% 而不是 10%。
+   怎么避免：只在一处采样。
 
-3. **采样一刀切漏掉问题链**
-   现象：出问题的请求没被记录。
-   原因：头部采样率低，错误链未被采中。
-   怎么避免：错误与慢请求提高采样，必要时用尾部采样按结果保留。
+3. **span 里放 SQL 参数**
+   现象：泄露数据 + 存储爆。
+   怎么避免：只放语句模板。
 
-4. **埋点堆满无用字段**
-   现象：span 属性繁多却看不出关键信息。
-   原因：未按排查需要选属性。
-   怎么避免：先打通链路，再补操作名、接口与错误标记等必要属性。
+4. **Collector 无限缓冲**
+   现象：OOM。
+   怎么避免：memory_limiter 前置。
 
-5. **自动埋点未生效**
-   现象：框架调用没有自动 span。
-   原因：instrumentation 包缺失或初始化顺序错。
-   怎么避免：核对对应框架埋点包，在请求处理前完成初始化。
+5. **不打通日志**
+   现象：有 trace 但看不到日志。
+   怎么避免：日志打 trace_id。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 说得出 trace、span 与上下文的关系
-[ ] 理解父子 span 如何连成调用树
-[ ] 认得 OpenTelemetry SDK、Instrumentation、Exporter 三层
-[ ] 知道 traceparent 头部跨服务传递上下文
-[ ] 能说清头部采样与尾部采样的取舍
-[ ] 理解错误慢请求可单独提高采样率
-[ ] 会初始化 TracerProvider 与批量导出处理器
-[ ] 会用自动埋点覆盖框架与库调用
-[ ] 会手动为业务步骤加 span 与属性
-[ ] 有练习目录，敢接起一条跨服务链路并验证 trace 串联
-```
+**要点**
+
+- OTel 三层：API/SDK/Collector，换后端不改代码；
+- traceparent 四位：version-trace-parent-flags；
+- 转发原 header 会让树变平；
+- 头部采样省成本，尾部采样保关键；
+- 接入看七项清单。
+
+**练习**
+
+1. 给 `svca.py` 加一个"下游超时"的分支，观察 trace 是否仍完整。
+2. 把 `headsample.py` 比例改成 0.001，看实际精度。
+3. 给 `tailsample.py` 加"慢且带特定属性"的规则。
+4. 用 OTel SDK 加一个业务 span 并标注 order_id。
+5. 写出你系统里 trace 断链最可能的三处位置。

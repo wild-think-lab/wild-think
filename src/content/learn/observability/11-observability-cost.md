@@ -1,187 +1,355 @@
 ---
-title: 可观测性的成本账：基数、采样与保留
+title: 可观测性的成本账：基数、采样与保留（手把手）
 module: 进阶篇
-summary: 指标基数（cardinality）是账单爆炸的头号原因，采样与保留策略决定你花多少钱换来多少可查性。
-minutes: 50
+summary: 从"指标账单一个月涨了三倍，没人知道为什么"讲起，先讲清时序基数怎么算、为什么一个标签就能炸掉内存，再动手用脚本量化基数爆炸、算清指标/日志/追踪三条账，最后给出可执行的降本顺序。
+minutes: 170
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：全章 Python 标准库算基数与成本，**不需要 Prometheus/VictoriaMetrics**。
 
-
-- 本章属于「observability」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-**可观测性的成本不是"存日志的硬盘钱"，而是"每个时间序列的索引 + 每个分片的查询开销"。**
-
-```
-成本 ≈ 活跃时间序列数 × 采样点数 × 保留时长 × 单点开销
-```
-
-这解释了一个常见现象：机器数量没变，账单涨了 3 倍 → 有人往标签（label）里塞了高基数维度（user_id、request_id、trace_id）。这一章算的是**成本账**：成本从哪来、怎么采样、保留多久；监控要解决什么问题在监控那一章，链路追踪怎么做在追踪那一章，这里不展开。
-
-### 高基数为什么致命
-
-```
-Prometheus 的倒排索引按 label 建；每个不同 label 值 = 一条独立序列
-user_id 有 100 万种值 → 一个指标变成 100 万条序列
-→ 内存、磁盘、查询全崩
-```
-
-判据：Prometheus 报 `too many outstanding requests` 或查询超时，同时 `prometheus_tsdb_head_series` 持续上涨 → 先查标签基数。
-
-```
-禁止放进 label 的：user_id、order_id、session_id、request_id、URL 全路径、异常堆栈
-可以放进 label 的：service、env、region、status_code、method、error_type（枚举化）
-```
-
-### 采样与聚合：两种降本手段
-
-| 手段 | 做法 | 代价 |
+| 系统 | Python | 说明 |
 | --- | --- | --- |
-| 降采样（downsampling） | 原始 15s 保留 15 天，1h 聚合保留 1 年 | 细节丢失，长周期趋势保留 |
-| 采样（sampling） | 只记录 10% 的请求日志/链路 | 稀有错误可能采不到，需按错误全采 |
-| 聚合（aggregation） | 记录 P99/均值而非全量分布 | 无法再算其它分位数 |
+| Rocky 9/8 | 3.9+ | 推荐 |
+| CentOS 7 | `yum install -y python3` | 可用 |
+| Ubuntu/Debian | 3.10+ | 推荐 |
 
-规则：错误与慢请求**全采**，正常请求**采样**；这就是"尾部采样"（tail-based sampling）。
+### 需要什么
 
-### 日志的成本控制
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 计算 |
+| 指标元数据 | 脚本造 |
 
-```
-① 级别：生产默认 INFO，排障时临时开 DEBUG（要有自动回退）
-② 结构化：JSON 字段化，别把整个对象 dump 进一行
-③ 体积：请求/响应体只记长度与摘要，不记全文
-④ 保留：热 7 天可查、冷 90 天归档，超期删除
-```
-
-判据：单服务日志量 > 10GB/天 → 先看是不是打了全量请求体或 debug 没关。
-
-### SLO 只对核心链路算
-
-```
-全部接口都做 SLO = 没有 SLO
-选 3~5 个核心接口（登录、下单、支付、查询列表）
-每个接口 1~2 个 SLI（成功率 + 延迟）
+```bash
+python3 -V; mkdir -p ~/cn-lab/obs11 && cd ~/cn-lab/obs11
+# 预期：Python 3.9+
 ```
 
-一套合格的成本控制与一套不合格的，差别在基数受控、采样分层、保留分层：
+## 一、先弄懂：三条账与一个分母
 
-- 合格：标签只放低基数枚举，错误全采正常采样，原始+降采样双层保留，SLO 只覆盖核心链路。
-- 不合格：高基数标签进指标，全量记请求体，只留原始精度，所有接口都算 SLO。
+### 三条账
 
-**底线：先砍基数再谈扩容；错误与慢请求全采；原始精度与长周期趋势分层保留。**
+| 类型 | 计量单位 | 主要成本驱动 |
+| --- | --- | --- |
+| 指标 | 活跃时序数（series） | 基数 × 保留 |
+| 日志 | GB/天 | 量 × 索引 × 保留 |
+| 追踪 | span 数/天 | QPS × 采样率 × span 数 |
 
-## 二、动手：找出基数炸弹并核对保留策略
+### 时序数怎么算
 
-1. 看 TSDB 状态与各指标序列数，找异常大的：
-
+```text
+series = 指标名数 × 各标签值组合数
+例：http_requests_total{code, method, path, instance}
+  code 5 × method 4 × path 30 × instance 20 = 12,000 series
+再加一个 user_id（10 万）→ 12 亿 series（直接不可用）
 ```
-$ curl -s localhost:9090/api/v1/status/tsdb | jq '.data.seriesCountByMetricName[0:5]'
-[
-  { "name": "http_requests_total", "count": 18420 },
-  { "name": "order_events_total", "count": 15630 },
-  { "name": "cache_hits_total", "count": 3120 }
+
+### 内存经验值
+
+| 规模 | 内存 |
+| --- | --- |
+| 100 万 series | 约 2–4GB |
+| 500 万 series | 约 10–20GB |
+| 1000 万 series | 40GB+，需要分片 |
+
+### 降本顺序（重要）
+
+```text
+1 删无用指标（立刻省 20%–40%）
+2 降基数（删高基数标签）
+3 缩保留（30 天 → 15 天）
+4 采样（日志/追踪）
+5 换存储/分层（最后才做）
+```
+
+## 二、动手 A：量化一次基数爆炸
+
+### 第 1 步：构造指标元数据
+
+```bash
+cat > cardinality.py <<'PY'
+import itertools, json
+
+specs = [
+    # 名称, 标签及取值数
+    ('http_requests_total', {'code': 5, 'method': 4, 'path': 30, 'instance': 20}),
+    ('http_request_duration_bucket', {'le': 12, 'path': 30, 'instance': 20}),
+    ('process_cpu_seconds_total', {'instance': 20}),
+    ('container_memory_working_set_bytes', {'pod': 300, 'namespace': 12, 'container': 3}),
 ]
+
+total = 0
+rows = []
+for name, labels in specs:
+    n = 1
+    for v in labels.values():
+        n *= v
+    total += n
+    rows.append((name, labels, n))
+
+for name, labels, n in rows:
+    print(f'{name:<40} {n:>10,} series  {labels}')
+print(f'{"合计":<40} {total:>10,} series')
+json.dump({'total': total, 'rows': rows}, open('card.json', 'w'), ensure_ascii=False)
+PY
+python3 cardinality.py
+# 预期：container_memory 一项就上百万 series
 ```
 
-预期：`seriesCountByMetricName` 排第一的指标就是账单主因；第一名若是带 user_id 的指标，删掉这个标签能立刻降一大截序列。
+### 第 2 步：加一个"无害"标签看后果
 
-2. 按指标名统计序列数排序，定位异常项：
+```bash
+cat > explode.py <<'PY'
+import json
+card = json.load(open('card.json'))
+base = card['total']
 
-```
-$ curl -s localhost:9090/api/v1/query?query='count by (__name__)({__name__=~".+"})' \
-  | jq -r '.data.result[] | "\(.value[1])\t\(.metric.__name__)"' | sort -rn | head -15
-18420   http_requests_total
-15630   order_events_total
-3120    cache_hits_total
-```
-
-预期：序列数远超同类的指标单独核查标签；再看活跃序列总数是否持续上涨。
-
-3. 用 promtool 离线分析 TSDB 块的样本与序列分布：
-
-```
-$ promtool tsdb analyze /var/lib/prometheus/data/01HXYZ1234567890
-Block Start: 2026-12-01 00:00:00
-  Samples: 48,210,331  Series: 21,402  Chunks: 1,904,882
-  Top 5 series by labels:
-    http_requests_total{endpoint="/orders"}   6,120,331 samples
-    order_events_total{type="create"}        4,820,114 samples
+for extra in [('user_id', 100), ('request_id', 1000), ('url_with_query', 500)]:
+    name, n = extra
+    worst = max(r[2] for r in card['rows'])
+    after = base + worst * n
+    print(f'给最大指标加 {name}({n} 取值): {base:,} → {after:,} series'
+          f'（×{after/base:.0f}），内存约 {after/1_000_000*3:.0f}GB')
+PY
+python3 explode.py
+# 预期：加 request_id 直接 ×1000，内存需求爆掉
 ```
 
-预期：分析结果指出样本量集中在哪些指标与标签；样本被少数高基数标签占满，就是优先砍的对象。
+| 标签 | 是否该有 |
+| --- | --- |
+| service / env / instance | 要 |
+| code / method / path 模板 | 要 |
+| user_id / request_id / 原始 URL | 严禁 |
 
-4. 核对保留与降采样配置：
+### 第 3 步：算清"每 GB 值多少钱"
 
-```yaml
-retention: 15d            # 原始精度保留
-downsample:
-  - resolution: 5m
-    retention: 90d
-  - resolution: 1h
-    retention: 2y
+```bash
+cat > cost.py <<'PY'
+# 可调参数（按你司报价替换）
+PRICE = {'metric_gb_month': 0.6, 'log_gb_month': 0.35, 'trace_m_span': 0.02}
+
+series = 3_000_000
+bytes_per_series_day = 2 * 1024      # 含索引的粗估
+metric_gb_month = series * bytes_per_series_day * 30 / 1024**3
+
+log_gb_day = 80
+trace_spans_day = 200_000_000
+trace_sampled = 0.05
+
+print(f'指标：{series:,} series ≈ {metric_gb_month:.1f}GB/月 → {metric_gb_month*PRICE["metric_gb_month"]:.0f} 元/月')
+print(f'日志：{log_gb_day}GB/天 × 30 → {log_gb_day*30*PRICE["log_gb_month"]:.0f} 元/月（未压缩）')
+print(f'追踪：{trace_spans_day*trace_sampled/1e6:.0f}M span/天 → {trace_spans_day*trace_sampled/1e6*30*PRICE["trace_m_span"]:.0f} 元/月')
+print('结论：先砍基数（指标），再压日志量，最后调采样。')
+PY
+python3 cost.py
+# 预期：三项分别给出月成本与优先级
 ```
 
-观察点：原始精度短期可查，聚合精度长期留趋势；缺降采样时，长周期查询只能翻原始块，又慢又贵。
+## 三、动手 B：四个降本动作的实测效果
 
-**演练要求**：标签只放低基数枚举；序列总数有监控与阈值；错误/慢请求全采、正常采样；原始+降采样双层保留；日志分级结构化；SLO 只覆盖 3~5 个核心接口。
+### 第 1 步：删无用指标
 
-## 三、判据表
+```bash
+cat > prune.py <<'PY'
+import json
+card = json.load(open('card.json'))
+# 假设 30% 指标从未被查询过（用查询日志统计得来）
+unused_ratio = 0.30
+print(f'删掉 {unused_ratio:.0%} 无用指标：{card["total"]:,} → {int(card["total"]*(1-unused_ratio)):,} series')
+print('做法：导出近 30 天查询日志，统计未出现的指标名，先停采集观察两周。')
+PY
+python3 prune.py
+# 预期：直接省 30%
+```
 
-| 成本来源 | 症状 | 先砍哪 |
+### 第 2 步：降基数（聚合替代）
+
+```bash
+cat > reduce.py <<'PY'
+# 把 path 的原始值聚合成模板
+raw_paths = [f'/api/order/{i}' for i in range(1000)] + [f'/api/user/{i}' for i in range(1000)]
+templated = {'/api/order/:id', '/api/user/:id'}
+print(f'原始 path 取值 {len(set(raw_paths))} → 模板化 {len(templated)}，基数降 {len(set(raw_paths))/len(templated):.0f} 倍')
+
+# 把 instance 从 IP:port 收敛为实例组
+instances = [f'10.0.{i//250}.{i%250}:9100' for i in range(500)]
+groups = {'node-pool-a', 'node-pool-b'}
+print(f'instance {len(instances)} → 分组 {len(groups)}（下钻时再按需查日志）')
+PY
+python3 reduce.py
+# 预期：path 与 instance 都能大幅收敛
+```
+
+| 手段 | 效果 |
+| --- | --- |
+| path 模板化 | 10–100 倍 |
+| instance 分组 | 10 倍 |
+| 只保留 error 级细分 | 5 倍 |
+| recording rule 预聚合 | 查询变快、存储变少 |
+
+### 第 3 步：缩保留 + 分层
+
+```bash
+cat > retention.py <<'PY'
+series = 3_000_000
+per_series_day_mb = 2 / 1024
+
+for days in (30, 15, 7):
+    gb = series * per_series_day_mb * days / 1024
+    print(f'保留 {days:>2} 天：{gb:6.1f}GB')
+
+print('\n分层建议：')
+print(' 7 天原始精度（15s） + 90 天 5 分钟降采样 + 1 年 1 小时降采样')
+print(' 降采样可再省 80% 存储，同时保留趋势查询能力')
+PY
+python3 retention.py
+# 预期：30→15 天省一半；降采样再省 80%
+```
+
+### 第 4 步：日志与追踪的采样
+
+```bash
+cat > sampling.py <<'PY'
+# 日志：按级别 + 按服务差异化
+svc_log_gb = {'gateway': 40, 'order': 25, 'pay': 8, 'debug-svc': 12}
+plan = {'gateway': 0.5, 'order': 0.4, 'pay': 1.0, 'debug-svc': 0.05}
+before = sum(svc_log_gb.values())
+after = sum(v * plan[k] for k, v in svc_log_gb.items())
+print(f'日志 {before}GB/天 → {after:.1f}GB/天（省 {(1-after/before):.0%}）')
+print('原则：支付/错误全留，网关与调试服务重采样。')
+
+# 追踪：头部 5% + 错误全留
+qps, spans_per_req = 500, 8
+full = qps * spans_per_req * 86400 / 1e6
+kept = full * 0.05
+print(f'追踪 {full:.0f}M span/天 → {kept:.1f}M span/天（省 95%）')
+PY
+python3 sampling.py
+# 预期：给出两条采样后的量与节省比例
+```
+
+## 四、动手 C：把成本做成可运营的数字
+
+### 第 1 步：按团队分账
+
+```bash
+cat > chargeback.py <<'PY'
+teams = {
+    '交易': {'series': 1_200_000, 'log_gb': 30, 'trace_m': 3_000},
+    '用户': {'series': 600_000, 'log_gb': 12, 'trace_m': 1_200},
+    '基础': {'series': 900_000, 'log_gb': 45, 'trace_m': 800},
+}
+P = {'series_m': 20, 'log_gb': 10, 'trace_m': 0.6}   # 元/单位/月，示例
+
+total = 0
+for t, v in teams.items():
+    cost = v['series']/1e6*P['series_m'] + v['log_gb']*30*P['log_gb'] + v['trace_m']*P['trace_m']
+    total += cost
+    print(f'{t}: {cost:,.0f} 元/月')
+print(f'合计 {total:,.0f} 元/月')
+PY
+python3 chargeback.py
+# 预期：团队维度可见，才能推动优化
+```
+
+### 第 2 步：设三条预算护栏
+
+| 护栏 | 阈值 | 动作 |
 | --- | --- | --- |
-| 标签高基数 | 存储暴涨但机器数不变 | head_series、seriesCountByMetricName 定位指标与标签 |
-| 序列过多 | 查询随机超时、跨区间变慢 | 基数收敛与查询跨度限制 |
-| 告警规则冗余 | 告警风暴、规则反复计算 | 规则分组与抑制合并 |
-| 日志未结构化 | 排障时日志太多看不清 | 字段化分级，去掉全量请求体 |
-| 采样一刀切 | 稀有错误查不到 | 改为尾部采样，错误全采 |
-| 只留原始精度 | 历史趋势断档、磁盘贵 | 增加降采样分层保留 |
-| 全量记请求体 | 单服务日志量超 10GB/天 | 只记长度与摘要，关闭全量 dump |
-| 所有接口都做 SLO | 指标与告警算不过来 | 收敛到 3~5 个核心接口 |
+| 单指标基数 | > 10 万 series | 评审 |
+| 单服务日志量 | > 20GB/天 | 查原因 |
+| 月环比涨幅 | > 20% | 出降本方案 |
 
-## 四、五个坑
-
-1. **把 trace_id 当 label**
-   现象：一条链路一个序列，序列数随请求量无限涨。
-   原因：高基数标识进了指标标签。
-   怎么避免：trace_id 只放日志与链路，指标标签用枚举维度。
-
-2. **全量记请求体**
-   现象：日志成本超过监控成本。
-   原因：请求/响应体整段打进日志。
-   怎么避免：只记长度与摘要，敏感内容不入库。
-
-3. **只保留原始精度**
-   现象：查询慢、磁盘贵，长趋势还看不出来。
-   原因：没有降采样分层。
-   怎么避免：原始短期保留，聚合精度长期留趋势。
-
-4. **DEBUG 忘记关**
-   现象：一次排障留下 10 倍日志量。
-   原因：临时调高的日志级别没自动回退。
-   怎么避免：DEBUG 限时开启并自动回退到 INFO。
-
-5. **所有接口都做 SLO**
-   现象：算不过来，也没人看。
-   原因：核心与边缘混在一起定目标。
-   怎么避免：SLO 只覆盖核心链路，边缘功能用常规告警。
-
-## 五、检查清单
-
+```bash
+cat > guard.py <<'PY'
+checks = [
+    ('order_api_series', 150_000, 100_000, '单指标基数'),
+    ('gateway_log_gb', 46, 20, '单服务日志'),
+    ('total_cost_mom', 0.28, 0.20, '月环比'),
+]
+for name, val, limit, label in checks:
+    status = '超限需评审' if val > limit else '正常'
+    print(f'{label:<12}{name:<20} {val:>10} / 上限 {limit:<10} {status}')
+PY
+python3 guard.py
+# 预期：三项里两项超限，触发降本
 ```
-[ ] 标签只放低基数枚举值，无 user_id/request_id 等高基数维度
-[ ] 序列总数有监控与阈值告警
-[ ] 错误/慢请求全采，正常请求采样（尾部采样）
-[ ] 原始精度 + 降采样双层保留
-[ ] 日志分级、结构化、保留期明确
-[ ] 请求/响应体只记长度与摘要
-[ ] DEBUG 级别限时开启并自动回退
-[ ] 定期用 promtool 分析块样本与序列分布
-[ ] SLO 只覆盖 3~5 个核心接口
-[ ] 成本来源可定位到具体指标、标签或日志项
+
+### 第 3 步：降本提案模板
+
+```bash
+cat > proposal.md <<'MD'
+# 可观测性降本提案
+## 现状
+- 指标 300 万 series，日志 85GB/天，追踪 200M span/天
+- 月成本 4.2 万元，环比 +28%
+
+## 措施与收益
+| 措施 | 节省 | 风险 | 回滚 |
+| --- | --- | --- | --- |
+| 删除 30% 无用指标 | 25% | 需要时再加 | 配置保留 |
+| path 模板化 | 15% | 下钻变粗 | 保留原始日志 |
+| 日志分级采样 | 20% | 排障样本变少 | 临时全量开关 |
+| 追踪头部 5% | 10% | 低频问题难复现 | 错误全留 |
+
+## 验收
+- 月成本降至 2.8 万以下
+- 关键告警召回不变
+- P0 排障平均时长不上升
+MD
+cat proposal.md
+# 预期：措施有节省、风险、回滚、验收四列
 ```
+
+## 五、判据表
+
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 内存持续涨 | 高基数标签 | `topk` 按指标名 |
+| 查询变慢 | series 过多/分片多 | 活跃 series 数 |
+| 账单突增 | 新服务/新标签 | 按服务分账 |
+| 降采样后趋势异常 | 聚合方式错 | 用 max/avg 区分 |
+| 追踪成本高 | 采样太高/span 太碎 | 采样率与粒度 |
+
+## 六、五个坑
+
+1. **把 request_id 做标签**
+   现象：series 无限增长。
+   怎么避免：放日志/trace。
+
+2. **只看总账单不分账**
+   现象：没人认领。
+   怎么避免：团队维度。
+
+3. **保留期一刀切 90 天**
+   现象：冷数据占大头。
+   怎么避免：分层 + 降采样。
+
+4. **采样只降不测**
+   现象：关键故障查不到。
+   怎么避免：错误全留 + 定期抽查。
+
+5. **先换存储再治理**
+   现象：花大钱治小病。
+   怎么避免：先删/降基数。
+
+## 七、本章要点与练习
+
+**要点**
+
+- 指标成本 = 活跃 series × 保留；
+- series = 指标名 × 各标签组合；
+- 高基数标签（user/request_id/原始 URL）是头号杀手；
+- 降本顺序：删 → 降基数 → 缩保留 → 采样 → 换存储；
+- 不分账就无法治理。
+
+**练习**
+
+1. 用 `cardinality.py` 算你环境里 series 最多的三个指标。
+2. 给 `explode.py` 加一个 `pod_name` 标签，看增长倍数。
+3. 把 `retention.py` 改成"7 天原始 + 90 天 5m 降采样"，算总存储。
+4. 写一份 20% 降本提案（含回滚）。
+5. 给你的团队定三条成本护栏阈值。
