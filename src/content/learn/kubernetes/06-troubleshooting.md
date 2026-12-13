@@ -59,7 +59,7 @@ kubectl get ns ts
 
 ## 二、动手 A：Pending 类（调度不上去）
 
-### 故障 1：资源请求过大
+### 第 1 步：故障 1 —— 资源请求过大
 
 ```bash
 kubectl -n ts apply -f - <<'EOF'
@@ -87,7 +87,7 @@ kubectl describe node | grep -A6 "Allocated resources"
 
 **修好**：把 requests 降到合理值，Pod 会自动被调度。
 
-### 故障 2：节点污点
+### 第 2 步：故障 2 —— 节点污点
 
 ```bash
 NODE=$(kubectl get nodes -o name | head -1 | cut -d/ -f2)
@@ -103,7 +103,7 @@ kubectl taint node "$NODE" demo=dirty:NoSchedule-
 
 **容忍写法**：`tolerations: [{key: demo, operator: Equal, value: dirty, effect: NoSchedule}]`。
 
-### 故障 3：PVC 不存在
+### 第 3 步：故障 3 —— PVC 不存在
 
 ```bash
 kubectl -n ts apply -f - <<'EOF'
@@ -124,7 +124,7 @@ kubectl -n ts get pvc
 
 ## 三、动手 B：镜像类
 
-### 故障 4：tag 不存在
+### 第 4 步：故障 4 —— tag 不存在
 
 ```bash
 kubectl -n ts run p-img --image=nginx:no-such-tag
@@ -135,7 +135,7 @@ kubectl -n ts describe pod p-img | grep -A2 "Failed to pull" | head -4
 # 预期：manifest unknown
 ```
 
-### 故障 5：私仓无凭据
+### 第 5 步：故障 5 —— 私仓无凭据
 
 ```bash
 kubectl -n ts create secret docker-registry demo-reg \
@@ -168,7 +168,7 @@ kubectl -n ts describe pod p-priv | grep -A3 "Failed to pull" | head -5
 
 ## 四、动手 C：CrashLoop 与 NotReady
 
-### 故障 6：应用自身退出
+### 第 6 步：故障 6 —— 应用自身退出
 
 ```bash
 kubectl -n ts apply -f - <<'EOF'
@@ -193,7 +193,7 @@ kubectl -n ts get pod p-crash -o jsonpath='{.status.containerStatuses[0].lastSta
 
 **`--previous` 是关键**：容器重启后 `logs` 是新的，上一次的死因只能从 `--previous` 拿。
 
-### 故障 7：命令不存在（127）
+### 第 7 步：故障 7 —— 命令不存在（127）
 
 ```bash
 kubectl -n ts apply -f - <<'EOF'
@@ -211,7 +211,7 @@ kubectl -n ts describe pod p-127 | grep -E "Error|no such file" | head -3
 # 预期：exec: "/app/start.sh": stat /app/start.sh: no such file or directory
 ```
 
-### 故障 8：OOM（137）
+### 第 8 步：故障 8 —— OOM（137）
 
 ```bash
 kubectl -n ts apply -f - <<'EOF'
@@ -231,7 +231,7 @@ kubectl -n ts describe pod p-oom | grep -iE "OOMKilled|Last State" -A2 | head -6
 # 预期：Reason: OOMKilled，Exit Code: 137
 ```
 
-### 故障 9：就绪探针失败（Running 但 0/1）
+### 第 9 步：故障 9 —— 就绪探针失败（Running 但 0/1）
 
 ```bash
 kubectl -n ts apply -f - <<'EOF'
@@ -255,7 +255,7 @@ kubectl -n ts describe pod p-probe | grep -A2 "Readiness probe failed" | head -4
 
 **修法**：改探针路径到真实存在的端点（如 `/`），或给应用加健康端点。
 
-### 故障 10：Service 选不中 Pod
+### 第 10 步：故障 10 —— Service 选不中 Pod
 
 ```bash
 kubectl -n ts apply -f - <<'EOF'
