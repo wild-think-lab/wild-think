@@ -1,189 +1,253 @@
 ---
-title: 第 3 章 · 集群升级不回滚
+title: 集群升级不回滚：版本约束、API 清理与逐台漂移（手把手）
 module: 入门篇
-summary: 版本约束与升级顺序，弃用 API 扫描，etcd 快照，逐台 drain，以及升级后验证清单。
-minutes: 45
+summary: 从"点了一次升级，第二天一半 Pod 起不来"讲起，先讲清版本偏差规则、弃用 API 为什么会让旧清单失效，再动手做一次可回退的升级演练：快照 etcd、扫描弃用 API、逐台 drain、升级后逐项验收。
+minutes: 140
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：kubeadm 集群与 k3s 的升级命令完全不同，下表分开写。**本章可以在 kind 上演练**（不碰你真实集群）。
 
+| 系统 | kubeadm 集群 | k3s |
+| --- | --- | --- |
+| Rocky 9 / Alma 9 | `dnf` 源按小版本升级 kubeadm/kubelet | `curl -sfL https://get.k3s.io \| INSTALL_K3S_VERSION=v1.30.x sh -` |
+| Rocky 8 / Alma 8 | 同上 | 同上 |
+| CentOS 7 | 仅到 k8s 1.21 左右（EOL 限制） | k3s 可用较新版本 |
+| Ubuntu / Debian | `apt-mark hold` 控版本 | 同上 |
 
-- 本章属于「k8s-ops」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
-
-集群升级像给行驶中的列车换发动机：不能把整列车停下来大拆，也不能一节车厢跳到相隔两节的位置；必须先确认路线允许的停靠站，备份好行车记录，先换车头再逐节换车厢，每换完一节确认能跑再换下一节。顺序错了或没留退路，出问题时只能重建集群。集群升级是按版本约束把控制面组件、kubelet 与配套插件逐级升到目标版本的过程；kubeadm 一次只允许升一个小版本，控制面先于 kubelet，工作节点逐台腾空后维护。本章讲版本升级流程与检查清单；证书续期与 etcd 日常运维另有章节，灾难恢复流程不在此重复。
-
-### 版本偏差与跳级约束
-
-版本偏差指 kubelet 版本不得高于 apiserver，跨小版本不允许跳级。kubeadm upgrade plan 先看当前版本与可升级版本，路径必须是相邻小版本，不允许 1.25 直跳 1.27。plan 提示不支持直跳时，先升到中间小版本再继续；节点 kubelet 版本高于 apiserver 时，先把该节点 kubelet 降到匹配范围。
-
-### 升级前的隐患排除与退路
-
-升级失败的代价远高于升级前多花的准备时间。升级前要扫描弃用 API、留存 etcd 快照并验证可读、检查证书有效期、确认关键服务有 PDB、其余节点留有接盘容量。弃用 API 在目标版本被移除或改名，不先改造会导致清单失效；快照保存后必须 status 验证可读，再开始 apply。
-
-### 控制面先于工作节点
-
-控制面先升，全部控制面节点升完再动工作节点；多控制面集群逐台 apply，避免组件版本混杂。工作节点腾空后再维护，业务 Pod 疏散到健康节点；升完 kubelet 必须恢复调度，否则节点一直闲置。先升 kubelet 会让节点版本高于 apiserver，脱离支持范围，顺序不能反。
-
-### 配套插件版本矩阵
-
-CNI、CSI、CoreDNS、metrics-server、Ingress Controller 要跟着目标版本适配。节点 Ready 只代表 kubelet 在线，配套插件不兼容，照样会出现网络不通、卷挂不上。升级前先确认各插件支持的版本范围；CNI 版本必须兼容目标内核与 Kubernetes 版本，CSI 升级后要确认卷挂载仍正常。
-
-### 升级后验证范围
-
-节点 Ready 不代表 DNS、网络、存储与证书正常，这些问题要到业务访问时才暴露。验证要覆盖：节点版本一致且 kubelet 不高于 apiserver，除正常 Pending 的系统组件外无 CrashLoopBackOff，集群内服务名能解析，CNI 插件 Pod 全部 Running，CSI 正常供给，现有 PVC 挂载可读写，证书无过期。
-
-### 回滚边界
-
-Kubernetes 官方不支持原地降级。控制面组件损坏时重装对应 kubeadm/kubelet 包并恢复 /etc/kubernetes 配置；元数据损坏用升级前 etcd 快照按恢复流程回到新 data-dir；工作节点异常逐台修复或重装 kubelet，不影响其余节点。提前知道退路，失败时才不会误操作。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 项目 | 说明 |
 | --- | --- |
-| 版本偏差 | kubelet 不得高于 apiserver，跨小版本不允许跳级 |
-| kubeadm upgrade | 官方升级命令，plan 看路径，apply 执行控制面升级 |
-| 弃用 API | 目标版本被移除或改名的接口，不改造会导致清单失效 |
-| etcd 快照 | 集群全部元数据备份文件，升级失败时作为回滚依据 |
-| drain | 腾空节点业务 Pod 并标记不可调度，维护前必做 |
-| CoreDNS | 集群内服务名解析组件，网络就绪前 Pending 属正常 |
-| CNI | 容器网络插件，版本必须兼容目标内核与 Kubernetes 版本 |
-| CSI | 容器存储接口插件，升级后确认卷挂载仍正常 |
-| 容量余量 | 腾空一台节点后，其余节点接得住其 Pod 的资源空间 |
-
-合格升级与仓促升级的差别在路径确认、准备退路、顺序控制与验证覆盖：
-
-- 合格：plan 确认相邻版本，扫弃用 API，快照验证可读，PDB 与余量核对，控制面先逐台再升节点，验证 DNS 网络存储证书。
-- 不合格：跨版本跳级，无快照直接 apply，控制面与 kubelet 乱升，忽略插件矩阵，只看节点 Ready 就收尾。
-
-**底线：先 plan 确认相邻小版本；弃用 API 先改造；etcd 快照验证可读；控制面先于工作节点逐台 drain 升级；配套插件版本对齐；升级后逐项验证网络存储证书；认清不支持原地降级，退路是快照恢复或组件重装。**
-
-## 二、动手：按清单完成一次可控升级
-
-1. 确认版本偏差与升级路径：
-
-先看当前版本与可升级版本，确认没有跨小版本跳级；kubelet 不能高于 apiserver，顺序反了节点会脱离支持范围。
+| 一个可拆的集群 | kind/k3s 演练，别在生产练手 |
+| etcdctl 或 k3s 快照 | 回退的底牌 |
+| 弃用 API 扫描工具 | `kubectl deprecations` 或 `pluto` |
 
 ```bash
+kubectl version 2>/dev/null | head -3
+kubectl get nodes -o wide
+mkdir -p ~/cn-lab/upgrade && cd ~/cn-lab/upgrade
+# 预期：能看到 server/client 版本与节点
+```
+
+## 一、先弄懂：升级的三条硬规则
+
+### 版本偏差
+
+| 组件 | 允许偏差 |
+| --- | --- |
+| kubelet vs apiserver | 最多落后 3 个小版本 |
+| kubectl vs apiserver | ±1 个小版本 |
+| 控制面组件之间 | 同版本 |
+
+**推论**：不能从 1.24 直接跳 1.30，要一个小版本一个小版本走。
+
+### 弃用 API 是最大的坑
+
+```text
+1.22 移除 extensions/v1beta1 Ingress
+1.25 移除 autoscaling/v2beta1
+1.26 移除 flowcontrol v1beta1
+1.29 移除 flowcontrol v1beta2
+```
+
+| 后果 | 表现 |
+| --- | --- |
+| 旧清单 apply 失败 | `no matches for kind` |
+| 已有对象读不出来 | 控制器报错、Ingress 失效 |
+| Helm release 升级失败 | 渲染出的 apiVersion 不存在 |
+
+### 升级顺序
+
+```text
+etcd 快照 → 控制面（逐个）→ 工作节点（逐台 drain）→ 插件/CRD → 业务验证
+```
+
+## 二、动手 A：升级前的三道检查
+
+### 第 1 步：快照（没有快照不许升级）
+
+```bash
+# k3s
+sudo k3s etcd-snapshot save --name pre-upgrade 2>/dev/null && \
+sudo ls -lh /var/lib/rancher/k3s/server/db/snapshots | tail -3
+# kubeadm + 外部 etcd
+# ETCDCTL_API=3 etcdctl --endpoints=https://127.0.0.1:2379 \
+#   --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+#   --cert=/etc/kubernetes/pki/etcd/server.crt \
+#   --key=/etc/kubernetes/pki/etcd/server.key \
+#   snapshot save /backup/etcd-$(date +%F).db
+echo "快照完成后再往下走"
+# 预期：快照文件存在（大小 > 1MB）
+```
+
+### 第 2 步：扫描弃用 API
+
+```bash
+kubectl get --raw /metrics 2>/dev/null | grep apiserver_requested_deprecated_apis | head -3 || echo "无指标时用下面的清单扫描"
+for api in extensions/v1beta1 networking.k8s.io/v1beta1 autoscaling/v2beta1 autoscaling/v2beta2 policy/v1beta1; do
+  n=$(kubectl get ing,deploy,hpa,pdb -A -o json 2>/dev/null | grep -c "$api" || true)
+  echo "$api 命中: $n"
+done
+kubectl api-resources | grep -E 'ingress|horizontalpodautoscaler|poddisruptionbudget'
+# 预期：能看出是否仍在用旧 apiVersion
+```
+
+### 第 3 步：确认插件兼容
+
+| 组件 | 要查什么 |
+| --- | --- |
+| CNI（Calico/Flannel） | 支持的目标 k8s 版本 |
+| Ingress Controller | 对应版本矩阵 |
+| CSI 存储 | 版本矩阵 |
+| ArgoCD/Operator | 版本矩阵 |
+
+```bash
+kubectl get pods -A | grep -Ei 'calico|flannel|ingress|csi|argocd' | head -6
+# 预期：列出需要核对兼容性的组件
+```
+
+## 三、动手 B：逐台升级（k3s 演练版）
+
+### 第 1 步：升级控制面
+
+```bash
+# k3s 单节点：直接换二进制/版本并重启
+curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=v1.30.4+k3s1 sh - 2>/dev/null || echo "无网时跳过实际安装，只走流程"
+sudo systemctl restart k3s 2>/dev/null || true
 kubectl get nodes
-# 预期：列出节点与版本；记录当前 apiserver 与 kubelet 版本
-kubeadm upgrade plan
-# 预期：列出当前版本、可升级版本与差异；路径必须是相邻小版本
+kubectl version 2>/dev/null | grep Server
+# 预期：Server 版本变成目标版本，节点 Ready
 ```
 
-plan 提示版本不支持直跳，先升到中间小版本再继续；节点 kubelet 版本高于 apiserver 时，先把该节点 kubelet 降到匹配范围。
-
-2. 升级前检查：API、快照、证书、PDB 与容量：
-
-逐项排除会在新版本上炸掉的隐患，并留下可回滚的备份。
+**kubeadm 的关键命令顺序**（了解即可）：
 
 ```bash
-kubectl get ingresses -A -o yaml | grep -i apiVersion
-# 预期：列出所有 Ingress 的 apiVersion；旧 v1beta1 类接口必须先改造
-
-etcdctl snapshot save /backup/etcd.db --endpoints=192.0.2.10:2379
-etcdctl snapshot status /backup/etcd.db
-# 预期：快照文件生成；status 显示哈希与大小，说明文件可读可恢复
-
-kubeadm certs check-expiration
-# 预期：列出各证书有效期；存在 EXPIRED 先续期再升级
-
-cp -a /etc/kubernetes /backup/kubernetes-etc
+# sudo kubeadm upgrade plan
+# sudo kubeadm upgrade apply v1.30.4
+# sudo kubeadm upgrade node           # 每个控制面节点
+# sudo systemctl restart kubelet
 ```
 
-同时核对：关键服务都有 PDB，避免 drain 时被全量驱逐；其余节点 requests 余量接得住被腾空节点的 Pod，没有 DaemonSet 与碎片把空间占死。发现弃用 API 先改造清单并在预发验证；快照 status 报错就重新采集。
-
-3. 升级控制面再逐台维护工作节点：
-
-控制面先升，全部控制面节点升完再动工作节点；多控制面集群逐台 apply。工作节点腾空后再维护，升完 kubelet 必须恢复调度。
+### 第 2 步：逐台 drain 工作节点
 
 ```bash
-kubeadm upgrade apply v1.30.x
-# 预期：控制面组件升级完成；其余控制面节点一次一台，观察 Ready 后继续
-
-kubectl drain node-1 --ignore-daemonsets --delete-emptydir-data
-# 预期：业务 Pod 被疏散；节点标记不可调度，只剩 DaemonSet 管理的 Pod
-apt-get install -y kubelet=1.30.x-* kubeadm=1.30.x-*
-kubeadm upgrade node
-systemctl daemon-reload
-systemctl restart kubelet
-kubectl uncordon node-1
-# 预期：节点重新可调度；版本不高于 apiserver
+NODE=$(kubectl get nodes --no-headers | awk '$3=="Ready"{print $1}' | tail -1)
+kubectl drain "$NODE" --ignore-daemonsets --delete-emptydir-data --timeout=120s
+kubectl get pods -A -o wide | awk -v n="$NODE" '$8==n' | head -3
+# 预期：该节点上业务 Pod 已迁移（DaemonSet 与本地存储 Pod 例外）
 ```
 
-apply 中途失败先看输出最后一条错误；drain 卡在 evicting pod 先查 PDB 是否阻断；升级后节点 NotReady，登节点看 kubelet 日志与运行时状态。
-
-4. 升级后验证与回滚边界：
-
-节点 Ready 只代表 kubelet 在线，网络解析、CNI 连通、卷挂载与证书都要单独验。官方不支持原地降级，提前认清退路。
-
 ```bash
+# 升级节点组件后恢复调度
+kubectl uncordon "$NODE"
 kubectl get nodes
-# 预期：全部 Ready，版本一致且 kubelet 不高于 apiserver
-kubectl get pods -A | grep -v Running
-# 预期：除正常 Pending 系统组件外，没有 CrashLoopBackOff 或 ImagePullBackOff
-kubectl run net --image=registry.example.com/netshoot --rm -it -- sh -c "nslookup kubernetes.default"
-# 预期：集群内服务名能解析；解析失败先查 CoreDNS 与 CNI
+# 预期：节点回到 Ready/SchedulingDisabled 消失
 ```
 
-再确认 CNI 插件 Pod 全部 Running，CSI 插件正常供给，现有 PVC 挂载可读写，证书检查无过期。控制面组件损坏重装对应包并恢复配置目录；元数据损坏用快照恢复；工作节点异常逐台修复。
+### 第 3 步：验证"业务没受影响"
 
-## 三、判据表
+| 验证项 | 命令 | 判据 |
+| --- | --- | --- |
+| 节点 | `get nodes` | 全部 Ready，版本一致 |
+| 系统 Pod | `get pods -n kube-system` | 全 Running |
+| 业务 | `get pods -A` | 无 CrashLoop |
+| 入口 | `curl` 域名 | 200 |
+| 存储 | 挂载一个 PVC 写文件 | 可读写 |
+| 调度 | 起一个新 Pod | 能调度 |
+
+```bash
+kubectl run smoke --image=nginx:1.27-alpine --restart=Never
+kubectl wait --for=condition=Ready pod/smoke --timeout=120s
+kubectl delete pod smoke
+# 预期：新 Pod 能正常调度启动
+```
+
+## 四、动手 C：升级失败怎么退
+
+### 第 1 步：判断"能退"还是"只能修"
+
+| 情况 | 处置 |
+| --- | --- |
+| 控制面起不来但 etcd 正常 | 回退二进制 + 恢复快照 |
+| etcd 数据损坏 | 从快照恢复 |
+| 业务 Pod 起不来（API 弃用） | 改清单，不回退集群 |
+| 单节点升级后不 Ready | 先看 kubelet 日志，再决定 |
+
+### 第 2 步：看日志定位
+
+```bash
+sudo journalctl -u k3s -n 60 --no-pager | grep -Ei 'error|fail' | tail -8
+sudo journalctl -u kubelet -n 40 --no-pager 2>/dev/null | tail -8
+# 预期：能看到具体报错（证书、端口、CRI、版本偏差）
+```
+
+### 第 3 步：恢复快照（k3s）
+
+```bash
+# 停止服务 → 恢复 → 启动
+# sudo systemctl stop k3s
+# sudo k3s server --cluster-reset --cluster-reset-restore-path=/var/lib/rancher/k3s/server/db/snapshots/pre-upgrade
+# sudo systemctl start k3s
+echo "恢复命令已注释，演练时按需执行（会覆盖当前状态）"
+# 预期：知道命令与顺序即可
+```
+
+| 备份项 | 频率 |
+| --- | --- |
+| etcd 快照 | 每日 + 升级前 |
+| 证书目录 | 变更前 |
+| CRD/清单仓库 | 已有 Git |
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| plan 提示版本不允许跳级 | 当前与目标跨了小版本 | 按相邻小版本顺序先升中间版本 |
-| 升级后旧清单报 404 或接口不存在 | 用到目标版本已移除的弃用 API | 对照目标版本 API 清单改造对应资源 |
-| drain 一直卡在 evicting pod | PDB 阻断驱逐，或副本无处可去 | describe pdb；核对其余节点容量 |
-| 工作节点 NotReady，kubelet 起不来 | kubelet 版本与运行时或配置不匹配 | journalctl -u kubelet；核对版本与 cgroup 驱动 |
-| 集群内服务名解析超时 | CoreDNS 未就绪或 CNI 异常 | 查 kube-system 中 CoreDNS Pod 与日志 |
-| 现有 PVC 挂载失败 | CSI 插件版本不兼容或会话残留 | 查 CSI Pod 状态；按卷问题排查流程定位 |
-| 握手报 x509 证书错误 | 证书过期或节点时钟漂移 | check-expiration；校准节点时间 |
+| 升级后 Ingress 全 404 | 旧 apiVersion 对象读不出 | 控制器日志 + `api-resources` |
+| kubelet 起不来 | 版本偏差 > 3 | `journalctl -u kubelet` |
+| 节点 NotReady | CNI 未就绪 | `get pods -n kube-system` |
+| drain 卡住 | PDB/本地存储 | `get pdb` + Pod 的 emptyDir |
+| 升级后调度失败 | 节点污点未清 | `describe node` Taints |
+| 证书过期报错 | 升级跨度过大 | `kubeadm certs check-expiration` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **跨小版本直接跳级**
-   现象：控制面组件与数据格式不兼容，中途失败后很难退回。
-   原因：kubeadm 只允许相邻小版本升级，跳级让版本支持范围断裂。
-   怎么避免：先跑 plan 确认路径，必要时分多次升级，不直跳跨版本。
+1. **跳过 etcd 快照**
+   现象：出问题无路可退。
+   怎么避免：升级前强制快照。
 
-2. **升级前不做 etcd 快照**
-   现象：元数据在升级中损坏，没有快照只能从备份重建集群。
-   原因：跳过退路准备，元数据与配置全部丢失风险兜底缺失。
-   怎么避免：快照保存后必须用 status 验证可读，再开始 apply。
+2. **跨多个小版本直升**
+   现象：组件不兼容，控制面起不来。
+   怎么避免：一个小版本一步。
 
-3. **控制面与 kubelet 一起乱升**
-   现象：节点版本高于 apiserver，脱离支持范围。
-   原因：先升 kubelet 打乱了控制面先于工作节点的顺序。
-   怎么避免：plan 确认后控制面逐台 apply，再逐节点 drain 升 kubelet。
+3. **不扫弃用 API**
+   现象：升级后一半资源消失。
+   怎么避免：升级前扫 + 改清单。
 
-4. **忽略配套插件版本矩阵**
-   现象：节点 Ready 仍出现网络不通、卷挂不上。
-   原因：CNI、CSI、CoreDNS、Ingress Controller 没跟目标版本适配。
-   怎么避免：升级前先确认各插件支持的版本范围，随控制面一起适配。
+4. **一次 drain 所有节点**
+   现象：容量归零，业务中断。
+   怎么避免：逐台，配合 PDB。
 
-5. **只验节点 Ready 就收尾**
-   现象：DNS、网络、存储与证书问题到业务访问时才暴露。
-   原因：Ready 不代表解析、连通、挂载与证书正常。
-   怎么避免：按验证清单逐项核对节点、DNS、CNI、CSI 与证书，留存结果再关窗口。
+5. **升级后不验证就收工**
+   现象：第二天才发现入口不通。
+   怎么避免：按验收清单逐项过。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```text
-[ ] 跑过 kubeadm upgrade plan，确认升级路径是相邻小版本
-[ ] 扫描并处理了目标版本的弃用 API
-[ ] etcd 快照已保存并用 snapshot status 验证可读
-[ ] 检查过证书有效期，过期项已先续期
-[ ] 关键服务有 PDB，且其余节点留有接盘 Pod 的容量余量
-[ ] 备份了 /etc/kubernetes 控制面配置目录
-[ ] 按控制面先、工作节点后顺序，逐台 drain 升级并 uncordon
-[ ] 升级后验证了节点 Ready、CoreDNS、CNI、CSI 挂载与证书
-[ ] 知道官方不支持原地降级，退路是快照恢复或组件重装
-[ ] 配套插件 CNI、CSI、CoreDNS、Ingress 版本已对齐目标版本
-```
+**要点**
+
+- 版本偏差有硬限制，不能跳版本；
+- 弃用 API 是升级事故第一来源；
+- 顺序：快照 → 控制面 → 工作节点 → 插件 → 验收；
+- drain 要逐台，且受 PDB 保护；
+- 能回退的前提是快照存在且验证过。
+
+**练习**
+
+1. 在 kind 上把集群从 1.29 升到 1.30，记录每一步耗时。
+2. 用 `kubectl get --raw /metrics` 找出仍被调用的弃用 API。
+3. 故意用一个 `extensions/v1beta1` 的 Ingress 清单，观察 apply 报错。
+4. 执行一次 k3s 快照并列出快照文件。
+5. 写一份升级前检查清单（≥ 8 项）。

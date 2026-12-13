@@ -1,165 +1,304 @@
 ---
-title: 第 5 章 · 节点故障与容量
+title: 节点故障与容量：NotReady 之后会发生什么（手把手）
 module: 熟练篇
-summary: NotReady 六因与隔离恢复，驱逐再调度边界，按 requests 核算容量与四类容量假象。
-minutes: 45
+summary: 从"一台节点半夜掉线，业务没挂但也没人发现"讲起，先讲清 NotReady 的六种原因、驱逐与重新调度的边界，再动手模拟节点失联，观察 Pod 多久被驱逐、StatefulSet 为什么不动，并算出真实可用容量。
+minutes: 140
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 没有 Docker 也能做**：需要 2 个节点才能观察"驱逐后重建"。kind 多节点或两台 k3s。
 
-
-- 本章属于「k8s-ops」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-节点故障像小区里一栋楼断了水电气：先把这栋楼标记为不再安排新住户即隔离，再逐户把还在里面的人安全转移，然后上楼查是总管、泵机、线路还是表具出了问题；修好验收合格，才重新开放入住。容量核算则像按承诺给每户的面积而不是实际住了几个人来算楼还能塞几户，否则表面有空房，实际排不进去。节点故障处置分隔离、定位、修复、验证、恢复调度五步；NotReady 根因落在 kubelet、运行时、磁盘、网络、压力与证书六类；容量按 requests 而非实际用量核算，要扣除 DaemonSet、碎片、maxPods 与 IP 池四类占用。本章讲单节点故障与容量口径，发布策略与不中断在发布章节，集群级灾难恢复在灾备章节。
-
-### NotReady 与 Conditions
-
-NotReady 是节点未通过就绪检查，新 Pod 不会再被调度上去。Conditions 是节点状态条件集合，写明 kubelet、磁盘、内存、网络等是否异常。NotReady 只是表象，Conditions 与事件段直接指向运行时、磁盘、网络或证书，先归类再登节点。多台节点同时 NotReady，先怀疑控制面或网络分区；单台异常再按本机服务逐项查。
-
-### 隔离：cordon 与 drain
-
-cordon 只停止向节点调度新 Pod，现役 Pod 继续运行。drain 驱逐节点上业务 Pod 并标记不可调度，维护前使用。故障节点继续接新 Pod 只会扩大影响；先隔离，再把业务 Pod 疏散到健康节点，避免直接重启造成不确定状态。drain 卡在 evicting pod，先查 PDB 是否守住最低副本。
-
-### 驱逐与再调度边界
-
-驱逐是节点压力或主动维护时把 Pod 移出节点，再由控制器重建。被驱逐的 Pod 能否回来、回到哪里，取决于控制器、PDB、资源与卷可用性。Deployment、StatefulSet 等控制器管理的 Pod 会被重建；裸 Pod 是没有控制器管理的 Pod，被删除后不会自动回来；有状态服务漂移前要确认卷能挂到新节点；资源不足或亲和性不满足时，重建 Pod 会停在 Pending。
-
-### PDB 与自愿中断
-
-PDB 约束自愿中断时最少保留副本数，会阻断超出余量的驱逐。drain 属于自愿中断，被 PDB 挡住时不会把副本降到 minAvailable 以下。卡住时先核对其余节点 requests 余量与 PDB 定义，而不是强制驱逐。
-
-### 按 requests 核算容量
-
-节点可分配不等于总容量，真实占用按 requests 汇总；只看实际使用率会把碎片、DaemonSet、maxPods 与 IP 池漏算。调度口径是 requests，实际用量低也可能 requests 早已占满。requests CPU 超过 70%、requests 内存超过 75% 即应规划扩容；容量要留一台节点故障的 N+1 余量，不能按平均值排满。
-
-### 四类容量假象
-
-requests 碎片分散在各节点，凑不出单个 Pod 所需；DaemonSet 的日志、监控代理每节点常驻占用；maxPods 到顶后 CPU 内存再有也排不进去；Pod 地址池耗尽，节点虽有 CPU 内存也拿不到地址。这四类看起来有空其实没有，在 describe 与地址分配事件里才能看出来。
-
-这张表是本节字典：
-
-| 词 | 一句话解释 |
+| 系统 | 多节点 |
 | --- | --- |
-| NotReady | 节点未通过就绪检查，不再调度新 Pod |
-| Conditions | 节点状态条件集合，标明 kubelet 磁盘内存网络异常 |
-| cordon | 停止调度新 Pod，现役 Pod 继续运行 |
-| drain | 驱逐业务 Pod 并标记不可调度 |
-| 驱逐 | 节点压力或维护时移出 Pod，由控制器重建 |
-| 裸 Pod | 无控制器管理，删除后不自动回来 |
-| PDB | 约束自愿中断最少保留副本，阻断超余量驱逐 |
-| requests 碎片 | 剩余资源零散，凑不齐单个 Pod 所需 |
-| maxPods | 单节点 Pod 数量上限，到顶不再调度 |
-| IP 池耗尽 | 地址段分完，节点拿不到 Pod 地址 |
+| Rocky / Alma / Ubuntu / Debian | kind 3 节点，或 2 台 k3s |
+| CentOS 7 | 2 台 k3s（server + agent） |
 
-合格故障处置与蛮干重启的差别在隔离顺序、根因归类、再调度边界、容量口径、假象识别：
+### 需要什么
 
-- 合格：先 cordon 再 drain，按 Conditions 归类六因，分清控制器与裸 Pod，有状态先确认卷，按 requests 扣四类占用留 N+1。
-- 不合格：不隔离直接重启，只看使用率算容量，忽略 DaemonSet 占用，把 maxPods 与 IP 池当无限，drain 滥用 force。
-
-**底线：故障处置遵循隔离、定位、修复、验证、恢复调度；NotReady 按 Conditions 归六类；驱逐回来与否看控制器、PDB、资源与卷；容量按 requests 汇总扣碎片、DaemonSet、maxPods、IP 池；留 N+1 余量；裸 Pod 被删不自动回来。**
-
-## 二、动手：隔离故障节点并算清真实容量
-
-1. 读 Conditions 判定故障类别：
+| 项目 | 说明 |
+| --- | --- |
+| 2 个节点 | 才有地方重建 |
+| 一个多副本应用 | 观察迁移 |
 
 ```bash
-kubectl describe node 节点名 | grep -A10 Conditions
-kubectl get events -A --field-selector reason=NodeNotReady
-# 预期：看到 KubeletNotReady、DiskPressure、MemoryPressure 等条件与时间
+kubectl get nodes -o wide
+mkdir -p ~/cn-lab/nodefail && cd ~/cn-lab/nodefail
+# 预期：≥ 2 个节点
 ```
 
-2. 先止血：cordon 与 drain：
+## 一、先弄懂：NotReady 六因与驱逐时间线
+
+### 六种原因
+
+| 原因 | 判据 |
+| --- | --- |
+| kubelet 停了 | `systemctl status kubelet` |
+| 网络不通 | apiserver 连不上 kubelet |
+| 磁盘压力 | `DiskPressure=True` |
+| 内存压力 | `MemoryPressure=True` |
+| 容器运行时挂了 | `crictl ps` 空/报错 |
+| 时间不同步 | 证书校验失败 |
+
+### 驱逐时间线（默认）
+
+```text
+节点失联 → 40s 后 NotReady → 约 5 分钟（node-monitor-grace-period）
+→ 标记 Unreachable → 开始驱逐 Pod（toleration 300s）
+→ 控制器在别的节点重建
+```
+
+| 参数 | 默认 |
+| --- | --- |
+| `node-monitor-grace-period` | 40s |
+| `default-not-ready-toleration` | 300s |
+| Pod 优雅终止 | 30s |
+
+### 谁会被重建，谁不会
+
+| 类型 | 会重建吗 |
+| --- | --- |
+| Deployment Pod | 会（在别的节点） |
+| StatefulSet Pod | 会，但要等 Volume 解绑（可能卡住） |
+| 裸 Pod | 不会 |
+| DaemonSet | 不会（每节点一个） |
+| 本地存储 Pod | 会重建，但数据丢 |
+
+### 容量假象
+
+| 假象 | 真相 |
+| --- | --- |
+| 节点 CPU 用量 20% | requests 可能已 90% |
+| 有 3 台就"能挂 1 台" | 要扣掉 kube-system 与 DaemonSet |
+| 节点空着 | 可能有污点/未打标签 |
+| 加了副本就更快 | 可能卡在 PVC/反亲和 |
+
+## 二、动手 A：模拟节点失联
+
+### 第 1 步：布置多副本应用
 
 ```bash
-kubectl cordon 节点名
-kubectl drain 节点名 --ignore-daemonsets --delete-emptydir-data
-# 预期：业务 Pod 疏散到健康节点；DaemonSet Pod 保留，emptyDir 随驱逐删除
+kubectl create deployment web --image=nginx:1.27-alpine --replicas=4
+kubectl rollout status deploy/web --timeout=180s
+kubectl get pods -l app=web -o wide --no-headers | awk '{print $1, $7}'
+# 预期：4 个 Pod 分布在两个节点
 ```
 
-3. 登节点排查六因：
+### 第 2 步：让一个节点"失联"
 
 ```bash
-systemctl status kubelet containerd
-journalctl -u kubelet -n 200
-df -h
-df -i
-free -m
-# 预期：两服务 active；磁盘 inode 内存余量与 kubelet 报错逐项可见
+NODE=$(kubectl get nodes --no-headers | awk '$3=="Ready"{print $1}' | tail -1)
+echo "目标节点: $NODE"
+# kind：停掉节点容器（模拟宕机）
+docker stop "$NODE" 2>/dev/null || echo "k3s 环境请用 sudo systemctl stop k3s-agent（在对应机器上）"
+sleep 45
+kubectl get nodes
+# 预期：该节点变 NotReady
 ```
 
-4. 理解驱逐与再调度边界：
+### 第 3 步：观察驱逐与重建
 
 ```bash
-kubectl get pods -A -o wide
-kubectl describe pdb 应用名
-# 预期：疏散 Pod 出现在健康节点；PDB 拒绝把副本降到 minAvailable 以下
+kubectl get pods -l app=web -o wide --no-headers
+kubectl get events --sort-by=.lastTimestamp | grep -Ei 'evict|node' | tail -5
+# 预期：数分钟后，原节点上的 Pod 变成 Terminating/消失，新 Pod 在另一节点 Running
 ```
 
-5. 按 requests 核算容量：
+| 时间点 | 现象 |
+| --- | --- |
+| 0s | 节点失联 |
+| ~40s | NotReady |
+| ~5min | 开始驱逐 |
+| +30s | 新 Pod 在其他节点 Running |
+
+### 第 4 步：恢复节点
 
 ```bash
-kubectl describe node 节点名 | grep -A5 "Allocated resources"
-kubectl get pods -A -o wide | grep 节点名
-# 预期：列出 requests 与 limits 汇总；核对 Pod 数是否逼近 maxPods
+docker start "$NODE" 2>/dev/null || echo "k3s 环境请重新启动 k3s-agent"
+sleep 30
+kubectl get nodes
+kubectl get pods -l app=web -o wide --no-headers
+# 预期：节点回到 Ready；Pod 不一定回到原节点（调度器说了算）
 ```
 
-## 三、判据表
+## 三、动手 B：容量到底有多少
+
+### 第 1 步：算可分配容量
+
+```bash
+cat > cap.py <<'PY'
+import json, subprocess
+def sh(c): return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
+nodes = json.loads(sh("kubectl get nodes -o json"))
+pods = json.loads(sh("kubectl get pods -A -o json --field-selector=status.phase=Running"))
+
+def cpu(v): return float(v[:-1]) if v.endswith('m') else float(v)*1000
+def mem(v):
+    u = v[-2:] if v[-2:] in ('Ki','Mi','Gi') else v[-1:]
+    return float(v[:-len(u)]) * {'Ki':1/1024,'Mi':1,'Gi':1024,'K':1/1024/1024,'M':1/1024,'G':1}[u]
+
+used = {}
+for p in pods['items']:
+    n = p['spec'].get('nodeName'); uc = um = 0
+    for c in p['spec']['containers']:
+        r = (c.get('resources') or {}).get('requests') or {}
+        if 'cpu' in r: uc += cpu(r['cpu'])
+        if 'memory' in r: um += mem(r['memory'])
+    a, b = used.get(n, (0, 0)); used[n] = (a + uc, b + um)
+
+tot_c = tot_m = 0
+for n in nodes['items']:
+    name = n['metadata']['name']; al = n['status']['allocatable']
+    c, m = cpu(al['cpu']), mem(al['memory'])
+    tot_c += c; tot_m += m
+    uc, um = used.get(name, (0, 0))
+    print(f"{name}: cpu {uc:.0f}/{c:.0f}m ({uc/c:.0%})  mem {um:.0f}/{m:.0f}Mi ({um/m:.0%})")
+print(f"合计: {tot_c:.0f}m / {tot_m:.0f}Mi")
+print(f"扣掉一台（最坏情况）后: {tot_c*0.5:.0f}m 左右（按两台均分估算）")
+PY
+python3 cap.py
+# 预期：每个节点的 requests 水位 + 合计
+```
+
+### 第 2 步：验证"容量假象"
+
+```bash
+kubectl run filler --image=nginx:1.27-alpine \
+  --overrides='{"spec":{"containers":[{"name":"c","image":"nginx:1.27-alpine","resources":{"requests":{"cpu":"2","memory":"2Gi"}}}]}}' \
+  --restart=Never
+sleep 5
+kubectl get pod filler
+kubectl describe pod filler | grep -A3 Events | head -4
+kubectl delete pod filler 2>/dev/null
+# 预期：Pending（单节点放不下 2 核），虽然 top 看 CPU 很闲
+```
+
+### 第 3 步：容量告警线
+
+| 指标 | 阈值 | 动作 |
+| --- | --- | --- |
+| requests 水位 | 75% | 规划扩容 |
+| requests 水位 | 85% | 立即扩容 |
+| 单节点可分配 < 1 核 | — | 停止调度大 Pod |
+| NotReady 节点数 | ≥ 1 | P1 告警 |
+
+```bash
+echo "原则：容量按 requests 算，不按 top 算；按 N+1 算，不按总和算。"
+# 预期：打印原则
+```
+
+## 四、动手 C：StatefulSet 的边界
+
+### 第 1 步：起一个有状态副本
+
+```bash
+cat > sts.yaml <<'YAML'
+apiVersion: v1
+kind: Service
+metadata: {name: db}
+spec:
+  clusterIP: None
+  selector: {app: db}
+  ports: [{port: 80}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: db}
+spec:
+  serviceName: db
+  replicas: 2
+  selector: {matchLabels: {app: db}}
+  template:
+    metadata: {labels: {app: db}}
+    spec:
+      containers:
+        - name: c
+          image: nginx:1.27-alpine
+          volumeMounts: [{name: d, mountPath: /data}]
+  volumeClaimTemplates:
+    - metadata: {name: d}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 100Mi}}
+YAML
+kubectl apply -f sts.yaml
+kubectl rollout status sts/db --timeout=180s
+kubectl get pods -l app=db -o wide --no-headers | awk '{print $1, $7}'
+# 预期：db-0、db-1 各自带 PVC；可能分布在不同节点
+```
+
+### 第 2 步：停掉 db-0 所在节点
+
+```bash
+N0=$(kubectl get pod db-0 -o jsonpath='{.spec.nodeName}')
+echo "db-0 在 $N0"
+docker stop "$N0" 2>/dev/null || echo "k3s 环境在对应机器停 agent"
+sleep 60
+kubectl get pods -l app=db -o wide --no-headers
+kubectl get pvc | head -4
+# 预期：db-0 变 Terminating/Unknown，新 Pod 可能因 PVC 绑定卡住（RWO 无法多节点挂）
+```
+
+```bash
+docker start "$N0" 2>/dev/null || echo "恢复节点"
+sleep 40
+kubectl get pods -l app=db -o wide --no-headers
+# 预期：节点恢复后 db-0 重新 Running（有状态服务恢复比无状态慢）
+```
+
+| 边界 | 说明 |
+| --- | --- |
+| RWO | 同节点才能重挂，跨节点要等解绑 |
+| 有序启动 | db-1 依赖 db-0 时会被阻塞 |
+| 数据 | 本地盘节点挂了数据可能丢 |
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 节点 NotReady，kubelet 服务 inactive | kubelet 进程挂掉或配置错误 | systemctl status kubelet，journalctl 看 kubelet 日志 |
-| Pod 无法运行磁盘命令报错 | 磁盘分区或 inode 写满 | df -h 与 df -i 分别核对 |
-| 节点心跳超时多台同时失联 | 网络分区或 apiserver 不可达 | 测节点到 6443 连通性，查控制面状态 |
-| 握手报证书过期 | kubelet 或组件证书过期 | kubeadm certs check-expiration，校准时钟 |
-| drain 卡在 evicting pod | PDB 阻断或副本无处可去 | describe pdb，核对其余节点 requests 余量 |
-| 节点有空闲新 Pod 一直 Pending | 碎片、DaemonSet 占用、maxPods 或 IP 耗尽 | describe node 看 Allocated resources 与 Pod 数、地址池 |
-| 被驱逐 Pod 没有回来 | 裸 Pod 无控制器，或卷无法挂到新节点 | 查 Pod 控制器，按卷挂载排查 |
+| 节点 NotReady | kubelet/网络/磁盘 | `describe node` Conditions |
+| Pod 长时间 Terminating | 节点失联 + 优雅终止等待 | `delete --force`（谨慎） |
+| 新 Pod 起不来 | PVC/反亲和/容量 | `describe pod` Events |
+| StatefulSet 卡住 | 有序启动/PVC | `get pvc` + `logs` |
+| 加副本无效 | requests 满/亲和冲突 | `cap.py` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **故障节点不隔离就直接重启**
-   现象：现役 Pod 在不确定状态下被重建，有状态服务可能丢连接或卷冲突。
-   原因：跳过 cordon 与 drain 疏散，直接重启节点。
-   怎么避免：先 cordon、再 drain 疏散，修复验收后才 uncordon。
+1. **以为"节点挂了 Pod 立刻搬"**
+   现象：5 分钟内业务单副本。
+   怎么避免：多副本 + 反亲和。
 
-2. **只看 CPU 内存使用率判断容量**
-   现象：实际用量低，新 Pod 却排不进去。
-   原因：调度口径是 requests，用量低也可能 requests 早已占满。
-   怎么避免：按 requests 汇总核算，并留 N+1 余量。
+2. **StatefulSet 用本地盘**
+   现象：节点挂了数据没了。
+   怎么避免：网络存储 + 快照。
 
-3. **忽略 DaemonSet 常驻占用**
-   现象：节点越多累计占用越大，业务副本余量被估高。
-   原因：日志、监控、网络代理每节点吃一份，未建台账扣除。
-   怎么避免：建立 DaemonSet 资源台账，容量核算一并扣除。
+3. **裸 Pod 当生产**
+   现象：节点挂了不会重建。
+   怎么避免：用控制器。
 
-4. **把 maxPods 与 IP 池当成无限资源**
-   现象：CPU 内存再有也调度不上。
-   原因：Pod 数到 maxPods 上限，或地址段分完。
-   怎么避免：在 describe 与地址分配事件里核对 Pod 数与地址池余量。
+4. **容量按平均值规划**
+   现象：一台挂了就放不下。
+   怎么避免：按 N+1。
 
-5. **drain 时滥用 --force**
-   现象：裸 Pod 被删后不会自动回来，有状态服务卷未就绪被误移。
-   原因：强制驱逐跳过 PDB 与卷可用性判断。
-   怎么避免：先按 PDB 与卷可用性判断，必要时手动迁移，非必要不用 force。
+5. **强删 Terminating Pod**
+   现象：卷没解绑，后续挂载冲突。
+   怎么避免：先等，必要时清 finalizer。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 会用 describe node Conditions 把 NotReady 归到六类根因
-[ ] 故障处置遵循 cordon、drain、修复、验证、uncordon 顺序
-[ ] 登节点会查 kubelet、containerd、磁盘、inode、内存与证书
-[ ] 知道 PDB 阻断超余量驱逐，卡住时先核对副本余量
-[ ] 能区分控制器管理 Pod 与裸 Pod 的再调度行为
-[ ] 有状态服务漂移前确认卷可挂到新节点
-[ ] 按 requests 而非实际用量核算容量，扣碎片、DaemonSet、maxPods、IP 池
-[ ] 留有一台节点故障的 N+1 余量，知道扩容触发阈值
-[ ] 能识别 requests 碎片，单 Pod 需求凑不齐任一节点时规划扩容
-[ ] 有多台同时失联时先怀疑控制面与网络分区，再查本机
-```
+**要点**
+
+- 驱逐是"失联 5 分钟后"才发生，不是立即；
+- 只有控制器管理的 Pod 会被重建；
+- StatefulSet 重建受 PVC 与有序启动限制；
+- 容量按 requests 与 N+1 算；
+- 裸 Pod、本地盘是两类"看似高可用其实不是"的配置。
+
+**练习**
+
+1. 把 `--default-not-ready-toleration-seconds` 改成 60，观察驱逐变快。
+2. 给 `web` 加 `podAntiAffinity`，再停节点，观察重建位置。
+3. 用 `cap.py` 算出"挂一台后剩余容量"。
+4. 停掉 db-0 节点，记录 db-0 多久恢复。
+5. 写一条 NotReady 告警规则与处置步骤。
