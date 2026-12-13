@@ -1,176 +1,407 @@
 ---
-title: Web 与 API 安全：最常见的四类洞
+title: Web 与 API 安全：最常见的四类洞（手把手）
 module: 进阶篇
-summary: Web 与 API 最常见的四类问题是注入、越权、认证会话与敏感数据暴露，这一章只讲成因和防御写法。
-minutes: 50
+summary: 从"参数化了还是被注入"讲起，先讲清注入、越权、认证会话、敏感数据暴露四类洞的成因，再动手在一个本地小服务上复现四类问题的"错误写法"，然后逐一改成防御写法并用脚本验证差异。
+minutes: 180
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **全部内容为防御视角**：只在本地自建服务上验证"错误写法 vs 防御写法"，不针对任何真实系统。Python 标准库即可，不需要框架。
 
-
-- 本章属于「security-basics」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-类比前台只核对来访者有没有预约条，不核对条属于谁、能进哪几间办公室，访客就能走到不该去的房间。Web 与 API 的多数问题，本质是后端只看请求有没有发来，没核对输入边界、身份归属和该返回多少信息。这一章讲四类常见问题的成因与防御写法；授权内的漏洞验证与复现命令在渗透测试那一章，数据保护在数据安全那一章，这里不展开。
-
-几个词先说明：
-
-- **注入**：外部输入被拼进查询语句或命令随语句执行；防御核心是数据和语句结构分开。
-- **参数化查询**：语句结构先固定，输入只作为参数传入，数据不会被解释成语句一部分。
-- **越权**：本无权访问的资源被调到；水平越权指看到同级别他人资源，垂直越权指普通用户调到更高权限功能。
-- **鉴权**：后端处理请求前判断当前账号能否访问该资源，必须在服务端做，不能只靠前隐藏入口。
-- **会话**：服务端记住登录状态的凭证；会话固定指预先提供的会话标识在登录后仍被沿用。
-- **令牌**：登录后颁发、证明身份的凭证，需要签名校验、有效期与吊销机制。
-- **输出编码**：返回浏览器的内容按规则转义，避免被当作脚本执行。
-- **最小返回字段**：接口只返回业务必需字段，不把完整对象直接吐给前端。
-
-| 类别 | 成因一句话 | 防御落点 |
+| 系统 | Python | 说明 |
 | --- | --- | --- |
-| 注入 | 输入与语句拼接在一起，被解释成指令 | 参数化查询、白名单校验、参数数组调用 |
-| 越权 | 只校验登录，不校验归属与角色 | 统一鉴权层，逐资源校验归属与角色 |
-| 认证会话 | 凭据弱、令牌长期有效、登出未失效 | 慢哈希存储、限速锁定、令牌过期吊销 |
-| 敏感暴露 | 返回字段过多、报错带内部结构、日志记敏感值 | 最小返回字段、统一报错、日志脱敏 |
+| Rocky 9/8 | 3.9+ | 推荐 |
+| CentOS 7 | `yum install -y python3` | 可用 |
+| Ubuntu/Debian | 3.10+ | 推荐 |
 
-### 鉴权与会话怎么选
+### 需要什么
 
-```
-会话 Cookie：浏览器场景，服务端存状态，Cookie 带 HttpOnly/Secure/SameSite
-令牌（JWT 等）：跨端与服务间，自包含但吊销困难，配短过期与刷新
-API Key：机器到机器调用，标识调用方，按权限最小化下发
-```
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 起本地服务 |
+| sqlite3 | 内置 |
+| 端口 | 9301 |
 
-判据：浏览器登录态优先会话 Cookie；跨端 API 用令牌；服务间用 API Key；无论哪种，权限判断都在服务端完成。
-
-### CORS 预检在配什么
-
-跨域请求前，浏览器先发 `OPTIONS` 预检，询问服务器允许的来源、方法与头；服务端按白名单回应，不允许的来源直接被浏览器拦在前端。CORS 是浏览器侧限制，不能当成服务端鉴权——绕过浏览器直接请求仍要靠后端校验。
-
-### 响应头该收紧什么
-
-```
-server_tokens / 版本号不对外暴露
-目录列表关闭
-安全响应头补齐：内容类型、框架选项、引用策略
-调试端点与堆栈不返回到前端
+```bash
+python3 -V; mkdir -p ~/cn-lab/sec9 && cd ~/cn-lab/sec9
+# 预期：Python 3.9+
 ```
 
-一套合格的 Web/API 安全理解与一套不合格的，差别在成因对得上防御落点、鉴权下沉服务端、暴露面收紧：
+## 一、先弄懂：四类洞的成因
 
-- 合格：参数化隔离输入，鉴权集中在服务端，会话令牌有过期吊销，返回字段最小化，响应头收紧。
-- 不合格：前端隐藏入口当授权，越权只在列表校验，令牌长期有效，返回完整实体对象，报错透传堆栈。
+### 四类
 
-**底线：输入与语句结构分开；鉴权在服务端逐资源校验；会话令牌有过期吊销；返回字段走白名单；对外不暴露内部结构与版本。**
+| 类 | 成因一句话 | 防御核心 |
+| --- | --- | --- |
+| 注入 | 把数据当代码拼接 | 参数化/白名单 |
+| 越权 | 只验"登录了"没验"能看这条吗" | 每次访问都校验归属 |
+| 认证会话 | 令牌可猜/不过期/无失效 | 强随机 + 短周期 + 可撤销 |
+| 敏感数据暴露 | 返回整行/整对象 | 白名单字段 + 脱敏 |
 
-## 二、动手：按四类问题核对防御写法
-
-1. 核对注入防护，语句结构固定、输入作参数：
-
-```python
-# 参数化写法：语句结构固定，输入作为参数传入
-cur.execute("SELECT * FROM users WHERE name = %s", (name,))
-```
-
-外部命令走白名单校验与参数数组，不经过 shell 拼接；文件名、路径先校验是否在允许范围。预期：代码中找不到把外部输入直接拼进 SQL 或命令的写法。
-
-2. 核对统一鉴权层与资源归属：
-
-```python
-# 每个资源访问都校验当前账号与资源归属
-if order.user_id != current_user.id:
-    abort(403)
-```
-
-管理类接口在后端校验角色，列表、详情、导出、删除等所有入口走同一套鉴权，不只在列表页判断一次。预期：普通账号访问他人资源与管理接口返回无权限。
-
-3. 看 CORS 预检报文与响应头：
-
-```
-$ curl -i -X OPTIONS https://api.example.com/order \
-  -H "Origin: https://app.example.com" \
-  -H "Access-Control-Request-Method: POST"
-HTTP/1.1 204 No Content
-Access-Control-Allow-Origin: https://app.example.com
-Access-Control-Allow-Methods: GET, POST
-Access-Control-Max-Age: 600
-```
-
-预期：预检响应只白名单内来源通过；`Allow-Origin` 不回显任意请求来源，不带 `*` 与凭证同时使用。再用 `curl -i` 看普通响应头，确认版本号、目录列表与调试信息未对外返回。
-
-4. 核对认证会话与敏感暴露：
+### 三个通用原则
 
 ```text
-密码用加盐慢哈希存储，不用快散列；登录失败有限速锁定
-令牌校验签名、有效期与算法白名单；登出后服务端使标识失效
-会话标识登录后重新签发，不沿用登录前的值
-接口只返回必需字段，报错回通用提示，日志敏感值脱敏
+1 永不信任输入（类型、长度、范围、格式）
+2 每次请求都重新授权（不依赖前端隐藏）
+3 默认最小返回（不多给一个字段）
 ```
 
-```nginx
-autoindex off;
-server_tokens off;
+### 越权的两种
+
+| 类型 | 例子 |
+| --- | --- |
+| 水平越权 | 改 order_id 看别人的订单 |
+| 垂直越权 | 普通用户调到管理员接口 |
+
+## 二、动手 A：注入与参数化
+
+### 第 1 步：造数据与错误写法
+
+```bash
+cat > init.py <<'PY'
+import sqlite3
+con = sqlite3.connect('app.db')
+con.execute('CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, role TEXT, phone TEXT)')
+con.execute('DELETE FROM users')
+con.executemany('INSERT INTO users(name, role, phone) VALUES(?,?,?)', [
+    ('水冰月', 'admin', '13800000001'),
+    ('水野亚美', 'user', '13800000002'),
+    ('火野丽', 'user', '13800000003'),
+])
+con.commit(); con.close()
+print('数据就绪')
+PY
+python3 init.py
 ```
 
-预期：库里存慢哈希而非明文；登出后旧标识不可用；响应不带密码哈希等内部字段；报错不含堆栈表名；日志敏感信息已脱敏。
+```bash
+cat > inject_demo.py <<'PY'
+import sqlite3
 
-**演练要求**：数据库访问全走参数化；外部命令白名单加参数数组；资源归属服务端逐入口校验；管理接口后端判角色；令牌验签查过期可吊销；返回字段白名单；响应头收紧；日志脱敏。
+def bad_query(name):
+    con = sqlite3.connect('app.db')
+    sql = f"SELECT id, name, role FROM users WHERE name = '{name}'"
+    try:
+        return con.execute(sql).fetchall(), sql
+    finally:
+        con.close()
 
-## 三、判据表
+def good_query(name):
+    con = sqlite3.connect('app.db')
+    sql = "SELECT id, name, role FROM users WHERE name = ?"
+    try:
+        return con.execute(sql, (name,)).fetchall(), sql
+    finally:
+        con.close()
+
+payload = "x' OR '1'='1"
+rows_bad, sql_bad = bad_query(payload)
+rows_good, sql_good = good_query(payload)
+print('错误写法 SQL:', sql_bad)
+print('  返回行数:', len(rows_bad))
+print('正确写法 SQL:', sql_good, '(参数绑定)')
+print('  返回行数:', len(rows_good))
+
+# 正常输入两者一致
+print('正常输入 bad:', bad_query('水野亚美')[0])
+print('正常输入 good:', good_query('水野亚美')[0])
+PY
+python3 inject_demo.py
+# 预期：错误写法返回全部 3 行；参数化返回 0 行
+```
+
+| 写法 | 结果 |
+| --- | --- |
+| 字符串拼接 | 输入可改变语义 |
+| `?` 参数绑定 | 输入永远只是数据 |
+| ORM 的 filter | 默认参数化 |
+
+### 第 2 步：LIKE 与排序也要防
+
+```bash
+cat > like_demo.py <<'PY'
+import sqlite3
+
+con = sqlite3.connect('app.db')
+
+def bad_like(kw):
+    sql = f"SELECT name FROM users WHERE name LIKE '%{kw}%'"
+    return con.execute(sql).fetchall()
+
+def good_like(kw):
+    sql = "SELECT name FROM users WHERE name LIKE ?"
+    return con.execute(sql, (f'%{kw}%',)).fetchall()
+
+print('bad :', bad_like("' OR 1=1 --"))
+print('good:', good_like("' OR 1=1 --"))
+
+# 排序列必须白名单
+ALLOW = {'name', 'role'}
+def safe_order(col):
+    if col not in ALLOW:
+        raise ValueError('非法排序字段')
+    return con.execute(f'SELECT name FROM users ORDER BY {col}').fetchall()
+
+print('白名单排序:', safe_order('name')[:2])
+try:
+    safe_order('id; DROP TABLE users')
+except ValueError as e:
+    print('拒绝:', e)
+PY
+python3 like_demo.py
+# 预期：LIKE 参数化后无异常返回；排序白名单拒绝非法字段
+```
+
+## 三、动手 B：越权与会话
+
+### 第 1 步：水平越权的错误与正确写法
+
+```bash
+cat > idor.py <<'PY'
+import sqlite3
+
+con = sqlite3.connect('app.db')
+con.execute('CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, owner TEXT, amount INT)')
+con.execute('DELETE FROM orders')
+con.executemany('INSERT INTO orders(id, owner, amount) VALUES(?,?,?)',
+                [(101, '水野亚美', 100), (102, '火野丽', 200), (103, '木野真琴', 300)])
+con.commit()
+
+def bad_get(order_id, current_user):
+    # 只按 id 查，未校验归属
+    return con.execute('SELECT id, owner, amount FROM orders WHERE id = ?', (order_id,)).fetchone()
+
+def good_get(order_id, current_user):
+    # 查询条件带 owner，越权自然查不到
+    return con.execute('SELECT id, owner, amount FROM orders WHERE id = ? AND owner = ?',
+                       (order_id, current_user)).fetchone()
+
+print('错误写法（火野丽查 101）:', bad_get(101, '火野丽'))
+print('正确写法（火野丽查 101）:', good_get(101, '火野丽'))
+print('正确写法（水野亚美查 101）:', good_get(101, '水野亚美'))
+PY
+python3 idor.py
+# 预期：错误写法返回别人的订单；正确写法返回 None
+```
+
+| 防御写法 | 说明 |
+| --- | --- |
+| 查询条件带 `owner` | 最可靠 |
+| 取回后再比对 | 容易漏 |
+| 统一鉴权中间件 | 减少遗漏 |
+
+### 第 2 步：垂直越权（接口级）
+
+```bash
+cat > rbac.py <<'PY'
+PERMS = {
+    'admin': {'order:read', 'order:write', 'user:manage'},
+    'user':  {'order:read'},
+}
+
+def require(perm):
+    def deco(fn):
+        def wrapper(user_role, *a, **kw):
+            if perm not in PERMS.get(user_role, set()):
+                return '403 拒绝'
+            return fn(user_role, *a, **kw)
+        return wrapper
+    return deco
+
+@require('user:manage')
+def list_users(role):
+    return '用户列表'
+
+print('user 调管理接口:', list_users('user'))
+print('admin 调管理接口:', list_users('admin'))
+PY
+python3 rbac.py
+# 预期：user 被 403；admin 成功
+```
+
+> 关键：**后端每个接口都要校验**，不能只靠前端隐藏按钮。
+
+### 第 3 步：会话与令牌
+
+| 错误 | 后果 |
+| --- | --- |
+| 令牌可预测（自增/时间戳） | 可枚举 |
+| 永不过期 | 泄露即长期有效 |
+| 无法撤销 | 离职/泄露后无解 |
+| 放在 URL 参数 | 进日志/Referer |
+
+```bash
+cat > token_demo.py <<'PY'
+import secrets, time, hashlib
+
+# 错误：可预测
+bad = f"{int(time.time())}-{1}"
+print('可预测令牌:', bad)
+
+# 正确：高熵随机
+good = secrets.token_urlsafe(32)
+print('强随机令牌:', good[:20] + '...')
+
+# 存储：只存哈希，不存明文
+stored = hashlib.sha256(good.encode()).hexdigest()
+print('服务端只存哈希:', stored[:16] + '...')
+
+# 过期与撤销（示意）
+sessions = {stored: {'user': '水野亚美', 'exp': time.time() + 1800}}
+def check(tok):
+    h = hashlib.sha256(tok.encode()).hexdigest()
+    s = sessions.get(h)
+    if not s: return '无效'
+    if s['exp'] < time.time(): return '已过期'
+    return s['user']
+print('校验:', check(good))
+sessions.clear()
+print('撤销后:', check(good))
+PY
+python3 token_demo.py
+# 预期：强随机令牌 + 哈希存储 + 撤销后失效
+```
+
+| 项 | 建议 |
+| --- | --- |
+| 令牌长度 | ≥ 128 bit 随机 |
+| 有效期 | 访问 15–30 分钟，刷新 7 天 |
+| 存储 | 服务端存哈希 |
+| Cookie | `HttpOnly; Secure; SameSite=Lax` |
+
+## 四、动手 C：敏感数据暴露与验证
+
+### 第 1 步：最小返回 + 脱敏
+
+```bash
+cat > leak.py <<'PY'
+import sqlite3, json
+
+con = sqlite3.connect('app.db')
+
+def bad_profile(uid):
+    row = con.execute('SELECT * FROM users WHERE id = ?', (uid,)).fetchone()
+    return {'id': row[0], 'name': row[1], 'role': row[2], 'phone': row[3]}
+
+def good_profile(uid):
+    row = con.execute('SELECT id, name, phone FROM users WHERE id = ?', (uid,)).fetchone()
+    phone = row[2]
+    masked = phone[:3] + '****' + phone[-4:] if phone else ''
+    return {'id': row[0], 'name': row[1], 'phone': masked}   # 不返回 role、不返回明文手机号
+
+print('错误（全字段+明文）:', json.dumps(bad_profile(1), ensure_ascii=False))
+print('正确（白名单+脱敏）:', json.dumps(good_profile(1), ensure_ascii=False))
+PY
+python3 leak.py
+# 预期：错误版返回 role 与明文手机号；正确版只返回必要字段并脱敏
+```
+
+| 原则 | 做法 |
+| --- | --- |
+| 白名单返回 | 显式列出字段 |
+| 脱敏 | 手机/证件/邮箱 |
+| 错误信息 | 不暴露堆栈/SQL |
+| 日志 | 不打印令牌与密码 |
+
+### 第 2 步：错误信息与日志
+
+```bash
+cat > errinfo.py <<'PY'
+def bad_error(e):
+    return {'error': str(e), 'sql': 'SELECT * FROM users WHERE ...', 'stack': '...'}
+
+def good_error(e):
+    return {'error': '请求处理失败', 'trace_id': 'a1b2c3d4'}
+
+print('错误写法:', bad_error(Exception("no such column: passwrod")))
+print('正确写法:', good_error(Exception('internal')))
+print('说明：详细原因写进服务端日志，用 trace_id 关联，不回给客户端')
+PY
+python3 errinfo.py
+# 预期：对外只有泛化信息 + trace_id
+```
+
+### 第 3 步：四条自查（上线前）
+
+| 检查 | 做法 |
+| --- | --- |
+| 所有 SQL | 搜字符串拼接，改参数化 |
+| 所有按 id 查询 | 加 owner 条件 |
+| 所有接口 | 有权限注解/中间件 |
+| 所有响应 | 白名单字段 |
+
+```bash
+cat > selfcheck.py <<'PY'
+import re, pathlib
+
+patterns = {
+    'SQL 拼接（可疑）': re.compile(r'(execute|query)\s*\(\s*f?["\'].*(%s|\{|\+)'),
+    '无 owner 条件的按 id 查': re.compile(r'WHERE\s+id\s*=\s*[?%]'),
+    '返回 SELECT *': re.compile(r'SELECT\s+\*\s+FROM', re.I),
+    '令牌放 URL': re.compile(r'[?&](token|access_token)='),
+}
+files = list(pathlib.Path('.').glob('*.py'))
+for name, pat in patterns.items():
+    hits = []
+    for f in files:
+        for i, line in enumerate(f.read_text(errors='ignore').splitlines(), 1):
+            if pat.search(line) and 'sqlite3' not in line:
+                hits.append(f'{f.name}:{i}')
+    print(f'{name}: {hits[:5] if hits else "未发现"}')
+PY
+python3 selfcheck.py
+# 预期：列出可疑位置（供人工复核，不是绝对判据）
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 代码里存在拼接的 SQL 语句 | 未用参数化，输入与语句混在一起 | 数据库调用处是否把输入作参数传入 |
-| 改资源编号即可访问他人数据 | 只校验登录，未校验归属 | 详情/导出/删除接口有无归属判断 |
-| 普通用户能调管理接口 | 角色校验只在前端，后端未判断 | 管理接口鉴权中间件与角色规则 |
-| 响应里出现密码哈希等内部字段 | 直接返回完整数据对象 | 响应序列化的字段裁剪规则 |
-| 报错页面显示堆栈或表名 | 异常信息直接透传前端 | 全局异常处理与对外报错模板 |
-| 令牌长期有效、登出后仍可用 | 未设过期或服务端未吊销 | 令牌过期配置与登出吊销逻辑 |
-| 跨域被任意来源放行 | CORS 来源写成通配 | Allow-Origin 白名单与凭证策略 |
-| 接口遍历可看到内部调试信息 | 调试端点未关闭 | 路由白名单与环境隔离 |
+| 输入单引号报 SQL 错 | 字符串拼接 | 是否参数化 |
+| 改 id 能看到别人数据 | 缺归属校验 | 查询条件 |
+| 普通用户能调管理接口 | 接口未鉴权 | 权限中间件 |
+| 令牌永不过期 | 会话设计缺陷 | 过期与撤销 |
+| 接口返回一堆无用字段 | 未做白名单 | 响应结构 |
+| 报错暴露表结构 | 错误信息未处理 | 统一异常 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **只在前端做校验与隐藏**
-   现象：页面没有入口，直接调接口仍能访问。
-   原因：把前端按钮隐藏当成授权判断，后端未做鉴权。
-   怎么避免：所有入口在后端统一鉴权，前端隐藏只改善体验，不承担权限判断。
+1. **以为用了 ORM 就安全**
+   现象：原生 SQL 拼接仍在。
+   怎么避免：全量搜拼接。
 
-2. **越权只在列表页校验**
-   现象：列表拿不到他人数据，详情、导出、删除却未校验归属。
-   原因：校验分散在个别接口，没有统一到鉴权层。
-   怎么避免：归属判断下沉到统一鉴权层，所有读写入口复用同一规则。
+2. **只在前端隐藏按钮**
+   现象：直接调接口即可越权。
+   怎么避免：后端逐接口校验。
 
-3. **会话标识登录前后不变**
-   现象：登录前拿到的标识在登录后仍可继续使用。
-   原因：登录成功后未重新签发会话标识。
-   怎么避免：认证成功后重新签发标识，旧标识同步失效。
+3. **令牌放 localStorage 且不过期**
+   现象：XSS 即长期接管。
+   怎么避免：HttpOnly + 短周期。
 
-4. **返回完整对象不裁剪字段**
-   现象：前端不需要的内部字段、哈希值随响应下发。
-   原因：序列化直接映射数据库实体，没定义对外视图。
-   怎么避免：按接口定义返回字段白名单，敏感字段不进响应模型。
+4. **返回整个对象"方便前端"**
+   现象：泄露手机号/内部字段。
+   怎么避免：显式白名单。
 
-5. **报错与日志透传内部信息**
-   现象：报错回显堆栈表名，日志记录明文密码。
-   原因：异常未统一转换，日志直接打印请求体。
-   怎么避免：对外只返回通用错误提示，日志字段做白名单与脱敏。
+5. **错误直接抛给用户**
+   现象：泄露 SQL/路径。
+   怎么避免：统一异常 + trace_id。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 数据库访问使用参数化查询，无字符串拼接语句
-[ ] 外部命令走白名单与参数数组，不经 shell 拼接
-[ ] 每个资源访问在服务端校验归属关系
-[ ] 管理接口后端校验角色，鉴权逻辑集中复用
-[ ] 密码加盐慢哈希存储，登录有限速与锁定
-[ ] 令牌校验签名、有效期与算法，登出后可吊销
-[ ] 登录后重新签发会话标识，旧标识失效
-[ ] CORS 来源白名单，不通配任意来源
-[ ] 接口按字段白名单返回，不携带内部敏感字段
-[ ] 对外报错不含堆栈表名路径，日志已脱敏
-```
+**要点**
+
+- 注入的根因是"数据当代码"，解法是参数化与白名单；
+- 越权要在每次查询里校验归属，不能只验登录；
+- 令牌要强随机、短周期、可撤销、存哈希；
+- 响应要白名单 + 脱敏；
+- 错误信息对外泛化，对内留 trace_id。
+
+**练习**
+
+1. 用 `inject_demo.py` 对比三种输入下的行为差异。
+2. 把 `idor.py` 的 `good_get` 改成"先查再比对"，说明为什么更容易出错。
+3. 给 `token_demo.py` 加"刷新令牌"逻辑。
+4. 用 `leak.py` 的思路改造你项目里一个接口的返回。
+5. 用 `selfcheck.py` 扫你项目并逐条复核。

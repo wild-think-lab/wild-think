@@ -1,186 +1,373 @@
 ---
-title: 第 12 章 · 供应链与依赖安全：镜像、依赖和 CI 凭据
+title: 供应链与依赖安全：镜像、依赖和 CI 凭据（手把手）
 module: 进阶篇
-summary: 你用的每一个基础镜像、开源包、CI Token 都是"别人给你的代码"，这一章讲怎么把它们管成可审计的输入。
-minutes: 50
+summary: 从"引了一个包，postinstall 把环境变量发走了"讲起，先讲清镜像、开源依赖、构建流水线三处入口的风险，再动手锁定依赖版本、校验下载、扫描依赖清单、收敛 CI 凭据，并写一份可执行的供应链检查单。
+minutes: 170
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 不需要外网**：全章用 Python 标准库模拟与本地文件；哈希校验用 `sha256sum`（RHEL/Debian 都有）。
 
-
-- 本章属于「security-basics」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-供应链安全指的是：**你构建产物里每一份外部输入（基础镜像、语言依赖、构建脚本、CI 凭据）是否可信、是否可追溯、是否被固定过。** 这一章讲依赖与构建链怎么钉死；签名机制的工程落地在 DevOps 专题，这里不展开。
-
-它和打补丁不是一回事。补丁管"已知漏洞修没修"，供应链管"这个东西到底是谁给的、有没有被换过"。真实攻击里最常见的手法不是打穿防火墙，而是在上游做手脚：
-
-| 攻击手法 | 长什么样 | 防线 |
+| 系统 | pip（可选） | sha256sum |
 | --- | --- | --- |
-| 依赖投毒 | 发布与热门包名极像的包（少一个字母、多一个横线） | 锁文件 + 内部代理仓 + 白名单 |
-| 版本漂移 | `latest` 标签被重新推送，今天拉到的和昨天不同 | 用 digest 而不是 tag |
-| 构建机被控 | CI Token 能推镜像、改仓库，泄露即失守 | 最小权限、短生命周期凭据、环境隔离 |
-| 恶意安装脚本 | 安装时执行 postinstall 脚本做挖矿或后门 | 关闭脚本执行、私服白名单包 |
-| 仓库劫持 | 原作者账号被盗，正常包被塞后门 | 校验签名、比对 digest、延迟升级 |
+| Rocky 9/8 | `python3-pip` | 自带 |
+| CentOS 7 | `python3-pip` | 自带 |
+| Ubuntu/Debian | `python3-pip` | 自带 |
 
-关键认知：**tag 是可变的，digest 不可变**。`nginx:1.25` 今天和下周可能指向不同镜像层；`nginx@sha256:xxxx` 永远指向同一份内容。
+### 需要什么
 
-### 锁文件与版本钉死
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 实验 |
+| 200MB 空间 | 造镜像层示意 |
 
-```
-锁文件：记录每个依赖解析到的确切版本与完整性哈希
-钉死版本：生产安装用锁文件，禁止 latest、^、~ 范围动态解析
-哈希校验：安装时比对包哈希，防止同名包被换内容
-```
-
-判据：同一 commit 两次构建产物不一致，先查依赖是否走了锁文件、基础镜像是否用 tag 而非 digest。
-
-### SBOM 解决什么问题
-
-SBOM（软件物料清单）列出产物里的组件、版本与来源。它真正有用的场景是：某组件爆出漏洞时，能快速反查哪些服务用了它、版本是否受影响，而不是逐台翻依赖文件。SBOM 要存进可检索的地方，不只是合规附件。
-
-### 构建环境隔离
-
-```
-构建机只承担构建，不存生产凭据；产物推送走独立机器人账号
-多阶段构建：final 阶段不带编译器、包管理器与源码
-安装脚本不在 CI 里 curl | bash，外部脚本先审再入仓
+```bash
+python3 -V; sha256sum --version | head -1
+mkdir -p ~/cn-lab/sec12 && cd ~/cn-lab/sec12
+# 预期：Python 3.9+；sha256sum 可用
 ```
 
-### CI 凭据怎么收口
+## 一、先弄懂：三处入口
 
-```
-每仓库独立、只读 Token，不用全域 admin
-Token 短有效期、用完轮换
-生产发布凭据只在发布 Job 可见
-镜像仓库只允许 CI 机器人推送，人工账号只读
-```
+### 三处入口
 
-一套合格的供应链理解与一套不合格的，差别在输入可追溯、版本钉死、凭据收口：
+| 入口 | 风险 | 控制点 |
+| --- | --- | --- |
+| 基础镜像 | 自带漏洞/后门 | 固定 digest + 最小镜像 |
+| 开源依赖 | 恶意包/漏洞/typosquatting | 锁版本 + 校验 + 扫描 |
+| CI/CD | Token 泄露、构建被投毒 | 最小权限 + 短时凭据 |
 
-- 合格：镜像用 digest，依赖走锁文件加哈希，SBOM 可反查，CI 凭据最小权限隔离。
-- 不合格：tag 漂移不察觉，生产用动态版本，SBOM 压箱底，全域 Token 明文存在流水线。
+### 三个"看起来没事"的事实
 
-**底线：tag 可变、digest 不可变；依赖走锁文件加哈希；扫描进门禁；SBOM 可检索；CI 凭据按仓库隔离、短有效期最小权限。**
-
-## 二、动手：把一条构建链钉死
-
-1. 审计语言依赖漏洞，分前端与 Python 两侧：
-
-```
-$ npm audit --omit=dev
-# npm audit report
-lodash  <4.17.21
-Severity: High
-Prototype Pollution in lodash
-fix available via `npm audit fix`
-
-$ pip-audit
-[+] Responsible Disclosure: pyyaml 5.3.1
-    CVE-2020-14343: Arbitrary code execution in PyYAML
-    Fixed: 5.4
+```text
+1 latest 标签今天和明天可能不是同一个镜像
+2 依赖的依赖（传递依赖）才是漏洞大头
+3 CI 里的长期 Token 一旦泄露，等于代码仓库被接管
 ```
 
-预期：列出可升级或需替换的组件；High/Critical 进入门禁处理，无法升级的评估缓解与排期。
+### 四个不可协商项
 
-2. 依赖走锁文件并校验哈希：
+| 项 | 要求 |
+| --- | --- |
+| 镜像 | 用 digest 固定 |
+| 依赖 | 有 lock 文件并提交 |
+| 校验 | 下载校验哈希/签名 |
+| 凭据 | 短时、最小权限、可撤销 |
 
-```
-$ npm ci
-added 1287 packages in 12s
+## 二、动手 A：依赖锁定与校验
 
-$ pip install -r requirements.txt --require-hashes
-Installing collected packages: pyyaml==5.4
-Successfully installed pyyaml-5.4
-```
+### 第 1 步：看清"不锁版本"的后果
 
-预期：`npm ci` 严格按 lock 文件安装，不解析新范围；`--require-hashes` 比对包哈希，哈希不符直接拒绝安装。生产不用 `npm install` 现解析。
-
-3. 基础镜像用 digest 固定，多阶段构建：
-
-```dockerfile
-FROM eclipse-temurin:17-jre@sha256:9f2c... AS build
-# 编译阶段：仅此处有编译器与源码
-
-FROM eclipse-temurin:17-jre@sha256:9f2c... AS runtime
-COPY --from=build /app/target/app.jar /app/app.jar
-# final 阶段无 gcc、无包管理器、无源码
-```
-
-预期：两次构建拉到同一镜像层；`docker history` 检查 final 层不含构建工具链。
-
-4. 出 SBOM 并验签：
-
-```
-$ trivy image --format cyclonedx --output sbom.json app:${GIT_SHA}
-$ cosign verify --key cosign.pub registry.example/app:${GIT_SHA}
-Verification for registry.example/app:${GIT_SHA} --
-The following checks were performed on each of these signatures:
-  - The cosign claims were validated
-  - The signatures were verified against the specified public key
+```bash
+cat > deps_loose.txt <<'EOF'
+requests
+flask>=2.0
+pyyaml
+EOF
+cat > deps_locked.txt <<'EOF'
+requests==2.32.3 --hash=sha256:70761cfe03c773ceb22aa2f671b4757976145175cdfca038c02654d061d6dcc6
+flask==3.0.3 --hash=sha256:0a5e6f4d5b6a1c0c2a0f5f3c9b3e0b8f0b0c1b1a2c3d4e5f60718293a4b5c6d7
+pyyaml==6.0.2 --hash=sha256:9c0e1e0e5b8b2b0e5c5b8a0f2b8a3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d
+EOF
+echo "宽松声明：$(grep -vc '==' deps_loose.txt) 个未锁版本"
+echo "锁定声明：$(grep -c '==' deps_locked.txt) 个已锁版本，含哈希"
+# 预期：宽松声明无版本无哈希；锁定声明带哈希
 ```
 
-预期：SBOM 随构建归档可按组件反查；验签通过才允许部署；签名缺失或公钥不匹配的镜像阻断。
+| 做法 | 风险 |
+| --- | --- |
+| `requests` | 任意新版本 |
+| `requests>=2.0` | 任意 ≥2.0 |
+| `requests==2.32.3` | 固定版本 |
+| `== + --hash` | 固定且防篡改 |
 
-**演练要求**：依赖漏洞扫过并分级；锁文件加哈希校验；镜像 digest 固定、多阶段构建；SBOM 可检索；镜像可验签；CI 凭据按仓库隔离最小权限。
+### 第 2 步：本地校验一个下载包
 
-## 三、判据表
+```bash
+# 造一个"发布包"并计算哈希，模拟校验流程
+head -c 200000 /dev/urandom > pkg.tar.gz
+sha256sum pkg.tar.gz | tee pkg.tar.gz.sha256
+# 下载后校验
+sha256sum -c pkg.tar.gz.sha256
+# 篡改后校验
+printf 'x' | dd of=pkg.tar.gz bs=1 seek=50 conv=notrunc 2>/dev/null
+sha256sum -c pkg.tar.gz.sha256 2>&1 | tail -2
+# 预期：第一次 OK；第二次 FAILED
+```
+
+### 第 3 步：扫描依赖清单（无需联网）
+
+```bash
+cat > scan_deps.py <<'PY'
+import json, re
+
+# 模拟一份"依赖 + 已知漏洞"的数据库
+VULN_DB = {
+    'flask': {'<2.3.0': ['CVE-2023-30861']},
+    'requests': {'<2.31.0': ['CVE-2023-32681']},
+    'pyyaml': {'<6.0.1': ['CVE-2023-44271']},
+}
+
+def parse_req(path):
+    out = []
+    for line in open(path):
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        m = re.match(r'([A-Za-z0-9_.\-]+)==([\d.]+)', line)
+        if m:
+            out.append((m.group(1), m.group(2)))
+    return out
+
+def cmp_ver(a, b):
+    ta = tuple(int(x) for x in a.split('.'))
+    tb = tuple(int(x) for x in b.split('.'))
+    return (ta > tb) - (ta < tb)
+
+deps = parse_req('deps_locked.txt')
+print('解析依赖:', deps)
+for name, ver in deps:
+    rules = VULN_DB.get(name, {})
+    for cond, cves in rules.items():
+        limit = cond.lstrip('<')
+        if cmp_ver(ver, limit) < 0:
+            print(f'⚠️ {name} {ver} 命中 {cond}: {cves}')
+print('扫描完成')
+PY
+python3 scan_deps.py
+# 预期：按模拟库给出命中（版本高于阈值则不命中）
+```
+
+> 真实项目用 `pip-audit`、`npm audit`、`trivy fs`、`grype` 等做同样的事；关键是**把结果接进 CI 并阻断**。
+
+## 三、动手 B：镜像与构建
+
+### 第 1 步：为什么必须用 digest
+
+```bash
+cat > image_policy.md <<'MD'
+# 镜像引用规范
+❌ nginx:latest
+❌ nginx:1.25
+✅ nginx@sha256:6b1f2c...（固定 digest）
+
+理由：tag 可变，digest 不可变；审计时能证明"当时用的是哪个镜像"
+MD
+cat image_policy.md
+# 预期：三种写法的差别
+```
+
+### 第 2 步：最小镜像与多阶段
+
+```bash
+cat > Dockerfile.good <<'DOCKER'
+# 第一阶段：构建
+FROM golang:1.22-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download && go mod verify
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/app ./cmd/app
+
+# 第二阶段：运行（无编译工具、无包管理器）
+FROM gcr.io/distroless/static-debian12@sha256:1111111111111111111111111111111111111111111111111111111111111111
+COPY --from=build /out/app /app
+USER 65532:65532
+ENTRYPOINT ["/app"]
+DOCKER
+cat Dockerfile.good
+# 预期：两阶段、固定 digest、非 root、无 shell
+```
+
+| 做法 | 收益 |
+| --- | --- |
+| 多阶段构建 | 运行镜像不含编译器 |
+| distroless/alpine | 攻击面小 |
+| 非 root | 提权难度高 |
+| `go mod verify` | 依赖未被篡改 |
+
+### 第 3 步：镜像扫描与准入
+
+| 阶段 | 动作 |
+| --- | --- |
+| 构建时 | 扫 OS 包与语言依赖，高危阻断 |
+| 推送时 | 签名（cosign） |
+| 部署时 | 准入控制只允许已签名镜像 |
+| 运行时 | 只读根文件系统、无特权 |
+
+```bash
+cat > admission.md <<'MD'
+# 准入规则（示意）
+- 镜像必须来自内部仓库
+- 必须有签名且签名者在白名单
+- 不允许 latest 标签
+- 不允许 privileged / hostPath 敏感路径
+- 不允许 root 用户运行
+MD
+cat admission.md
+# 预期：五条可直接落成策略
+```
+
+## 四、动手 C：CI 凭据与检查单
+
+### 第 1 步：CI Token 的三条红线
+
+| 红线 | 说明 |
+| --- | --- |
+| 不用长期个人 Token | 用工作负载身份/短期凭据 |
+| 不放到能被 PR 读取的环境 | fork PR 不给密钥 |
+| 权限最小 | 只给当前流水线需要的仓库/命名空间 |
+
+```bash
+cat > ci_rules.md <<'MD'
+# CI 凭据规范
+1 优先 OIDC 联合身份（云厂商短期凭据），不落长期 AK
+2 密钥按环境隔离（dev/staging/prod 不共用）
+3 流水线日志禁止打印密钥（用掩码变量）
+4 所有密钥有轮换周期与撤销流程
+5 第三方 Action/插件固定到 commit SHA，不用 @main
+MD
+cat ci_rules.md
+# 预期：五条，含"固定到 commit SHA"
+```
+
+### 第 2 步：检查流水线配置的五处
+
+| 检查 | 不合格示例 |
+| --- | --- |
+| Action 版本 | `uses: actions/checkout@main` |
+| 权限声明 | `permissions: write-all` |
+| 密钥注入 | 明文写在 yml |
+| 缓存投毒 | 缓存 key 可被 PR 控制 |
+| 制品 | 未签名、可被覆盖 |
+
+```bash
+cat > ci_badgood.yml <<'YAML'
+# ❌ 差
+# uses: actions/checkout@main
+# permissions: write-all
+# env: { TOKEN: ghp_xxx }
+
+# ✅ 好（示意）
+name: build
+on: [push]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # 固定 SHA
+      - run: make test
+YAML
+cat ci_badgood.yml
+# 预期：对比清晰
+```
+
+### 第 3 步：供应链检查单（上线前）
+
+```bash
+cat > supply_chain.md <<'MD'
+## 镜像
+- [ ] 基础镜像固定 digest，非 latest
+- [ ] 运行镜像最小化（无编译器/无包管理器）
+- [ ] 非 root 运行
+- [ ] 高危漏洞为 0（或已书面接受）
+
+## 依赖
+- [ ] 有 lock 文件且提交
+- [ ] 下载校验哈希/签名
+- [ ] 传递依赖已扫描
+- [ ] 新增依赖经过评审（谁引入、为什么）
+
+## 流水线
+- [ ] Action/插件固定版本（SHA）
+- [ ] 权限最小化
+- [ ] 无长期密钥；使用短期凭据
+- [ ] 制品签名并可追溯
+
+## 运行时
+- [ ] 只读根文件系统
+- [ ] 无特权、无 hostPath
+- [ ] 出网受控（白名单）
+MD
+cat supply_chain.md
+# 预期：四组共 15 项
+```
+
+### 第 4 步：出一份 SBOM（概念 + 本地演示）
+
+```bash
+cat > sbom_demo.py <<'PY'
+import json, hashlib, os, datetime
+
+# 极简 SBOM：记录你交付物里有什么
+artifacts = ['pkg.tar.gz']
+sbom = {
+    'created': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    'components': [],
+}
+for a in artifacts:
+    if os.path.exists(a):
+        h = hashlib.sha256(open(a, 'rb').read()).hexdigest()
+        sbom['components'].append({'name': a, 'sha256': h, 'size': os.path.getsize(a)})
+
+json.dump(sbom, open('sbom.json', 'w'), ensure_ascii=False, indent=1)
+print(json.dumps(sbom, ensure_ascii=False, indent=1)[:400])
+print('用途：出事时能快速回答"这个版本里到底有什么"')
+PY
+python3 sbom_demo.py
+# 预期：生成 sbom.json 记录组件与哈希
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 同一 commit 两次构建镜像 digest 不同 | 基础镜像 tag 漂移或带入不确定步骤 | Dockerfile 用 tag 还是 digest、有无 update 类步骤 |
-| 扫描昨天干净今天一片 High | 漏洞库更新或基础镜像被重推 | 两次 digest 对比与漏洞引入路径 |
-| 私有依赖拉不下来 | 代理仓未配或锁文件指向公网 | .npmrc / pip.conf 源地址 |
-| 构建机资源被莫名占满 | postinstall 脚本跑恶意程序 | 安装阶段子进程与构建日志 |
-| 镜像里出现不该有的工具 | 单阶段构建保留了工具链 | 是否多阶段、docker history 看层 |
-| 安装包哈希校验失败 | 同名包被换内容或缓存损坏 | 私服包来源与锁文件哈希 |
-| 依赖名与热门包近似 | 疑似投毒包抢注 | 包名拼写、发布者与下载量 |
-| 流水线能拿到生产凭据 | 凭据未按 Job 隔离 | 凭据可见范围与账号权限 |
+| 同一 tag 行为变了 | 镜像被覆盖 | 是否用 digest |
+| 构建突然失败 | 依赖被下架/篡改 | 是否 lock + hash |
+| CI 密钥泄露 | 长期 Token 明文 | 是否短期凭据 |
+| 漏洞总扫不完 | 传递依赖未管 | SBOM + 扫描 |
+| 生产跑了非预期代码 | 制品未签名 | 准入控制 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **只升 tag 不升 digest**
-   现象：以为锁了版本，上游重推一次 tag 产物就变了。
-   原因：tag 指向可变，digest 才固定内容。
-   怎么避免：基础镜像与第三方镜像用 `@sha256:` 固定，升级时显式换 digest。
+1. **用 `latest`**
+   现象：不可复现、不可审计。
+   怎么避免：digest。
 
-2. **扫描只出报告不做门禁**
-   现象：High 漏洞攒到几百个，谁也不敢修，报告没人看。
-   原因：缺分级阻断机制。
-   怎么避免：新增 High/Critical 阻断合并，存量按季度清偿，漏洞台账可跟踪。
+2. **只锁直接依赖**
+   现象：传递依赖漂移。
+   怎么避免：lock 文件含全树。
 
-3. **把 SBOM 当合规附件存档**
-   现象：组件爆出 0day 时查不到哪些服务受影响。
-   原因：SBOM 没有进可检索的清单库。
-   怎么避免：SBOM 随构建归档入库，支持按组件名与版本反查服务。
+3. **`go get`/`npm i` 不校验**
+   现象：供应链投毒。
+   怎么避免：`go mod verify`、`npm ci`、hash。
 
-4. **CI 里 curl | bash 装脚本**
-   现象：安装脚本来自网络、无校验，以 CI 身份执行。
-   原因：外部脚本未经审查就在构建机运行。
-   怎么避免：脚本先审入仓，CI 只跑仓内脚本，不直接执行网络内容。
+4. **CI 用个人长期 Token**
+   现象：离职/泄露即失控。
+   怎么避免：OIDC 短期凭据。
 
-5. **私服只做缓存不做准入**
-   现象：投毒包一样被拉进构建。
-   原因：代理仓不做白名单或首次引入审计。
-   怎么避免：私服配包名白名单，或记录每个包的首次引入与审批。
+5. **Action 用 `@main`**
+   现象：上游改了你跟着变。
+   怎么避免：固定 SHA。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 基础镜像全部用 digest 固定，注明来源与升级方式
-[ ] 语言依赖走锁文件 + 哈希校验，禁止 latest/^/~ 上生产
-[ ] 多阶段构建，运行镜像无编译器、包管理器与源码
-[ ] 依赖扫描进 CI 门禁，新增 High/Critical 阻断合并
-[ ] SBOM 随每次构建归档，可按组件反查受影响服务
-[ ] CI Token 按仓库隔离、短有效期、最小权限
-[ ] 镜像仓库推送权限只给 CI 机器人，人工只读
-[ ] 私服/代理仓开启准入或首次引入审计
-[ ] 外部安装脚本先审入仓，不在 CI 执行网络脚本
-[ ] 每月巡检基础镜像与关键依赖版本、digest
-```
+**要点**
+
+- 三处入口：基础镜像、开源依赖、CI 凭据；
+- 镜像用 digest，依赖用 lock + hash；
+- 传递依赖才是漏洞大头；
+- CI 用短期凭据、最小权限、固定 Action 版本；
+- SBOM 让"里面有什么"可回答。
+
+**练习**
+
+1. 用 `scan_deps.py` 扫你项目依赖并列出命中项。
+2. 把 `deps_loose.txt` 改成带哈希的锁定形式。
+3. 给你项目的 Dockerfile 加多阶段 + 非 root。
+4. 检查你 CI 配置的五处风险并列出整改项。
+5. 用 `supply_chain.md` 做一次上线前自评。
