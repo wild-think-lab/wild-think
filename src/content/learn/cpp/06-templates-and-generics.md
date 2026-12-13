@@ -24,6 +24,16 @@ mkdir -p ~/cpp-lab/tpl && cd ~/cpp-lab/tpl
 # 预期：g++ 版本；__cplusplus 值（C++14 为 201402L）
 ```
 
+### 装法与发行版差异（编译器与构建工具）
+
+| 操作 | CentOS 7 | CentOS 8+ / Rocky | Ubuntu | Debian |
+| --- | --- | --- | --- | --- |
+| 装编译器 | `yum install -y gcc-c++ make` | `dnf install -y gcc-c++ make` | `apt install -y g++ make` | `apt install -y g++ make` |
+| 默认版本 | gcc 4.8（C++17 不支持） | gcc 8 / 11 | gcc 11 / 12 | gcc 12 |
+| 装 cmake | `yum install -y cmake3`（命令叫 `cmake3`） | `dnf install -y cmake` | `apt install -y cmake` | `apt install -y cmake` |
+
+> **EOL 坑**：CentOS 7 的 gcc 4.8 加 `-std=c++17` 会直接报错；要用现代 C++ 得装 `devtoolset-11` 并 `scl enable devtoolset-11 bash`。Rocky 9 与 Ubuntu 22.04 默认就够。
+
 ## 一、先弄懂：模板是编译期代码生成
 
 ### 模板的三个事实

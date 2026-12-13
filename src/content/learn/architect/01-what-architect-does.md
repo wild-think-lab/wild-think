@@ -10,11 +10,7 @@ minutes: 170
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **不需要装软件**：一个文档工具 + Python 3（判断决策类型、算变更成本）。
 
-| 系统 | Python 3 | 说明 |
-| --- | --- | --- |
-| Rocky 9/8 | 自带 | 推荐 |
-| CentOS 7 | `yum install -y python3` | 已 EOL |
-| Ubuntu/Debian | 自带 | 推荐 |
+
 
 ### 需要什么
 
@@ -26,6 +22,18 @@ minutes: 170
 ```bash
 python3 -V; mkdir -p ~/cn-lab/ar01/adr && cd ~/cn-lab/ar01
 ```
+
+
+### 装法与发行版差异（Python 3 与 pip）
+
+| 操作 | CentOS 7 | CentOS 8+ / Rocky | Ubuntu | Debian |
+| --- | --- | --- | --- | --- |
+| 装 Python 3 | `yum install -y python3` | `dnf install -y python3` | 自带 | 自带 |
+| 装 pip | `yum install -y python3-pip` | `dnf install -y python3-pip` | `apt install -y python3-pip` | `apt install -y python3-pip` |
+| 建虚拟环境 | `python3 -m venv .venv` | 同左 | 先 `apt install -y python3-venv`，再 `python3 -m venv .venv` | 同 Ubuntu |
+| 换国内源 | `pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple` | 同左 | 同左 | 同左 |
+
+> **EOL 坑**：CentOS 7 的 `python3` 是 3.6，`match`、`str.removeprefix` 等 3.9+ 语法不可用，要更高版本得装 SCL 或源码编译；Ubuntu 22.04 是 3.10、Debian 12 是 3.11，本章脚本都能直接跑。CentOS 7 源已进 vault，`yum` 报 `Cannot find a valid baseurl` 时把 `mirrorlist` 换成 `baseurl=https://vault.centos.org/7.9.2009/os/$basearch/`。
 
 ## 一、先弄懂：架构师管"结构"，不管"代码"
 

@@ -32,6 +32,16 @@ mkdir -p ~/bd-lab/olap && cd ~/bd-lab/olap
 # 预期：duckdb 1.x
 ```
 
+### 装法与发行版差异（OLAP 引擎）
+
+| 操作 | CentOS 7 | CentOS 8+ / Rocky | Ubuntu | Debian |
+| --- | --- | --- | --- | --- |
+| DuckDB（嵌入式） | `pip install duckdb` | `pip install duckdb` | `apt install -y python3-pip` 后 `pip install duckdb` | 同 Ubuntu |
+| ClickHouse | 官方源 `yum install -y clickhouse-server clickhouse-client` | `dnf install -y ...` 同上 | `apt install -y clickhouse-server clickhouse-client`（加官方源） | 同 Ubuntu |
+| 轻量对照 | `sqlite3` 自带 | 同左 | `apt install -y sqlite3` | 同左 |
+
+> **EOL 坑**：ClickHouse 官方已不支持 CentOS 7 的新版本（glibc 太老），只能装老版本或改用 Rocky 9；做本章对比实验用 DuckDB 最省事，一个 pip 包搞定。
+
 ## 一、先弄懂：为什么列存快
 
 ### 行存 vs 列存

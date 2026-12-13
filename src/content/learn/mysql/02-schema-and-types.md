@@ -155,7 +155,7 @@ ALTER TABLE orders ADD KEY idx_status_created (status, created_at);
 | `Data too long` | VARCHAR 长度不够 | 评估真实长度后调整 |
 | 时间范围到 2038 溢出 | `TIMESTAMP` | 改 `DATETIME` |
 
-## 七、六个坑
+## 七、常见坑（六个）
 
 1. **金额用 FLOAT/DOUBLE**
    现象：对账差几分钱。

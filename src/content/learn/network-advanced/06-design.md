@@ -10,11 +10,7 @@ minutes: 190
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
 > **发行版不同命令不同 / 不需要真实设备**：本章产出是**表格 + 校验脚本**，只需 Python 3；如果你有虚机，可以用 netns 验证规划出的网段可达性。
 
-| 系统 | Python 3 | 说明 |
-| --- | --- | --- |
-| Rocky 9/8 | 自带 3.9+ | 推荐 |
-| CentOS 7 | `yum install -y python3` | 已 EOL |
-| Ubuntu 20+/Debian 11+ | 自带 3.10+ | 推荐 |
+
 
 ### 需要什么
 
@@ -28,6 +24,18 @@ minutes: 190
 python3 -V; mkdir -p ~/cn-lab/net06 && cd ~/cn-lab/net06
 # 预期：Python 3.9+
 ```
+
+
+### 装法与发行版差异（抓包与防火墙）
+
+| 操作 | CentOS 7 | CentOS 8+ / Rocky | Ubuntu | Debian |
+| --- | --- | --- | --- | --- |
+| 抓包 | `yum install -y tcpdump` | `dnf install -y tcpdump` | `apt install -y tcpdump` | 同 Ubuntu |
+| 桥接/VLAN | `yum install -y bridge-utils`（`brctl` 已弃用，优先 `ip link`） | `dnf install -y bridge-utils` | `apt install -y bridge-utils` | 同 Ubuntu |
+| 防火墙 | `yum install -y nftables`；或继续用 firewalld | `dnf install -y nftables` | `apt install -y nftables`；或 `ufw` | `apt install -y nftables` |
+| 路由查看 | `ip route`（iproute 自带） | 同左 | 同左 | 同左 |
+
+> **EOL 坑**：CentOS 7 自带的内核与 nft 版本较旧，部分 `nft` 语法（如 `inet` 家族的某些表达式）不支持，遇到就退回 `iptables` 写等价规则；Ubuntu 20.04 之后默认 `iptables` 是 nft 后端，看到 `iptables-nft` 属正常。
 
 ## 一、先弄懂：设计从清单开始，不从设备开始
 

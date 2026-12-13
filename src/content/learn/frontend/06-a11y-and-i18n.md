@@ -26,6 +26,16 @@ curl -s -o /dev/null -w 'server=%{http_code}\n' http://127.0.0.1:8006/
 # 预期：server=404（目录空）
 ```
 
+### 装法与发行版差异（Node 与包管理器）
+
+| 操作 | CentOS 7 | CentOS 8+ / Rocky | Ubuntu | Debian |
+| --- | --- | --- | --- | --- |
+| 装 Node 20 | 先加 NodeSource 源：`curl -fsSL https://rpm.nodesource.com/setup_20.x \| bash -` 再 `yum install -y nodejs` | `dnf module install nodejs:20` | 22.04 自带 Node 12 不够，用 nvm 或 NodeSource：`curl -fsSL https://deb.nodesource.com/setup_20.x \| sudo -E bash - && sudo apt install -y nodejs` | 12 自带 Node 18 可用；要 20 用 NodeSource |
+| 装 pnpm | `npm i -g pnpm` | 同左 | 同左 | 同左 |
+| 换 npm 源 | `npm config set registry https://registry.npmmirror.com` | 同左 | 同左 | 同左 |
+
+> **EOL 坑**：CentOS 7 自带 Node 太老且 `dnf module` 不存在，必须走 NodeSource 或 nvm；Ubuntu 22.04 自带 Node 12 装不了 vite 5 / vue 3.4 的新特性，务必升到 18+ 再动手。
+
 ## 一、先弄懂：语义、ARIA、焦点
 
 ### 语义化优先

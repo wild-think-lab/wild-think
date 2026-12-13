@@ -28,6 +28,17 @@ python3 -V; mkdir -p ~/cn-lab/obs12 && cd ~/cn-lab/obs12
 # 预期：Python 3.9+
 ```
 
+### 装法与发行版差异（Prometheus / Grafana / exporter）
+
+| 操作 | CentOS 7 | CentOS 8+ / Rocky | Ubuntu | Debian |
+| --- | --- | --- | --- | --- |
+| 装 Prometheus | 官方 tarball 解压到 `/usr/local/bin` | 同左（或 `dnf install -y golang-github-prometheus-prometheus`） | `apt install -y prometheus`（版本偏旧）或 tarball | 同 Ubuntu |
+| 装 Grafana | 加官方源后 `yum install -y grafana` | `dnf install -y grafana` | `apt install -y grafana` | 同 Ubuntu |
+| 装 node_exporter | 官方 tarball，四家同一份二进制 | 同左 | 同左 | 同左 |
+| 系统指标工具 | `yum install -y sysstat` | `dnf install -y sysstat` | `apt install -y sysstat` | 同 Ubuntu |
+
+> **EOL 坑**：CentOS 7 仓库里没有 Prometheus 包，必须用 tarball 或二进制；Grafana 官方源要求 systemd，CentOS 7 需 `systemctl daemon-reload` 后再 `enable --now grafana-server`。
+
 ## 一、先弄懂：三组画面
 
 ### 三组画面

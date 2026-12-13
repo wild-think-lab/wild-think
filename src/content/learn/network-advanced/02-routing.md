@@ -32,6 +32,17 @@ ip -V; which ping traceroute 2>/dev/null; sudo ip netns add r-test && sudo ip ne
 # 预期：工具齐全，netns 可用
 ```
 
+### 装法与发行版差异（抓包与防火墙）
+
+| 操作 | CentOS 7 | CentOS 8+ / Rocky | Ubuntu | Debian |
+| --- | --- | --- | --- | --- |
+| 抓包 | `yum install -y tcpdump` | `dnf install -y tcpdump` | `apt install -y tcpdump` | 同 Ubuntu |
+| 桥接/VLAN | `yum install -y bridge-utils`（`brctl` 已弃用，优先 `ip link`） | `dnf install -y bridge-utils` | `apt install -y bridge-utils` | 同 Ubuntu |
+| 防火墙 | `yum install -y nftables`；或继续用 firewalld | `dnf install -y nftables` | `apt install -y nftables`；或 `ufw` | `apt install -y nftables` |
+| 路由查看 | `ip route`（iproute 自带） | 同左 | 同左 | 同左 |
+
+> **EOL 坑**：CentOS 7 自带的内核与 nft 版本较旧，部分 `nft` 语法（如 `inet` 家族的某些表达式）不支持，遇到就退回 `iptables` 写等价规则；Ubuntu 20.04 之后默认 `iptables` 是 nft 后端，看到 `iptables-nft` 属正常。
+
 ## 一、先弄懂：路由表是一张"决策表"
 
 ### 一条路由的五个要素

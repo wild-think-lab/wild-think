@@ -30,6 +30,17 @@ mkdir -p ~/cn-lab/ts4 && cd ~/cn-lab/ts4
 # 预期：Python 3.9+；sqlite 版本可见
 ```
 
+### 装法与发行版差异（排查工具集）
+
+| 操作 | CentOS 7 | CentOS 8+ / Rocky | Ubuntu | Debian |
+| --- | --- | --- | --- | --- |
+| 系统指标 | `yum install -y sysstat`（`sar`/`iostat`） | `dnf install -y sysstat` | `apt install -y sysstat` | 同 Ubuntu |
+| IO/进程 | `yum install -y iotop` | `dnf install -y iotop` | `apt install -y iotop` | 同 Ubuntu |
+| 系统调用 | `yum install -y strace` | `dnf install -y strace` | `apt install -y strace` | 同 Ubuntu |
+| 性能分析 | `yum install -y perf` | `dnf install -y perf` | `apt install -y linux-tools-common linux-tools-generic` | `apt install -y linux-perf` |
+
+> **EOL 坑**：Ubuntu/Debian 的 `perf` 包名与内核版本绑定，装不上时用 `linux-tools-$(uname -r)`；CentOS 7 的 `sar` 默认只保留 7 天数据，要改 `/etc/sysconfig/sysstat` 里的 `HISTORY`。
+
 ## 一、先弄懂：先切分"谁的锅"
 
 ### 三步切分
