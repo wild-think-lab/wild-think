@@ -1,161 +1,381 @@
 ---
-title: 第 5 章 · 数据一致性与存储选型
+title: 第 5 章 · 数据一致性与存储选型（手把手）
 module: 熟练篇
-summary: 划清本地事务与分布式事务的边界，掌握最终一致的消息表、对账、补偿做法，按访问模式在五类存储中选型。
-minutes: 45
+summary: 划清本地事务与分布式事务的边界，掌握最终一致的消息表、对账、补偿做法，按访问模式在五类存储中选型。本章用两个本地服务 + 一个"消息表"复现"扣钱成功但订单没建"的经典事故，并把最终一致补上，最后按访问模式做一次存储选型。
+minutes: 200
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **不需要 Kafka/MQ**：用 sqlite 表当"消息表"，用 Python 起两个本地 HTTP 服务模拟两个库，**全部离线可跑**。
 
+| 系统 | Python 3 | sqlite3（可选 CLI） | 说明 |
+| --- | --- | --- | --- |
+| Rocky 9/8 | 自带 | `dnf install -y sqlite` | 推荐 |
+| CentOS 7 | `yum install -y python3` | `yum install -y sqlite` | 已 EOL |
+| Ubuntu/Debian | 自带 | `apt install -y sqlite3` | 推荐 |
 
-- 本章属于「architect」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 全流程 |
+| 两个终端 | 起两个服务 |
 
-**生活类比**：一致性像两个人记账。同一本账谁改谁记，出错当场撤回；分两本账，就得约定每天对账、错了补记。先搞清"几本账"，再谈用什么存。
+```bash
+python3 -V; mkdir -p ~/cn-lab/ar05 && cd ~/cn-lab/ar05
+```
 
-**解决什么问题**：跨库改动半成功、刚写就读不到、存储选错迁移难，都是没先划清一致性边界和访问模式。
+## 一、先弄懂：一致性四问
 
-**一致性模型谱系**，按业务对"读到旧值"的容忍度选模型，而不是一律追求最强：
+### 四问
 
-| 模型 | 含义 | 适用业务 |
+| 问 | 决定 |
+| --- | --- |
+| 是否必须强一致？ | 强 → 同库同事务；弱 → 最终一致 |
+| 出错能接受多久不一致？ | 决定对账频率 |
+| 谁负责补偿？ | 必须有明确 owner |
+| 用户看到什么？ | 中间态要不要展示 |
+
+### 五类存储对照
+
+| 存储 | 适合 | 不适合 |
 | --- | --- | --- |
-| 强一致 | 写成功后任意节点读到的都是最新值 | 扣款、库存扣减、账户余额 |
-| 读己之写 | 自己写完立刻能看到，其他人稍后看到 | 个人资料、订单列表刷新 |
-| 最终一致 | 短时间内两处可以不一样，一段时间后自动对齐 | 统计报表、消息通知、缓存刷新 |
+| 关系库（MySQL/PG） | 事务、复杂查询 | 超大规模写入 |
+| KV（Redis） | 缓存、计数、会话 | 复杂查询、强持久 |
+| 文档（MongoDB） | 半结构化、快速迭代 | 多文档事务重 |
+| 搜索（ES） | 全文检索、聚合 | 作为唯一数据源 |
+| 列式/分析（ClickHouse） | 大宽表统计 | 高频点更新 |
 
-**本地事务**：同一个数据库内的多条改动，要么全成功要么全回滚。**分布式事务**：跨多个库、服务或存储的改动，无法用一个本地事务包住。**消息表（outbox）**：业务数据与待发消息写进同一个本地事务，后台再投递。**对账**：定时比对两份数据，产出差异清单。**补偿**：按规则回冲或重试，失败进人工队列。**读写分离**：主库写、从库读，用副本换读吞吐。**分片**：按 key 把数据拆到多个库，用水平拆分换容量。
+## 二、动手 A：复现"扣钱成功、订单没建"
 
-**事务边界怎么划**：一次提交只碰一个库，走本地事务；跨库或跨服务，走最终一致（消息表 → 投递 → 消费 → 对账补偿），不上重型两阶段提交。判断顺序是先数这次改动碰了几个库，再决定事务形态。
+### 第 1 步：两个"库"
 
-**存储选型按四维打分**：读写比例（读多还是写多）、数据量（行数与增长量）、一致性要求（强一致还是最终一致可接受）、查询模式（按 key 点查、范围扫描、联表、全文检索）。四维都对上再落存储类型，而不是看流行度。
+```bash
+cat > mock_services.py <<'PY'
+import sqlite3, http.server, socketserver, threading, urllib.parse
 
-一条合格选型与一条不合格选型，差别在有没有写清依据与边界：
+def init():
+    c = sqlite3.connect('pay.db')
+    c.execute('CREATE TABLE IF NOT EXISTS account (uid TEXT PRIMARY KEY, balance INT)')
+    c.execute('INSERT OR IGNORE INTO account VALUES ("u1", 1000)')
+    c.commit(); c.close()
 
-- 合格：订单主表读多写少、千万级、要求强一致、需要联表查询，选关系型；不承担全文检索。
-- 不合格：听说文档型流行就上文档库，没说访问模式与不适合做什么。
+    c = sqlite3.connect('order.db')
+    c.execute('CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, uid TEXT, amount INT)')
+    c.commit(); c.close()
 
-**底线：先划清一致性边界和访问模式，再谈用什么存；模型和存储都跟着业务判据走。**
+def hand(method):
+    class H(http.server.BaseHTTPRequestHandler):
+        def _send(self, code, body):
+            b = body.encode(); self.send_response(code)
+            self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
 
-## 二、动手：划事务边界，填一张选型打分表
+        def do_GET(self):
+            p = urllib.parse.urlparse(self.path); q = urllib.parse.parse_qs(p.query)
+            uid = q.get('uid', ['u1'])[0]; amt = int(q.get('amt', ['0'])[0])
+            oid = q.get('oid', ['o1'])[0]
 
-**先划边界**：一次提交只碰一个库，走本地事务；跨库或跨服务，走最终一致，不上重型两阶段提交。
+            if p.path == '/debit':
+                c = sqlite3.connect('pay.db')
+                cur = c.execute('SELECT balance FROM account WHERE uid=?', (uid,))
+                row = cur.fetchone()
+                if not row or row[0] < amt:
+                    return self._send(400, 'insufficient')
+                c.execute('UPDATE account SET balance=balance-? WHERE uid=?', (amt, uid))
+                c.commit(); c.close()
+                return self._send(200, 'debited')
 
+            if p.path == '/create':
+                if q.get('fail', ['0'])[0] == '1':
+                    return self._send(500, 'order service error')
+                c = sqlite3.connect('order.db')
+                c.execute('INSERT OR REPLACE INTO orders VALUES (?,?,?)', (oid, uid, amt))
+                c.commit(); c.close()
+                return self._send(200, 'created')
+
+            if p.path == '/balance':
+                c = sqlite3.connect('pay.db'); r = c.execute('SELECT balance FROM account').fetchone(); c.close()
+                return self._send(200, str(r[0]))
+
+            if p.path == '/orders':
+                c = sqlite3.connect('order.db'); r = c.execute('SELECT * FROM orders').fetchall(); c.close()
+                return self._send(200, str(r))
+
+            self._send(404, 'no')
+        def log_message(self, *a): pass
+    return H
+
+init()
+import sys
+port = int(sys.argv[1])
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.TCPServer(('127.0.0.1', port), hand('GET')).serve_forever()
+PY
+python3 mock_services.py 18600 &
+sleep 1
+curl -sS "http://127.0.0.1:18600/balance"; echo
+# 预期：1000
 ```
-本地事务：{ 扣库存, 写订单 } 同库提交
-最终一致：订单落库(消息表) → 投递消息 → 下游消费 → 对账补偿
+
+### 第 2 步：模拟"先扣钱后建单，建单失败"
+
+```bash
+curl -sS "http://127.0.0.1:18600/debit?amt=100&oid=o1"; echo
+curl -sS "http://127.0.0.1:18600/create?amt=100&oid=o1&fail=1"; echo
+curl -sS "http://127.0.0.1:18600/balance"; echo
+curl -sS "http://127.0.0.1:18600/orders"; echo
+# 预期：余额 900，订单为空 —— 钱扣了单没建，用户投诉
 ```
 
-最终一致三招：**消息表**把业务数据与待发消息写进同一个本地事务，后台再投递；**对账**定时比对两份数据，产出差异清单；**补偿**按规则回冲或重试，失败进人工队列。消息表最小结构：
+| 现象 | 后果 |
+| --- | --- |
+| 余额少 100 | 用户资产出错 |
+| 无对应订单 | 无法对账、无法退款 |
 
-```sql
-CREATE TABLE outbox (
-  id BIGINT PRIMARY KEY,
-  payload TEXT,
-  status VARCHAR(16),      -- pending / sent / failed
-  retry_count INT
-);
+## 三、动手 B：用"消息表"实现最终一致
+
+### 第 1 步：本地事务内写"待发消息"
+
+```bash
+cat > reliable.py <<'PY'
+import sqlite3, json, time, urllib.request, os
+
+def init():
+    c = sqlite3.connect('pay.db')
+    c.execute('CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, '
+              'payload TEXT, status TEXT DEFAULT "pending", created REAL)')
+    c.commit(); c.close()
+
+def debit_with_outbox(uid, amt, oid):
+    """扣款与写消息在同一个本地事务里"""
+    c = sqlite3.connect('pay.db')
+    try:
+        cur = c.execute('SELECT balance FROM account WHERE uid=?', (uid,))
+        row = cur.fetchone()
+        if not row or row[0] < amt:
+            raise ValueError('insufficient')
+        c.execute('UPDATE account SET balance=balance-? WHERE uid=?', (amt, uid))
+        c.execute('INSERT INTO outbox (payload, created) VALUES (?,?)',
+                  (json.dumps({'oid': oid, 'uid': uid, 'amt': amt}), time.time()))
+        c.commit()          # 扣款与消息一起提交，要么都成功要么都失败
+    finally:
+        c.close()
+
+def pump(fail_times=0):
+    """后台投递：把 pending 消息发出去，成功则标记 sent"""
+    c = sqlite3.connect('pay.db')
+    rows = c.execute('SELECT id, payload FROM outbox WHERE status="pending"').fetchall()
+    c.close()
+    for rid, payload in rows:
+        d = json.loads(payload)
+        url = f"http://127.0.0.1:18600/create?amt={d['amt']}&oid={d['oid']}&uid={d['uid']}"
+        if fail_times > 0:
+            url += '&fail=1'; fail_times -= 1
+        try:
+            urllib.request.urlopen(url, timeout=2).read()
+            c = sqlite3.connect('pay.db')
+            c.execute('UPDATE outbox SET status="sent" WHERE id=?', (rid,))
+            c.commit(); c.close()
+            print(f'消息 {rid} 投递成功')
+        except Exception as e:
+            print(f'消息 {rid} 投递失败，保持 pending：{e}')
+
+init()
+debit_with_outbox('u1', 100, 'o2')
+print('扣款与消息已同事务提交')
+pump()
+print('订单表:', urllib.request.urlopen('http://127.0.0.1:18600/orders').read().decode())
+print('余额:', urllib.request.urlopen('http://127.0.0.1:18600/balance').read().decode())
+PY
+python3 reliable.py
+# 预期：订单出现 o2，余额继续减少，状态一致
 ```
 
-**选型打分表**照空表填，四维逐项打分，最后一列写不适合做什么：
+| 关键点 | 说明 |
+| --- | --- |
+| 同库同事务 | 扣款与消息原子 |
+| 后台投递 | 失败不影响主流程 |
+| 状态机 | pending → sent |
 
-| 候选存储 | 读写比例 | 数据量 | 一致性要求 | 查询模式 | 结论 |
-| --- | --- | --- | --- | --- | --- |
-| | | | | | |
+### 第 2 步：投递失败后重试
 
-填好的一行示例（照着填，一格一句）：
-```
-| 关系型 | 读多写少 | 千万级，年增百万 | 强一致 | 联表与范围查询 | 订单主表入选，不做全文检索 |
-```
-
-打分表填满后的样子：
-
-| 候选存储 | 读写比例 | 数据量 | 一致性要求 | 查询模式 | 结论 |
-| --- | --- | --- | --- | --- | --- |
-| 关系型 | 读多写少 | 千万级，年增百万 | 强一致 | 联表与范围查询 | 订单主表入选，不做全文检索 |
-| KV/缓存 | 读写都高 | 小规模，可重建 | 最终一致可接受 | 按 key 点查 | 会话与热点详情入选，不存持久数据 |
-| 文档型 | 读多 | 嵌套结构为主 | 最终一致可接受 | 按文档字段检索 | 用户画像入选，跨文档联表弱 |
-
-选型前先用命令取容量依据，不靠估计：
-
-```
-$ psql -c "SELECT count(*) AS rows, pg_size_pretty(pg_total_relation_size('orders')) AS size FROM orders;"
- rows  |   size
--------+----------
- 1284000 | 412 MB
+```bash
+echo "== 第二次（模拟首次投递失败）=="
+python3 - <<'PY'
+import reliable as R
+R.init()
+R.debit_with_outbox('u1', 50, 'o3')
+R.pump(fail_times=1)     # 第一次失败
+import time; time.sleep(0.2)
+R.pump()                 # 重试成功
+print('余额:', __import__('urllib.request').request.urlopen('http://127.0.0.1:18600/balance').read().decode())
+PY
+# 预期：第一次失败保持 pending，第二次成功
 ```
 
-缓存侧用命令看内存占用与淘汰情况：
+### 第 3 步：幂等（重复投递不能重复建单）
 
+```bash
+cat > idem.py <<'PY'
+import sqlite3, urllib.request
+
+# 业务侧幂等：orders.id 是主键，重复插入用 INSERT OR REPLACE（或先查再插）
+for _ in range(3):
+    try:
+        urllib.request.urlopen('http://127.0.0.1:18600/create?amt=10&oid=o9&uid=u1', timeout=2).read()
+    except Exception as e:
+        print('err', e)
+c = sqlite3.connect('order.db')
+print('o9 的行数:', c.execute('SELECT COUNT(*) FROM orders WHERE id="o9"').fetchone()[0])
+c.close()
+PY
+python3 idem.py
+# 预期：行数为 1（幂等），不会重复建单
 ```
-$ redis-cli info memory | grep -E "used_memory_human|maxmemory_human|evicted_keys"
-used_memory_human: 1.20G
-maxmemory_human: 2.00G
-evicted_keys: 0
+
+## 四、动手 C：对账与存储选型
+
+### 第 1 步：核对账
+
+```bash
+cat > reconcile.py <<'PY'
+import sqlite3
+
+pay = sqlite3.connect('pay.db')
+orders = sqlite3.connect('order.db')
+
+# 规则：每笔已发送消息都必须有对应订单
+sent = pay.execute('SELECT payload FROM outbox WHERE status="sent"').fetchall()
+missing = []
+for (p,) in sent:
+    import json
+    d = json.loads(p)
+    n = orders.execute('SELECT COUNT(*) FROM orders WHERE id=?', (d['oid'],)).fetchone()[0]
+    if n == 0:
+        missing.append(d['oid'])
+print(f'已发送消息 {len(sent)} 条，缺订单 {len(missing)} 条: {missing}')
+
+# 再核对：余额变化 = 成功订单金额之和
+delta = 1000 - pay.execute('SELECT balance FROM account WHERE uid="u1"').fetchone()[0]
+paid = orders.execute('SELECT COALESCE(SUM(amount),0) FROM orders WHERE uid="u1"').fetchone()[0]
+print(f'余额减少 {delta}，订单合计 {paid}，{"✅ 一致" if delta == paid else "❌ 不一致"}')
+PY
+python3 reconcile.py
+# 预期：显示差异（因为前面有失败的单），并给出缺单清单
 ```
 
-输出里内存水位和淘汰键数是判断缓存是否放得下热点数据的依据；水位长期顶到上限就要评估容量或淘汰策略。
+| 对账频率 | 场景 |
+| --- | --- |
+| 准实时（分钟） | 资金类 |
+| 每小时 | 订单类 |
+| 每日 | 统计类 |
 
-**演练要求**：每个跨库动作标明走本地事务还是最终一致；待发消息与业务数据同事务落库；选型四维都有判断依据，并注明该存储不适合做什么；最终一致场景有超时未对齐的告警与人工兜底。
+### 第 2 步：补偿动作清单
 
-## 三、判据表
+```bash
+cat > compensate.md <<'MD'
+# 补偿清单（每类不一致对应动作）
+| 不一致 | 补偿 |
+| 已扣款无订单 | 自动退款 + 通知用户 |
+| 有订单未扣款 | 补扣（需风控确认）或标记待处理 |
+| 重复建单 | 幂等键去重 + 人工核 |
+| 金额不符 | 冻结并人工核，不做自动修正 |
+MD
+cat compensate.md
+# 预期：四行
+```
 
-**怎么读这张表**：左边是数据对不上或性能症状，中间是最可能的一致性或结构问题，右边是第一步该看的表、指标或日志。
+### 第 3 步：按访问模式选存储
+
+```bash
+cat > choose_store.py <<'PY'
+scenarios = [
+    ('用户余额与扣款', '强一致、点查', '关系库（事务）'),
+    ('商品详情页', '高并发读、可缓存', '关系库 + Redis 缓存'),
+    ('日志检索', '写入大、全文查', 'ES / Loki（非唯一源）'),
+    ('订单统计报表', '大宽表聚合', 'ClickHouse / 数仓'),
+    ('会话与验证码', '短生命周期、高频', 'Redis（设 TTL）'),
+    ('商品图片元数据', '半结构化、字段常变', '文档库 或 JSON 列'),
+]
+for name, pattern, choice in scenarios:
+    print(f'{name:<14}{pattern:<20}{choice}')
+print('\n原则：事务性数据只有一个主库；缓存和搜索都不能当唯一数据源')
+PY
+python3 choose_store.py
+# 预期：六行
+```
+
+### 第 4 步：一致性设计自检
+
+```bash
+cat > check.md <<'MD'
+- [ ] 跨库操作是否都用了 outbox/消息表或事务消息
+- [ ] 每条消息有幂等键
+- [ ] 有对账任务且有 owner
+- [ ] 每个不一致类型都有补偿动作
+- [ ] 用户可见的中间态有明确文案
+- [ ] 缓存不作为唯一数据源
+MD
+cat check.md
+# 预期：六项
+```
+
+### 第 5 步：清理
+
+```bash
+pkill -f mock_services.py 2>/dev/null
+rm -f pay.db order.db
+echo cleaned
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 跨库扣款出现半成功 | 把跨服务动作塞进了本地事务 | 一次业务改动碰了几个库，有没有补偿记录 |
-| 消息发出去但下游没收到 | 消息没和业务落库同事务 | outbox 表 pending、failed 条数与投递日志 |
-| 对账每天差几条，手动也补不齐 | 补偿规则没覆盖异常分支 | 差异类型分布、失败重试次数上限 |
-| 读写分离后刚写就读不到 | 读打到延迟同步的从库 | 主从复制延迟指标、读请求是否走了从库 |
-| 单库容量到顶，加机器没用 | 没分片，纵向扩容有上限 | 数据量、连接数、慢查询与磁盘水位 |
-| 上了分片，跨片查询全变慢 | 分片键选错，查询不带分片键 | 查询条件是否含分片键、跨片扫描占比 |
-| 选了文档库却频繁联表 | 查询模式与存储能力不匹配 | 联表请求占比与文档模型边界 |
-| 缓存击穿后数据库被打满 | 一致性与过期策略没配好 | 热点 key 过期策略与回源并发 |
+| 扣款了没订单 | 跨库无事务/无 outbox | `reliable.py` |
+| 重复建单 | 无幂等键 | `idem.py` |
+| 每天都有对账差异 | 无对账或规则错 | `reconcile.py` |
+| 修数据越修越乱 | 无补偿清单 | `compensate.md` |
+| 报表查不动 | 用错存储 | `choose_store.py` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **跨服务还想强一致**
-   现象：跨库改动硬上分布式事务，锁等待和超时先拖垮系统。
-   原因：没划清事务边界，把本地事务的习惯带到跨服务场景。
-   怎么避免：跨服务走消息表加对账补偿，只在单库内用本地事务。
+1. **跨库直接开事务**
+   现象：以为能回滚，其实不行。
+   怎么避免：outbox / 事务消息。
 
-2. **只发消息不做对账**
-   现象：消息丢了或消费失败，数据长期对不上才发现。
-   原因：只依赖消息投递，没有定时比对与补偿闭环。
-   怎么避免：配定时对账任务，差异清单明确补偿路径，失败进人工队列。
+2. **消息不幂等**
+   现象：重试导致重复。
+   怎么避免：业务主键/幂等键。
 
-3. **读写分离先于慢查询治理**
-   现象：从库堆更多数据，主库瓶颈没解决，整体还是慢。
-   原因：把读吞吐问题当成唯一矛盾，没先治理慢 SQL。
-   怎么避免：先看慢查询与执行计划，确认为主库写瓶颈后再上副本。
+3. **对账缺失**
+   现象：差异越积越多。
+   怎么避免：定时对账 + 告警。
 
-4. **分片拍脑袋选键**
-   现象：查询全跨片，后来迁移成本极高。
-   原因：分片键没按最频繁的查询条件选。
-   怎么避免：选型前列出高频查询条件，分片键必须能带上大多数查询。
+4. **用缓存当数据库**
+   现象：缓存一清数据没了。
+   怎么避免：主库唯一。
 
-5. **存储跟着热度选**
-   现象：不看自己的访问模式与团队经验，上手才发现不匹配。
-   原因：选型只看流行度，没按四维打分。
-   怎么避免：读写比例、数据量、一致性、查询模式逐项打分，写下不适用场景。
+5. **自动"修正"资金差异**
+   现象：越修越错。
+   怎么避免：资金差异只冻结不自动改。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 每个跨库动作标明走本地事务还是最终一致
-[ ] 待发消息与业务数据同事务落库（消息表）
-[ ] 有定时对账任务，差异清单与补偿路径明确
-[ ] 一致性模型按业务容忍度选择，不一律追求最强
-[ ] 读写分离或分片写清触发阈值与迁移代价
-[ ] 选型四维：读写比例、数据量、一致性、查询模式都打分
-[ ] 每种核心存储都注明访问模式与不适合做什么
-[ ] 容量依据来自命令取数，不靠口头估计
-[ ] 最终一致场景有超时未对齐的告警与人工兜底
-[ ] 跨服务改动有补偿与回冲规则，失败可进人工
-```
+**要点**
+
+- 先问四件事：强一致？容忍多久？谁补偿？用户看到什么；
+- 跨库靠 outbox 实现"业务与消息原子"；
+- 消息必须幂等；
+- 对账是最终一致的兜底；
+- 事务数据只有一个主库。
+
+**练习**
+
+1. 跑 `mock_services.py` 复现"扣钱成功单没建"。
+2. 用 `reliable.py` 改成 outbox 方案并验证一致。
+3. 用 `idem.py` 验证重复投递只建一单。
+4. 用 `reconcile.py` 找出缺单并写补偿动作。
+5. 用 `choose_store.py` 给你的 6 个场景选存储并写理由。

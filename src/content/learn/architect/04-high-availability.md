@@ -1,180 +1,370 @@
 ---
-title: 第 4 章 · 高可用设计
+title: 第 4 章 · 高可用设计（手把手）
 module: 熟练篇
-summary: 把冗余、故障隔离、熔断降级、容量余量与演练拆成可落地动作，让单点故障不传染、副本挂了业务顶得住。
-minutes: 45
+summary: 把冗余、故障隔离、熔断降级、容量余量与演练拆成可落地动作，让单点故障不传染、副本挂了业务顶得住。本章用 Python 起一个"可注入故障"的小服务链，实测超时、重试、熔断、降级四件事的差别，并算出你的可用性预算。
+minutes: 200
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **不需要 Docker、不需要多机**：用 Python 标准库在本机起"网关 → 服务A → 服务B"三段链，用 sleep/异常模拟故障。
 
-
-- 本章属于「architect」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-**生活类比**：高可用像家里的水电。双路进水、空开分路控制、跳闸了有备用照明。设计目标不是"永远不坏"，而是坏一个不传染、坏了能顶上来。
-
-**解决什么问题**：单点故障直接全站崩，或一个下游变慢把整站拖垮。高可用就是提前把冗余、隔离、退路和演练都铺好。
-
-**冗余层级**从内到外分四层，每一层扛不同的故障，不能互相替代：
-
-| 层级 | 扛什么故障 | 做法 |
+| 系统 | Python 3 | 说明 |
 | --- | --- | --- |
-| 进程内 | 单个线程/请求异常 | 线程池隔离、异常不拖垮进程 |
-| 主机/实例 | 单个进程或机器挂掉 | 同服务多副本，挂一个另一个接 |
-| 机房/可用区 | 整台机器乃至整区故障 | 副本跨可用区分布，流量可漂移 |
-| 地域 | 整机房不可用 | 跨地域复制与切流（成本高，按业务决定） |
+| Rocky 9/8 | 自带 | 推荐 |
+| CentOS 7 | `yum install -y python3` | 已 EOL |
+| Ubuntu/Debian | 自带 | 推荐 |
 
-**故障域**：一组会同时失效的资源，比如同一台主机、同一个机架、同一个可用区。副本必须跨故障域分布；多副本挤在同一台机器上，等于没有冗余。**单点**：任一环节挂掉就导致整体不可用，且没有替代路径。
+### 需要什么
 
-**RTO**：故障后恢复服务允许的最长时间。**RPO**：允许丢失的数据时间窗。RTO/RPO 直接落到架构决策：RTO 要求分钟级，就要多副本与自动切流；RPO 接近零，就要同步复制；RPO 允许小时级，异步复制加补偿即可。不先定 RTO/RPO，冗余做到哪一层就没有依据。
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 全流程 |
+| 两个终端 | 起服务 + 压测 |
 
-**熔断**：下游持续失败时先断开调用，避免请求堆积压垮自己。**降级**：非核心功能暂时关闭或返回兜底值，保住主流程。
-
-一条合格高可用设计与一条不合格设计，差别在副本是否跨故障域：
-
-- 合格：核心服务副本分布在不同可用区，单点列成清单，RTO/RPO 对应到冗余层级。
-- 不合格：起了两个副本但挤在同一主机，以为有副本就高可用。
-
-**底线：冗余只跨到同一故障域，等于没有冗余；先列单点清单，再谈副本。**
-
-## 二、动手：列单点与冗余层级，核对副本分布
-
-先照空表把冗余层级逐层确认，每层写清扛什么故障、当前做法和缺口：
-
-| 层级 | 扛什么故障 | 当前做法 | 缺口 |
-| --- | --- | --- | --- |
-| 进程内 | 单请求异常 | | |
-| 主机/实例 | 单进程或机器挂 | | |
-| 机房/可用区 | 整区故障 | | |
-| 地域 | 整机房不可用 | | |
-
-填好的一行示例（照着填，一格一句）：
-```
-| 主机/实例 | 单进程或机器挂 | order 服务三副本 | 副本目前都在同一台宿主机，需拆开 |
+```bash
+python3 -V; mkdir -p ~/cn-lab/ar04 && cd ~/cn-lab/ar04
 ```
 
-单点清单照空表列，每个环节判断有没有替代路径：
+## 一、先弄懂：可用性的四个 9
 
-| 环节 | 是否单点 | 故障影响 | 冗余措施 |
-| --- | --- | --- | --- |
-| | | | |
+### 数字换算
 
-填满后的样子：
+| 可用性 | 每月不可用 |
+| --- | --- |
+| 99% | 7.2 小时 |
+| 99.9% | 43.2 分钟 |
+| 99.95% | 21.6 分钟 |
+| 99.99% | 4.3 分钟 |
 
-| 环节 | 是否单点 | 故障影响 | 冗余措施 |
-| --- | --- | --- | --- |
-| 订单服务 | 否 | 单副本挂不影响下单 | 三副本跨可用区 |
-| 库存数据库 | 是 | 主库挂则下单阻塞 | 主从复制，故障切换预案 |
-| 配置中心 | 是 | 不可用则新实例起不来 | 本地缓存兜底，两副本跨区 |
-| 消息队列 | 否 | 单 Broker 挂可重投 | 多 Broker 副本 |
+### 四个手段
 
-RTO/RPO 先按业务定，再反推架构：
+| 手段 | 解决什么 | 代价 |
+| --- | --- | --- |
+| 冗余 | 单点挂了还有备 | 成本 ×2 |
+| 隔离 | 一个挂了不拖垮全部 | 资源切分 |
+| 熔断降级 | 慢调用不拖死上游 | 功能损失 |
+| 容量余量 | 峰值不雪崩 | 闲置资源 |
 
-| 业务 | 可接受 RTO | 可接受 RPO | 对应架构决策 |
-| --- | --- | --- | --- |
-| 下单主流程 | ≤ 5 分钟 | 接近零 | 多副本跨区，主库同步复制 |
-| 报表统计 | ≤ 1 小时 | 可丢一天 | 异步聚合，重算即可 |
-| 消息通知 | ≤ 30 分钟 | 可重发 | 队列重试，不做同步冗余 |
+### 一条铁律
 
-用命令核对副本分布在哪些节点与故障域：
-
-```
-$ kubectl get pods -l app=order -o wide --show-labels
-NAME                    READY   STATUS    NODE      AZ      LABELS
-order-7d9f-1a2b         1/1     Running   node-1    az-1    app=order
-order-7d9f-3c4d         1/1     Running   node-2    az-1    app=order
-order-7d9f-5e6f         1/1     Running   node-3    az-2    app=order
+```text
+串联系统的可用性 = 各环节可用性相乘
+A(99.9%) → B(99.9%) → C(99.9%) = 99.7%
+所以：链路越长越脆弱，能并行就别串联，能异步就别同步等
 ```
 
-输出看副本所在节点与可用区：三个副本若都落在 `az-1`，跨区冗余就是缺口；要拆到不同可用区才算扛整区故障。
+## 二、动手 A：算可用性预算
 
-再核对集群成员与健康状态，确认控制面本身不是单点：
+### 第 1 步：算串联可用性
 
+```bash
+cat > availability.py <<'PY'
+def series(*comps):
+    p = 1.0
+    for c in comps:
+        p *= c
+    return p
+
+def parallel(*comps):
+    # 并联：全都挂才不可用
+    fail = 1.0
+    for c in comps:
+        fail *= (1 - c)
+    return 1 - fail
+
+a = 0.999
+print(f'三段串联 99.9% ×3 = {series(a, a, a):.4%}')
+print(f'两副本并联 99.9% ×2 = {parallel(a, a):.4%}')
+print(f'两副本 + 一段串联 = {series(parallel(a, a), a):.4%}')
+print('\n结论：并联提升可用性，串联降低；所以关键环节要冗余，链路要短')
+PY
+python3 availability.py
+# 预期：串联 99.70%，并联 99.9999%
 ```
-$ etcdctl endpoint status --cluster
-https://10.0.1.11:2379  a3f9  3    5    true   20 MB
-https://10.0.1.12:2379  71bd  3    5    true   20 MB
-https://10.0.1.13:2379  c5e8  3    5    true   20 MB
+
+### 第 2 步：把可用性折算成"允许停机分钟"
+
+```bash
+cat > budget.py <<'PY'
+TARGET = 0.999          # 目标
+MONTH_MIN = 30 * 24 * 60
+allow = MONTH_MIN * (1 - TARGET)
+print(f'目标 {TARGET:.2%} → 每月允许停机 {allow:.1f} 分钟')
+
+# 当前：每周一次 3 分钟发布 + 每月一次 8 分钟故障
+release = 4 * 3
+incident = 8
+used = release + incident
+print(f'已用：发布 {release} 分钟 + 故障 {incident} 分钟 = {used} 分钟')
+print(f'剩余预算 {allow - used:.1f} 分钟')
+print('若剩余为负：要么提高目标成本，要么减少发布/故障时间')
+PY
+python3 budget.py
+# 预期：99.9% 约 43 分钟预算
 ```
 
-三个成员 `true` 表示健康；成员数少于多数或有 `false`，控制面本身就是单点风险。
+## 三、动手 B：实测超时 / 重试 / 熔断 / 降级
 
-下游调用按业务隔离线程池，各自配超时与熔断阈值（字段名按实际框架调整）：
+### 第 1 步：起一个"会变慢"的下游
 
-```yaml
-thread_pools:
-  order:  { max_size: 20, queue: 50 }
-  coupon: { max_size: 5,  queue: 10 }   # 非核心渠道，单独小池
-timeout:
-  order: 500ms
-  coupon: 200ms
-circuit_breaker:
-  coupon: { failure_rate: 50%, open_seconds: 10 }
+```bash
+cat > downstream.py <<'PY'
+import http.server, socketserver, time, os, random
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        # 通过文件控制行为：fast / slow / fail
+        mode = open('mode.txt').read().strip() if os.path.exists('mode.txt') else 'fast'
+        if mode == 'slow':
+            time.sleep(2)
+        if mode == 'fail':
+            self.send_response(500); self.end_headers(); self.wfile.write(b'err'); return
+        b = b'ok'
+        self.send_response(200); self.send_header('Content-Length', str(len(b)))
+        self.end_headers(); self.wfile.write(b)
+    def log_message(self, *a): pass
+
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(('127.0.0.1', 18500), H) as s:
+    print('downstream on 18500'); s.serve_forever()
+PY
+echo fast > mode.txt
+python3 downstream.py
+# 预期：downstream on 18500（保持运行，另开终端）
 ```
 
-**演练怎么不伤生产**：先在预发按相同拓扑跑通；生产演练先摘流量再杀实例；选低峰窗口；预案写清回滚命令与观察指标；观察期盯错误率、延迟与线程池水位。
+### 第 2 步：对比"无保护"与"有超时"
 
-**演练要求**：单点清单逐条有替代路径；副本跨故障域分布用命令核实；RTO/RPO 对应到具体冗余层级；熔断阈值与降级兜底有开关，降级路径在预发跑通过一次。
+```bash
+cat > client.py <<'PY'
+import time, urllib.request, urllib.error
 
-## 三、判据表
+def call(url, timeout):
+    t0 = time.perf_counter()
+    try:
+        urllib.request.urlopen(url, timeout=timeout).read()
+        return round((time.perf_counter() - t0) * 1000, 1), 'ok'
+    except Exception as e:
+        return round((time.perf_counter() - t0) * 1000, 1), type(e).__name__
 
-**怎么读这张表**：左边是故障或卡顿症状，中间是最可能的隔离/冗余缺口，右边是第一步该看的指标、日志或命令。
+url = 'http://127.0.0.1:18500/'
+print('当前模式:', open('mode.txt').read().strip())
+print('无超时（默认）:', call(url, None))
+print('超时 500ms   :', call(url, 0.5))
+PY
+cd ~/cn-lab/ar04 && python3 client.py
+# 预期：fast 模式都很快
+echo slow > mode.txt
+python3 client.py
+# 预期：超时 500ms 的先返回 TimeoutError，无超时的等 2 秒
+echo fast > mode.txt
+```
+
+| 现象 | 结论 |
+| --- | --- |
+| 无超时被拖 2 秒 | 一个慢下游拖死上游 |
+| 有超时 500ms 快速失败 | 上游可继续服务其他请求 |
+
+### 第 3 步：加重试 + 熔断
+
+```bash
+cat > breaker.py <<'PY'
+import time, urllib.request
+
+class Breaker:
+    def __init__(self, threshold=3, cooldown=10):
+        self.fail = 0; self.threshold = threshold
+        self.open_until = 0; self.cooldown = cooldown
+
+    def state(self):
+        if time.time() < self.open_until:
+            return 'open'
+        return 'closed'
+
+    def call(self, fn):
+        if self.state() == 'open':
+            return 'fast-fail（熔断中，直接降级）'
+        try:
+            r = fn()
+            self.fail = 0
+            return r
+        except Exception as e:
+            self.fail += 1
+            if self.fail >= self.threshold:
+                self.open_until = time.time() + self.cooldown
+            return f'error:{type(e).__name__}'
+
+def hit():
+    return urllib.request.urlopen('http://127.0.0.1:18500/', timeout=0.5).read().decode()
+
+b = Breaker(threshold=3, cooldown=5)
+mode = open('mode.txt').read().strip()
+print('当前模式:', mode)
+for i in range(6):
+    print(f'{i+1}. [{b.state()}]', b.call(hit))
+PY
+echo slow > mode.txt
+python3 breaker.py
+# 预期：前 3 次超时，之后直接 fast-fail
+echo fast > mode.txt
+```
+
+| 状态 | 行为 |
+| --- | --- |
+| closed | 正常调用 |
+| open | 直接失败/降级，不调用 |
+| half-open | 冷却后试放一个请求（本例简化） |
+
+### 第 4 步：写一个降级版本
+
+```bash
+cat > degrade.py <<'PY'
+import time, urllib.request
+
+FALLBACK = '（推荐服务暂不可用，已展示默认列表）'
+
+def with_fallback():
+    try:
+        return urllib.request.urlopen('http://127.0.0.1:18500/', timeout=0.5).read().decode()
+    except Exception:
+        return FALLBACK
+
+for _ in range(2):
+    print(with_fallback())
+    time.sleep(0.3)
+PY
+echo fail > mode.txt
+python3 degrade.py
+# 预期：显示降级文案而不是报错页
+echo fast > mode.txt
+```
+
+## 四、动手 C：隔离、冗余与演练
+
+### 第 1 步：故障隔离的三种做法
+
+| 做法 | 说明 |
+| --- | --- |
+| 线程池/连接池隔离 | 一个下游慢不占满全部资源 |
+| 舱壁（按租户/业务分池） | 大户不影响小户 |
+| 机房/可用区隔离 | 一个 AZ 挂了不影响 |
+
+```bash
+cat > isolation.py <<'PY'
+# 演示：共享池 vs 隔离池
+import concurrent.futures, time
+
+def slow_task(): time.sleep(0.5); return 'slow'
+def fast_task(): return 'fast'
+
+# 共享池：慢任务占满 4 个 worker
+with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+    t0 = time.perf_counter()
+    futs = [ex.submit(slow_task) for _ in range(4)] + [ex.submit(fast_task) for _ in range(4)]
+    [f.result() for f in futs]
+    print(f'共享池 8 任务耗时 {time.perf_counter()-t0:.2f}s')
+
+# 隔离池：快慢分开
+with concurrent.futures.ThreadPoolExecutor(max_workers=4) as slow_pool, \
+     concurrent.futures.ThreadPoolExecutor(max_workers=4) as fast_pool:
+    t0 = time.perf_counter()
+    futs = [slow_pool.submit(slow_task) for _ in range(4)] + [fast_pool.submit(fast_task) for _ in range(4)]
+    [f.result() for f in futs]
+    print(f'隔离池 8 任务耗时 {time.perf_counter()-t0:.2f}s')
+print('注意：快任务在隔离池里不等慢任务')
+PY
+python3 isolation.py
+# 预期：隔离池总时长更短（快任务不被拖）
+```
+
+### 第 2 步：容量余量算清楚
+
+```bash
+cat > capacity.py <<'PY'
+peak = 3000           # 峰值 QPS
+per_node = 500        # 单机安全承载
+need = -(-peak // per_node)   # 向上取整
+print(f'峰值 {peak} QPS / 单机 {per_node} = {need} 台')
+print(f'加 50% 余量 → {int(need * 1.5 + 0.999)} 台')
+print(f'加冗余（N+1）→ {int(need * 1.5 + 0.999) + 1} 台')
+print('\n余量不是浪费：峰值超预期、节点维护、故障切换都要它')
+PY
+python3 capacity.py
+# 预期：6 → 9 → 10 台
+```
+
+### 第 3 步：演练清单（每季度一次）
+
+```bash
+cat > drill.md <<'MD'
+# 高可用演练
+- [ ] 杀一个副本：请求是否全成功，耗时是否上升可接受
+- [ ] 断一个下游：是否熔断，是否有降级文案
+- [ ] 慢下游 2 秒：上游是否被拖死（连接池是否耗尽）
+- [ ] 单机 CPU 打满：是否被摘除
+- [ ] 数据库主从切换：应用是否自动重连
+- [ ] 记录：MTTD、MTTR、影响用户数
+MD
+cat drill.md
+# 预期：六项
+```
+
+### 第 4 步：清理
+
+```bash
+pkill -f downstream.py 2>/dev/null
+echo cleaned
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 一个下游慢，整个接口线程池被占满 | 没做线程池隔离或超时过长 | 各线程池活跃线程数、下游 P99 延迟 |
-| 下游已挂，请求仍持续打过去 | 没熔断或熔断阈值太严 | 熔断器状态 open/half-open、失败率指标 |
-| 一个副本挂掉，剩余实例开始超时 | 容量余量不足，剩余副本扛不住 | 挂副本后 CPU、内存、队列水位 |
-| 同可用区整体故障，业务全断 | 只做了单区多副本 | 副本分布在哪些 AZ，有没有跨区部署 |
-| 降级开关没人敢拉 | 降级路径从没演练过 | 兜底返回是什么、开关在哪、上次演练时间 |
-| 演练一上生产就出事故 | 没摘流量、没定回滚步骤 | 演练窗口、流量摘除步骤、回滚命令是否写进预案 |
-| 主库挂后长时间起不来 | RTO 要求没对应到切换预案 | 故障切换步骤、RTO 目标与实际恢复时间 |
-| 控制面成员不健康仍在对外服务 | 控制面本身成了单点 | etcd/集群成员健康状态与成员数 |
+| 一个慢接口拖垮全站 | 无超时/无隔离 | `client.py` 对比 |
+| 下游挂了上游也挂 | 无熔断降级 | `breaker.py` |
+| 故障反复触发 | 无冷却/无半开 | 熔断参数 |
+| 峰值雪崩 | 容量无余量 | `capacity.py` |
+| 可用性算不出来 | 未串并联建模 | `availability.py` |
+| 演练从没做过 | 无计划 | `drill.md` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **只堆副本不做隔离**
-   现象：多副本连同一个有问题的下游，一起被压垮。
-   原因：冗余只加在本侧，故障隔离没做在线程池与下游调用上。
-   怎么避免：线程池按业务隔离，下游分别配超时与熔断。
+1. **不设超时**
+   现象：一个慢依赖拖死线程池。
+   怎么避免：所有跨进程调用都要超时。
 
-2. **副本挤在同一故障域**
-   现象：起了多个副本，一台宿主机或一个可用区故障时全部一起挂。
-   原因：部署时没看节点与可用区分布。
-   怎么避免：用命令核对副本跨节点、跨可用区，反亲和策略写进部署配置。
+2. **重试无上限/无退避**
+   现象：雪崩放大。
+   怎么避免：指数退避 + 上限 + 只重试幂等。
 
-3. **超时不配或配太长**
-   现象：故障方不先超时，请求在线程里堆着等，逐步拖垮自己。
-   原因：连接与读取阶段没有分别设超时。
-   怎么避免：连接、读取分别设超时，超时后快速失败并降级。
+3. **熔断没有半开**
+   现象：恢复后一直不放开。
+   怎么避免：冷却后试放。
 
-4. **RTO/RPO 没定就做冗余**
-   现象：冗余层级凭感觉堆，要么过度成本高，要么恢复达不到要求。
-   原因：没先按业务定可接受的恢复时间与数据丢失窗。
-   怎么避免：先写各业务 RTO/RPO，再反推副本层级与复制方式。
+4. **降级没设计**
+   现象：一出问题就白屏。
+   怎么避免：提前写降级文案与兜底数据。
 
-5. **演练只写在文档里**
-   现象：预案没跑过，真故障时步骤对不上，降级路径没人敢拉。
-   原因：高可用动作停留在纸面，没在预发或低峰验证。
-   怎么避免：定期按预案演练，记录实际恢复时间与卡点，更新预案。
+5. **余量=0**
+   现象：一台机器维护就过载。
+   怎么避免：N+1 + 50%。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 单点清单列全，每个单点有替代路径
-[ ] 核心服务至少 2 副本，且跨节点、跨可用区分布
-[ ] 冗余层级分层确认，每层扛的故障写清
-[ ] 各业务 RTO/RPO 已定义，并对应到架构决策
-[ ] 下游调用都配了超时，线程池按业务隔离
-[ ] 熔断阈值与降级兜底返回已定义并有开关
-[ ] 控制面成员健康，成员数满足多数派要求
-[ ] 有一份演练预案：窗口、摘流量步骤、回滚命令、观察指标
-[ ] 降级路径在预发跑通过一次，上次演练时间可查
-[ ] 副本分布与成员状态用命令核实过
-```
+**要点**
+
+- 可用性串联相乘、并联提升；
+- 先算停机预算，再设计手段；
+- 超时、重试（退避）、熔断（半开）、降级四件套；
+- 隔离用池/舱壁，防一个慢拖全站；
+- 容量要 N+1 + 50% 余量，并演练。
+
+**练习**
+
+1. 用 `availability.py` 算你链路的可用性。
+2. 用 `budget.py` 算你每月允许停机分钟。
+3. 跑 `client.py` 对比有/无超时的差别。
+4. 用 `breaker.py` 观察熔断从 closed 到 open。
+5. 用 `drill.md` 做一次杀副本演练并记录 MTTR。

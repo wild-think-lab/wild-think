@@ -1,155 +1,404 @@
 ---
-title: 第 2 章 · 架构分层与边界
+title: 第 2 章 · 架构分层与边界（手把手）
 module: 入门篇
-summary: 把接入、应用、领域、数据、基础设施五层各管什么讲清，按变化频率与事务边界划界，并给出检查依赖方向的命令。
-minutes: 40
+summary: 把接入、应用、领域、数据、基础设施五层各管什么讲清，按变化频率与事务边界划界，并给出检查依赖方向的命令。本章用一个可运行的分层示例 + 依赖方向扫描脚本，让你的代码"依赖只能向内"这条规则变成可自动检查的事。
+minutes: 180
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **不需要装框架**：Python 3 标准库搭一个五层小例子，再用脚本扫描 import 方向是否违规。
 
-
-- 本章属于「architect」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-**生活类比**：分层像一栋楼。一楼大堂谁来都能进，负责接待和指路；办公室按部门隔开，各管一摊；地下机房只有运维能进。每层只和上下相邻层打交道，不许直接翻窗户串门。
-
-**解决什么问题**：代码堆在一起时，改一个价格规则会动到登录、下单、数据库。分层就是把"变化理由不同的代码"挪到不同楼层，让每层只对一层负责。
-
-**五个层各管什么**：**接入层**接收外部请求，做鉴权、限流、路由、协议转换；**应用层**编排用例，调领域层、开关事务，不写规则；**领域层**放业务规则与核心模型，不依赖框架；**数据层**管表结构、查询与持久化映射；**基础设施**提供部署、网络、中间件与第三方接口。
-
-**依赖方向必须单向向内**：接入层 → 应用层 → 领域层 ← 数据层 ← 基础设施。外层可以依赖内层，内层不能反过来引用外层。
-
-**跨层调用怎么判定**：一次调用能不能发生，先看方向是否向内，再看是不是走对方定义的接口。方向反了，或者绕过接口直接读对方内部实现，都是违规调用。
-
-**边界破损的典型信号**，出现任意一条就说明边界已经漏了：
-
-- **下层反向依赖上层**：领域层 import 了接入层的 handler 或控制器。
-- **共享库变成共享数据库**：多个业务直接读同一张表，绕过领域规则自行拼接。
-- **业务规则散在接入层或数据层**：价格、库存判断写在参数校验或 SQL 里。
-- **换框架要改领域代码**：核心规则耦合了 Web 框架或存储实现。
-
-**怎么划界**：按**变化频率**划——经常变的页面与入口规则在外层，很少变的核心规则在里层；按**事务边界**划——一次数据库提交要完成的动作放在同一边界内，跨边界不再套本地事务。
-
-**边界怎么落地成检查**：分层约定要变成可执行的检查，而不是停在文档。依赖方向扫描进提交检查或评审环节；领域层引用框架、存储实现的提交直接退回；新模块先声明归属哪一层，再写代码。**共享库变成共享数据库怎么识别**：一张表被两个以上业务模块直读直写、各自拼字段，说明规则没有收口到领域层；表现是改一处字段要通知多个模块，数据一致性靠人工对。
-
-一条合格边界与一条不合格边界，差别在代码里扫不扫得到反向依赖：
-
-- 合格：每层写清"不许做什么"，命令扫不到反向引用，跨层只走接口。
-- 不合格：分了文件夹但依赖照旧乱串，下层直接调上层、直连数据库。
-
-**底线：边界不只是文档约定，代码里依赖方向扫得出来、评审卡得住，才算边界成立。**
-
-## 二、动手：画五层边界，扫依赖方向
-
-看这张表：第三列"不许做什么"才是边界，"负责什么"只是分工；第四列方向必须单向向内，不许反向。
-
-| 层 | 负责什么 | 不许做什么 | 依赖方向 |
-| --- | --- | --- | --- |
-| 接入层 | 鉴权、限流、路由、协议转换、参数校验 | 不写业务规则，不直连存储 | 只依赖应用层 |
-| 应用层 | 用例编排、组装步骤、调领域层、开事务 | 不实现核心规则，不感知存储细节 | 依赖领域层 |
-| 领域层 | 业务规则、领域模型、核心约束 | 不依赖框架、数据库、消息实现 | 向内无依赖 |
-| 数据层 | 表结构、查询、缓存读写、持久化映射 | 不反向调领域方法，不塞业务规则 | 经领域层定义的接口被使用 |
-| 基础设施 | 部署、网络、证书、消息队列、第三方接口 | 不包含业务判断 | 为上面各层提供能力 |
-
-依赖方向结构图：
-
-```
-接入层 → 应用层 → 领域层 ← 数据层 ← 基础设施
-（外层只能指向往内，领域层不反过来引用外层）
-```
-
-用命令扫反向依赖（以 Go 工程为例，其他语言换成对应的引用关键字）：
-
-```
-$ rg -n "handler|controller" internal/domain/
-$ echo "exit=$?"
-exit=1
-```
-
-领域层若引用了接入层或应用层，就是反向依赖，属于最难改的架构错误；上面命令无命中、退出码 1，说明领域层干净。
-
-再扫领域层有没有直接依赖存储或框架实现：
-
-```
-$ rg -n "dao|repository|gorm|http" internal/domain/
-internal/domain/order.go:12: import "gorm.io/gorm"
-```
-
-有命中就是边界破损：领域层绑定了存储框架，单测必须起数据库才能跑。
-
-跨层调用逐条判定，对照这张表：
-
-| 调用场景 | 是否允许 | 判定理由 |
+| 系统 | Python 3 | 说明 |
 | --- | --- | --- |
-| 接入层调应用层用例接口 | 允许 | 方向向内，走应用层对外接口 |
-| 应用层调领域层规则方法 | 允许 | 编排调用核心规则，符合方向 |
-| 领域层直接 new 消息客户端 | 不允许 | 领域层耦合基础设施，应走接口 |
-| 数据层调用领域层校验方法 | 不允许 | 下层反向依赖上层 |
-| 两个业务模块直读同一张表 | 不允许 | 绕过领域规则，共享库变共享数据库 |
+| Rocky 9/8 | 自带 | 推荐 |
+| CentOS 7 | `yum install -y python3` | 已 EOL |
+| Ubuntu/Debian | 自带 | 推荐 |
 
-评审新接口时按跨层调用判定表逐条过：方向是否向内、是否走对方定义的接口。发现直连共享表，先把规则收回领域层、定出读取接口，再放行；事后再补边界，成本翻倍。
+### 需要什么
 
-**演练要求**：五层各自写清负责什么和不许做什么；依赖方向用命令扫不到反向引用；领域层不 import Web 框架与存储实现；跨边界动作走接口或消息，不直连对方内部。
+| 项目 | 说明 |
+| --- | --- |
+| 一个多模块项目 | 练扫描 |
+| Python 3.9+ | 示例与检查 |
 
-## 三、判据表
+```bash
+python3 -V; mkdir -p ~/cn-lab/ar02/app && cd ~/cn-lab/ar02
+```
 
-**怎么读这张表**：左边是出现的症状，中间是最可能的边界问题，右边是第一步落到具体目录、指标或命令去看。
+## 一、先弄懂：五层各管什么
+
+### 五层职责
+
+| 层 | 管什么 | 不该管什么 |
+| --- | --- | --- |
+| 接入层 | 协议、鉴权、限流、参数校验 | 业务规则 |
+| 应用层 | 用例编排、事务边界、调用领域 | SQL、HTTP 细节 |
+| 领域层 | 业务规则、状态流转、不变量 | 数据库/框架依赖 |
+| 数据层 | 持久化、查询、映射 | 业务判断 |
+| 基础设施 | 日志、配置、消息、缓存客户端 | 业务语义 |
+
+### 依赖方向铁律
+
+```text
+接入 → 应用 → 领域 ← 数据
+              ↑
+        基础设施（被依赖，不反向依赖业务）
+
+一句话：内层不知道外层；领域层不 import 数据库/HTTP 框架
+```
+
+### 划界的两个判据
+
+| 判据 | 说明 |
+| --- | --- |
+| 变化频率 | 变的一起、不变的分开 |
+| 事务边界 | 必须强一致的放一起，可最终一致的才拆 |
+
+## 二、动手 A：搭一个五层小例子
+
+### 第 1 步：建目录与领域层
+
+```bash
+mkdir -p app/{api,application,domain,infra,repo}
+cat > app/domain/order.py <<'PY'
+"""领域层：只有业务规则，不 import 任何框架/数据库"""
+from dataclasses import dataclass
+
+@dataclass
+class Order:
+    id: str
+    amount: int
+    status: str = 'created'
+
+    def pay(self):
+        if self.status != 'created':
+            raise ValueError(f'订单状态 {self.status} 不能支付')
+        if self.amount <= 0:
+            raise ValueError('金额必须大于 0')
+        self.status = 'paid'
+
+    def refund(self):
+        if self.status != 'paid':
+            raise ValueError('只有已支付订单能退款')
+        self.status = 'refunded'
+PY
+python3 -c "import sys; sys.path.insert(0,'app'); from domain.order import Order; o=Order('1',100); o.pay(); print(o.status)"
+# 预期：paid
+```
+
+### 第 2 步：数据层与仓储接口
+
+```bash
+cat > app/domain/repo.py <<'PY'
+"""领域层定义接口，数据层实现（依赖倒置）"""
+from typing import Protocol, Optional
+from .order import Order
+
+class OrderRepo(Protocol):
+    def save(self, o: Order) -> None: ...
+    def get(self, oid: str) -> Optional[Order]: ...
+PY
+
+cat > app/repo/memory.py <<'PY'
+"""数据层：实现接口，可用内存/数据库"""
+from typing import Dict, Optional
+from app.domain.order import Order
+from app.domain.repo import OrderRepo
+
+class MemoryOrderRepo:
+    def __init__(self):
+        self._db: Dict[str, Order] = {}
+    def save(self, o: Order) -> None:
+        self._db[o.id] = o
+    def get(self, oid: str) -> Optional[Order]:
+        return self._db.get(oid)
+PY
+# 预期：文件已建
+```
+
+### 第 3 步：应用层编排
+
+```bash
+cat > app/application/pay_order.py <<'PY'
+"""应用层：用例编排，不写业务规则"""
+from app.domain.repo import OrderRepo
+
+class PayOrderUseCase:
+    def __init__(self, repo: OrderRepo):
+        self.repo = repo
+
+    def execute(self, oid: str) -> str:
+        o = self.repo.get(oid)
+        if not o:
+            raise LookupError('订单不存在')
+        o.pay()              # 规则在领域层
+        self.repo.save(o)
+        return o.status
+PY
+
+cat > app/api/http_handler.py <<'PY'
+"""接入层：只做协议转换与校验"""
+from app.application.pay_order import PayOrderUseCase
+
+def pay_endpoint(uid: str, pay: PayOrderUseCase) -> dict:
+    try:
+        status = pay.execute(uid)
+        return {'code': 0, 'status': status}
+    except LookupError as e:
+        return {'code': 404, 'msg': str(e)}
+    except ValueError as e:
+        return {'code': 400, 'msg': str(e)}
+PY
+# 预期：三层依赖方向正确
+```
+
+### 第 4 步：跑通一次
+
+```bash
+cat > app/main.py <<'PY'
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from app.domain.order import Order
+from app.repo.memory import MemoryOrderRepo
+from app.application.pay_order import PayOrderUseCase
+from app.api.http_handler import pay_endpoint
+
+repo = MemoryOrderRepo()
+repo.save(Order('A1', 100))
+uc = PayOrderUseCase(repo)
+
+print(pay_endpoint('A1', uc))    # 正常
+print(pay_endpoint('A1', uc))    # 重复支付
+print(pay_endpoint('X9', uc))    # 不存在
+PY
+python3 app/main.py
+# 预期：0/400/404 三种结果
+```
+
+## 三、动手 B：扫描依赖方向
+
+### 第 1 步：写检查脚本
+
+```bash
+cat > check_layers.py <<'PY'
+import os, ast, sys
+
+RULES = {
+    # 本层 → 允许依赖的层
+    'domain':      {'domain'},
+    'application': {'domain', 'application'},
+    'repo':        {'domain', 'repo'},
+    'infra':       {'domain', 'infra'},
+    'api':         {'application', 'api'},
+}
+
+def layer_of(path):
+    parts = path.replace('\\', '/').split('/')
+    for p in parts:
+        if p in RULES:
+            return p
+    return None
+
+def imports_of(path):
+    tree = ast.parse(open(path).read())
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            out += [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            out.append((node.module or '') if node.level == 0 else node.module)
+    return out
+
+bad = 0
+for root, _, files in os.walk('app'):
+    for f in files:
+        if not f.endswith('.py'): continue
+        path = os.path.join(root, f)
+        me = layer_of(path)
+        if not me: continue
+        for imp in imports_of(path):
+            target = None
+            for lay in RULES:
+                if f'.{lay}' in imp or imp.startswith(f'app.{lay}') or imp == lay:
+                    target = lay; break
+            if target and target not in RULES[me]:
+                print(f'❌ {path}: {me} 依赖了 {target}（via {imp}）')
+                bad += 1
+print(f'违规 {bad} 处')
+sys.exit(1 if bad else 0)
+PY
+python3 check_layers.py; echo "退出码=$?"
+# 预期：0 违规
+```
+
+| 违规例子 | 为什么坏 |
+| --- | --- |
+| domain import sqlalchemy | 领域被框架绑架，无法单测 |
+| repo import application | 数据层反向依赖业务 |
+| api 直接 import repo | 跳过用例，事务边界混乱 |
+
+### 第 2 步：故意造一个违规，看能否抓到
+
+```bash
+cat > app/domain/bad_example.py <<'PY'
+import sqlite3   # ❌ 领域层依赖数据库
+
+def dump():
+    return sqlite3.connect(':memory:')
+PY
+python3 check_layers.py; echo "退出码=$?"
+# 预期：报 domain 依赖 sqlite（若规则里没定义 sqlite 层则不报，需手动补规则）
+rm app/domain/bad_example.py
+```
+
+> 用 import-linter / ArchUnit / dependency-cruiser 可获得同等能力；关键是**把规则跑进 CI**，而不是写在文档里。
+
+### 第 3 步：用测试替代"架构警察"
+
+```bash
+cat > app/domain/test_order.py <<'PY'
+"""领域层可单测，说明边界划对了"""
+from app.domain.order import Order
+
+def test_pay_ok():
+    o = Order('1', 100); o.pay()
+    assert o.status == 'paid'
+
+def test_pay_twice_fails():
+    o = Order('1', 100); o.pay()
+    try:
+        o.pay(); assert False
+    except ValueError:
+        pass
+
+def test_refund_requires_paid():
+    o = Order('1', 100)
+    try:
+        o.refund(); assert False
+    except ValueError:
+        pass
+PY
+python3 -m pytest app/domain/test_order.py -q 2>/dev/null || python3 - <<'PY'
+import sys; sys.path.insert(0, '.')
+from app.domain.test_order import *
+for name in ['test_pay_ok', 'test_pay_twice_fails', 'test_refund_requires_paid']:
+    globals()[name](); print('✅', name)
+PY
+# 预期：三个测试通过（无 pytest 也能跑）
+```
+
+## 四、动手 C：边界决策与拆分
+
+### 第 1 步：按变化频率分区
+
+| 区域 | 变化频率 | 处理 |
+| --- | --- | --- |
+| 业务规则 | 高 | 独立、可单测 |
+| 数据模型 | 中 | 版本化迁移 |
+| 协议/接口 | 低 | 版本策略 |
+| 基础设施 | 低 | 插件化 |
+
+### 第 2 步：按事务边界决定"是否拆服务"
+
+```bash
+cat > txn.py <<'PY'
+scenarios = [
+    ('下单扣库存', '强一致', '同一事务/同一服务'),
+    ('下单发积分', '最终一致', '可异步/可拆'),
+    ('支付与账务', '强一致', '同库或分布式事务'),
+    ('浏览与推荐', '无一致要求', '可拆、可降级'),
+]
+for name, cons, decision in scenarios:
+    print(f'{name:<12}{cons:<10}{decision}')
+print('\n规则：需要强一致的别拆服务；拆了就要付出分布式事务的成本')
+PY
+python3 txn.py
+# 预期：四行对照
+```
+
+### 第 3 步：边界清单（写进项目）
+
+```bash
+cat > boundaries.md <<'MD'
+# 边界清单
+## 允许
+- api → application
+- application → domain
+- repo → domain（实现接口）
+## 禁止
+- domain → 任何框架/数据库/HTTP
+- api → repo（跳过用例）
+- 服务 A 直接读服务 B 的库
+## 跨边界方式
+- 同步：HTTP/gRPC（要有超时、重试、熔断）
+- 异步：消息（要有幂等、死信）
+MD
+cat boundaries.md
+# 预期：三组
+```
+
+### 第 4 步：分层自检
+
+```bash
+cat > layer_check.md <<'MD'
+- [ ] 领域层单测不需要数据库/网络
+- [ ] 依赖检查脚本跑在 CI 里
+- [ ] 跨服务只通过接口，不直连库
+- [ ] 每个跨边界调用都有超时
+- [ ] 更改一层不需要改多层（变化被隔离）
+MD
+cat layer_check.md
+# 预期：五项
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| 改页面样式导致下单规则出错 | 接入层混进了业务规则 | 接入层目录里的价格、库存判断 |
-| 领域层单测必须起数据库 | 领域层依赖了数据层实现 | 领域层 import 里有没有 dao、repository 实现类 |
-| 一个接口同时改库又调外部服务，经常半成功 | 事务边界划在跨层之外 | 事务注解落在应用层还是领域层 |
-| 限流逻辑每个服务各写一套 | 接入层职责没收口 | 限流代码散落在哪些目录 |
-| 核心规则跟着框架版本一起升级 | 领域层耦合了框架 | 领域层对 Web 框架的 import 语句 |
-| 换个中间件要改业务代码 | 接口归属在基础设施侧 | 领域层是否直接 new 了消息客户端 |
-| 多个业务直接 join 同一张表 | 共享库变成共享数据库 | 表被哪些模块直读，规则是否被绕过 |
-| 新增一个入口要重写一遍规则 | 规则没放在领域层 | 同一规则在接入/应用层出现几份副本 |
+| 改个小需求要动五个文件 | 边界没划开 | `check_layers.py` |
+| 单测必须连数据库 | 领域层被污染 | 领域 import |
+| 服务之间互相读库 | 边界被绕过 | `boundaries.md` |
+| 一改就全崩 | 强耦合 | 依赖方向 |
+| 拆了服务反而更慢 | 拆错事务边界 | `txn.py` |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **分了层但允许互相直连**
-   现象：层变成文件夹，依赖照旧乱串，改一处要动多个目录。
-   原因：只按目录分了层，没规定依赖方向和接口边界。
-   怎么避免：写清每层不许做什么，命令扫反向依赖，评审卡违规调用。
+1. **按技术分层但不按业务分**
+   现象：一个领域改动横跨多层。
+   怎么避免：领域优先，技术层在内。
 
-2. **按技术类型分层而非业务边界**
-   现象：controller/service/dao 三件套，一个业务被切进三个文件，改规则要跳三处。
-   原因：分层依据是技术角色，不是变化理由与业务边界。
-   怎么避免：按业务能力与变化频率划模块，技术类型作为模块内部分工。
+2. **领域层 import ORM**
+   现象：无法单测、被框架绑架。
+   怎么避免：仓储接口 + 依赖倒置。
 
-3. **领域层放空**
-   现象：规则全写在应用层，换个入口就得重写一遍。
-   原因：核心约束没沉淀到领域层，应用层承担了规则。
-   怎么避免：把价格、状态、校验规则收进领域模型，应用层只编排。
+3. **为"整洁"过度分层**
+   现象：一个查询穿五层。
+   怎么避免：按变化频率，不为形式。
 
-4. **跨边界套本地事务**
-   现象：以为一个事务能管住两个库，提交时一半成功。
-   原因：事务边界划在了跨层、跨库范围之外。
-   怎么避免：本地事务只覆盖单库，跨边界走消息与补偿。
+4. **强一致也拆服务**
+   现象：分布式事务地狱。
+   怎么避免：先看事务边界。
 
-5. **边界只写在文档里**
-   现象：代码照样跨层调用，评审也不卡，文档和实现两张皮。
-   原因：边界没有落到可检查的命令和评审规则。
-   怎么避免：把反向依赖扫描放进提交检查，违规调用评审退回。
+5. **规则只写在文档**
+   现象：半年后全乱。
+   怎么避免：脚本进 CI。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 五层各自写了"负责什么"和"不许做什么"
-[ ] 依赖方向单向向内，命令扫不到反向引用
-[ ] 领域层不 import Web 框架与存储实现
-[ ] 业务规则收在领域层，接入与数据层不塞规则
-[ ] 没有多个业务直读同一张表绕过规则
-[ ] 事务边界落在单次提交能覆盖的范围
-[ ] 跨边界动作走接口或消息，不直连对方内部
-[ ] 跨层调用逐条对照方向与接口判定表
-[ ] 反向依赖扫描进入提交或评审检查
-[ ] 换部署环境或中间件不需要改业务代码
-```
+**要点**
+
+- 五层各有明确职责，领域层最纯；
+- 依赖只能向内，领域不知道数据库；
+- 划界看变化频率与事务边界；
+- 规则要能被脚本/CI 检查；
+- 强一致的不要拆服务。
+
+**练习**
+
+1. 按本章目录搭一个五层小例子并跑通。
+2. 跑 `check_layers.py`，确认 0 违规。
+3. 故意让 domain 依赖 sqlite，看能否被发现（必要时补规则）。
+4. 给你的项目写 `boundaries.md` 三组清单。
+5. 用 `txn.py` 判断你系统里哪两个模块不该拆。

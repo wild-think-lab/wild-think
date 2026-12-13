@@ -1,175 +1,366 @@
 ---
-title: 第 6 章 · 性能与容量规划
+title: 第 6 章 · 性能与容量规划（手把手）
 module: 熟练篇
-summary: 压测场景、数据量、预热与分位延迟怎么定，按索引、缓存、异步、扩容顺序定位瓶颈，避免上来就加机器。
-minutes: 45
+summary: 压测场景、数据量、预热与分位延迟怎么定，按索引、缓存、异步、扩容顺序定位瓶颈，避免上来就加机器。本章用 Python 压一个真实的小接口，测出 P50/P95/P99，再逐项优化，量化每一步的收益。
+minutes: 200
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **不需要 ab/wrk**：用 Python 标准库 `threading` + `http.client` 自己写一个压测器，**不用 Docker**，单机就能跑出分位延迟。
 
+| 系统 | Python 3 | sqlite3 | 说明 |
+| --- | --- | --- | --- |
+| Rocky 9/8 | 自带 | `dnf install -y sqlite` | 推荐 |
+| CentOS 7 | `yum install -y python3` | `yum install -y sqlite` | 已 EOL |
+| Ubuntu/Debian | 自带 | `apt install -y sqlite3` | 推荐 |
 
-- 本章属于「architect」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 服务 + 压测 |
+| 两个终端 | 起服务 + 压测 |
 
-容量规划回答的是：**按预期流量和数据增长，系统需要多少机器、多大数据库、多宽带宽，在什么水位加资源最划算。** 这一章站在规划侧：容量模型怎么搭、压测怎么设计、扩容策略与成本怎么权衡。线上已经出现排队、等待时间拉长这类现象，是容量类故障那一章的现场判断；数据库与缓存层的冗余设计看架构可靠性那一章，这里不重复。
-
-### 容量模型的基本结构
-
-```
-单机可承载 QPS = 压测得到的安全水位（留余量后的单实例 QPS）
-所需实例数  = 峰值 QPS ÷ 单机安全水位 × 冗余系数
-存储容量    = 单条记录大小 × 记录数 × 留存系数 × 余量
-```
-
-两个关键系数：**峰值系数**是峰值相对平均值的倍数（活动、整点、定时任务都会拉高峰值）；**安全水位**是压测中延迟仍在目标内的最高利用率，通常 CPU 不超过 70%，留突发余量，不按 100% 水位算。
-
-### 压测要设计什么
-
-压测不是跑一个并发数字看平均响应时间，而是按真实业务构造场景：
-
-```
-① 业务配比：读/写、各接口占比与生产一致
-② 数据量：库里记录数、缓存命中率接近生产规模
-③ 预热：JIT、连接池、缓存填充完成后再计时
-④ 分位延迟：看 P95/P99，不只看平均
-⑤ 时长与爬坡：短脉冲压突发，长稳压压常驻水位
+```bash
+python3 -V; mkdir -p ~/cn-lab/ar06 && cd ~/cn-lab/ar06
 ```
 
-### 扩容策略与权衡
+## 一、先弄懂：性能看分位，不看平均
 
-| 策略 | 适用 | 代价 |
+### 为什么平均会骗人
+
+```text
+100 个请求：99 个 10ms，1 个 1000ms
+平均 = 19.9ms（看起来很好）
+P99 = 1000ms（1% 用户等了 1 秒）
+用户体验由尾部决定 —— 所以看 P95/P99
+```
+
+### 四步定位顺序
+
+| 顺序 | 手段 | 典型收益 |
 | --- | --- | --- |
-| 水平扩容（加实例） | 无状态服务、瓶颈在 CPU/连接 | 实例间不共享会话，需负载均衡 |
-| 垂直扩容（升配） | 单机有瓶颈、短期不够分 | 成本随档位跳涨，上限受机型限制 |
-| 异步削峰 | 写多读多、允许延迟 | 引入 MQ 与积压管理，一致性更复杂 |
-| 缓存/索引优化 | 读请求被数据库拖住 | 缓存一致性与失效策略要维护 |
+| 1 | 加索引/改 SQL | 10–100 倍 |
+| 2 | 加缓存 | 5–50 倍 |
+| 3 | 异步化/削峰 | 提升吞吐 |
+| 4 | 扩机器/分片 | 线性但贵 |
 
-顺序原则：**先找瓶颈（索引、缓存、异步），再谈加机器**；加实例解决不了下游数据库瓶颈，只会把连接数顶上去。
+> 上来就加机器，等于用钱掩盖第 1、2 步的问题。
 
-### 分位延迟与容量目标
+## 二、动手 A：造一个"慢"的接口
 
-对外承诺的延迟目标用分位数表述（如 P99 < 300ms），平均延迟掩盖尾部问题。容量目标要同时覆盖峰值 QPS、峰值并发连接数、存储增长、带宽与下游依赖配额；下游第三方接口的配额往往先于自身机器触顶。
+### 第 1 步：造 10 万行数据
 
-### 上线前的容量核对
+```bash
+cat > seed.py <<'PY'
+import sqlite3, random, string
 
-活动或大版本上线前，按峰值 QPS、数据增量、缓存容量、连接池与下游配额逐项核对，留一档冗余；预估偏差记录到复盘，反过来修正模型系数。
-
-一套合格的容量规划与一套不合格的，差别在模型可算、压测贴近真实、扩容有顺序：
-
-- 合格：单请求成本与峰值系数可量化，压测场景贴近生产，瓶颈先优化再扩容，冗余系数明确。
-- 不合格：按平均流量估机器，只看平均延迟，无状态加机器硬扛数据库瓶颈，不留突发余量。
-
-**底线：容量按峰值与安全水位算，不按平均值；压测看分位不看平均；先优化瓶颈再扩容；下游配额纳入容量模型。**
-
-## 二、动手：搭容量估算并跑一轮贴近生产的压测
-
-1. 先列出关键接口的预估流量与单请求成本，搭估算表：
-
-```
-接口        平均QPS  峰值系数  峰值QPS  单机安全QPS  冗余系数  所需实例
-login        120      2.5       300       400          1.5       2
-order.create 80       3.0       240       250          1.5       2
-query.list   300      1.8       540       600          1.5       2
+c = sqlite3.connect('app.db')
+c.execute('DROP TABLE IF EXISTS items')
+c.execute('CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, price INT, category TEXT)')
+rows = [(i, ''.join(random.choices(string.ascii_lowercase, k=12)),
+         random.randint(1, 1000), random.choice(['A', 'B', 'C', 'D']))
+        for i in range(1, 100001)]
+c.executemany('INSERT INTO items VALUES (?,?,?,?)', rows)
+c.commit(); c.close()
+print('插入 100000 行')
+PY
+python3 seed.py
+ls -lh app.db
+# 预期：约 3–5MB
 ```
 
-计算口径：所需实例 = 峰值 QPS ÷ 单机安全水位 × 冗余系数；单机安全水位来自压测中 P99 仍达标的最高并发，不按 CPU 跑满取值。
+### 第 2 步：起一个"没索引"的查询服务
 
-2. 用压测工具按业务配比跑爬坡，观察分位延迟：
+```bash
+cat > server.py <<'PY'
+import sqlite3, http.server, socketserver, urllib.parse, json
 
-```
-$ wrk -t4 -c100 -d30s --latency https://shop.example.com/query/list
-Running 30s test @ https://shop.example.com/query/list
-  4 threads and 100 connections
-  Latency Distribution
-     50%   12.40ms
-     90%   28.10ms
-     99%   58.70ms
-  Requests/sec: 18204.6
-  Transfer/sec:  18.42MB
-```
+def q(sql, args=()):
+    c = sqlite3.connect('app.db', timeout=5)
+    r = c.execute(sql, args).fetchall(); c.close(); return r
 
-预期：压测前完成预热与缓存填充；99% 分位在目标内才算水位安全。若 99% 已超时而平均仍好看，说明尾部被并发或慢请求拖垮，需先定位慢查询与锁等待。
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        p = urllib.parse.urlparse(self.path); qs = urllib.parse.parse_qs(p.query)
+        if p.path == '/search':
+            kw = qs.get('kw', ['abc'])[0]
+            # ❌ 无索引 + LIKE 前缀通配，全表扫描
+            rows = q('SELECT id,name,price FROM items WHERE name LIKE ? LIMIT 20', (f'%{kw}%',))
+            b = json.dumps(rows, ensure_ascii=False).encode()
+            self.send_response(200); self.send_header('Content-Length', str(len(b)))
+            self.end_headers(); self.wfile.write(b); return
+        self.send_response(404); self.end_headers()
+    def log_message(self, *a): pass
 
-3. 观察压测期主机资源，确认瓶颈落在哪一层：
-
-```
-$ mpstat -P ALL 1 3
-CPU  %usr  %nice  %sys  %iowait  %steal  %idle
-all  62.1   0.0   8.4    1.2      0.0    28.3
-  0  64.0   0.0   7.9    1.1      0.0    27.0
-```
-
-预期：CPU 高而数据库等待不高，瓶颈在应用层；CPU 不高但延迟随并发拉长，先查数据库慢查询、锁与连接池；再结合下游接口配额判断是否到外部瓶颈。
-
-4. 核对存储与下游容量假设：
-
-```
-单条订单记录 2.4KB，日新增 120 万条，留存 2 年
-年增量 = 2.4KB × 1,200,000 × 365 ≈ 1.03TB
-冗余系数 1.3，存储预留 ≈ 1.34TB
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+with socketserver.ThreadingTCPServer(('127.0.0.1', 18700), H) as s:
+    print('server on 18700'); s.serve_forever()
+PY
+python3 server.py
+# 预期：server on 18700（保持运行）
 ```
 
-观察点：存储、连接池、缓存与下游配额逐项核对；下游第三方接口限流配额往往先于自身机器到顶，需提前申请或做降级。
+### 第 3 步：写压测器
 
-**演练要求**：容量模型各系数有来源；压测场景配比与生产一致；预热完成再计时；分位延迟达标；瓶颈定位到具体层；扩容顺序为先优化后加实例；冗余系数与突发余量明确；下游配额纳入核对。
+```bash
+cat > bench.py <<'PY'
+import http.client, threading, time, statistics, sys
 
-## 三、判据表
+URL = '/search?kw=abc'
+CONC = int(sys.argv[1]) if len(sys.argv) > 1 else 10
+DUR = float(sys.argv[2]) if len(sys.argv) > 2 else 5
 
-| 规划项 | 判断标准 | 不达标时先做什么 |
+lat, errs = [], 0
+lock = threading.Lock()
+stop = time.time() + DUR
+
+def worker():
+    global errs
+    while time.time() < stop:
+        t0 = time.perf_counter()
+        try:
+            c = http.client.HTTPConnection('127.0.0.1', 18700, timeout=10)
+            c.request('GET', URL); r = c.getresponse(); r.read(); c.close()
+            dt = (time.perf_counter() - t0) * 1000
+            with lock: lat.append(dt)
+        except Exception:
+            with lock: errs += 1
+
+ts = [threading.Thread(target=worker) for _ in range(CONC)]
+[t.start() for t in ts]; [t.join() for t in ts]
+
+lat.sort()
+def p(q): return lat[min(len(lat)-1, int(len(lat)*q))] if lat else 0
+qps = len(lat) / DUR
+print(f'并发 {CONC}  时长 {DUR}s  请求 {len(lat)}  错误 {errs}')
+print(f'QPS {qps:.1f}  P50 {p(.5):.0f}ms  P95 {p(.95):.0f}ms  P99 {p(.99):.0f}ms  max {lat[-1] if lat else 0:.0f}ms')
+PY
+python3 bench.py 10 5
+# 预期：QPS 低、P95 高（几十到几百毫秒）
+```
+
+## 三、动手 B：按顺序优化并量收益
+
+### 第 1 步：加索引
+
+```bash
+python3 - <<'PY'
+import sqlite3
+c = sqlite3.connect('app.db')
+c.execute('CREATE INDEX IF NOT EXISTS idx_name ON items(name)')
+c.commit(); c.close()
+print('索引已建')
+PY
+python3 bench.py 10 5
+# 预期：LIKE '%abc%' 用不上普通索引，提升有限 —— 这是关键认知
+```
+
+| 优化 | 对 `LIKE '%x%'` 有效吗 |
+| --- | --- |
+| 普通 B-Tree 索引 | ❌（左模糊用不上） |
+| 前缀匹配 `LIKE 'x%'` | ✅ |
+| 全文索引 FTS | ✅ |
+
+### 第 2 步：改成前缀匹配（能用上索引）
+
+```bash
+python3 - <<'PY'
+import re
+src = open('server.py').read()
+src = src.replace("f'%{kw}%'", "f'{kw}%'")
+src = src.replace("('127.0.0.1', 18700)", "('127.0.0.1', 18701)")
+open('server2.py', 'w').write(src)
+PY
+python3 server2.py &
+sleep 1
+sed -i 's/18700/18701/' bench.py
+python3 bench.py 10 5
+# 预期：P95 明显下降
+```
+
+### 第 3 步：加缓存（进程内）
+
+```bash
+cat > server3.py <<'PY'
+import sqlite3, http.server, socketserver, urllib.parse, json
+from functools import lru_cache
+
+def q(sql, args=()):
+    c = sqlite3.connect('app.db', timeout=5)
+    r = c.execute(sql, args).fetchall(); c.close(); return r
+
+@lru_cache(maxsize=512)
+def search(kw):
+    return q('SELECT id,name,price FROM items WHERE name LIKE ? LIMIT 20', (f'{kw}%',))
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        p = urllib.parse.urlparse(self.path); qs = urllib.parse.parse_qs(p.query)
+        rows = search(qs.get('kw', ['abc'])[0])
+        b = json.dumps(rows, ensure_ascii=False).encode()
+        self.send_response(200); self.send_header('Content-Length', str(len(b)))
+        self.end_headers(); self.wfile.write(b)
+    def log_message(self, *a): pass
+
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+with socketserver.ThreadingTCPServer(('127.0.0.1', 18702), H) as s:
+    print('server3 on 18702'); s.serve_forever()
+PY
+python3 server3.py &
+sleep 1
+sed -i 's/18701/18702/' bench.py
+python3 bench.py 10 5
+# 预期：QPS 大幅提升，P99 接近 P50
+```
+
+| 优化 | 收益 | 代价 |
 | --- | --- | --- |
-| 峰值 QPS | 压测峰值接近预估峰值，水位留有余量 | 复算峰值系数，核对活动与整点峰值 |
-| 单机安全水位 | P99 延迟达标时的最高并发利用率 | 降低并发复测，找到延迟拐点 |
-| 分位延迟 | P95/P99 在目标内，尾部无明显尖刺 | 定位慢请求、慢查询与锁等待 |
-| 数据量 | 记录数与单条大小覆盖留存周期 | 核对留存策略与归档计划 |
-| 缓存容量 | 热点数据可缓存，命中率符合预期 | 评估缓存键设计与淘汰策略 |
-| 连接池 | 峰值并发下连接数不打满、无排队 | 核对池大小与下游连接上限 |
-| 下游配额 | 第三方接口限流额度覆盖峰值 | 提前申请配额或设计降级熔断 |
-| 扩容余量 | 单机故障或突发时集群仍达标 | 增加冗余系数或实例数 |
+| 索引 | 高（需匹配查询模式） | 写入变慢、占空间 |
+| 缓存 | 极高（命中时） | 一致性、内存 |
+| 异步 | 吞吐提升 | 最终一致、复杂度 |
+| 扩容 | 线性 | 成本 |
 
-## 四、五个坑
+### 第 4 步：找瓶颈（不看代码看数据）
 
-1. **按平均流量估机器**
-   现象：平时够用，活动或整点高峰就崩。
-   原因：容量只按平均值算，没乘峰值系数。
-   怎么避免：容量模型用峰值 QPS 与峰值系数，把活动、定时任务、整点拉高的倍数算进去。
+```bash
+cat > profile.py <<'PY'
+import time, sqlite3
 
-2. **只看平均响应时间**
-   现象：压测平均很快，线上部分用户超时。
-   原因：尾部慢请求被平均值掩盖。
-   怎么避免：压测与容量目标都按 P95/P99 判定，保留尾部分布数据。
+def timeit(fn, n=50):
+    t0 = time.perf_counter()
+    for _ in range(n): fn()
+    return (time.perf_counter() - t0) / n * 1000
 
-3. **上来就加实例硬扛**
-   现象：加机器后数据库连接和慢查询更严重。
-   原因：瓶颈在数据库或下游，水平扩容解决不了。
-   怎么避免：先按索引、缓存、异步顺序找瓶颈，再决定哪一层扩容。
+def no_index():
+    c = sqlite3.connect('app.db')
+    c.execute('SELECT id FROM items WHERE name LIKE ? LIMIT 20', ('%zz%',)).fetchall(); c.close()
 
-4. **压测数据量和生产差太远**
-   现象：压测很快，上线后数据量上来才变慢。
-   原因：测试库记录数少、缓存命中率虚高。
-   怎么避免：压测数据量、索引分布与缓存规模贴近生产。
+def with_index():
+    c = sqlite3.connect('app.db')
+    c.execute('SELECT id FROM items WHERE name LIKE ? LIMIT 20', ('ab%',)).fetchall(); c.close()
 
-5. **忽略下游第三方配额**
-   现象：自身机器充足，却被外部接口限流拖住。
-   原因：容量模型只算自己的机器，没算下游额度。
-   怎么避免：把第三方接口限流、消息队列吞吐纳入容量核对，准备降级预案。
-
-## 五、检查清单
-
+print(f'全表扫描（左模糊） {timeit(no_index):.2f} ms/次')
+print(f'前缀匹配（走索引） {timeit(with_index):.2f} ms/次')
+PY
+python3 profile.py
+# 预期：差 10 倍以上
 ```
-[ ] 峰值 QPS 由平均流量与峰值系数算出，系数有依据
-[ ] 单机安全水位来自分位延迟达标的压测结果
-[ ] 压测业务配比、数据量、缓存规模贴近生产
-[ ] 压测前完成预热与连接池、缓存填充
-[ ] 容量目标以 P95/P99 分位延迟表述
-[ ] 存储容量覆盖留存周期并留冗余
-[ ] 连接池、缓存容量在峰值下不打满
-[ ] 下游接口配额与 MQ 吞吐已纳入核对
-[ ] 扩容顺序为先优化瓶颈后加实例
-[ ] 上线前有冗余系数与故障场景兜底估算
+
+## 四、动手 C：容量规划与压测纪律
+
+### 第 1 步：从单机到集群
+
+```bash
+cat > plan.py <<'PY'
+single_qps = 120          # 实测单机 QPS
+target_peak = 3000        # 目标峰值
+headroom = 1.5            # 余量 50%
+redundancy = 1            # N+1
+
+need = -(-int(target_peak * headroom) // single_qps)
+print(f'单机 {single_qps} QPS，峰值 {target_peak}，余量 {headroom}x')
+print(f'需要 {need} 台（向上取整）')
+print(f'加 N+1 冗余 → {need + redundancy} 台')
+print('\n但先确认：单机能优化到多少？扩机器前先做索引/缓存')
+PY
+python3 plan.py
+# 预期：给出台数
 ```
+
+### 第 2 步：压测纪律（避免自欺）
+
+| 纪律 | 说明 |
+| --- | --- |
+| 固定数据量 | 空库压测没有意义 |
+| 数据分布真实 | 热 key 与长尾都要有 |
+| 预热 | JIT/缓存/连接池先热 |
+| 测分位 | P95/P99 而不是平均 |
+| 记录环境 | CPU/内存/网络/并发数 |
+
+```bash
+cat > bench_rules.md <<'MD'
+1 压测数据量 ≥ 生产 1/10
+2 并发从低到高，找拐点（QPS 不再涨而延迟暴涨）
+3 每次只改一个变量
+4 记录：优化前/后的 QPS/P95/P99 对照表
+5 结论写"在 X 并发下 P95=Y"，不写"性能很好"
+MD
+cat bench_rules.md
+# 预期：五条
+```
+
+### 第 3 步：拐点识别
+
+```bash
+for c in 5 10 20 40 80; do
+  echo "--- 并发 $c ---"
+  python3 bench.py $c 3 | tail -1
+done
+# 预期：并发升到某点后 QPS 不涨但 P99 暴涨 —— 这就是容量拐点
+```
+
+| 现象 | 含义 |
+| --- | --- |
+| QPS 随并发线性涨 | 还没到瓶颈 |
+| QPS 平但延迟涨 | 已到拐点，再压只会排队 |
+| 错误率上升 | 已过载 |
+
+### 第 4 步：清理
+
+```bash
+pkill -f "server.py" 2>/dev/null; pkill -f "server2.py" 2>/dev/null; pkill -f "server3.py" 2>/dev/null
+echo cleaned
+```
+
+## 五、判据表
+
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| 平均快但用户喊慢 | 只看平均 | P95/P99 |
+| 加索引没用 | 查询是左模糊 | `LIKE` 写法 |
+| 加机器无改善 | 瓶颈在库/锁 | `profile.py` |
+| 压测很好线上很差 | 数据量/分布不同 | 压测纪律 |
+| 并发一高就崩 | 连接池/线程池不足 | 拐点测试 |
+
+## 六、五个坑
+
+1. **只看平均延迟**
+   现象：尾部用户流失。
+   怎么避免：看 P95/P99。
+
+2. **空库压测**
+   现象：线上数据一多就崩。
+   怎么避免：≥1/10 生产数据量。
+
+3. **上来就扩容**
+   现象：花钱掩盖慢 SQL。
+   怎么避免：索引→缓存→异步→扩容。
+
+4. **左模糊还以为加了索引**
+   现象：索引白建。
+   怎么避免：改成前缀或全文索引。
+
+5. **压测改多个变量**
+   现象：不知道哪个生效。
+   怎么避免：一次一个。
+
+## 七、本章要点与练习
+
+**要点**
+
+- 性能看分位，不看平均；
+- 优化顺序：索引 → 缓存 → 异步 → 扩容；
+- 左模糊用不上普通索引；
+- 压测要真实数据量、固定变量、找拐点；
+- 容量 = 峰值×余量 ÷ 单机能力 + 冗余。
+
+**练习**
+
+1. 跑 `seed.py` 与 `server.py`，用 `bench.py` 记录基线 P95。
+2. 加索引后再压，解释为什么提升有限。
+3. 改成前缀匹配，再压一次对比。
+4. 加 `lru_cache`，对比 QPS 变化。
+5. 用 `plan.py` 算你系统的机器数，并说明先优化还是先扩容。
