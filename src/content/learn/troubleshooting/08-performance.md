@@ -1,153 +1,335 @@
 ---
-title: 性能问题排查：CPU / 内存 / IO / 网络
+title: 性能问题排查：CPU / 内存 / IO / 网络（手把手）
 module: 进阶篇
-summary: 性能慢先分清计算、内存、磁盘、网络哪类瓶颈，再按顺序查指标，分清尾延迟、饱和度与利用率。
-minutes: 50
+summary: 从"扩容三倍还是慢"讲起，先讲清利用率、饱和度、尾延迟三个视角，再动手用 Python 分别造出 CPU 饱和、内存抖动、IO 排队、网络延迟四类瓶颈，各用一套指标判读，并算出"扩到哪里才够"。
+minutes: 180
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同**：`sysstat`（iostat/pidstat）与 `stress-ng` 需自行安装；CentOS 7 的 stress-ng 需 EPEL。
 
-
-- 本章属于「troubleshooting」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-餐厅上菜慢，要先看是厨房灶台不够（CPU）、食材仓库堆满放不下（内存）、传菜通道堵了（IO），还是大门口排队进不来（网络）。四类问题药方完全不同，先分类，再钻细节。这一章讲**排查方法与四类证据怎么取**：先用 USE 方法套一遍，四类资源各自取证，先证伪再深入；主机资源的逐项判读、主机视角的连接状态分别在系统层、网络层排错章节展开，这里不深挖单点命令。
-
-### USE 方法：每类资源过三问
-
-USE 对每一类资源依次问三件事：**利用率**（忙了多少时间）、**饱和度**（排了多少队、还剩多少余量）、**错误**（有没有硬件或传输错误计数）。三类资源各走一遍，哪一类三项异常集中，瓶颈就落在哪一类。
-
-- **利用率**：资源被占用的时间比例，只说明忙不忙，不说明是否已经排起队。
-- **饱和度**：还剩多少余量可分；饱和度高意味着新请求开始排队，比利用率更接近真实卡顿。
-- **尾部延迟**：均值把少量慢请求稀释掉，用户感受要看 P95/P99；均值好看不代表体验好。
-
-常见假象：CPU 不高但延迟很高，系统多半在"等"——等锁、等连接池、等下游接口，而不是计算不够。
-
-### 四类证据各自看什么
-
-| 类别 | 取证方向 | 关键证据 |
+| 系统 | 装 sysstat | 装 stress-ng（可选） |
 | --- | --- | --- |
-| CPU | 热点进程/线程、用户态与内核态、上下文切换 | perf top、pidstat、线程栈 |
-| 内存 | 泄漏还是不足、换页、被 OOM 限额杀掉 | RSS 趋势、cgroup 限额、dmesg 记录 |
-| IO | 磁盘利用率、排队长度、等待时间 | 磁盘等待与 IO 进程 |
-| 网络 | 连接状态、重传、往返时延、对端拥塞 | ss 状态与 TCP 内部统计 |
+| Rocky 9/8 | `dnf install -y sysstat` | `dnf install -y stress-ng` |
+| CentOS 7 | `yum install -y sysstat` | `yum install -y epel-release && yum install -y stress-ng` |
+| Ubuntu/Debian | `apt install -y sysstat` | `apt install -y stress-ng` |
 
-### 先证伪再深入
+### 需要什么
 
-排障顺序固定：先总览四类指标，证伪掉没异常的类别，再在剩下的类别里钻到进程、线程、磁盘或连接。每排除一类都留下当时数值，不靠"应该不是"跳过；单次采样不够，用一秒粒度连续采样对照正常基线。
+| 项目 | 说明 |
+| --- | --- |
+| Linux 2C2G+ | 实验 |
+| Python 3.9+ | 造负载 |
+| 磁盘 200MB 空闲 | IO 实验 |
 
-一套合格的性能排查与一套不合格的，差别在方法先行、四类取证、先证伪后深入：
-
-- 合格：按 USE 逐类过三问，异常类别有进程/线程/连接证据，排除项留数值，尾部延迟与利用率分开看。
-- 不合格：盯住 CPU 平均值反复看，单次采样下结论，把等待误判成计算，容器里拿宿主机内存说事。
-
-**底线：先分四类再钻细节；利用率不等于饱和度；先证伪无异常类别；尾部延迟单独看，不靠均值定性。**
-
-## 二、动手：按 USE 套一遍并取四类证据
-
-1. 总览判断类别：先看哪一类资源出现利用率或饱和度异常，把问题归入 CPU、内存、IO、网络之一。容器内以 cgroup 限额为准，不拿宿主机空闲内存下结论。
-
-2. CPU 取证：定位热点进程与线程，再看热点在用户态代码还是内核态/锁等待：
-
-```
-$ pidstat -u 1 3
-Linux 6.1.0 (app-01)   12/03/26  _x86_64_  (8 CPU)
-
-10:31:01   UID       PID    %usr %system  %guest   %wait    %CPU   CPU  Command
-10:31:02  1000      8123    48.2    3.1    0.0    2.4   51.3    2  order-svc
-10:31:03  1000      8123    45.7    2.9    0.0    3.1   48.6    2  order-svc
-
-$ perf top -p 8123 -n 10
-Samples: 1200
-Shared Object  Symbol
-order-svc      OrderService.calcTotal()
-order-svc      Lock.park()
+```bash
+nproc; free -m | head -2; df -h / | tail -1
+mkdir -p ~/cn-lab/ts8 && cd ~/cn-lab/ts8
+# 预期：核数、内存、磁盘使用率
 ```
 
-预期：`%usr` 高指向计算密集代码；`%system` 与等待占比高、栈里多为锁等待，更像锁竞争而非算力不足；perf top 里占比最高的符号就是下一步深入的位置。
+## 一、先弄懂：三个视角
 
-3. 等待取证：CPU 不高而延迟高时，看线程到底卡在跑队列还是卡在外部等待：
+### 三个视角
 
-```
-$ bpftrace -e 'profile:hz:99 { @[kstack, comm] = count(); }' -o offcpu.bt
-Attaching 1 probe...
-@[handle_msg, order-svc]: 312
-@[wait_connection, order-svc]: 187
-```
+| 视角 | 问题 | 指标 |
+| --- | --- | --- |
+| 利用率 | 资源用了多少 | %usr、内存 used、%util |
+| 饱和度 | 有多少在排队 | load、run queue、await |
+| 尾延迟 | 最慢的那批多慢 | P95/P99 |
 
-预期：采样栈集中在业务计算函数，是 CPU 计算瓶颈；集中在等待连接或下游调用，是被外部依赖拖住，方向不同。
+### 关键认知
 
-4. 内存取证：看 RSS 趋势是否只涨不跌，是否有被限额杀掉的记录；RSS 持续上涨不回落更像泄漏，出现换页或被杀记录则先判断不足。
-
-5. 网络取证：看连接状态、重传与往返时延，区分本机连接堆积还是链路问题：
-
-```
-$ ss -i dst 10.0.3.20:3306
-ESTAB 0 0  10.0.2.15:51234  10.0.3.20:3306
-	tcp: wscale 7 rscale 7 rto:204 rtt:1.86/0.48 retrans:0/12
+```text
+利用率 70% 且无排队 = 健康
+利用率 50% 但排队严重 = 有问题（锁、单线程、连接池）
+所以：饱和度比利用率更能说明"够不够"。
 ```
 
-预期：`retrans` 增长或 RTT 偏高指向网络链路或对端拥塞；连接状态堆积则回到连接池与复用配置核对。
+### 四类瓶颈的指纹
 
-**演练要求**：四类资源各过利用率/饱和度/错误三问；异常类别有进程、线程或连接证据；排除项留数值；连续采样对照基线；尾部延迟单独统计；容器按限额核对。
+| 类型 | 指纹 |
+| --- | --- |
+| CPU | %us 高、run queue 长、load > 核数 |
+| 内存 | available 低、si/so 非 0、GC 频繁 |
+| IO | %wa 高、await 高、%util 近 100 |
+| 网络 | 重传、RTT 抬升、带宽打满 |
 
-## 三、判据表
+## 二、动手 A：CPU 与内存
+
+### 第 1 步：CPU 饱和
+
+```bash
+cat > cpu_load.py <<'PY'
+import multiprocessing as mp, time
+
+def burn(_):
+    t0 = time.time()
+    while time.time() - t0 < 30:
+        pass
+
+if __name__ == '__main__':
+    n = mp.cpu_count()
+    print('启动', n + 2, '个进程（故意超过核数，制造排队）')
+    with mp.Pool(n + 2) as p:
+        p.map(burn, range(n + 2))
+PY
+python3 cpu_load.py & sleep 8
+uptime; vmstat 1 3
+# 预期：load 超过核数；vmstat 的 r 列 > 核数
+```
+
+| 指标 | 判读 |
+| --- | --- |
+| load > 核数 | 有排队 |
+| `r` 持续 > 核数 | 可运行队列堆积 |
+| `%us` 接近 100×核数 | CPU 打满 |
+| `%sy` 高 | 系统调用/上下文切换 |
+
+### 第 2 步：算"需要多少核"
+
+```bash
+cat > capacity.py <<'PY'
+def need_cores(peak_qps, cpu_ms_per_req, target_util=0.7):
+    # 每秒需要的 CPU 秒数 = QPS × 单请求 CPU 毫秒 / 1000
+    cpu_seconds = peak_qps * cpu_ms_per_req / 1000
+    return cpu_seconds / target_util
+
+for qps, ms in ((500, 8), (500, 20), (2000, 8)):
+    print(f'峰值 {qps} QPS、单请求 {ms}ms CPU → 需 {need_cores(qps, ms):.1f} 核（70% 利用率）')
+PY
+python3 capacity.py
+# 预期：单请求 CPU 时间才是扩缩容的决定因素
+```
+
+### 第 3 步：内存抖动
+
+```bash
+cat > mem_load.py <<'PY'
+import time
+data = []
+for r in range(12):
+    data.append(bytearray(40 * 1024 * 1024))   # 每次 40MB
+    time.sleep(0.5)
+    print(f'{(r+1)*40}MB', flush=True)
+time.sleep(3)
+data.clear()
+print('释放')
+PY
+python3 mem_load.py & sleep 4
+free -m; vmstat 1 3
+# 预期：available 下降；若触发 swap，si/so 非 0
+```
+
+| 指标 | 判读 |
+| --- | --- |
+| `available` 下降 | 真实占用 |
+| `si/so` 非 0 | 在用 swap，性能骤降 |
+| `pgmajfault` 高 | 频繁缺页 |
+| RSS 不回落 | 可能泄漏 |
+
+## 三、动手 B：IO 与网络
+
+### 第 1 步：IO 排队
+
+```bash
+cat > io_load.py <<'PY'
+import os, time
+path = '/tmp/ts8_io.bin'
+t0 = time.time()
+with open(path, 'wb') as f:
+    for i in range(300):
+        f.write(os.urandom(256 * 1024))    # 每块 256KB 随机数据（不可压缩）
+        f.flush()
+        os.fsync(f.fileno())
+print(f'写入 75MB 同步落盘耗时 {time.time()-t0:.1f}s')
+PY
+python3 io_load.py & sleep 4
+iostat -x 1 2 2>/dev/null | tail -6 || vmstat 1 3
+# 预期：%util 接近 100，await 上升
+```
+
+| iostat 列 | 判读 |
+| --- | --- |
+| `%util` | ≈100 表示饱和 |
+| `await` | 单次 IO 平均耗时 |
+| `aqu-sz`/`avgqu-sz` | 排队长度 |
+| `r/s` `w/s` | IOPS |
+
+### 第 2 步：换成"批量写 + 一次 fsync"
+
+```bash
+python3 - <<'PY'
+import os, time
+path = '/tmp/ts8_io2.bin'
+t0 = time.time()
+with open(path, 'wb') as f:
+    for i in range(300):
+        f.write(os.urandom(256 * 1024))
+    f.flush(); os.fsync(f.fileno())
+print(f'批量写 75MB 一次落盘 {time.time()-t0:.1f}s')
+PY
+rm -f /tmp/ts8_io*.bin
+# 预期：耗时显著下降 —— 瓶颈是 fsync 次数而非数据量
+```
+
+### 第 3 步：网络延迟与带宽
+
+```bash
+python3 - <<'PY' &
+import socket, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', 8701)); s.listen(5)
+conn, _ = s.accept()
+conn.sendall(b'x' * (16 * 1024 * 1024))   # 16MB
+conn.close()
+PY
+sleep 0.5
+python3 - <<'PY'
+import socket, time
+t0 = time.time()
+s = socket.create_connection(('127.0.0.1', 8701))
+total = 0
+while True:
+    b = s.recv(64 * 1024)
+    if not b: break
+    total += len(b)
+dt = time.time() - t0
+print(f'接收 {total/1048576:.1f}MB 用时 {dt:.2f}s → {total/1048576/dt:.1f} MB/s')
+PY
+# 预期：回环带宽很高（数百 MB/s 到 GB/s）
+```
+
+| 指标 | 判读 |
+| --- | --- |
+| 带宽 = 数据量/时间 | 是否接近网卡上限 |
+| 重传率 | `ss -ti` 的 retrans |
+| RTT | `ping`/`ss -ti` 的 rtt |
+| 窗口受限 | 带宽延迟积不足 |
+
+```bash
+ss -ti 2>/dev/null | head -6
+# 预期：能看到 rtt 与 retrans 字段（有连接时）
+```
+
+## 四、动手 C：尾延迟与扩容判断
+
+### 第 1 步：造长尾
+
+```bash
+cat > tail.py <<'PY'
+import random, statistics
+
+# 模拟 1000 次请求：95% 快，5% 慢
+lat = [random.uniform(20, 40) for _ in range(950)] + [random.uniform(400, 1200) for _ in range(50)]
+lat.sort()
+def p(q): return lat[int(len(lat) * q) - 1]
+print(f'平均 {statistics.mean(lat):.0f}ms  P50 {p(0.5):.0f}ms  P95 {p(0.95):.0f}ms  P99 {p(0.99):.0f}ms')
+print('结论：平均看着健康，P99 已超 1s —— 扩容前先看长尾来源')
+PY
+python3 tail.py
+# 预期：平均 ~50ms，P99 上千 ms
+```
+
+### 第 2 步：判断"加机器有没有用"
+
+| 长尾来源 | 加机器有效 | 说明 |
+| --- | --- | --- |
+| CPU 排队 | 有效 | 线性分摊 |
+| 单点锁/单线程 | 无效 | 需改架构 |
+| 下游慢 | 无效 | 需优化下游 |
+| GC 停顿 | 部分 | 调堆/换 GC |
+| 连接池小 | 无效 | 调池 |
+
+```bash
+cat > expand.py <<'PY'
+def works(cause):
+    m = {'cpu_queue': '有效', 'global_lock': '无效', 'slow_downstream': '无效',
+         'gc_pause': '部分有效', 'small_pool': '无效'}
+    return m.get(cause, '未知')
+
+for c in ['cpu_queue', 'global_lock', 'slow_downstream', 'gc_pause', 'small_pool']:
+    print(f'{c:<18}加机器：{works(c)}')
+PY
+python3 expand.py
+# 预期：三项目标明确指出扩容无效
+```
+
+### 第 3 步：压测找拐点
+
+```bash
+cat > knee.py <<'PY'
+import random
+
+# 模拟：并发上升 → 吞吐上升，直到某点排队导致吞吐下降
+def throughput(conc):
+    if conc <= 32:
+        return conc * 100 / (1 + conc * 0.01)          # 近似线性
+    return 3200 / (1 + (conc - 32) * 0.05)             # 过载后下降
+
+best = max(((c, throughput(c)) for c in range(1, 200)), key=lambda x: x[1])
+print(f'吞吐拐点在并发 {best[0]}，峰值 {best[1]:.0f} req/s')
+print('超过拐点继续加压：吞吐下降、延迟暴涨 —— 说明这里就是容量上限')
+PY
+python3 knee.py
+# 预期：给出拐点并发与峰值吞吐
+```
+
+| 现象 | 结论 |
+| --- | --- |
+| 并发↑ 吞吐↑ 延迟平 | 还有余量 |
+| 并发↑ 吞吐平 延迟↑ | 接近拐点 |
+| 并发↑ 吞吐↓ 延迟暴涨 | 已过载，需限流 |
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| us 列持续偏高 | 计算密集，代码或算法消耗 CPU | perf top 热点符号与 pidstat 进程线程 |
-| sy 高而 us 不高 | 上下文切换过多或锁竞争激烈 | 线程数、栈中锁等待与切换次数 |
-| CPU 不高但接口延迟高 | 在等锁、等连接池或等下游 | offcpu 栈、下游耗时与连接池队列 |
-| RSS 只涨不跌最终被 OOM 杀掉 | 内存泄漏 | RSS 趋势、堆快照与 dmesg 被杀记录 |
-| 内存余量低且出现换页 | 内存不足，系统在换页 | 换页统计与 RSS 最高的进程 |
-| 磁盘等待时间升高 | 磁盘 IO 成为瓶颈 | IO 排队长度与写盘进程 |
-| 重传计数增长或 RTT 偏高 | 网络链路或对端拥塞 | ss -i 的 rtt、retrans 与对端状态 |
-| 连接数暴涨但吞吐不变 | 连接未复用或连接泄漏 | 连接状态分布与应用连接池配置 |
+| CPU 50% 但很慢 | 锁/单线程/等下游 | 线程栈、run queue |
+| 扩容无效 | 瓶颈不在本服务 | 依赖与锁 |
+| 磁盘 %util 100 | IO 饱和 | 减少 fsync/换盘 |
+| 内存不回落 | 泄漏/缓存无上限 | RSS 趋势 |
+| P99 高平均正常 | 长尾（GC/重试/慢依赖） | P99 分解 |
+| 过载后吞吐下降 | 排队反噬 | 限流 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **只看平均值判断体验**
-   现象：均值延迟正常，用户却反复反馈偶发很慢。
-   原因：少量尾部慢请求被均值稀释，P99 才反映最差体验。
-   怎么避免：同时看 P95、P99 与错误率，尾部变差就按瓶颈排查。
+1. **用平均判断性能**
+   现象：用户仍抱怨。
+   怎么避免：P95/P99。
 
-2. **把利用率当成饱和度**
-   现象：CPU 利用率还没满，延迟却已经陡增。
-   原因：利用率只表示忙闲，饱和度与排队长度才反映余量耗尽。
-   怎么避免：除利用率外同时看运行队列、连接池队列与 IO 等待长度。
+2. **只看利用率不看排队**
+   现象：50% 利用率却超时。
+   怎么避免：看 run queue 与 await。
 
-3. **在容器里看宿主机内存**
-   现象：宿主机内存很闲，容器却被限额杀掉。
-   原因：容器受 cgroup 限额约束，宿主机空闲不等于容器有余量。
-   怎么避免：以容器限额与当前用量为准核对内存，不拿宿主机空闲值下结论。
+3. **盲目扩容**
+   现象：成本翻倍无效。
+   怎么避免：先定位瓶颈类型。
 
-4. **单次采样下结论**
-   现象：抓一次命令看到数值正常，故障却持续存在。
-   原因：瞬时值可能错过尖峰，趋势才说明问题。
-   怎么避免：用一秒粒度连续采样多次，对照正常基线再判断。
+4. **压测不找拐点**
+   现象：不知道上限在哪。
+   怎么避免：阶梯加压。
 
-5. **把频繁回收当成 CPU 问题**
-   现象：CPU 被回收动作占满，看起来像计算瓶颈。
-   原因：根因常是堆配置或对象分配过多，回收在反复补位。
-   怎么避免：先看回收次数与耗时，从内存分配与堆配置入手，而不是单纯加 CPU。
+5. **忽略 swap**
+   现象：偶发卡顿无解释。
+   怎么避免：`vmstat` 看 si/so。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 先按 USE 把问题归入 CPU、内存、IO、网络中的一类
-[ ] 每类资源都看过利用率、饱和度与错误计数
-[ ] 用一秒粒度连续采样，不只看一次瞬时值
-[ ] 同时看均值、P95、P99 与错误率
-[ ] 区分利用率与饱和度，队列长度纳入判断
-[ ] 容器内按 cgroup 限额核对内存与 CPU
-[ ] CPU 热点有 perf top 或线程栈证据
-[ ] 等待类问题看过 offcpu 栈与下游耗时
-[ ] 网络看过连接状态、重传与往返时延
-[ ] 排除的类别留有当时数值，优化前后指标可对比
-```
+**要点**
+
+- 三视角：利用率、饱和度、尾延迟；
+- 饱和度比利用率更能说明够不够；
+- 四类瓶颈有各自指纹，先分类再优化；
+- 扩容只对"可分摊"的瓶颈有效；
+- 压测要找拐点，不是找最大值。
+
+**练习**
+
+1. 用 `cpu_load.py` 把进程数改成 1，对比 load 变化。
+2. 让 `mem_load.py` 超过物理内存，观察 si/so。
+3. 用 `iostat` 对比"逐次 fsync"与"批量 fsync"。
+4. 用 `knee.py` 的模型算出你服务的容量上限。
+5. 列出你系统里 P99 最可能高的三个原因。

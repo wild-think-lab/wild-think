@@ -1,170 +1,392 @@
 ---
-title: 第 12 章 · 大流量与容量类故障：从排队看起
+title: 大流量与容量类故障：从排队看起（手把手）
 module: 进阶篇
-summary: 流量类故障的根因几乎都写在"排队"两个字里，这一章讲清利用率、连接数、限流与扩容的判断顺序。
-minutes: 45
+summary: 从"大促开始 3 分钟全线超时"讲起，先讲清利用率/排队/丢弃三者的关系与利特尔法则，再动手用一个可控的小服务压出"拐点"，算出容量上限，并按限流→排队→扩容→降级的顺序做一次完整处置演练。
+minutes: 180
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 不需要压测工具**：全章用 Python 标准库（线程 + HTTP），**不需要 wrk/ab/jmeter**；D 节给 ab/wrk 对照。
 
-
-- 本章属于「troubleshooting」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
-
-## 一、先弄懂它是什么
-
-系统变慢，本质是**请求到达的速度超过了处理速度，多出来的部分在排队**。排队的地方有很多：连接队列、线程池队列、DB 连接池、MQ、网关限流桶。这一章站在**故障现象侧**：线上已经慢了或错了，怎么从排队的三个量看出卡在哪；容量模型怎么搭、压测怎么设计、扩容怎么权衡，是性能与容量规划那一章的内容，这里不展开。
-
-排队先看三个量：**队列长度**（堆了多少请求在等）、**等待时间**（在队列里排多久才被处理）、**饱和度**（处理资源用了多少、还剩多少余量）。三者互相印证：队列持续变长、等待时间上涨、利用率逼近饱和，就是在排队陡增区；只看 CPU 平均值容易误判。
-
-一个关键规律：**利用率超过 70% 之后，延迟不是线性上升，而是陡然变陡**。用排队论的近似说法，响应时间 ≈ 服务时间 / (1 - 利用率)。利用率 50% 时延迟是服务时间的 2 倍，90% 时是 10 倍。所以"CPU 才 80%，为什么这么慢"——80% 已经是危险区。
-
-流量类故障要分清三种，处理方式完全不同：
-
-| 类型 | 特征 | 处理方向 |
+| 系统 | Python | 说明 |
 | --- | --- | --- |
-| 真实增长 | QPS 与用户数同步上涨，持续数天 | 扩容、优化热点、异步化 |
-| 突刺 | 秒级/分钟级尖峰（抢购、开播、定点任务） | 限流、排队、缓存预热、削峰 |
-| 放大 | 流量没涨，但单请求变重（缓存击穿、重试风暴、慢查询） | 修依赖、去重试、加熔断 |
+| Rocky 9/8 | 3.9+ | 推荐 |
+| CentOS 7 | `yum install -y python3` | 可用 |
+| Ubuntu/Debian | 3.10+ | 推荐 |
 
-第三种最容易被误判成第一种：流量没涨，但每个请求都去打 DB，然后所有人一起扩容，DB 更崩。
+### 需要什么
 
-### 背压与超时放大
+| 项目 | 说明 |
+| --- | --- |
+| Python 3.9+ | 服务 + 压测 |
+| 端口 | 9001 |
+| 2 核以上 | 更有意义 |
 
-下游变慢时，如果上游不做背压控制，请求在各层排队堆积，超时又触发重试，重试再压一层，形成**超时放大**：一个慢下游把整条链路的队列都顶起来。判断放大要看下游耗时与重试次数，而不是只看本服务 CPU。
-
-一套合格的容量类故障判断与一套不合格的，差别在是否先看排队三量、分清三种类型：
-
-- 合格：从队列长度、等待时间、饱和度入手，先分真实增长/突刺/放大，再决定限流还是扩容。
-- 不合格：CPU 一高就加机器，流量没涨也跟着扩，把压力转给共享下游。
-
-**底线：扩容前先核下游余量；重试有上限与退避；先看队列与饱和度，不拿 CPU 平均值定性。**
-
-## 二、动手：把"排队"挨个看清楚
-
-1. 入口：连接是否被排队。`ss -lnt` 的 Recv-Q 是已收到、待 accept 的连接数，Send-Q 是本地待发送未确认的数据量：
-
-```
-$ ss -lnt | grep :8080
-LISTEN  128  0      0.0.0.0:8080   0.0.0.0:*  users:(("order-svc",pid=8123,fd=7))
+```bash
+nproc; python3 -V; mkdir -p ~/cn-lab/ts12 && cd ~/cn-lab/ts12
+# 预期：核数与 Python 版本
 ```
 
-预期：Recv-Q 接近 0；Recv-Q 持续大于 0 说明 accept 队列里有堆积，进程处理不过来。Send-Q 持续非 0 则是对端接收慢或本地发送缓冲打满，顺着这条线再查下游耗时。
+## 一、先弄懂：排队三定律
 
-2. 系统层 run queue 与负载，判断是不是整体在等 CPU：
+### 三个量
 
-```
-$ sar -q 1 5
-Linux 6.1.0 (host)   12/03/26  _x86_64_  (8 CPU)
-10:22:01   runq-sz  plist-sz   ldavg-1  ldavg-5  ldavg-15
-10:22:02         3      182      2.14     1.98     1.71
-10:22:03         7      184      3.61     2.05     1.80
-```
+| 量 | 含义 |
+| --- | --- |
+| 到达率 λ | 每秒来多少请求 |
+| 服务时间 S | 单请求处理多久 |
+| 并发 c | 能同时处理多少 |
 
-预期：`runq-sz` 持续大于核数，说明有任务在排队等 CPU；再结合 us/wa 区分是计算还是 IO 等待。
+### 利特尔法则
 
-3. 应用与容器：线程池/协程池是否打满，Pod 资源水位：
-
-```
-$ kubectl top pod -n order
-NAME                       CPU(cores)   MEMORY(bytes)
-order-svc-7f9c21d4-x2kq    312m         812Mi
-order-svc-7f9c21d4-w8vbn   298m         790Mi
-stock-svc-5c17d943-m3qt     88m         421Mi
+```text
+队列长度 L = 到达率 λ × 停留时间 W
+系统能承受的 λ ≈ c / S
+例：c=8 并发，S=100ms → 上限约 80 req/s
+超过上限：排队变长 → 延迟上升 → 超时 → 重试 → 更拥塞
 ```
 
-预期：CPU 与内存接近 limits 的 Pod 先列为饱和嫌疑；JVM 场景再用 `jstack` 抓线程栈，统计处于等待池的线程数。
+### 三个危险区
 
-4. 下游：DB 连接池、Redis、下游 HTTP 是否在排队：
+| 区 | 利用率 | 表现 |
+| --- | --- | --- |
+| 舒适 | < 70% | 延迟平稳 |
+| 临界 | 70%–90% | 延迟抖动，长尾出现 |
+| 过载 | > 90% | 排队爆炸，吞吐下降 |
 
-```
-$ mysql -e "SHOW STATUS LIKE 'Threads_running'; SHOW STATUS LIKE 'Threads_connected';"
-Threads_running   18
-Threads_connected 120
-```
+### 处置顺序
 
-预期：`Threads_running` 长期偏高，说明数据库侧有请求在排队；连接数接近上限再查慢查询占着连接。
-
-5. 网关层：限流是否已触发（Nginx 为例）：
-
-```
-$ grep -c "limiting requests" /var/log/nginx/error.log
-47
+```text
+1 限流（立刻，保护系统）
+2 排队/超时收紧（减少无效占用）
+3 扩容（有时间才做）
+4 降级（牺牲非核心）
 ```
 
-预期：命中限流计数增长说明阈值已被打到；再核对 rate/burst 与后端实际容量，判断是阈值过紧还是后端真到瓶颈。
+## 二、动手 A：压出拐点
 
-Nginx 限流配置要点（漏桶 + 突发）：
+### 第 1 步：写一个可控并发的服务
 
-```nginx
-limit_req_zone $binary_remote_addr zone=api:10m rate=50r/s;
+```bash
+cat > svc.py <<'PY'
+import time, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-location /api/ {
-    limit_req zone=api burst=100 nodelay;
-    limit_req_status 429;
-    proxy_pass http://backend;
+CONC = 8
+SEM = threading.Semaphore(CONC)
+STAT = {'ok': 0, 'reject': 0, 'inflight': 0}
+WORK_MS = 100
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        global WORK_MS
+        if self.path.startswith('/work'):
+            WORK_MS = int(self.path.split('=')[1])
+            body = f'work={WORK_MS}ms'.encode()
+            self.send_response(200); self.send_header('Content-Length', str(len(body)))
+            self.end_headers(); self.wfile.write(body); return
+        if self.path == '/stats':
+            body = f"ok={STAT['ok']} reject={STAT['reject']} inflight={STAT['inflight']} conc={CONC} work={WORK_MS}\n".encode()
+            self.send_response(200); self.send_header('Content-Length', str(len(body)))
+            self.end_headers(); self.wfile.write(body); return
+        STAT['inflight'] += 1
+        got = SEM.acquire(timeout=0.2)          # 排队超过 200ms 即拒绝（模拟限流）
+        if not got:
+            STAT['reject'] += 1; STAT['inflight'] -= 1
+            self.send_response(503); self.send_header('Content-Length','0'); self.end_headers(); return
+        try:
+            time.sleep(WORK_MS / 1000)
+            STAT['ok'] += 1
+            self.send_response(200); self.send_header('Content-Length','0'); self.end_headers()
+        finally:
+            SEM.release(); STAT['inflight'] -= 1
+    def log_message(self, *a): pass
+
+ThreadingHTTPServer(('127.0.0.1', 9001), H).serve_forever()
+PY
+python3 svc.py & sleep 1
+curl -s http://127.0.0.1:9001/stats
+# 预期：conc=8 work=100
+```
+
+### 第 2 步：阶梯加压找吞吐拐点
+
+```bash
+cat > loadtest.py <<'PY'
+import concurrent.futures, urllib.request, time, statistics
+
+def one(_):
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:9001/', timeout=3) as r:
+            return r.status, (time.time()-t0)*1000
+    except urllib.error.HTTPError as e:
+        return e.code, (time.time()-t0)*1000
+    except Exception:
+        return 'ERR', (time.time()-t0)*1000
+
+for conc in (1, 4, 8, 16, 32, 64):
+    n = 200
+    t0 = time.time()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
+        res = list(ex.map(one, range(n)))
+    dt = time.time() - t0
+    ok = sum(1 for c, _ in res if c == 200)
+    rej = sum(1 for c, _ in res if c == 503)
+    lat = sorted(l for _, l in res)
+    print(f'并发 {conc:>2}: 吞吐 {n/dt:6.1f} req/s  ok={ok:>3} 503={rej:>3} '
+          f'P50 {lat[len(lat)//2]:.0f}ms P99 {lat[int(len(lat)*0.99)]:.0f}ms')
+PY
+python3 loadtest.py
+# 预期：并发超 8 后 503 增多、P99 上升；吞吐在某个并发后不再增长
+```
+
+| 现象 | 结论 |
+| --- | --- |
+| 吞吐随并发线性涨 | 未饱和 |
+| 吞吐平、延迟涨 | 到拐点 |
+| 吞吐降、503 多 | 过载 |
+| P99 远高于 P50 | 排队严重 |
+
+### 第 3 步：算出理论上限并对照
+
+```bash
+python3 - <<'PY'
+CONC, WORK_MS = 8, 100
+print(f'理论上限 ≈ {CONC} / {WORK_MS/1000}s = {CONC/(WORK_MS/1000):.0f} req/s')
+print('实测吞吐若明显低于此值：说明有额外开销（GIL、锁、上下文切换）')
+PY
+# 预期：理论上限 80 req/s，与实测对照
+```
+
+## 三、动手 B：按顺序处置
+
+### 第 1 步：限流（第一优先）
+
+| 限流位置 | 优点 | 缺点 |
+| --- | --- | --- |
+| 入口网关 | 保护全局 | 粒度粗 |
+| 服务内信号量 | 精确 | 占用线程 |
+| 客户端自适应 | 平滑 | 实现复杂 |
+
+```bash
+# 把允许排队时间从 200ms 收紧到 50ms（更早拒绝，更快失败）
+sed -i 's/timeout=0.2/timeout=0.05/' svc.py
+pkill -f 'python3 svc.py'; sleep 0.5; python3 svc.py & sleep 1
+python3 loadtest.py
+# 预期：503 更早出现，但 P99 明显下降（快速失败优于拖死）
+```
+
+### 第 2 步：收紧超时与重试
+
+| 项 | 错误 | 正确 |
+| --- | --- | --- |
+| 服务端排队 | 无限等 | 有上限即拒绝 |
+| 客户端超时 | 30s | 按 P99 设 |
+| 重试 | 立即重试 3 次 | 退避 + 上限 + 熔断 |
+
+```bash
+cat > retry.py <<'PY'
+import random, time
+
+def retry_with_backoff(fn, tries=3, base=0.05):
+    for i in range(tries):
+        try:
+            return fn()
+        except Exception:
+            if i == tries - 1:
+                raise
+            sleep = base * (2 ** i) + random.uniform(0, base)
+            time.sleep(sleep)
+    return None
+
+calls = {'n': 0}
+def flaky():
+    calls['n'] += 1
+    if calls['n'] < 3:
+        raise RuntimeError('downstream busy')
+    return 'ok'
+
+print('结果:', retry_with_backoff(flaky), '尝试次数:', calls['n'])
+PY
+python3 retry.py
+# 预期：第 3 次成功，间隔递增
+```
+
+### 第 3 步：扩容（要算清楚）
+
+```bash
+python3 - <<'PY'
+PEAK_QPS, WORK_MS, TARGET = 500, 100, 0.7
+per_instance = 1 / (WORK_MS / 1000)          # 单实例理论 QPS（单并发）
+need = PEAK_QPS * (WORK_MS / 1000) / TARGET   # 需要的并发数
+print(f'峰值 {PEAK_QPS} QPS、单请求 {WORK_MS}ms、目标利用率 {TARGET:.0%}')
+print(f'需要并发 ≈ {need:.0f}；若单实例 {8} 并发 → 约 {-(-need//8):.0f} 个实例')
+PY
+# 预期：给出实例数估算
+```
+
+### 第 4 步：降级（保留核心）
+
+| 降级对象 | 做法 |
+| --- | --- |
+| 非核心接口 | 直接返回缓存/空 |
+| 推荐/评论 | 关闭 |
+| 图片 | 降分辨率 |
+| 写操作 | 排队异步 |
+
+```bash
+cat > degrade.py <<'PY'
+LEVELS = {
+    'L0': '全部功能',
+    'L1': '关闭非核心读（推荐/榜单）',
+    'L2': '关闭非核心写（评论/收藏）+ 限流',
+    'L3': '仅保留下单/支付，其余只读缓存',
 }
+for k, v in LEVELS.items():
+    print(f'{k}: {v}')
+print('触发条件：利用率 > 85% 持续 2 分钟 或 错误率 > 5%')
+PY
+python3 degrade.py
+# 预期：四级降级与触发条件
 ```
 
-`nodelay` 的取舍：不加则突发请求被排队（延迟上升但成功率保），加了则突发直接拒绝（保护后端但用户看到 429）。没有对错，取决于业务能不能等。
+## 四、动手 C：容量规划与压测基线
 
-**演练要求**：先看队列长度、等待时间、饱和度三量；分清真实增长、突刺、放大；扩容前核下游 DB、Redis、带宽与下游 API 配额；重试有上限、退避与熔断。
+### 第 1 步：算容量三件事
 
-## 三、判据表
+| 项 | 公式 |
+| --- | --- |
+| 峰值 QPS | 日均 × 峰值系数（3–5） |
+| 需要并发 | 峰值 QPS × 单请求耗时 |
+| 实例数 | 并发 / 单实例并发 / 目标利用率 |
+
+```bash
+python3 - <<'PY'
+daily_req = 8_000_000
+peak_factor = 4
+work_ms = 80
+conc_per_instance = 16
+target_util = 0.7
+
+peak_qps = daily_req / 86400 * peak_factor
+need_conc = peak_qps * work_ms / 1000
+instances = need_conc / conc_per_instance / target_util
+print(f'日均 {daily_req:,} → 峰值 {peak_qps:.0f} QPS')
+print(f'需要并发 {need_conc:.0f} → 实例 {instances:.1f}（向上取整 {-(-instances//1):.0f}）')
+print('再加 30% 冗余应对突发与故障域')
+PY
+# 预期：给出峰值、并发、实例数与冗余
+```
+
+### 第 2 步：压测基线与回归
+
+| 项 | 要求 |
+| --- | --- |
+| 场景 | 与生产同比例读写 |
+| 数据量 | 接近生产（至少 10%） |
+| 指标 | 吞吐、P50/P99、错误率、资源 |
+| 记录 | 每次发版跑一次，形成曲线 |
+
+```bash
+cat > baseline.py <<'PY'
+import statistics
+
+runs = [
+    {'ver': 'v1.0', 'qps': 78, 'p99': 320, 'err': 0.002},
+    {'ver': 'v1.1', 'qps': 75, 'p99': 410, 'err': 0.004},
+    {'ver': 'v1.2', 'qps': 80, 'p99': 300, 'err': 0.001},
+]
+base = runs[0]
+for r in runs:
+    dq = (r['qps'] - base['qps']) / base['qps'] * 100
+    dp = (r['p99'] - base['p99']) / base['p99'] * 100
+    flag = '⚠️ 退化' if dp > 15 or dq < -10 else '正常'
+    print(f"{r['ver']}: QPS {r['qps']} ({dq:+.0f}%) P99 {r['p99']}ms ({dp:+.0f}%) {flag}")
+PY
+python3 baseline.py
+# 预期：v1.1 被标记退化
+```
+
+### 第 3 步：常见工具对照
+
+| 工具 | 特点 | 命令示例 |
+| --- | --- | --- |
+| ab | 简单，单 URL | `ab -n 5000 -c 50 URL` |
+| wrk | 高并发，Lua 脚本 | `wrk -t4 -c100 -d30s URL` |
+| vegeta | 恒定速率 | `vegeta attack -rate=100 -duration=30s` |
+| k6 | JS 脚本，场景化 | `k6 run script.js` |
+
+```bash
+which ab wrk 2>/dev/null || echo "未安装压测工具；本章 Python 压测已够用"
+# 预期：提示或路径
+```
+
+> 注意：压测机与被测机分离，否则你在测"自己压自己"。
+
+### 第 4 步：过载时的五个立即动作
+
+| 顺序 | 动作 |
+| --- | --- |
+| 1 | 入口限流到安全水位 |
+| 2 | 关闭非核心功能（降级） |
+| 3 | 缩短超时，快速失败 |
+| 4 | 扩容（若资源允许） |
+| 5 | 排查是否有异常流量（爬虫/重试风暴） |
+
+```bash
+echo "禁止动作：无脑重启（会丢连接、放大重试）、无脑扩容（可能加重下游）。"
+# 预期：打印禁止清单
+```
+
+## 五、判据表
 
 | 现象 | 最可能原因 | 先看什么 |
 | --- | --- | --- |
-| QPS 没涨，错误率却飙升 | 重试风暴 / 缓存击穿 / 单点依赖变慢 | 下游依赖耗时、重试次数、缓存命中率 |
-| CPU 70~85%，P99 明显变差 | 进入排队陡增区 | 线程池队列长度、run queue（sar -q） |
-| Recv-Q 持续大于 0 | accept 队列堆积，进程处理不过来 | 进程存活、线程池活跃数与等待队列 |
-| 连接数暴涨但 QPS 不变 | 客户端未复用连接 / 连接泄漏 | ss 状态分布、应用连接池配置 |
-| 扩容后更慢 | 扩容把压力转移到共享下游 | DB 连接数、Redis 单分片 CPU |
-| 定时任务时段固定抖动 | 批处理与在线流量抢资源 | 任务调度时间、批任务并发度 |
-| 网关大量 429/503 | 限流阈值低于真实容量或配置过紧 | limit_req 的 rate/burst、后端实际容量 |
-| 下游一个慢接口拖垮整条链路 | 背压缺失，超时与重试放大 | 下游耗时分布、重试次数、各层队列 |
+| 延迟涨但 CPU 不高 | 排队（并发限制） | inflight、队列长度 |
+| 吞吐到顶不再涨 | 容量上限 | 拐点压测 |
+| 过载后吞吐下降 | 重试风暴 | 重试率 |
+| 重启后更糟 | 连接重建+重试 | 是否限流 |
+| 只有大促出问题 | 峰值系数低估 | 容量公式 |
 
-## 四、五个坑
+## 六、五个坑
 
-1. **拿 CPU 平均值判断容量**
-   现象：平均值 60% 但某几个核 100%，一样排队。
-   原因：平均值掩盖了热点核与 run queue。
-   怎么避免：看每核与 run queue，结合队列长度判断饱和。
+1. **无限排队**
+   现象：请求全超时，系统假活。
+   怎么避免：有界队列 + 快速失败。
 
-2. **扩容不看下游**
-   现象：应用扩 3 倍，DB 连接数打顶，整体更差。
-   原因：共享下游余量没核，扩容把压力转移过去。
-   怎么避免：扩容前先算下游余量，DB、缓存、带宽、下游配额一起看。
+2. **超时设太长**
+   现象：资源被慢请求占死。
+   怎么避免：按 P99 设。
 
-3. **限流按 IP 做**
-   现象：NAT 后大量用户共用一个出口 IP，一限就是一片。
-   原因：限流维度选在共享出口上。
-   怎么避免：按用户、租户或接口维度限流，返回 429 而非静默超时。
+3. **重试无退避**
+   现象：故障放大 3 倍。
+   怎么避免：退避 + 熔断。
 
-4. **重试没有上限与退避**
-   现象：一个抖动引发三次重试，流量放大 3 倍，把小故障变成大故障。
-   原因：缺重试上限、退避与熔断。
-   怎么避免：重试设上限与指数退避，下游异常时熔断，禁止无脑三层重试。
+4. **扩容不看下游**
+   现象：把自己下游打挂。
+   怎么避免：全链路容量评估。
 
-5. **压测只压单接口**
-   现象：真实流量是混合的，缓存命中率、DB 连接、GC 都会互相影响。
-   原因：单接口压测没复现混合负载。
-   怎么避免：压测带真实流量比例，覆盖只读、写与热点数据。
+5. **压测机与被测机同机**
+   现象：数据失真。
+   怎么避免：分离部署。
 
-## 五、检查清单
+## 七、本章要点与练习
 
-```
-[ ] 容量基线有数字：单实例 QPS、单实例连接数上限、DB 连接上限
-[ ] 关键接口有 P99 与错误率告警，阈值按 SLO 定，不看平均值
-[ ] 队列长度、等待时间、饱和度三个量都有监控
-[ ] 线程池 / 连接池 / 队列长度有监控，且知道打满时的表现
-[ ] 限流维度合理（用户/接口/租户），返回 429 而非静默超时
-[ ] 重试有上限、有退避、有熔断，禁止无脑三层重试
-[ ] 缓存有预热与击穿保护（空值缓存、互斥重建）
-[ ] 扩容前先核下游余量（DB、Redis、带宽、下游 API 配额）
-[ ] 能区分真实增长、突刺与放大三类流量问题
-[ ] 大促/活动前做过容量评估与降级预案，并演练过
-```
+**要点**
+
+- 容量上限 ≈ 并发 / 单请求耗时；
+- 利用率 > 90% 就进入排队爆炸区；
+- 处置顺序：限流 → 收紧超时 → 扩容 → 降级；
+- 有界队列 + 快速失败优于拖死；
+- 压测要找拐点并形成基线曲线。
+
+**练习**
+
+1. 把 `svc.py` 的并发调到 2，重跑 `loadtest.py` 看拐点左移。
+2. 把 WORK_MS 改成 300，算理论上限并与实测对比。
+3. 用 `retry.py` 把重试改成 5 次，观察总耗时。
+4. 用容量公式算你服务的实例数（含 30% 冗余）。
+5. 写一份"大促前容量检查"五项清单。

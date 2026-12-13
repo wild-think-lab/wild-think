@@ -1,186 +1,320 @@
 ---
-title: 第 7 章 · 观测工具链：从 top 到 strace 到 eBPF 怎么选
+title: 观测工具链：从 top 到 strace 到 eBPF 怎么选（手把手）
 module: 熟练篇
-summary: 排障工具不是越多越好，关键是知道每个工具能回答哪一类问题、代价多大、什么时候不该用。
-minutes: 45
+summary: 从"装了 20 个工具，出事还是不知道用哪个"讲起，先讲清工具按"回答什么问题、代价多大"分成四层，再动手用 top/pidstat/strace/ss/bpftrace(可选) 依次回答同一个问题的四层细节，并给出选型表与禁用场景。
+minutes: 170
 ---
 
 ## 前置条件（先确认，再动手）
 
 > 第一次动手？先看[环境准备总纲](/wild-think/learn/setup/)，把机器、账号和基础工具备齐，再回来做本章实验。
-> **发行版不同命令不同**：CentOS 7 用 `yum`，CentOS 8+/Rocky/Alma 用 `dnf`，Ubuntu/Debian 用 `apt`；端口放行 CentOS 系用 `firewall-cmd`、Ubuntu/Debian 用 `ufw`。完整对照表见[环境准备 · 发行版差异](/wild-think/learn/setup/)。
+> **发行版不同命令不同 / 部分工具需 root 或内核支持**：`strace`/`bpftrace` 在容器内常被限制；CentOS 7 内核 3.10 对 eBPF 支持有限，建议用 BCC 工具集。
 
+| 系统 | 装 strace | sysstat | eBPF |
+| --- | --- | --- | --- |
+| Rocky 9 | `dnf install -y strace` | `dnf install -y sysstat` | `bpftrace`/bcc |
+| Rocky 8 | 同上 | 同上 | 可用（内核 4.18） |
+| CentOS 7 | `yum install -y strace` | `yum install -y sysstat` | 内核 3.10，仅部分 BCC |
+| Ubuntu/Debian | `apt install -y strace` | `apt install -y sysstat` | 可用 |
 
-- 本章属于「troubleshooting」课程，请先完成该课程第 1 章的环境准备
-- 能 `sudo`、能访问软件源或镜像仓库
-- 若使用容器方式练习，先按 [Docker 第 2 章](/wild-think/learn/docker/02-install-and-first-run/) 装好 Docker
+### 需要什么
 
-## 一、先弄懂它是什么
+| 项目 | 说明 |
+| --- | --- |
+| Linux（可 root） | 实验 |
+| Python 3.9+ | 造负载 |
+| 一个可 strace 的进程 | 自己起 |
 
-类比看病：先量体温血压（top/ss），再听心肺（strace/pidstat），必要时做影像（eBPF 追踪）。这一章讲工具选型：每个工具回答哪类问题、开销多大、生产可用边界；eBPF 在内核可观测体系里的另一路深挖在 Linux 观测专题，这里不展开。
-
-```
-top/pidstat    进程级资源占用：CPU、内存、IO 概览
-ss/ip          连接与网络状态：队列、重传、连接数
-strace         系统调用追踪：进程卡在哪个 syscall
-perf           采样剖析：CPU 热点函数
-bpftrace/bcc   内核态追踪：低开销看系统调用、IO、网络细节
-```
-
-选型顺序：先用低开销的概览工具定位方向，再用高细节工具深入；不反过来一上来全量追踪。
-
-### 工具能回答的问题与代价
-
-```
-top        看谁占 CPU/内存高，秒级刷新，开销极低
-pidstat    按进程看 CPU/IO/线程，可分时段统计，开销低
-strace     看每条系统调用与返回，逐条记录，开销较大
-perf top   采样 CPU 热点函数，按频率采样，开销中等
-bpftrace   挂载内核探针，按条件聚合，开销可控但需内核支持
+```bash
+id -u; which strace pidstat ss 2>/dev/null; uname -r
+mkdir -p ~/cn-lab/ts7 && cd ~/cn-lab/ts7
+# 预期：root；工具路径；内核版本
 ```
 
-判据：问题在"谁占资源"用 top/pidstat；在"进程卡在哪"用 strace；在"函数热点"用 perf；在"内核/IO/网络细节"用 bpftrace。
+## 一、先弄懂：工具四层
 
-### eBPF 前提与可用边界
+### 四层
 
-```
-内核版本：较新内核（5.x 起能力完整），旧内核探针覆盖有限
-BTF：部分特性需要 CONFIG_DEBUG_INFO_BTF 生成的 BTF 信息
-权限：通常需要 root 或 CAP_BPF/CAP_PERFMON
-开销：探针按条件触发并在内核侧聚合，比 strace 逐条上报低
-```
+| 层 | 回答 | 工具 | 代价 |
+| --- | --- | --- | --- |
+| 全局 | 现在谁在吃资源 | top/vmstat/iostat | 极低 |
+| 进程 | 哪个进程、哪个线程 | pidstat/top -H | 低 |
+| 系统调用 | 它在等什么/失败在哪 | strace/perf | 中高（会拖慢） |
+| 内核态 | 无侵入看全链路 | bpftrace/BCC | 中 |
 
-生产可用边界：短时间排障挂载、聚合输出、不做全量无过滤追踪；长期常驻的 eBPF 程序要评估探针数量与内存开销。
+### 选型口诀
 
-### bcc 常用工具
-
-```
-execsnoop    追踪新进程创建，看谁 fork 了子进程
-biolatency   块设备 IO 延迟分布，看慢 IO 集中在哪
-opensnoop    追踪文件打开，看进程访问了哪些文件
+```text
+先看全局（1 分钟）→ 锁定进程（2 分钟）→ 再上 strace（5 分钟）→ 最后 eBPF（特殊场景）
+不要一上来 strace：它会放大延迟，生产慎用。
 ```
 
-### 什么时候不该用 eBPF
+### 代价与风险
 
-```
-问题在应用层日志或配置 → 先看日志与配置，不必上内核追踪
-内核版本/BTF 不满足 → 退回 strace/perf
-无法承担追踪开销的高峰时段 → 先采样、加过滤条件
-```
+| 工具 | 风险 |
+| --- | --- |
+| strace -f | 拖慢数倍，可能引发超时 |
+| perf record | 采样开销小，但符号缺失难读 |
+| bpftrace | 需要内核支持与权限 |
+| tcpdump 全量 | 磁盘与 CPU 双杀 |
 
-一套合格的工具选型与一套不合格的，差别在问题匹配工具、代价有数、边界清楚：
+## 二、动手 A：四层回答同一个问题
 
-- 合格：概览先定位方向，深入再上细节工具，eBPF 满足前提且短时间聚合，生产开销可控。
-- 不合格：一上来全量 strace，strace 与 eBPF 混用不看开销，内核不支持硬上，追踪无过滤条件。
+### 第 1 步：造一个"时快时慢"的进程
 
-**底线：先概览后深入；工具匹配问题类型；eBPF 先确认内核与 BTF；生产短时间、有过滤、看聚合；不满足前提退回传统工具。**
+```bash
+cat > work.py <<'PY'
+import time, os, random
 
-## 二、动手：从概览到 eBPF 逐层取证
+def busy(ms):
+    t0 = time.time()
+    while (time.time() - t0) * 1000 < ms:
+        pass
 
-1. 先看进程级资源占用，定位可疑进程：
-
-```
-$ pidstat 1 3
-10:45:01   UID       PID    %usr %system  %CPU   CPU  Command
-10:45:02  1000      8123    12.3    3.1   15.4    2  order-svc
-10:45:02  1000      8124     0.8    0.2    1.0    1  nginx
-```
-
-预期：CPU/系统占用最高的进程标出；CPU 高先看热点函数，IO 高再看块设备延迟，方向明确后再选深入工具。
-
-2. 核对内核版本与 BTF，判断 eBPF 是否可用：
-
-```
-$ uname -r
-6.1.0-158.el9.x86_64
-
-$ ls /sys/kernel/btf/vmlinux
-/sys/kernel/btf/vmlinux
+for i in range(40):
+    busy(random.randint(20, 120))     # CPU
+    time.sleep(random.uniform(0.05, 0.3))   # 等 IO/睡眠
+    with open('/tmp/ts7_io.txt', 'a') as f:
+        f.write('x' * 2048 + '\n')    # 磁盘写
+print('pid', os.getpid(), 'done')
+PY
+python3 work.py & PID=$!
+echo "PID=$PID"; sleep 2
+# 预期：拿到 PID，进程在跑
 ```
 
-预期：内核版本较新且存在 BTF 文件；缺少 BTF 或内核过旧时，部分 bpftrace 探针不可用，退回 perf/strace。
+### 第 2 步：第一层——全局
 
-3. 用 bpftrace 单行脚本按条件追踪系统调用：
-
-```
-$ bpftrace -e 'tracepoint:syscalls:sys_enter_openat { printf("%s %s\n", comm, str(args->filename)); }'
-Attaching 1 probe to openat
-order-svc /etc/resolv.conf
-nginx /var/log/nginx/access.log
+```bash
+top -b -n1 | head -12
+vmstat 1 3
+# 预期：能看到 %us 与 %wa；vmstat 的 r/b 列显示运行与阻塞队列
 ```
 
-预期：只在 openat 触发时输出进程与文件名；加过滤条件（按 comm 或 pid）减少无关事件；排障结束即退出，不长时间挂全量。
+| 列 | 看什么 |
+| --- | --- |
+| `%us` | 用户态计算 |
+| `%wa` | 等磁盘 |
+| `r` | 可运行队列（> 核数=排队） |
+| `b` | 阻塞（IO） |
 
-4. 用 bcc 工具看进程创建与 IO 延迟分布：
+### 第 3 步：第二层——进程/线程
 
-```
-$ execsnoop
-PCOMM            PID    PPID  ARGS
-cron             1201   1     /usr/sbin/cron
-sh               1210   1201  sh -c /opt/cleanup.sh
-
-$ biolatency 1
-     usecs               : count     distribution
-       0 -> 1            : 120      |******
-   100 -> 200           : 18       |*
-  1000 -> 2000          : 4        |
+```bash
+pidstat -p $PID 1 3 2>/dev/null || echo "无 pidstat，用 top -H"
+top -b -H -n1 -p $PID | head -10
+# 预期：pidstat 给出 %usr/%system；top -H 看到单线程为主
 ```
 
-预期：execsnoop 列出新启动进程与父进程；biolatency 直方图看 IO 延迟集中区间，长尾对应慢 IO；两类工具都是短窗口采样后退出。
+### 第 4 步：第三层——系统调用
 
-**演练要求**：概览工具先定位方向；内核与 BTF 前提核对过；bpftrace 探针带过滤条件；bcc 工具短窗口采样；生产开销评估过；不满足前提退回传统工具。
+```bash
+timeout 3 strace -c -p $PID 2>&1 | tail -12 || echo "strace 不可用（容器/权限）"
+timeout 3 strace -f -e trace=openat,write -p $PID 2>&1 | head -10 || true
+# 预期：-c 给出调用耗时排行；能看到 write 到 /tmp/ts7_io.txt
+```
 
-## 三、判据表
+| strace 输出 | 含义 |
+| --- | --- |
+| `% time` 最高 | 该调用最耗时 |
+| 大量 `EAGAIN` | 非阻塞轮询 |
+| `ETIMEDOUT` | 下游/网络 |
+| `ENOENT` | 文件/配置缺失 |
 
-| 问题类型 | 首选工具 | 先看什么 |
+### 第 5 步：第四层——eBPF（可选）
+
+```bash
+which bpftrace >/dev/null 2>&1 && echo "bpftrace 可用" || echo "无 bpftrace，可跳过（不影响结论）"
+sudo timeout 5 bpftrace -e 'tracepoint:syscalls:sys_enter_write { @[comm] = count(); }' 2>/dev/null | tail -8 || echo "内核不支持或权限不足"
+# 预期：能看到按进程统计的 write 次数
+```
+
+## 三、动手 B：用工具链定位一个真实症状
+
+### 第 1 步：制造"看起来 CPU 不高但很慢"
+
+```bash
+cat > slowio.py <<'PY'
+import time
+for i in range(200):
+    with open('/tmp/ts7_big.bin', 'a') as f:
+        f.write('y' * 1024 * 512)      # 每次 512KB，同步写
+        f.flush()
+        import os
+        os.fsync(f.fileno())           # 强制落盘
+    time.sleep(0.01)
+print('done')
+PY
+python3 slowio.py & PID2=$!
+sleep 3
+top -b -n1 | head -8
+# 预期：%us 不高，%wa 明显上升
+```
+
+### 第 2 步：按四层确认
+
+```bash
+echo "--- 1 全局 ---"; vmstat 1 2 | tail -1
+echo "--- 2 进程 ---"; pidstat -d -p $PID2 1 2 2>/dev/null | tail -3 || echo "用 iostat 替代"
+echo "--- 3 调用 ---"; timeout 2 strace -c -p $PID2 2>&1 | grep -E 'fsync|write' | head -3 || true
+echo "--- 4 磁盘 ---"; iostat -x 1 2 2>/dev/null | tail -5 || echo "无 iostat"
+# 预期：瓶颈指向 fsync/磁盘，而不是 CPU
+```
+
+| 证据 | 结论 |
+| --- | --- |
+| `%wa` 高 + `fsync` 多 | 同步写盘 |
+| `iostat` 的 `%util` 接近 100 | 盘饱和 |
+| `await` 高 | 单次 IO 慢 |
+
+### 第 3 步：处置验证
+
+```bash
+kill $PID2 2>/dev/null; rm -f /tmp/ts7_big.bin
+# 改批量写 + 不每次 fsync
+python3 - <<'PY'
+import time
+t0 = time.time()
+with open('/tmp/ts7_big2.bin', 'w') as f:
+    for i in range(200):
+        f.write('y' * 1024 * 512)
+    f.flush()
+    import os; os.fsync(f.fileno())    # 只 fsync 一次
+print(f'批量写 200 次耗时 {time.time()-t0:.2f}s')
+PY
+rm -f /tmp/ts7_big2.bin
+# 预期：耗时显著低于逐次 fsync
+```
+
+## 四、动手 C：选型表与禁用场景
+
+### 第 1 步：按问题选工具
+
+| 问题 | 首选 | 备选 |
 | --- | --- | --- |
-| 谁占用 CPU 最高 | top / pidstat | 进程 %CPU 与线程分布 |
-| 谁占用内存高 | top / pidstat | 进程 RSS 与换页 |
-| 进程卡在哪个系统调用 | strace | syscall 名、返回值与阻塞时长 |
-| CPU 热点函数在哪 | perf top | 占用最高的符号与调用栈 |
-| 谁创建了子进程 | execsnoop / bpftrace | PCOMM、PID、PPID 与参数 |
-| 块设备 IO 慢在哪 | biolatency | 延迟直方图长尾区间 |
-| 进程访问了哪些文件 | opensnoop / bpftrace | 文件名与触发进程 |
-| 内核/网络细节低开销追踪 | bpftrace | 探针条件、聚合方式与内核支持 |
+| 谁在吃 CPU | top/pidstat | perf top |
+| 内存去哪了 | free/ps RSS | smem |
+| 磁盘慢 | iostat | iotop |
+| 网络慢/丢包 | ss/ping | tcpdump |
+| 进程卡住 | strace | /proc/PID/stack |
+| 偶发长尾 | bpftrace | perf |
+| 容器内不可见 | nsenter | crictl |
 
-## 四、五个坑
-
-1. **一上来全量 strace**
-   现象：进程被逐条系统调用拖慢，日志刷屏。
-   原因：strace 逐条上报，开销随调用量放大。
-   怎么避免：先用概览定位，strace 限定进程与时长，必要时加 `-e trace=` 过滤。
-
-2. **内核不支持硬上 eBPF**
-   现象：bpftrace 探针加载失败，报错缺 BTF 或内核版本低。
-   原因：内核能力或 BTF 信息不满足。
-   怎么避免：先核对内核版本与 `/sys/kernel/btf/vmlinux`，不满足退回 perf/strace。
-
-3. **eBPF 探针不带过滤条件**
-   现象：全系统事件涌入，聚合输出被无关数据淹没。
-   原因：探针挂在全局事件上，未按 comm/pid 过滤。
-   怎么避免：按进程或条件过滤，内核侧聚合后再输出。
-
-4. **把 eBPF 当长期常驻监控**
-   现象：探针长期挂载，内存与 CPU 缓慢上涨。
-   原因：排障工具未在窗口结束后移除。
-   怎么避免：排障短时间挂载即退出；长期需求改用成熟监控采集组件。
-
-5. **工具混用不看问题类型**
-   现象：用 strace 查 CPU 热点，用 perf 查 IO 阻塞。
-   原因：工具与问题类型不匹配。
-   怎么避免：先判断是资源占用、系统调用、函数热点还是内核细节，再选对应工具。
-
-## 五、检查清单
-
+```bash
+cat > picker.py <<'PY'
+table = [
+    ('CPU 高', 'top → pidstat -u → perf top'),
+    ('内存涨', 'free → ps --sort=-rss → /proc/PID/smaps'),
+    ('IO 慢', 'iostat -x → pidstat -d → strace fsync'),
+    ('网络', 'ss -s → ping -c → tcpdump'),
+    ('卡死', 'ps stat → strace -p → /proc/PID/stack'),
+    ('偶发', 'bpftrace/perf（低采样）'),
+]
+for sym, path in table:
+    print(f'{sym:<8}{path}')
+PY
+python3 picker.py
+# 预期：六类症状对应工具链
 ```
-[ ] 先用低开销概览工具定位方向
-[ ] 问题类型与工具匹配：资源/调用/热点/内核
-[ ] strace 限定进程、时长与 trace 范围
-[ ] perf 采样热点函数并保留调用栈
-[ ] 上 eBPF 前核对内核版本与 BTF
-[ ] bpftrace 探针带过滤条件，内核侧聚合
-[ ] bcc 工具短窗口采样后退出
-[ ] 生产高峰时段评估追踪开销
-[ ] 不满足前提时退回传统工具
-[ ] 追踪结束移除探针，不留常驻负担
+
+### 第 2 步：什么时候不该用
+
+| 场景 | 原因 | 替代 |
+| --- | --- | --- |
+| 生产高峰期 strace -f | 拖慢数倍 | 先采样/perf |
+| 全量 tcpdump | 磁盘爆 | 过滤 + 限包数 |
+| 容器内 bpftrace | 权限/内核限制 | 宿主机 nsenter |
+| CentOS 7 强上 BCC 新工具 | 内核 3.10 不支持 | 用 sysstat/strace |
+
+```bash
+cat > danger.md <<'MD'
+# 高危用法清单
+- strace -f 长时间挂在高 QPS 进程上（延迟放大 2–10 倍）
+- tcpdump 不加 -c 与过滤（磁盘写满）
+- perf record 全系统高频率采样（CPU 开销）
+- 在业务容器内执行需要 CAP_SYS_ADMIN 的工具（失败或影响）
+MD
+cat danger.md
+# 预期：四条高危可对照
 ```
+
+### 第 3 步：把工具链写进排查单
+
+```bash
+cat > runbook-tools.md <<'MD'
+## 症状 → 工具 → 判据
+| 症状 | 命令 | 判据 |
+| --- | --- | --- |
+| 整体卡 | `uptime; vmstat 1 3` | load > 核数 或 %wa > 20% |
+| 单进程高 | `pidstat -p PID 1 3` | %usr 持续 > 80% |
+| 线程级 | `top -H -p PID` | 单线程占满 |
+| 等什么 | `strace -c -p PID`（短时） | 某调用占 %time 大头 |
+| 写盘慢 | `iostat -x 1` | %util≈100 或 await 高 |
+| 网络 | `ss -s; ss -lnt` | Send-Q 堆积 |
+MD
+cat runbook-tools.md
+# 预期：六行可直接用
+```
+
+### 第 4 步：容器场景补充
+
+| 场景 | 做法 |
+| --- | --- |
+| 容器内无工具 | 宿主机 `nsenter -t <pid> -n -p` |
+| 看不到其他容器进程 | `crictl ps` / `docker ps` + 宿主 PID |
+| 内核限制 | 用 `/proc` 与 `ss` 这类轻量工具 |
+
+```bash
+echo "容器排查口诀：先上宿主机，用 PID 命名空间切入，再跑工具。"
+# 预期：打印口诀
+```
+
+## 五、判据表
+
+| 现象 | 最可能原因 | 先看什么 |
+| --- | --- | --- |
+| CPU 不高但慢 | IO/锁/网络 | `%wa`、strace |
+| strace 后更慢 | 工具开销 | 缩短时间/换 perf |
+| 工具都装了但不会用 | 无选型表 | 按症状查 |
+| 容器内工具报权限 | 缺 capability | nsenter 到宿主 |
+| 抓包文件巨大 | 未过滤 | `-c` + 表达式 |
+
+## 六、五个坑
+
+1. **一上来 strace**
+   现象：把慢变成更慢。
+   怎么避免：先看全局。
+
+2. **top 只看第一屏**
+   现象：漏掉线程与子进程。
+   怎么避免：`-H`、`pidstat`。
+
+3. **tcpdump 不限量**
+   现象：磁盘满引发二次故障。
+   怎么避免：`-c 1000` + 过滤。
+
+4. **迷信新工具**
+   现象：CentOS 7 上跑不起来。
+   怎么避免：先看内核版本。
+
+5. **不留证据**
+   现象：事后无法复盘。
+   怎么避免：把关键输出存文件。
+
+## 七、本章要点与练习
+
+**要点**
+
+- 工具四层：全局 → 进程 → 系统调用 → 内核态；
+- 顺序不能倒，先低代价后高代价；
+- strace 会放大延迟，生产短时使用；
+- 容器排查先上宿主机再 nsenter；
+- 工具选择按"症状"查表，不按"流行度"。
+
+**练习**
+
+1. 用 `pidstat -w` 观察上下文切换，判断是否线程过多。
+2. 用 `strace -c` 找出某进程最耗时的三个系统调用。
+3. 用 `iostat -x 1` 判断磁盘是否饱和。
+4. 在容器里尝试 bpftrace 并记录失败原因。
+5. 写出你环境里"CPU 高/IO 慢/网络慢"三条工具链。
