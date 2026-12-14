@@ -5,7 +5,7 @@
 
 ## 当前统计
 
-- 已完成：**300 / 300 章（100%）**，其中 Linux 由 31 章扩到 38 章（新增 7 个服务专题）
+- 已完成：**310 / 310 章（100%）**，其中 Linux 由 31 章扩到 38 章（新增 7 个服务专题）
 - 统计口径：章内出现 `### 第 1 步` 或 `## N、动手 A` 即计入
 - 复算命令（PowerShell，仓库根目录）：
 
@@ -57,6 +57,8 @@ $done=@($all | Where-Object {
 | 50 | `0a458c3` | 基础网络 01–03 重写（netns+veth 造虚拟主机 / 封装与 98 字节换算 / 等长与 VLSM / ss 每列与握手挥手 / refused-timeout-TIME_WAIT）+ kubernetes 06 步骤标题统一 | 285/285 |
 | 51 | `e91b61e` | Linux 新增 32–35（DNS：BIND 正反向区 + dnsmasq 对照 / HAProxy 七层反代 + Keepalived VIP / systemd 自写 unit + timer / firewalld、ufw、nftables 三套等价防火墙） | 289/289 |
 | 54 | `ebdd090` | Linux 新增 42–44（journald 配额与 logrotate 演练、lsof +L1 定位已删除占用；Ansible 免 agent 批量运维、幂等与灰度；CPU/内存/IO/网络四件套定位与 OOM 复现） | 298/298 |
+| 56 | `3d3ff5d` | Linux 新增 47–52 服务章（DHCP 保留与中继 / Apache 虚拟主机与 Basic 认证 / LNMP 与 PHP-FPM 调优 / KVM 虚机与桥接快照 / Podman rootless 与 LXC / RAID+LVM+iSCSI） | 306/306 |
+| 57 | `6c94fd8` | Linux 新增 53–56（PXE+Kickstart 无人值守 / Postfix+Dovecot 邮件与 TLS 配额 / WireGuard 隧道与分流 / Squid 正向代理、认证与审计） | **310/310** |
 | 55 | `ebdd090` | Linux 新增 45–46（内网 rpm/apt 离线仓库、EOL vault 修复、versionlock/apt-mark 锁版本；sysctl、ulimit、LimitNOFILE 三角关系与 Too many open files 复现） | **300/300** |
 | 53 | `ae757c0` | Linux 新增 39–41（Samba 共享：三层权限 + SELinux 标签 + cifs 挂载与 fstab / NFS：exports 与 root_squash 实测、soft 挂载防 hang、autofs / rsync：尾斜杠与 --delete 演练、link-dest 快照、rsyncd 873、inotify + systemd 实时同步） | 295/295 |
 | 52 | `ce1afb7` | Linux 新增 36–38（vsftpd chroot 与被动端口 + 只开 SFTP / 自建 CA 与 SAN 证书挂 HTTPS / SELinux 端口类型与目录标签 + AppArmor 对照） | 292/292 |
@@ -65,13 +67,13 @@ $done=@($all | Where-Object {
 
 | 课程 | 进度 |
 | --- | --- |
-| linux 46 / mysql 12 / shell 12 / python 14 / docker 16 / golang 8 / c 8 / cpp 8 | 全完成 |
+| linux 56 / mysql 12 / shell 12 / python 14 / docker 16 / golang 8 / c 8 / cpp 8 | 全完成 |
 | frontend 8 / javascript 8 / vue3 8 / middleware 8 / bigdata 8 | 全完成 |
 | cloud-native 12 / k8s-ops 12 / kubernetes 20 | 全完成 |
 | observability 12 / troubleshooting 12 / security-basics 12 / network-advanced 12 | 全完成 |
 | network 12 / pentest 8 / pm 8 / architect 8 / tech-lead 8 | 全完成 |
 
-自检：`node scripts/check-chapters.mjs` —— 8 个检查项（前置条件 / 第N步 / 预期 / 判据表 / 五个坑 / 发行版差异 / 练习 / 无 Docker 默认）全部命中 300/300。
+自检：`node scripts/check-chapters.mjs` —— 8 个检查项（前置条件 / 第N步 / 预期 / 判据表 / 五个坑 / 发行版差异 / 练习 / 无 Docker 默认）全部命中 310/310。
 
 ## 收尾项（可选，不影响验收）
 
